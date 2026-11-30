@@ -142,8 +142,8 @@ type historyPR struct {
 // They describe that repository, not a general rate.
 const copyHistoryNote = "At a copy the main list can be shorter than git log -L. " +
 	"before_copy continues the history through the copy into the source file: it can hold commits git log -L lists as well as older ones it does not, " +
-	"and on the go-stablenet repository (measured 2026-11-27) about 3 in 4 of its commits changed this symbol, so read a commit's diff before relying on it. " +
-	"A symbol whose history runs through a copy followed by a rename can miss a few commits (3 of 1,078 such symbols there)."
+	"and not every one of them changed this symbol (about 3 in 4 did, measured on one repository), so read a commit's diff before relying on it. " +
+	"A symbol whose history runs through a copy followed by a rename can miss a few commits (3 of 1,078 such symbols on that repository)."
 
 // mergeRule is the per-answer statement of which commits of a merged
 // history count, and how far that is from git log -L.
