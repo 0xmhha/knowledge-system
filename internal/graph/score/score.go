@@ -26,12 +26,22 @@ func Compute(g *graph.Graph) {
 		idx[n.ID] = i
 	}
 	for _, e := range g.Edges {
+		if types.IsGoroutineCode(e) {
+			continue // a Goroutine's code edges repeat its function's
+		}
 		si, ok := idx[e.Src]
 		if !ok {
 			continue
 		}
 		di, ok := idx[e.Dst]
 		if !ok {
+			continue
+		}
+		// History edges (changed_in, blame, modifies, has_hunk, adjacent)
+		// end at or start from a meta node: they record when code changed,
+		// not how it depends on other code, and PageRank leaves meta nodes
+		// out for that reason; degrees follow the same rule.
+		if isMetaNodeType(g.Nodes[si].Type) || isMetaNodeType(g.Nodes[di].Type) {
 			continue
 		}
 		g.Nodes[si].OutDegree += e.Count
@@ -42,6 +52,28 @@ func Compute(g *graph.Graph) {
 	}
 	pageRank(g, 0.85, 30)
 }
+
+// statementLink are the edges inside a function body (schema 1.32). They
+// stay out of PageRank: site_calls repeats the function-level calls, and
+// the others describe how a body is built, not how declarations depend on
+// each other, so counting them would move declaration ranks for no reason.
+//
+// The message links (schema 1.42: handles, triggers) stay out as well: they
+// start at statement sites or repeat what the channel edges say, and were
+// not part of the measured ranks. So do the execution-order facts (schema
+// 1.44): runs_under_lock, operates_on and runs_func start at sites, and
+// closes repeats a channel operation the way sends_to does; the ranks stay
+// those of the graph without them.
+var statementLink = map[types.EdgeType]bool{
+	types.EdgeSiteCalls: true, types.EdgeCondReads: true, types.EdgeCondCalls: true,
+	types.EdgeBodyWrites: true, types.EdgeEncloses: true,
+	types.EdgeHandles: true, types.EdgeTriggers: true, types.EdgeLiteralPassedTo: true,
+	types.EdgeCloses: true, types.EdgeRunsUnderLock: true, types.EdgeOperatesOn: true, types.EdgeRunsFunc: true,
+}
+
+// Type-hierarchy dispatch candidates (dispatches_to, kind type_hierarchy)
+// stay out of PageRank for the same reason: they say what go/types allows,
+// not a dependency the analysis found.
 
 // isMetaNodeType mirrors buildpipe.isMetaNodeType — kept duplicated to
 // avoid a buildpipe→score package cycle. Update both when a future schema
@@ -62,7 +94,14 @@ func pageRank(g *graph.Graph, damping float64, iters int) {
 	participants := make([]int, 0, len(g.Nodes))
 	idx := make(map[string]int, len(g.Nodes))
 	for i, nd := range g.Nodes {
-		if isMetaNodeType(nd.Type) {
+		// External nodes (schema 1.36) stay out: time.Now would collect rank
+		// from every caller and pass none back, and how that changes the
+		// order of repository symbols has not been measured.
+		// Statement-level nodes (types.NodeType.IsStatement) stay out too:
+		// a rank is a declaration's, and a function's body nodes (its
+		// sites, its returns' jumps_to back to it) moved it by how many
+		// statements it has, not by who depends on it.
+		if isMetaNodeType(nd.Type) || nd.Type == types.NodeExternal || nd.Type.IsStatement() {
 			continue
 		}
 		idx[nd.ID] = len(participants)
@@ -75,12 +114,24 @@ func pageRank(g *graph.Graph, damping float64, iters int) {
 	out := make([][]int, n)
 	outDeg := make([]int, n)
 	for _, e := range g.Edges {
+		if types.IsGoroutineCode(e) {
+			continue // a Goroutine's code edges repeat its function's
+		}
 		si, ok := idx[e.Src]
 		if !ok {
 			continue
 		}
 		di, ok := idx[e.Dst]
 		if !ok {
+			continue
+		}
+		// A dispatch marker (an invokes edge from a caller to itself that
+		// says it calls through a function value) names no dependency, and
+		// a channel handed to a reflection holder (flows_to of kind
+		// reflect) was not part of the measured ranks.
+		if statementLink[e.Type] || e.Type == types.EdgeDispatchesTo && e.DispatchKind == "type_hierarchy" ||
+			e.Type == types.EdgeFlowsTo && (e.DispatchKind == types.DispatchReceived || e.DispatchKind == types.DispatchReflect) ||
+			types.IsDispatchMarker(e) {
 			continue
 		}
 		out[si] = append(out[si], di)

@@ -114,9 +114,66 @@ const (
 	// and an optional remediation hint. See pkg/security for the
 	// YAML loader.
 	NodeSecurityPattern NodeType = "SecurityPattern"
+
+	// NodeExternal (schema 1.36): a function or method the build calls but
+	// does not contain (standard library, a module dependency, a package
+	// outside the build scope). One node per symbol, shared by every caller,
+	// so "what calls time.AfterFunc" is one lookup. External carries the
+	// package (import path, name, module, version); SubKind is func, method
+	// or interface_method; Signature is the go/types signature. FilePath is
+	// ExternalFilePath, not a file of the repository.
+	NodeExternal NodeType = "External"
+
+	// NodeError (schema 1.38): a Solidity custom error declaration
+	// (`error NotOwner(address who);`), at file level or inside a contract,
+	// interface or library. It is none of the other kinds: it is not emitted
+	// like an event and holds no value like a constant. reverts_with edges
+	// end at it. Signature is the declaration header.
+	NodeError NodeType = "Error"
+
+	// Schema 1.45 (control transfer and code extents), statement nodes of
+	// the Go frontend, each with a contains edge from its function and an
+	// encloses edge from the statement around it:
+	//   BranchStmt  a break, continue, goto or fallthrough (sub kind the
+	//               keyword); jumps_to names where it goes.
+	//   CaseClause  one clause of a switch, type switch or select, spanning
+	//               from its case (or default) keyword to the end of its
+	//               last statement (sub kind case or default); its switch
+	//               encloses it with kind clause.
+	//   DeferStmt   a defer statement, spanning the whole statement.
+	//   FuncLit     a function literal, spanning func to its closing brace.
+	NodeBranchStmt NodeType = "BranchStmt"
+	NodeCaseClause NodeType = "CaseClause"
+	NodeDeferStmt  NodeType = "DeferStmt"
+	NodeFuncLit    NodeType = "FuncLit"
 )
 
-// AllNodeTypes returns all 35 node types in a stable order.
+// Sub kinds of the schema 1.45 statement nodes.
+const (
+	SubKindBreak       = "break"
+	SubKindContinue    = "continue"
+	SubKindGoto        = "goto"
+	SubKindFallthrough = "fallthrough"
+	SubKindCase        = "case"
+	SubKindDefault     = "default"
+)
+
+// Sub kinds of a Go TypeAlias node. The node type covers every named type
+// that is neither a struct nor an interface; the sub kind tells the two Go
+// declarations apart.
+const (
+	// SubKindAlias is `type A = B`: another name for the type B.
+	SubKindAlias = "alias"
+	// SubKindDefinedType is `type A B`: a new type with B's underlying type
+	// and its own method set.
+	SubKindDefinedType = "defined"
+)
+
+// ExternalFilePath is the file_path of every External node. It names no file
+// of the repository, so per-file deletes and reloads never touch these nodes.
+const ExternalFilePath = "(external)"
+
+// AllNodeTypes returns all 39 node types in a stable order.
 // NOTE: identifier names are stable; positional indices are load-bearing
 // only for tests that snapshot the full slice (TestAllNodeTypes_Stable).
 // NodeMutex was inserted at index 24 to keep the concurrency family
@@ -137,6 +194,9 @@ const (
 // governance/protocol policy metadata loaded from an external YAML.
 // NodeSecurityPattern (schema 1.15) is appended at index 36 —
 // security risk pattern annotations loaded from an external YAML.
+// NodeExternal (schema 1.36) is appended at index 37 — symbols the build
+// calls but does not contain.
+// NodeError (schema 1.38) is appended at index 38 — Solidity custom errors.
 func AllNodeTypes() []NodeType {
 	return []NodeType{
 		NodePackage, NodeFile, NodeStruct, NodeInterface, NodeClass,
@@ -152,6 +212,9 @@ func AllNodeTypes() []NodeType {
 		NodeAwaitPoint,
 		NodePolicy,
 		NodeSecurityPattern,
+		NodeExternal,
+		NodeError,
+		NodeBranchStmt, NodeCaseClause, NodeDeferStmt, NodeFuncLit,
 	}
 }
 
@@ -160,8 +223,7 @@ func AllNodeTypes() []NodeType {
 // agent's keyword search would normally want to surface. Returns
 // false for:
 //
-//   - Statement nodes (IfStmt, LoopStmt, CallSite, ReturnStmt,
-//     SwitchStmt, AwaitPoint) — control-flow markers whose qname
+//   - Statement nodes (IsStatement) — control-flow markers whose qname
 //     carries the enclosing function's prefix, which makes them
 //     false-positive FTS hits on a keyword that names the enclosing
 //     symbol.
@@ -170,6 +232,13 @@ func AllNodeTypes() []NodeType {
 //   - Path-only nodes (Import, Export) — their FTS columns carry
 //     module paths, so a query like "Vault" matches every import of
 //     contracts/Vault even when the consumer wanted the class itself.
+//   - External nodes — code outside the build; a search for repository
+//     symbols should not return time.Now.
+//   - Local names (LocalVariable, schema 1.38) — a name made by := or a
+//     range clause inside a function body. There are tens of thousands
+//     (err, ok, i), each known only inside its function; a keyword search
+//     for a symbol should not return them. A caller that wants them
+//     passes NodeKinds.
 //
 // search_text (pkg/mcphandlers + internal/persist.SearchFTS) uses
 // IsSymbol as the default whitelist when SearchFTSOptions.NodeKinds
@@ -177,15 +246,34 @@ func AllNodeTypes() []NodeType {
 // included) pass an explicit NodeKinds slice — typically
 // types.AllNodeTypes().
 func (t NodeType) IsSymbol() bool {
+	if t.IsStatement() {
+		return false
+	}
 	switch t {
-	case NodeIfStmt, NodeLoopStmt, NodeCallSite, NodeReturnStmt, NodeSwitchStmt,
-		NodeAwaitPoint,
-		NodeCommit, NodeHunk,
-		NodeImport, NodeExport:
+	case NodeCommit, NodeHunk,
+		NodeImport, NodeExport,
+		NodeExternal,
+		NodeLocalVariable:
 		return false
 	default:
 		return true
 	}
+}
+
+// IsStatement reports whether t is a statement-level node: a piece of a
+// function body (IfStmt, LoopStmt, CallSite, ReturnStmt, SwitchStmt,
+// BranchStmt, CaseClause, DeferStmt, FuncLit, AwaitPoint) whose qname
+// carries the enclosing function's prefix. It is the one rule the tools
+// and the graph passes use to tell such a node from a declaration an agent
+// asks about (IsSymbol); a new statement kind is added here only.
+func (t NodeType) IsStatement() bool {
+	switch t {
+	case NodeIfStmt, NodeLoopStmt, NodeCallSite, NodeReturnStmt, NodeSwitchStmt,
+		NodeBranchStmt, NodeCaseClause, NodeDeferStmt, NodeFuncLit,
+		NodeAwaitPoint:
+		return true
+	}
+	return false
 }
 
 // SymbolNodeTypes returns the symbol-level subset of AllNodeTypes —
@@ -242,13 +330,12 @@ const (
 	// Schema 1.1 (concurrency lock semantics) — emitted by the Go
 	// concurrency pass:
 	//   acquires_lock / releases_lock: from
-	//     internal/parse/golang/concurrency.go:maybeEmitLockEdge — matches
-	//     sync.Mutex.Lock/Unlock/RLock/RUnlock by object-identity on the
-	//     receiver (types.Info path, EXTRACTED) or by name match (AST-only,
-	//     INFERRED). False-positive guarded against user-defined Lock() on
-	//     non-mutex types (spec §2 R2.1).
-	//   accessed_under_lock: from
-	//     internal/parse/golang/concurrency_underlock.go — intra-function
+	//     internal/graph/parse/golang/lock_edges.go — a Lock/Unlock/RLock/
+	//     RUnlock call whose receiver go/types resolves to a declaration
+	//     with a Mutex node, in whichever file it is declared (EXTRACTED).
+	//     A user-defined Lock() on a non-mutex type matches nothing (spec
+	//     §2 R2.1).
+	//   accessed_under_lock: from the same pass — intra-function
 	//     lexical heuristic (any field access in a body that holds any lock
 	//     gets one edge per (field, mutex) pair). Cross-function chain
 	//     propagation is a separate pass behind the --lock-propagation
@@ -268,13 +355,17 @@ const (
 	EdgeListensOn      EdgeType = "listens_on"
 	EdgeHandlesMessage EdgeType = "handles_message"
 	EdgeRPCCalls       EdgeType = "rpc_calls"
-	// Schema 1.4 (temporal): git-history derived edges.
-	// changed_in: any symbol whose file was touched by a commit → that
-	//             commit. Heuristic — file-level (not line-level). Bounded
-	//             by Options.TemporalDepth (default 10) most-recent commits
-	//             per file. Line-level blame is deferred.
-	// blame:      File node → most-recent commit touching that file
-	//             (simplification of `file:line → commit`).
+	// Schema 1.4 (temporal): git-history derived edges, recorded for File
+	// nodes and declarations (functions, methods, types, contracts and the
+	// other kinds in buildpipe's lineHistoryNodeTypes).
+	// changed_in: node → a commit that changed the node's lines (the
+	//             commits git log -L lists for the node's range, renames
+	//             followed): a File node's edges are the commits that changed
+	//             the file, a declaration's the commits that changed its own
+	//             lines, located at each commit. Every commit of the walked
+	//             history unless the build caps it (Options.TemporalDepth).
+	// blame:      node → a commit that last changed some of its lines today
+	//             (git blame), Count = how many lines.
 	// Appended (not interleaved) so existing edge-type hash positions /
 	// test snapshots stay stable.
 	EdgeChangedIn EdgeType = "changed_in"
@@ -321,13 +412,10 @@ const (
 	EdgeHasHunk  EdgeType = "has_hunk"
 	EdgeAdjacent EdgeType = "adjacent"
 	// Schema 1.8 (Hunk-graph AST overlap):
-	//   modifies: Hunk → CodeNode (Function/Method/Struct/Interface/Field
-	//             /etc) when the hunk's [start_line, end_line] interval
-	//             overlaps the CodeNode's interval inside the same file.
-	//             Whitelisted to "FunctionLike + TypeLike + Field-ish" so
-	//             noise-level statement nodes (CallSite / IfStmt / ...)
-	//             don't blow up the edge count without retrieval signal.
-	//             See docs/graph/design/hunk-graph.md §4.
+	//   modifies: Hunk → declaration when a line the hunk added, replaced
+	//             or deleted (context lines excluded) lies in the
+	//             declaration's lines as they were in the hunk's commit — the
+	//             changed_in rule applied to one hunk.
 	// Appended at the end so existing hash positions stay stable.
 	EdgeModifies EdgeType = "modifies"
 	// Schema 1.9 (cross-language interop — HTTP client calls):
@@ -424,9 +512,157 @@ const (
 	// modifying X can read "what security patterns does X exhibit?"
 	// as a single edge-type lookup on src.
 	EdgeHasSecurityPattern EdgeType = "has_security_pattern"
+	// Schema 1.31 (runtime links, design decision D3): a dynamic call's
+	// possible targets, from the Go frontend's SSA + VTA pass.
+	// dispatch_kind "interface_method": interface method -> each
+	// implementation whose values reach a call of it; "func_value": the
+	// function that calls a function value -> each function that value can
+	// hold, with the line of the call. Confidence INFERRED (static_may).
+	EdgeDispatchesTo EdgeType = "dispatches_to"
+	// Schema 1.32 (statement links): what happens inside a function, from
+	// the statement nodes (IfStmt, LoopStmt, SwitchStmt, ReturnStmt,
+	// CallSite, Goroutine) of the Go frontend. Line is the line of the use;
+	// dispatch_kind names the part of the statement it lies in.
+	//   site_calls   CallSite or Goroutine -> the function, method or
+	//                interface method it calls (dispatch_kind static or
+	//                interface_method)
+	//   cond_reads   IfStmt, LoopStmt, SwitchStmt -> a field, package-level
+	//                variable or constant its condition (init, condition,
+	//                post, range expression, tag, case expressions) reads
+	//   cond_calls   the same -> a function its condition calls
+	//   body_writes  IfStmt, LoopStmt, SwitchStmt, Goroutine -> a value its
+	//                body writes outside any statement nested in it
+	//                (dispatch_kind then, else, body, case, go)
+	//   encloses     a statement -> each statement directly inside it
+	//                (dispatch_kind cond, then, else, body, case, go)
+	EdgeSiteCalls  EdgeType = "site_calls"
+	EdgeCondReads  EdgeType = "cond_reads"
+	EdgeCondCalls  EdgeType = "cond_calls"
+	EdgeBodyWrites EdgeType = "body_writes"
+	EdgeEncloses   EdgeType = "encloses"
+	// Schema 1.34 (channel aliases): flows_to from a channel's identity (its
+	// make site, a field or a package-level variable) to a field or
+	// variable the channel is stored in, with the line of the store
+	// (dispatch_kind chan, confidence INFERRED). One channel has several
+	// names; sends_to and recvs_from point at the name each operation uses,
+	// and flows_to joins the names.
+	EdgeFlowsTo EdgeType = "flows_to"
+	// Schema 1.38 (Solidity custom errors): reverts_with from a function,
+	// modifier or constructor to the Error it can revert with, one edge per
+	// line of `revert X(...)` or `require(cond, X(...))`. No existing kind
+	// fits: emits_event ends at an Event and calls at a callable.
+	EdgeRevertsWith EdgeType = "reverts_with"
+	// Schema 1.42 (message-driven code), from the Go frontend's SSA pass,
+	// confidence INFERRED:
+	//   handles   a receive operation's CallSite -> the code its message
+	//             makes run: the CallSite of each call and channel
+	//             operation, the Goroutine of each go statement, and each
+	//             Field used, in its range (a plain receive: the rest of
+	//             its block; range over a channel: the loop body; a select
+	//             case: the case body). dispatch_kind call, send, recv,
+	//             go, read or write; line of the handled code.
+	//   triggers  a sender (the Function, Method or Goroutine whose send
+	//             reaches the channel by its SSA origins) -> each receive
+	//             operation's CallSite on that channel it can wake.
+	//             dispatch_kind is the channel's origin (the qualified
+	//             name of its make site, field or variable); line and file
+	//             are the send's, the receive's line is its CallSite's.
+	//             The send and the receive pair when their operands can be
+	//             one channel by their own possible make sites; one edge per
+	//             such make site, and the kind ends in "~aliasing" when
+	//             there are several or the channel was received from a
+	//             channel of channels (schema 1.45).
+	//             A channel is identified by where it is made or held, not
+	//             by object: two values of a struct type whose field holds
+	//             a channel are one channel to the graph, so an edge through
+	//             a field joins every instance's sends and receives on it.
+	// Sender to handled code is two hops: triggers, then handles.
+	EdgeHandles  EdgeType = "handles"
+	EdgeTriggers EdgeType = "triggers"
+	// Schema 1.42 (literals passed to calls), a statement link of the Go
+	// frontend: literal_passed_to from the CallSite of a call written in a
+	// function literal (not in a literal nested in it), or the Goroutine of
+	// a go statement written there (schema 1.44), to the function or method
+	// the literal is passed to as an argument, with the line of that call;
+	// dispatch_kind arg; confidence EXTRACTED. The literal's code runs when
+	// that function calls it. A literal assigned, returned, called in
+	// place, started with go or deferred gives no edge, nor does one passed
+	// to a function value.
+	EdgeLiteralPassedTo EdgeType = "literal_passed_to"
+	// Schema 1.44 (execution order), from the Go frontend:
+	//   closes           a closer (a Function, Method or Goroutine) -> the
+	//                    origin of the channel it closes (a make site, a
+	//                    field, a package-level variable), as sends_to;
+	//                    dispatch_kind make, field or global; confidence
+	//                    INFERRED. A close wakes every receive on the
+	//                    channel: the closer has a triggers edge to each,
+	//                    on the line of the close.
+	//   runs_under_lock  a CallSite (a call, a send, a receive) -> each
+	//                    Mutex held there by the must-hold rule; dispatch
+	//                    kind propagated when the mutex is held by a caller
+	//                    (ckg build --lock-propagation), none when the
+	//                    site's own function holds it; confidence INFERRED.
+	//   operates_on      a CallSite -> the declaration of the sync primitive
+	//                    it operates on (a Field, a Variable, a
+	//                    LocalVariable; for a timer channel no declaration
+	//                    holds, <-time.After(d), the CallSite of the call
+	//                    that makes the timer); dispatch_kind the operation
+	//                    (SyncOp); confidence EXTRACTED, INFERRED when the
+	//                    primitive is a parameter followed to its origins.
+	//   runs_func        a CallSite of sync.Once.Do, time.AfterFunc or
+	//                    sync.WaitGroup.Go -> the declared function or
+	//                    method passed to it, which runs later (once_do,
+	//                    after_func, wg_go); confidence EXTRACTED. A literal
+	//                    passed there is told by literal_passed_to.
+	EdgeCloses        EdgeType = "closes"
+	EdgeRunsUnderLock EdgeType = "runs_under_lock"
+	EdgeOperatesOn    EdgeType = "operates_on"
+	EdgeRunsFunc      EdgeType = "runs_func"
+	// Schema 1.45 (control transfer), a statement link of the Go frontend:
+	// jumps_to from a statement that leaves the normal order to where it
+	// goes, dispatch_kind the kind of jump; confidence EXTRACTED:
+	//   break        BranchStmt -> the LoopStmt or SwitchStmt it leaves
+	//   continue     BranchStmt -> the LoopStmt it goes on with
+	//   goto         BranchStmt -> the statement node its label stands on
+	//   fallthrough  BranchStmt -> the CaseClause it goes on into
+	//   return       ReturnStmt -> the Function, Method or FuncLit it
+	//                returns from
+	EdgeJumpsTo EdgeType = "jumps_to"
 )
 
-// AllEdgeTypes returns all 43 edge types in stable order.
+// What a callee does with a function literal it is passed: the dispatch
+// kind of a literal_passed_to edge from a FuncLit node (schema 1.45), the
+// kinds of its uses joined by LiteralUseSep in this order (call+go). A use
+// inside a function literal of the callee's own takes the kind of how that
+// literal runs: started by go, go; deferred, defer; called, call; stored or
+// returned, store; sent, send; passed on, pass. The edge is EXTRACTED when
+// one use of the kind list runs on every path through the callee, INFERRED
+// when each depends on a branch (a select case is a branch).
+const (
+	LiteralUseCall  = "call"  // the callee calls it before it returns
+	LiteralUseGo    = "go"    // the callee starts it in a goroutine
+	LiteralUseDefer = "defer" // the callee defers it: it runs as the callee returns
+	LiteralUseStore = "store" // the callee stores it (a field, a variable, a map) or returns it
+	LiteralUseSend  = "send"  // the callee sends it on a channel: another goroutine may run it
+	LiteralUsePass  = "pass"  // the callee passes it on as an argument
+	LiteralUseSep   = "+"
+)
+
+// LiteralUses returns the literal use kinds in the order they are joined.
+func LiteralUses() []string {
+	return []string{LiteralUseCall, LiteralUseGo, LiteralUseDefer, LiteralUseStore, LiteralUseSend, LiteralUsePass}
+}
+
+// Dispatch kinds of a jumps_to edge.
+const (
+	JumpBreak       = "break"
+	JumpContinue    = "continue"
+	JumpGoto        = "goto"
+	JumpFallthrough = "fallthrough"
+	JumpReturn      = "return"
+)
+
+// AllEdgeTypes returns all 59 edge types in stable order.
 // Append-only: existing positions are load-bearing for hash-derived IDs.
 // EdgeAwaits + EdgeOverrides are appended at indices 38-39 for schema 1.10.
 // EdgeUsesFor is appended at index 40 (schema 1.10 — using-for library
@@ -436,6 +672,14 @@ const (
 // policy queries can run as a single edge-type filter).
 // EdgeHasSecurityPattern is appended at index 42 (schema 1.15 —
 // code symbol → SecurityPattern node loaded from YAML).
+// EdgeDispatchesTo is appended at index 43 (schema 1.31 — runtime links).
+// The five statement-link types are appended at indices 44-48 (schema 1.32).
+// EdgeFlowsTo is appended at index 49 (schema 1.34 — channel aliases).
+// EdgeRevertsWith is appended at index 50 (schema 1.38 — Solidity errors).
+// EdgeHandles and EdgeTriggers are appended at 51-52 (schema 1.42 —
+// message-driven code), EdgeLiteralPassedTo at 53 (schema 1.42), and
+// EdgeCloses, EdgeRunsUnderLock, EdgeOperatesOn and EdgeRunsFunc at 54-57
+// (schema 1.44 — execution order), EdgeJumpsTo at 58 (schema 1.45).
 func AllEdgeTypes() []EdgeType {
 	return []EdgeType{
 		EdgeContains, EdgeDefines, EdgeCalls, EdgeInvokes, EdgeUsesType,
@@ -454,6 +698,14 @@ func AllEdgeTypes() []EdgeType {
 		EdgeUsesFor,
 		EdgeGovernedBy,
 		EdgeHasSecurityPattern,
+		EdgeDispatchesTo,
+		EdgeSiteCalls, EdgeCondReads, EdgeCondCalls, EdgeBodyWrites, EdgeEncloses,
+		EdgeFlowsTo,
+		EdgeRevertsWith,
+		EdgeHandles, EdgeTriggers,
+		EdgeLiteralPassedTo,
+		EdgeCloses, EdgeRunsUnderLock, EdgeOperatesOn, EdgeRunsFunc,
+		EdgeJumpsTo,
 	}
 }
 

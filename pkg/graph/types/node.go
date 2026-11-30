@@ -45,6 +45,14 @@ type Node struct {
 	// non-state-var nodes and for NodeField rows where the value is
 	// the zero default.
 	SlotIndex int `json:"slot_index,omitempty"`
+	// HasStorageSlot: true when the node is a Solidity state variable or
+	// mapping that occupies storage, so SlotIndex is its slot. SlotIndex
+	// alone cannot say so: slot 0 is its zero value and is omitted, which
+	// made a variable in slot 0 (GovBase.proposalExpiry,
+	// Mintable.masterMinter) look like a node without a slot. False for
+	// every other node, constants and immutables included. The stored
+	// attrs carry `"slot_index":0` when this is set.
+	HasStorageSlot bool `json:"has_storage_slot,omitempty"`
 	// HasAssembly: true when a Solidity
 	// callable (function / modifier / constructor / fallback) contains
 	// at least one `assembly { ... }` block in its body. Lets
@@ -150,6 +158,9 @@ type Node struct {
 	// enters fallback / receive on certain edge paths) so security
 	// tooling can pick either signal.
 	HasSelfDelegatecallDead bool `json:"has_self_delegatecall_dead,omitempty"`
+	// External: the package of an External node (schema 1.36). Nil for
+	// every other node.
+	External *ExternalPackage `json:"external,omitempty"`
 	// HasHighLevelSelfCall: true when a
 	// callable performs a *typed* self-call — `this.foo()`,
 	// `MyContract(address(this)).foo()`, or `IFoo(address(this)).bar()`
@@ -171,4 +182,56 @@ type Node struct {
 	// when nil so existing payloads (HTTP / MCP / chunked export)
 	// stay byte-identical until a caller asks for breadcrumbs.
 	RecentPRs []PRRef `json:"recent_prs,omitempty"`
+	// Commit is the git metadata of a Commit node; nil for every other node.
+	Commit *CommitMeta `json:"commit,omitempty"`
+	// SyncUnknown, on a CallSite, are the operations on a sync primitive
+	// made there whose primitive the graph does not name: the site has no
+	// operates_on edge for that operation, and this says so and why (Go
+	// frontend, sync_flow.go). Nil for every other node and for a site
+	// whose every operation is named.
+	SyncUnknown []SyncUnknown `json:"sync_unknown,omitempty"`
+}
+
+// CommitMeta is what a Commit node records of its commit. Times are unix
+// seconds.
+//   - Subject: the whole subject line; Body: the message body without git
+//     trailers, capped on a line boundary.
+//   - PR: the pull request number the subject names ("(#N)" or "Merge pull
+//     request #N"), 0 when it names none; PRRepo: the repository that number
+//     belongs to ("owner/name"), "" when unknown; Upstream: the commit is
+//     part of the upstream history the build was configured with, so PR is
+//     a pull request of the upstream repository.
+//   - Ported: the earlier "(#N)" numbers of the subject, the pull requests
+//     of the change a port carries over, numbered in PortedRepo; Reverts:
+//     the numbers in the quoted title of a Revert subject, the pull
+//     requests the commit undoes, numbered in RevertsRepo.
+//   - Unreachable: no ref reaches the commit (history rewritten away); it
+//     is kept for recovery, its node AMBIGUOUS and out of every tool answer.
+type CommitMeta struct {
+	Author      string `json:"author"`
+	AuthorTime  int64  `json:"author_time"`
+	CommitTime  int64  `json:"commit_time"`
+	Subject     string `json:"subject"`
+	Body        string `json:"body,omitempty"`
+	PR          int    `json:"pr,omitempty"`
+	PRRepo      string `json:"pr_repo,omitempty"`
+	Upstream    bool   `json:"upstream,omitempty"`
+	Ported      []int  `json:"ported,omitempty"`
+	PortedRepo  string `json:"ported_repo,omitempty"`
+	Reverts     []int  `json:"reverts,omitempty"`
+	RevertsRepo string `json:"reverts_repo,omitempty"`
+	Unreachable bool   `json:"unreachable,omitempty"`
+}
+
+// ExternalPackage names the package an External node belongs to.
+//   - Path: import path ("time", "github.com/holiman/uint256").
+//   - Name: package name, the default local name in importing files.
+//   - Module: "std" for the standard library, else the module path.
+//   - Version: module version ("v1.2.4"); empty for std and for a module
+//     without a version (the main module, a directory replace).
+type ExternalPackage struct {
+	Path    string `json:"path"`
+	Name    string `json:"name"`
+	Module  string `json:"module"`
+	Version string `json:"version,omitempty"`
 }

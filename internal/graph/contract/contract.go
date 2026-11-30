@@ -87,11 +87,16 @@ const (
 	KindService     Kind = "service"
 	KindStatement   Kind = "statement"
 	KindConcurrency Kind = "concurrency"
-	KindOther       Kind = "other"
+	// KindExternal: a symbol the build uses but does not contain (schema 1.36).
+	KindExternal Kind = "external"
+	KindOther    Kind = "other"
 )
 
 // KindOf returns the common kind of a stored node type.
 func KindOf(t types.NodeType) Kind {
+	if t.IsStatement() {
+		return KindStatement
+	}
 	switch t {
 	case types.NodePackage:
 		return KindModule
@@ -113,10 +118,10 @@ func KindOf(t types.NodeType) Kind {
 		return KindMessage
 	case types.NodeEndpoint:
 		return KindService
-	case types.NodeIfStmt, types.NodeLoopStmt, types.NodeCallSite, types.NodeReturnStmt, types.NodeSwitchStmt:
-		return KindStatement
 	case types.NodeGoroutine, types.NodeChannel, types.NodeMutex:
 		return KindConcurrency
+	case types.NodeExternal:
+		return KindExternal
 	}
 	return KindOther
 }
@@ -151,6 +156,11 @@ type Decl struct {
 	Visibility    string
 	Complexity    int
 	Confidence    Confidence
+	// External names the package of an External declaration; nil otherwise.
+	External *types.ExternalPackage
+	// SyncUnknown are the operations on a sync primitive at a call site
+	// whose primitive is not named (types.Node.SyncUnknown); nil otherwise.
+	SyncUnknown []types.SyncUnknown
 }
 
 // Ref is one reference from a declaration to another.

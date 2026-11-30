@@ -2,6 +2,7 @@ package validate
 
 import (
 	"context"
+	"slices"
 
 	"github.com/0xmhha/knowledge-system/internal/graph/graph"
 	"github.com/0xmhha/knowledge-system/internal/graph/persist"
@@ -21,6 +22,7 @@ import (
 //   - implements src must be a Struct or TypeAlias, dst must be Interface
 //   - listens_on src must be Function/Method, dst must be Endpoint
 //   - calls/invokes src and dst must be Function/Method
+//   - reverts_with src must be Function/Modifier, dst must be Error
 //
 // The validator is deterministic, fast, and dependency-free — safe to run
 // on every build. Findings inform Citation Enforcement and the LLM
@@ -52,6 +54,12 @@ var fileScopedTypes = map[types.NodeType]struct{}{
 	types.NodeLoopStmt:   {},
 	types.NodeSwitchStmt: {},
 	types.NodeReturnStmt: {},
+	types.NodeError:      {},
+	// Schema 1.45 statement nodes.
+	types.NodeBranchStmt: {},
+	types.NodeCaseClause: {},
+	types.NodeDeferStmt:  {},
+	types.NodeFuncLit:    {},
 }
 
 // Validate executes all schema checks and returns one report aggregating
@@ -232,18 +240,88 @@ func (v *SchemaValidator) Validate(ctx context.Context, g *graph.Graph, store pe
 				})
 			}
 		case types.EdgeCalls, types.EdgeInvokes:
-			if !isCallable(src.Type) {
+			if !isCaller(src.Type) {
 				report.Issues = append(report.Issues, Issue{
 					Severity: SeverityWarning, Code: "calls-bad-src",
-					Message:  "calls/invokes src is not a callable kind (got " + string(src.Type) + ")",
+					Message:  "calls/invokes src is not a caller kind (got " + string(src.Type) + ")",
 					EdgeKey:  edgeKey(string(e.Type), e.Src, e.Dst, e.Line),
 					FilePath: e.FilePath,
 				})
 			}
-			if !isCallable(dst.Type) {
+			// Schema 1.36: a call to a symbol outside the build ends at an
+			// External node, which never starts one. Schema 1.39: a caller
+			// that calls a closure or a function value carries a marker, an
+			// invokes edge to itself with the dispatch kind; it names no
+			// callee, so a Variable may carry one for its initialiser.
+			if !isCallable(dst.Type) && dst.Type != types.NodeExternal && !types.IsDispatchMarker(e) {
 				report.Issues = append(report.Issues, Issue{
 					Severity: SeverityWarning, Code: "calls-bad-dst",
 					Message:  "calls/invokes dst is not a callable kind (got " + string(dst.Type) + ")",
+					EdgeKey:  edgeKey(string(e.Type), e.Src, e.Dst, e.Line),
+					FilePath: e.FilePath,
+				})
+			}
+		case types.EdgeLiteralPassedTo:
+			// Schema 1.42: a call site (schema 1.44: or a go statement) in a
+			// function literal -> the function the literal is passed to;
+			// schema 1.45: or the literal itself (FuncLit), its kind what the
+			// callee does with it.
+			if src.Type != types.NodeCallSite && src.Type != types.NodeGoroutine && src.Type != types.NodeFuncLit || !isCallable(dst.Type) {
+				report.Issues = append(report.Issues, Issue{
+					Severity: SeverityWarning, Code: "literal-passed-to-bad-shape",
+					Message:  "literal_passed_to must go from a CallSite, Goroutine or FuncLit to a callable (got " + string(src.Type) + " -> " + string(dst.Type) + ")",
+					EdgeKey:  edgeKey(string(e.Type), e.Src, e.Dst, e.Line),
+					FilePath: e.FilePath,
+				})
+			}
+		case types.EdgeJumpsTo:
+			// Schema 1.45: a jump to where it goes.
+			if bad := jumpShape(e, src.Type, dst.Type); bad != "" {
+				report.Issues = append(report.Issues, Issue{
+					Severity: SeverityWarning, Code: "jumps-to-bad-shape",
+					Message:  "jumps_to " + bad,
+					EdgeKey:  edgeKey(string(e.Type), e.Src, e.Dst, e.Line),
+					FilePath: e.FilePath,
+				})
+			}
+		case types.EdgeHandles, types.EdgeTriggers:
+			// Schema 1.42: handles starts at a receive's CallSite and ends at
+			// the handled code; triggers starts at a sender and ends at a
+			// receive's CallSite.
+			if bad := messageLinkShape(e.Type, src.Type, dst.Type); bad != "" {
+				report.Issues = append(report.Issues, Issue{
+					Severity: SeverityWarning, Code: string(e.Type) + "-bad-shape",
+					Message:  string(e.Type) + " " + bad,
+					EdgeKey:  edgeKey(string(e.Type), e.Src, e.Dst, e.Line),
+					FilePath: e.FilePath,
+				})
+			}
+		case types.EdgeCloses, types.EdgeRunsUnderLock, types.EdgeOperatesOn, types.EdgeRunsFunc:
+			// Schema 1.44: the execution-order facts (executionOrderShape).
+			if bad := executionOrderShape(e, src.Type, dst.Type); bad != "" {
+				report.Issues = append(report.Issues, Issue{
+					Severity: SeverityWarning, Code: string(e.Type) + "-bad-shape",
+					Message:  string(e.Type) + " " + bad,
+					EdgeKey:  edgeKey(string(e.Type), e.Src, e.Dst, e.Line),
+					FilePath: e.FilePath,
+				})
+			}
+		case types.EdgeRevertsWith:
+			// Schema 1.38: a Solidity function, modifier or constructor
+			// (a Function with sub kind constructor) reverts with a
+			// custom error.
+			if src.Type != types.NodeFunction && src.Type != types.NodeModifier {
+				report.Issues = append(report.Issues, Issue{
+					Severity: SeverityWarning, Code: "reverts-with-bad-src",
+					Message:  "reverts_with src is not a Function/Modifier (got " + string(src.Type) + ")",
+					EdgeKey:  edgeKey(string(e.Type), e.Src, e.Dst, e.Line),
+					FilePath: e.FilePath,
+				})
+			}
+			if dst.Type != types.NodeError {
+				report.Issues = append(report.Issues, Issue{
+					Severity: SeverityWarning, Code: "reverts-with-bad-dst",
+					Message:  "reverts_with dst is not an Error (got " + string(dst.Type) + ")",
 					EdgeKey:  edgeKey(string(e.Type), e.Src, e.Dst, e.Line),
 					FilePath: e.FilePath,
 				})
@@ -276,8 +354,118 @@ func (v *SchemaValidator) Validate(ctx context.Context, g *graph.Graph, store pe
 	return report, nil
 }
 
+// isCaller reports whether t is a node type that can start a calls/invokes
+// edge: a callable kind, or a declaration whose own code makes calls without
+// being called itself. Those are a Variable, whose package-level initialiser
+// makes calls outside any function (`var Default = New().Inc()`; schema
+// 1.38), a Solidity Modifier, whose body makes calls (`modifier onlyOwner()
+// { _checkOwner(); _; }`), and a Solidity state variable or constant (Field,
+// Constant), whose initialiser can (`uint256 public cap = _defaultCap();`).
+// None of them ever ends a calls edge.
+func isCaller(t types.NodeType) bool {
+	switch t {
+	case types.NodeVariable, types.NodeModifier, types.NodeField, types.NodeConstant:
+		return true
+	case types.NodeGoroutine:
+		// Schema 1.42: a goroutine calls the function it runs and the
+		// functions its literal calls (dispatch kind goroutine).
+		return true
+	}
+	return isCallable(t)
+}
+
+// messageLinkShape returns what is wrong with a handles or triggers edge
+// from a src node to a dst node, or "".
+func messageLinkShape(t types.EdgeType, src, dst types.NodeType) string {
+	if t == types.EdgeHandles {
+		switch {
+		case src != types.NodeCallSite:
+			return "src is not a CallSite (got " + string(src) + ")"
+		case dst != types.NodeCallSite && dst != types.NodeField && dst != types.NodeGoroutine:
+			return "dst is not a CallSite, Field or Goroutine (got " + string(dst) + ")"
+		}
+		return ""
+	}
+	switch {
+	case src != types.NodeFunction && src != types.NodeMethod && src != types.NodeGoroutine:
+		return "src is not a Function, Method or Goroutine (got " + string(src) + ")"
+	case dst != types.NodeCallSite:
+		return "dst is not a CallSite (got " + string(dst) + ")"
+	}
+	return ""
+}
+
+// primitiveHolders are the node types an operates_on edge ends at: the
+// declaration that holds a sync primitive, or the site of the call that
+// makes a timer whose channel no declaration holds (<-time.After(d)).
+var primitiveHolders = map[types.NodeType]bool{types.NodeField: true, types.NodeVariable: true,
+	types.NodeLocalVariable: true, types.NodeCallSite: true}
+
+// executionOrderShape returns what is wrong with a closes, runs_under_lock,
+// operates_on or runs_func edge e from a src node to a dst node, or "".
+func executionOrderShape(e types.Edge, src, dst types.NodeType) string {
+	switch e.Type {
+	case types.EdgeCloses:
+		// As sends_to: the closer, to the close's site or bound Channel
+		// (syntax), or to the channel's origin (SSA, with its kind).
+		if src != types.NodeFunction && src != types.NodeMethod && src != types.NodeGoroutine {
+			return "src is not a Function, Method or Goroutine (got " + string(src) + ")"
+		}
+		if dst != types.NodeChannel && dst != types.NodeField && dst != types.NodeVariable && dst != types.NodeCallSite {
+			return "dst is not a Channel, Field, Variable or CallSite (got " + string(dst) + ")"
+		}
+	case types.EdgeRunsUnderLock:
+		if src != types.NodeCallSite || dst != types.NodeMutex && dst != types.NodeChannel {
+			return "must go from a CallSite to a Mutex or a Channel used as a lock (got " + string(src) + " -> " + string(dst) + ")"
+		}
+	case types.EdgeOperatesOn:
+		if src != types.NodeCallSite || !primitiveHolders[dst] {
+			return "must go from a CallSite to a Field, Variable, LocalVariable or CallSite (got " + string(src) + " -> " + string(dst) + ")"
+		}
+		if !slices.Contains(types.AllSyncOps(), types.SyncOp(e.DispatchKind)) {
+			return "has an unknown operation " + e.DispatchKind
+		}
+	case types.EdgeRunsFunc:
+		if src != types.NodeCallSite || dst != types.NodeFunction && dst != types.NodeMethod {
+			return "must go from a CallSite to a Function or Method (got " + string(src) + " -> " + string(dst) + ")"
+		}
+		if !slices.Contains(types.RunsFuncKinds(), types.SyncOp(e.DispatchKind)) {
+			return "has an unknown kind " + e.DispatchKind
+		}
+	}
+	return ""
+}
+
+// jumpShape returns what is wrong with a jumps_to edge e from a src node to
+// a dst node, or "": a return goes from a ReturnStmt to a Function, Method
+// or FuncLit; a break to a LoopStmt or SwitchStmt; a continue to a
+// LoopStmt; a fallthrough to a CaseClause; a goto from a BranchStmt to a
+// statement node.
+func jumpShape(e types.Edge, src, dst types.NodeType) string {
+	want := map[string][]types.NodeType{
+		types.JumpReturn:      {types.NodeFunction, types.NodeMethod, types.NodeFuncLit},
+		types.JumpBreak:       {types.NodeLoopStmt, types.NodeSwitchStmt},
+		types.JumpContinue:    {types.NodeLoopStmt},
+		types.JumpFallthrough: {types.NodeCaseClause},
+		types.JumpGoto: {types.NodeLoopStmt, types.NodeSwitchStmt, types.NodeIfStmt, types.NodeReturnStmt,
+			types.NodeDeferStmt, types.NodeBranchStmt},
+	}
+	dsts, ok := want[e.DispatchKind]
+	if !ok {
+		return "has an unknown kind " + e.DispatchKind
+	}
+	from := types.NodeBranchStmt
+	if e.DispatchKind == types.JumpReturn {
+		from = types.NodeReturnStmt
+	}
+	if src != from || !slices.Contains(dsts, dst) {
+		return "of kind " + e.DispatchKind + " must go from a " + string(from) + " (got " + string(src) + " -> " + string(dst) + ")"
+	}
+	return ""
+}
+
 // isCallable reports whether t is a node type that legitimately appears
-// on either end of a calls/invokes edge.
+// at the callee end of a calls/invokes edge, and, with isCaller, at its start.
 func isCallable(t types.NodeType) bool {
 	switch t {
 	case types.NodeFunction, types.NodeMethod, types.NodeCallSite:

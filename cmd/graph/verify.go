@@ -9,10 +9,11 @@ import (
 
 	"github.com/0xmhha/knowledge-system/internal/graph/persist"
 	"github.com/0xmhha/knowledge-system/internal/graph/verify"
+	"github.com/0xmhha/knowledge-system/internal/graph/verify/observe"
 )
 
 func newVerifyCmd() *cobra.Command {
-	var src, graph, format, scopePath string
+	var src, graph, format, scopePath, observed string
 	var samples int
 	cmd := &cobra.Command{
 		Use:   "verify",
@@ -20,7 +21,10 @@ func newVerifyCmd() *cobra.Command {
 		Long: "Loads the source under --src with go/packages and go/types and compares the declarations, static\n" +
 			"calls, interface calls and type references it resolves with the nodes and edges of the graph in\n" +
 			"--graph. Only Go files recorded in the graph are checked. The report is a measurement; the command\n" +
-			"exits 0 unless it cannot run.",
+			"exits 0 unless it cannot run.\n\n" +
+			"With --observed, the calls and channel operations a test run recorded (ckg observe) are compared\n" +
+			"with the runtime links of the graph; ckg observe --help says what a recorded call line is.\n\n" +
+			observeRuntimeChannelNote,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store, err := persist.OpenReadOnly(filepath.Join(graph, "graph.db"))
@@ -40,6 +44,13 @@ func newVerifyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if observed != "" {
+				obs, err := observe.Compare(observed, store, samples)
+				if err != nil {
+					return err
+				}
+				report.Observed = &obs
+			}
 			out := cmd.OutOrStdout()
 			switch format {
 			case "json":
@@ -56,6 +67,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&graph, "graph", ".ckg", "graph directory holding graph.db")
 	cmd.Flags().StringVar(&format, "format", "text", "text or json")
 	cmd.Flags().IntVar(&samples, "samples", 20, "examples listed per category")
+	cmd.Flags().StringVar(&observed, "observed", "", "directory of ckg observe records (obs-*.jsonl) from a test run; compares the calls and channel operations that ran with the runtime links")
 	cmd.Flags().StringVar(&scopePath, "scope", "", "build scope JSON the graph was built with; the truth is type-checked with its GOOS, GOARCH, cgo and tags")
 	return cmd
 }

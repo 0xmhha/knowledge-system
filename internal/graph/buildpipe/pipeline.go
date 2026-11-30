@@ -1,18 +1,17 @@
 // Package buildpipe orchestrates the full Pass 1..4 build (spec §4.7):
 // detect → parse → resolve → graph build/validate → cluster → score → persist.
-// Three routing paths: cold rebuild, short-circuit (all-cached), and incremental
-// (partial-hit — reuse cached files, re-parse dirty). See Run for routing logic.
+// Every build is cold: it parses every file and rebuilds every artifact
+// (see Run).
 package buildpipe
 
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
-	"sync"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/graph/cluster"
 	"github.com/0xmhha/knowledge-system/internal/graph/detect"
@@ -23,6 +22,7 @@ import (
 	solp "github.com/0xmhha/knowledge-system/internal/graph/parse/solidity"
 	"github.com/0xmhha/knowledge-system/internal/graph/persist"
 	"github.com/0xmhha/knowledge-system/internal/graph/score"
+	"github.com/0xmhha/knowledge-system/internal/graph/temporal"
 	"github.com/0xmhha/knowledge-system/pkg/graph/types"
 )
 
@@ -31,35 +31,18 @@ import (
 // + changed_in/blame), cluster (pkg + topic), and score. Returns the cluster
 // outputs so the caller can persist them.
 //
-// Both runCold and the partial-cache rebuild path call this — the v2 bug
-// (temporal emitting to g but never persisting under incremental) is
-// structurally impossible because both paths feed the same g into the same
-// downstream persist step.
-//
-// solParser nil = skip xlang. Cold passes the parser when Sol files exist;
-// incremental passes nil when no TS/Sol file is dirty (the cached binds_to
-// edges are reloaded directly into g instead). DB-side drops for temporal
-// and binds_to are the caller's responsibility (cold wipes everything via
-// openColdStore; incremental issues targeted DeleteEdgesByType).
-//
-// goFuncFieldTouches (lock propagation): per Go Function/Method node ID → set of struct-
-// Field node IDs whose values are read/written in the body. Sourced from
-// the Go parser's FuncFieldTouches() accessor on the cold path; nil on
-// the incremental path (which short-circuits the propagation pass even
-// when opt.LockPropagation is true — incremental cache lacks per-function
-// field touches for cached files). lockPropagation=false makes the map
-// irrelevant.
+// solParser nil = skip xlang; the build passes the parser when Sol files
+// exist. The build wipes the store first (openColdStore).
 func emitDerivedPasses(g *graph.Graph, srcRoot string, solParser *solp.Parser,
 	log *slog.Logger, strict bool,
-	goFuncFieldTouches map[string]map[string]struct{}, lockPropagation bool,
-	temporalDepth int, filter *filterlist.FilterList,
-) (*cluster.PkgTree, *cluster.TopicTree, map[string][]byte, error) {
+	history HistoryOptions, filter *filterlist.FilterList,
+) (*cluster.PkgTree, *cluster.TopicTree, temporalResult, error) {
 	if solParser != nil {
 		abi := convertABI(solParser.ABI())
 		xlEdges := link.SolToTS(g.Nodes, abi)
 		g.Edges = append(g.Edges, xlEdges...)
 		if _, err := validateAndSanitize(g, log, "xlang", strict); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, temporalResult{}, err
 		}
 		log.Info("xlang linked", "binds_to", len(xlEdges))
 	}
@@ -72,7 +55,7 @@ func emitDerivedPasses(g *graph.Graph, srcRoot string, solParser *solp.Parser,
 	g.Nodes = newNodes
 	g.Edges = newEdges
 	if _, err := validateAndSanitize(g, log, "http_match", strict); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, temporalResult{}, err
 	}
 	log.Info("http client matching",
 		"rewired", httpResult.Rewired,
@@ -80,27 +63,12 @@ func emitDerivedPasses(g *graph.Graph, srcRoot string, solParser *solp.Parser,
 		"wildcard_hits", httpResult.WildcardHits,
 		"ambiguous_retained", httpResult.AmbiguousRetained,
 		"placeholders_dropped", httpResult.PlaceholdersDropped)
-	hunkBlobs, err := emitTemporalEdges(g, srcRoot, log, temporalDepth, filter)
+	hist, err := emitTemporalEdges(g, srcRoot, log, history, filter)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("temporal: %w", err)
+		return nil, nil, temporalResult{}, fmt.Errorf("temporal: %w", err)
 	}
 	if _, err := validateAndSanitize(g, log, "temporal", strict); err != nil {
-		return nil, nil, nil, err
-	}
-	// Cross-function lock propagation. Runs BEFORE
-	// cluster/score so the propagated edges contribute to PageRank /
-	// in-degree statistics consistently with the existing intra-function
-	// edges. Opt-in (Options.LockPropagation) — when off the call is a
-	// structural no-op that touches neither g.Edges nor the validation
-	// gate. validateAndSanitize is invoked after emit so any propagator
-	// bug producing dangling endpoints is caught at lenient/strict gates.
-	if lockPropagation {
-		n := propagateLockedFieldAccess(g, goFuncFieldTouches, log)
-		if n > 0 {
-			if _, err := validateAndSanitize(g, log, "lock_propagation", strict); err != nil {
-				return nil, nil, nil, err
-			}
-		}
+		return nil, nil, temporalResult{}, err
 	}
 	// Scores first: topic labels name each community after its highest-
 	// PageRank member (cluster.LabelCommunity), so PageRank must be filled
@@ -109,7 +77,7 @@ func emitDerivedPasses(g *graph.Graph, srcRoot string, solParser *solp.Parser,
 	score.Compute(g)
 	pkgTree := cluster.BuildPkgTree(g)
 	topicTree := cluster.BuildTopicTree(g, []float64{0.5, 1.0, 2.0}, 42)
-	return pkgTree, topicTree, hunkBlobs, nil
+	return pkgTree, topicTree, hist, nil
 }
 
 // Options controls one ckg build invocation.
@@ -126,14 +94,11 @@ type Options struct {
 	Languages           []string // {"auto"} | subset of {"go","ts","sol"}
 	Logger              *slog.Logger
 	CKGVersion          string
-	// NoCache forces a full rebuild — bypasses the incremental cache and
-	// wipes graph.db at start. Use when the cache is suspect, or for clean
-	// benchmark runs.
+	// NoCache is accepted and changes nothing: every build is cold (Run).
 	NoCache bool
 	// DBDSN is an optional PostgreSQL DSN (e.g. "postgres://user:pass@host/db").
 	// When set, the build persists to PostgreSQL instead of a local SQLite file.
-	// OutDir is still used for manifest.json; --no-cache and incremental work the
-	// same way (NodesByFilePath reads from PG with ORDER BY start_line).
+	// OutDir is still used for manifest.json.
 	DBDSN string
 	// StrictValidate, when true, fails the build on the first dangling edge or
 	// schema violation (legacy v0.x behaviour). Default false: dangling edges
@@ -153,47 +118,52 @@ type Options struct {
 	// non-empty FilesFromPath.
 	Filter *filterlist.FilterList
 
+	// FileRoles gives the role of each file of the build scope (ckg build
+	// --scope): whether its nodes are test code follows the role instead of
+	// the file's path. nil (a build without a scope) keeps the path rule.
+	FileRoles FileRoles
 	// GoBuild is the Go build configuration the graph is built for (from a
 	// build scope, ckg build --scope). It sets the platform, cgo and tags of
 	// both Go discovery and type checking; nil keeps the host defaults.
 	GoBuild *detect.GoBuild
-	// LockPropagation enables cross-function lock propagation. When true, the cold build
-	// path walks the Go call graph from every lock-holding function up to
-	// lockPropagationMaxDepth=5 hops and emits accessed_under_lock(field,
-	// mutex) edges for fields touched in reachable callee bodies. Default
-	// false (opt-in per design §5.0 Q5) so existing builds are byte-identical.
-	// Incremental cache path skips propagation regardless of this flag —
-	// run with --no-cache when the flag is on to measure full effect.
-	// Spec: docs/graph/design/go-cross-function-lock-propagation.md.
+	// LockPropagation also records the fields used in a function called
+	// while a mutex is held, as long as the mutex is still held at the use
+	// (gop.LockOptions.Propagate): accessed_under_lock edges with the
+	// dispatch kind PropagatedLockKind, up to gop.PropagationDepth calls
+	// deep. Default false.
 	LockPropagation bool
+	// ReflectLinks links the channels a field holds through package
+	// reflect (event.Feed subscriptions) to the reflect.Select and
+	// Value.Send/Recv calls on that field: sends_to and recvs_from of kind
+	// reflect, and the triggers they give (gop.DispatchOptions). Every
+	// value of the type declaring the field is one holder, so a send on
+	// one feed is linked to the receives of every feed of the type, of
+	// other element types too. Default false: the holding is recorded
+	// (flows_to of kind reflect) and no sender is linked.
+	ReflectLinks bool
 
 	// PolicyFile is the optional path to a governance/protocol policy
 	// YAML (pkg/policy). When set, the cold build loads + resolves the
 	// policy entries against the parsed graph and emits NodePolicy +
 	// EdgeGovernedBy rows so an LLM can answer "what policy governs
 	// this code?" without leaving the graph. Empty means "no policy
-	// enrichment" — existing builds stay byte-identical. Incremental cache
-	// path skips policy resolution for the same reason it skips lock
-	// propagation — the policy file's content is decoupled from the
-	// per-file parse output, so re-resolving is a cold-only step
-	// today; run with --no-cache when the policy file changes.
+	// enrichment" — existing builds stay byte-identical.
 	PolicyFile string
 
 	// SecurityPatternFile is the optional path to a security risk
 	// pattern YAML (pkg/security). Sibling to PolicyFile but for the
 	// risk-surface axis: reentrancy, access-control, Byzantine,
 	// overflow patterns flagged against specific code symbols. Empty
-	// means "no security enrichment". Same cold-only constraint as
-	// PolicyFile — re-run with --no-cache when the YAML changes.
+	// means "no security enrichment".
 	SecurityPatternFile string
 
-	// TemporalDepth caps the per-file commit count the temporal pass
-	// walks when emitting Commit/Hunk nodes and changed_in/blame edges.
-	// 0 (the zero value) means "use the built-in default" (temporalDepthDefault
-	// = 10). Raising it deepens commit-level history at a roughly linear cost
-	// in Commit/Hunk nodes, changed_in edges, and graph size; node_prs symbol
-	// history is independent of this cap (see pr_history.go).
+	// TemporalDepth caps the changed_in edges kept per node, newest first.
+	// 0 (the zero value) keeps every commit that changed the node's lines.
 	TemporalDepth int
+	// NumberSpaces says which repository a pull request number belongs to
+	// (from the scope's history section); the zero value reads every number
+	// as one of the origin repository.
+	NumberSpaces temporal.NumberSpaces
 }
 
 // resolveFilter returns the effective include/exclude filter for the build:
@@ -243,10 +213,9 @@ func validateAndSanitize(g *graph.Graph, log *slog.Logger, stage string, strict 
 // and OutDir/manifest.json. Returns the persisted Manifest summary so the
 // caller can print stats without re-reading SQLite.
 //
-// Cache routing:
-//   - --no-cache OR no prior manifest OR schema/version mismatch → cold rebuild
-//   - all-cached AND no removals → short-circuit (timestamp refresh only)
-//   - mixed dirty/cached → incremental (parse only dirty, reuse cached node sets)
+// Every build is cold: it parses every file and recomputes every artifact,
+// whatever graph OutDir holds (Options.NoCache changes nothing). The
+// incremental build was removed because it did not reproduce the cold graph.
 func Run(opt Options) (persist.Manifest, error) {
 	if opt.ProjectID != "" || opt.SnapshotID != "" || opt.DatasetID != "" || opt.FileManifestDigest != "" || opt.CapturePolicyDigest != "" || opt.SourceMode != "" {
 		if opt.ProjectID == "" || opt.SnapshotID == "" || opt.DatasetID == "" || opt.FileManifestDigest == "" || opt.CapturePolicyDigest == "" ||
@@ -278,39 +247,8 @@ func Run(opt Options) (persist.Manifest, error) {
 	log.Info("detected files", "go", goCount, "ts", tsCount, "sol", solCount, "proto", protoCount)
 	log.Debug("discovery.end", "total", goCount+tsCount+solCount+protoCount)
 
-	// (2) cache routing — three paths (schema 1.5):
-	//
-	//   - runShortCircuit: 100% cache hit, no removals (manifest timestamp
-	//     refresh only). Load-bearing for CI re-runs on unchanged source.
-	//   - runIncremental: partial-hit — parse only dirty files, reload cached
-	//     nodes in declaration order (NodesByFilePath ORDER BY start_line —
-	//     keeps edge emission order stable), merge + rerun Pass 2.
-	//   - runCold: --no-cache, missing manifest, schema/version mismatch.
-	dbPath := filepath.Join(opt.OutDir, "graph.db")
-	old := readOldManifestFromDB(dbPath, opt.DBDSN)
-	// A graph built for another Go build configuration (platform, cgo, tags)
-	// holds other files and other type information, so its cache is not a
-	// base for this build.
-	sameGoBuild := old == nil || old.GoBuild == opt.GoBuild.Key()
-	if !opt.NoCache && old != nil && !sameGoBuild {
-		log.Info("Cache: Go build configuration changed; full rebuild", "old", old.GoBuild, "new", opt.GoBuild.Key())
-	}
-	if !opt.NoCache && sameGoBuild && ManifestUsable(old, opt.CKGVersion) {
-		decisions, derr := DiffManifest(opt.SrcRoot, discovery, old, opt.CKGVersion)
-		if derr != nil {
-			return persist.Manifest{}, fmt.Errorf("cache diff: %w", derr)
-		}
-		if decisions.IsAllCached() {
-			logCacheDecision(log, "short_circuit", "all files cached", decisions)
-			return runShortCircuit(opt, log, decisions, old, goCount, tsCount, solCount, protoCount)
-		}
-		logCacheDecision(log, "incremental", "files changed", decisions)
-		return runIncremental(opt, log, decisions, goCount, tsCount, solCount, protoCount, filter)
-	}
-	if opt.NoCache {
-		log.Info("Cache: bypassed (--no-cache); full rebuild")
-	}
-	logCacheDecision(log, "cold", coldReason(opt, old, sameGoBuild), CacheDecisions{})
+	// (2) every build is cold.
+	logBuildPath(log, opt)
 	return runCold(opt, log, discovery, filter)
 }
 
@@ -342,28 +280,20 @@ func runCold(opt Options, log *slog.Logger,
 
 	// (2)+(3) parse + link, per language
 	resolved := []*parse.ResolvedGraph{}
-	allPending := []persist.PendingRefRow{}
 	parseErrs := 0
-	// goFuncFieldTouches: lock-propagation side-channel from the Go parser (per
-	// Function/Method node ID → set of struct-Field node IDs touched in
-	// body). Consumed by emitDerivedPasses' propagateLockedFieldAccess
-	// when opt.LockPropagation is true. Stays nil when the Go pipeline
-	// doesn't run or the typed-load fallback strips field resolution.
-	var goFuncFieldTouches map[string]map[string]struct{}
 	if shouldRun("go", opt.Languages) && len(goFiles) > 0 {
 		log.Debug("pass1.start", "language", "go", "files", len(goFiles))
-		rg, pending, fieldTouches, n, err := runGoPipeline(opt.SrcRoot, goFiles, opt.GoBuild, log)
+		rg, n, err := runGoPipeline(opt.SrcRoot, goFiles, opt.GoBuild, opt.FileRoles,
+			goPasses{lockPropagation: opt.LockPropagation, reflectLinks: opt.ReflectLinks}, log)
 		if err != nil {
 			return persist.Manifest{}, fmt.Errorf("go pipeline: %w", err)
 		}
 		parseErrs += n
 		logResolveSummary(log, "go", rg)
-		if rg, err = goThroughContract(log, rg); err != nil {
+		if rg, err = goThroughContract(log, rg, opt.FileRoles); err != nil {
 			return persist.Manifest{}, err
 		}
 		resolved = append(resolved, rg)
-		allPending = append(allPending, pending...)
-		goFuncFieldTouches = fieldTouches
 		log.Debug("pass1.end", "language", "go", "nodes", len(rg.Nodes), "errs", n)
 	}
 	// solParser is retained across the language passes so that the
@@ -372,25 +302,23 @@ func runCold(opt Options, log *slog.Logger,
 	var solParser *solp.Parser
 	if shouldRun("ts", opt.Languages) && len(files.TS) > 0 {
 		log.Debug("pass1.start", "language", "ts", "files", len(files.TS))
-		rg, pending, n, err := runTSPipeline(opt.SrcRoot, files.TS, log)
+		rg, n, err := runTSPipeline(opt.SrcRoot, files.TS, log)
 		if err != nil {
 			return persist.Manifest{}, fmt.Errorf("ts pipeline: %w", err)
 		}
 		parseErrs += n
 		resolved = append(resolved, rg)
-		allPending = append(allPending, pending...)
 		log.Debug("pass1.end", "language", "ts", "nodes", len(rg.Nodes), "errs", n)
 	}
 	if shouldRun("sol", opt.Languages) && len(files.Sol) > 0 {
 		log.Debug("pass1.start", "language", "sol", "files", len(files.Sol))
-		rg, pending, n, p, err := runSolPipeline(opt.SrcRoot, files.Sol, log)
+		rg, n, p, err := runSolPipeline(opt.SrcRoot, files.Sol, log)
 		if err != nil {
 			return persist.Manifest{}, fmt.Errorf("sol pipeline: %w", err)
 		}
 		parseErrs += n
 		solParser = p
 		resolved = append(resolved, rg)
-		allPending = append(allPending, pending...)
 		log.Debug("pass1.end", "language", "sol", "nodes", len(rg.Nodes), "errs", n)
 	}
 	// Schema 1.9: .proto schema parser. Hand-rolled lexer + recursive-
@@ -399,18 +327,17 @@ func runCold(opt Options, log *slog.Logger,
 	// detection lives in the Go/TS parsers.
 	if shouldRun("proto", opt.Languages) && len(files.Proto) > 0 {
 		log.Debug("pass1.start", "language", "proto", "files", len(files.Proto))
-		rg, pending, n, err := runProtoPipeline(opt.SrcRoot, files.Proto, log)
+		rg, n, err := runProtoPipeline(opt.SrcRoot, files.Proto, log)
 		if err != nil {
 			return persist.Manifest{}, fmt.Errorf("proto pipeline: %w", err)
 		}
 		parseErrs += n
 		resolved = append(resolved, rg)
-		allPending = append(allPending, pending...)
 		log.Debug("pass1.end", "language", "proto", "nodes", len(rg.Nodes), "errs", n)
 	}
 
 	// (4) graph build + validate
-	log.Debug("pass2.resolve.start", "pending_refs", len(allPending))
+	log.Debug("pass2.resolve.start")
 	warnDuplicateNodeIDs(log, resolved)
 	g, err := graph.Build(resolved)
 	if err != nil {
@@ -427,14 +354,15 @@ func runCold(opt Options, log *slog.Logger,
 	// by temporal living only in cold; the helper makes that recurrence
 	// structurally impossible.
 	log.Debug("metrics.start")
-	pkgTree, topicTree, hunkBlobs, err := emitDerivedPasses(g, opt.SrcRoot, solParser, log, opt.StrictValidate, goFuncFieldTouches, opt.LockPropagation, opt.TemporalDepth, filter)
+	pkgTree, topicTree, hist, err := emitDerivedPasses(g, opt.SrcRoot, solParser, log, opt.StrictValidate,
+		HistoryOptions{Depth: opt.TemporalDepth, Spaces: opt.NumberSpaces}, filter)
 	if err != nil {
 		return persist.Manifest{}, err
 	}
 	log.Debug("metrics.end")
 
-	// (7) persist — cold rebuild wipes graph.db so we don't accumulate stale
-	// rows. Incremental path lives in incremental.go and reuses prior rows.
+	// (7) persist — the build wipes graph.db so we don't accumulate stale
+	// rows.
 	log.Debug("persist.start", "nodes", len(g.Nodes), "edges", len(g.Edges))
 	store, commitCold, err := openColdStore(opt.OutDir, opt.DBDSN)
 	if err != nil {
@@ -446,32 +374,20 @@ func runCold(opt Options, log *slog.Logger,
 			_ = store.Close()
 		}
 	}()
-	if err := persistColdArtifacts(store, opt.SrcRoot, g, pkgTree, topicTree, hunkBlobs); err != nil {
+	persistStarted := time.Now()
+	log.Info("persist: writing the graph", "nodes", len(g.Nodes), "edges", len(g.Edges), "blobs", len(hist.hunkBlobs))
+	if err := persistColdArtifacts(store, opt.SrcRoot, g, pkgTree, topicTree, hist.hunkBlobs, log); err != nil {
 		return persist.Manifest{}, err
 	}
-	// Schema 1.5: persist Pass 1 pending refs so the next partial
-	// build can replay Pass 2 over a merged dirty + cached input set without
-	// re-parsing cached files. INSERT after persistColdArtifacts so node FKs
-	// are satisfied. The cold path builds into a fresh temp DB via openColdStore,
-	// so the table starts empty — IGNORE on the PK in InsertPendingRefs handles
-	// the rare emit-twice case.
-	if err := store.InsertPendingRefs(allPending); err != nil {
-		return persist.Manifest{}, fmt.Errorf("persist pending_refs: %w", err)
-	}
-	// PR breadcrumb (schema 1.12): scan git log for PR-tagged
-	// commits and persist the node ↔ PR mapping. Runs after the node
-	// rows land so the node_prs FK has its targets. Failure here is
-	// logged but non-fatal — PR metadata is strictly additive and a
-	// missing remote (non-git source tree, sparse clone, etc.) must
-	// not break the cold build.
-	prByNode, prErr := ScanPRHistory(opt.SrcRoot, g.Nodes)
-	if prErr != nil {
-		log.Warn("scan pr_history failed; node_prs left empty", "err", prErr)
-	} else if len(prByNode) > 0 {
-		if err := store.InsertNodePRs(prByNode); err != nil {
+	log.Info("persist: graph written", "seconds", time.Since(persistStarted).Seconds())
+	// PR breadcrumb (schema 1.12): the pull requests whose commits changed
+	// each node's lines, from the history pass. Runs after the node rows
+	// land so the node_prs FK has its targets.
+	if len(hist.prRefs) > 0 {
+		if err := store.InsertNodePRs(hist.prRefs); err != nil {
 			return persist.Manifest{}, fmt.Errorf("persist node_prs: %w", err)
 		}
-		log.Info("pr_history emitted", "nodes_with_prs", len(prByNode))
+		log.Info("pr_history emitted", "nodes_with_prs", len(hist.prRefs))
 	}
 	// Policy metadata (schema 1.14): load the operator-supplied
 	// YAML, resolve governs[] qnames against the parsed graph, persist
@@ -488,10 +404,25 @@ func runCold(opt Options, log *slog.Logger,
 	// see graph_digest.go).
 	var enrichNodes []types.Node
 	var enrichEdges []types.Edge
+	var inputs []persist.OptionalInput
+	rowPath := func(kind, given string) string {
+		if given == "" {
+			return ""
+		}
+		in, err := describeInput(kind, given, opt.SrcRoot)
+		if err != nil {
+			log.Warn("optional input not readable", "kind", kind, "err", err)
+		}
+		inputs = append(inputs, in)
+		return in.RowPath
+	}
+	policyRows := rowPath(inputPolicyFile, opt.PolicyFile)
+	securityRows := rowPath(inputSecurityPatternFile, opt.SecurityPatternFile)
 	if policyNodes, policyEdges, perr := loadPolicy(opt.PolicyFile, g.Nodes, log); perr != nil {
 		log.Warn("policy enrichment failed; policy nodes/edges left empty",
 			"file", opt.PolicyFile, "err", perr)
 	} else if len(policyNodes) > 0 {
+		relocateRows(policyNodes, policyEdges, policyRows)
 		if err := store.InsertNodes(policyNodes); err != nil {
 			return persist.Manifest{}, fmt.Errorf("persist policy nodes: %w", err)
 		}
@@ -516,6 +447,7 @@ func runCold(opt Options, log *slog.Logger,
 		log.Warn("security enrichment failed; security nodes/edges left empty",
 			"file", opt.SecurityPatternFile, "err", serr)
 	} else if len(secNodes) > 0 {
+		relocateRows(secNodes, secEdges, securityRows)
 		if err := store.InsertNodes(secNodes); err != nil {
 			return persist.Manifest{}, fmt.Errorf("persist security nodes: %w", err)
 		}
@@ -530,18 +462,21 @@ func runCold(opt Options, log *slog.Logger,
 			"security_nodes", len(secNodes), "has_security_pattern_edges", len(secEdges))
 	}
 	log.Debug("persist.end")
-	if err := rebuildReviewIndex(store, opt.SrcRoot, g.Nodes, log); err != nil {
+	if err := rebuildReviewIndex(store, opt.SrcRoot, g.Nodes, opt.FileRoles, log); err != nil {
 		return persist.Manifest{}, err
 	}
 
 	m := buildManifestSkeleton(opt, len(goFiles), len(files.TS), len(files.Sol), len(files.Proto),
 		g, pkgTree, parseErrs)
 	m.UnresolvedRefsCount = unresolvedTotal(resolved)
+	m.History = hist.record
 	m.GoLoadErrorsCount = goLoadErrors(resolved)
 	// buildManifestSkeleton computes EnrichDigest from g, which is code-only, so
 	// it is always "" here. Recompute it over the overlay actually injected into
 	// the store so the manifest pins the enrichment (empty when none was applied).
 	m.EnrichDigest = ComputeEnrichDigest(enrichNodes, enrichEdges)
+	countEnrichment(m.Stats, len(enrichNodes), len(enrichEdges))
+	m.OptionalInputs = inputs
 	// Files: every discovered file becomes an entry. This is the cache
 	// fingerprint that subsequent builds will diff against. We computed
 	// SHAs / cache_keys lazily here — once per cold build, so the cost
@@ -564,7 +499,8 @@ func runCold(opt Options, log *slog.Logger,
 	}
 	committed = true
 	log.Info("build complete",
-		"nodes", len(g.Nodes), "edges", len(g.Edges),
+		"nodes", m.Stats[statNodes], "edges", m.Stats[statEdges],
+		"enrichment_nodes", m.Stats[statEnrichmentNodes], "enrichment_edges", m.Stats[statEnrichmentEdges],
 		"pkg_tree_edges", len(pkgTree.Edges),
 		"topic_resolutions", len(topicTree.Resolutions))
 	return m, nil
@@ -628,101 +564,10 @@ func removeSQLiteFiles(path string) {
 	_ = os.Remove(path + "-shm")
 }
 
-// openUpdateStore opens the store an incremental or short-circuit build
-// updates, and returns a commit func to call on success and a discard func
-// to call otherwise (both may be called; the second call does nothing).
-//
-// For SQLite the build updates a copy, graph.db.building, and commit renames
-// it over graph.db, as a cold build does. Readers open graph.db with
-// immutable=1, which assumes the file is never written while they hold it;
-// updating graph.db in place broke that for `ckg watch` or a second build
-// running next to `ckg mcp`, `ckg api` or CKS. The copy costs one file copy
-// (about a second for a 270 MB graph).
-//
-// When dbDsn is set the store is a PostgreSQL database updated in place;
-// commit and discard close it.
-func openUpdateStore(outDir, dbDsn string) (persist.Store, func() error, func(), error) {
-	if dbDsn != "" {
-		store, err := persist.OpenPostgres(dbDsn)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		var once sync.Once
-		closeOnce := func() error {
-			var err error
-			once.Do(func() { err = store.Close() })
-			return err
-		}
-		return store, closeOnce, func() { _ = closeOnce() }, nil
-	}
-	dbPath := filepath.Join(outDir, "graph.db")
-	tmpPath := dbPath + ".building"
-	removeSQLiteFiles(tmpPath) // clear artifacts from an aborted prior build
-	if err := copyFile(dbPath, tmpPath); err != nil {
-		return nil, nil, nil, fmt.Errorf("copy graph.db for update: %w", err)
-	}
-	// A WAL left by an older in-place build belongs to the copy too.
-	if st, err := os.Stat(dbPath + "-wal"); err == nil && st.Size() > 0 {
-		if err := copyFile(dbPath+"-wal", tmpPath+"-wal"); err != nil {
-			removeSQLiteFiles(tmpPath)
-			return nil, nil, nil, fmt.Errorf("copy graph.db-wal for update: %w", err)
-		}
-	}
-	store, err := persist.Open(tmpPath)
-	if err != nil {
-		removeSQLiteFiles(tmpPath)
-		return nil, nil, nil, err
-	}
-	done := false
-	commit := func() error {
-		if done {
-			return nil
-		}
-		done = true
-		if err := store.Close(); err != nil {
-			removeSQLiteFiles(tmpPath)
-			return fmt.Errorf("close updated store before rename: %w", err)
-		}
-		if err := os.Rename(tmpPath, dbPath); err != nil {
-			removeSQLiteFiles(tmpPath)
-			return fmt.Errorf("rename %s -> graph.db: %w", filepath.Base(tmpPath), err)
-		}
-		_ = os.Remove(dbPath + "-wal")
-		_ = os.Remove(dbPath + "-shm")
-		return nil
-	}
-	discard := func() {
-		if done {
-			return
-		}
-		done = true
-		_ = store.Close()
-		removeSQLiteFiles(tmpPath)
-	}
-	return store, commit, discard, nil
-}
-
-// copyFile copies src to dst, creating or truncating dst, and syncs it.
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
-}
+// TopicTreeForPersist re-exposes persist.TopicTreeInput under a buildpipe-
+// local alias, so persistColdArtifacts can take it as a typed parameter
+// without leaking the persist package detail to every caller.
+type TopicTreeForPersist = persist.TopicTreeInput
 
 // persistColdArtifacts performs the bulk-insert phase of a cold rebuild.
 // All inserts are unconditional — the DB was just wiped by openColdStore.
@@ -733,25 +578,34 @@ func copyFile(src, dst string) error {
 // CodeNode source slices and hunk patches under the same blobs.node_id PK.
 func persistColdArtifacts(store persist.Store, srcRoot string,
 	g *graph.Graph, pkgTree *cluster.PkgTree, topicTree TopicTreeForPersist,
-	hunkBlobs map[string][]byte) error {
-	if err := store.InsertNodes(g.Nodes); err != nil {
+	hunkBlobs map[string][]byte, log *slog.Logger) error {
+	step := func(name string, count int, run func() error) error {
+		started := time.Now()
+		if err := run(); err != nil {
+			return err
+		}
+		log.Info("persist: "+name, "rows", count, "seconds", time.Since(started).Seconds())
+		return nil
+	}
+	if err := step("nodes written", len(g.Nodes), func() error { return store.InsertNodes(g.Nodes) }); err != nil {
 		return err
 	}
-	if err := store.InsertEdges(g.Edges); err != nil {
+	if err := step("edges written", len(g.Edges), func() error { return store.InsertEdges(g.Edges) }); err != nil {
 		return err
 	}
-	if err := store.InsertPkgTreeFromCluster(pkgTree.PersistEdges()); err != nil {
+	pkgEdges := pkgTree.PersistEdges()
+	if err := step("package tree written", len(pkgEdges), func() error { return store.InsertPkgTreeFromCluster(pkgEdges) }); err != nil {
 		return err
 	}
-	if err := store.InsertTopicTree(topicTree); err != nil {
+	if err := step("topic tree written", 0, func() error { return store.InsertTopicTree(topicTree) }); err != nil {
 		return err
 	}
 	blobs := extractBlobs(srcRoot, g.Nodes)
 	maps.Copy(blobs, hunkBlobs)
-	if err := store.InsertBlobs(blobs); err != nil {
+	if err := step("blobs written", len(blobs), func() error { return store.InsertBlobs(blobs) }); err != nil {
 		return err
 	}
-	return store.RebuildFTS()
+	return step("search index rebuilt", len(g.Nodes), store.RebuildFTS)
 }
 
 // computeColdFileEntries hashes every discovered file and returns FileEntry
@@ -830,7 +684,7 @@ func extractBlobs(root string, nodes []types.Node) map[string][]byte {
 	blobs := map[string][]byte{}
 	cache := map[string][]byte{}
 	for _, n := range nodes {
-		if n.Type == types.NodePackage {
+		if n.Type == types.NodePackage || n.Type == types.NodeExternal {
 			continue
 		}
 		if isMetaNodeType(n.Type) {
@@ -862,4 +716,23 @@ func writeManifestJSON(path string, m persist.Manifest) error {
 		return fmt.Errorf("marshal manifest: %w", err)
 	}
 	return os.WriteFile(path, buf, 0o644)
+}
+
+// Manifest stats keys. nodes and edges count every row the graph database
+// holds; the enrichment keys say how many of them are the operator-injected
+// overlay (policy and security pattern nodes and their edges).
+const (
+	statNodes           = "nodes"
+	statEdges           = "edges"
+	statEnrichmentNodes = "enrichment_nodes"
+	statEnrichmentEdges = "enrichment_edges"
+)
+
+// countEnrichment adds the overlay rows, which the code graph g does not
+// hold, to the node and edge counts, so the counts agree with the database.
+func countEnrichment(stats map[string]int, nodes, edges int) {
+	stats[statNodes] += nodes
+	stats[statEdges] += edges
+	stats[statEnrichmentNodes] = nodes
+	stats[statEnrichmentEdges] = edges
 }

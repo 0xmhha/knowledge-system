@@ -9,16 +9,19 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/0xmhha/knowledge-system/internal/buildscope"
 	"github.com/0xmhha/knowledge-system/internal/graph/buildpipe"
 	"github.com/0xmhha/knowledge-system/internal/graph/detect"
 	"github.com/0xmhha/knowledge-system/internal/graph/filterlist"
+	"github.com/0xmhha/knowledge-system/internal/graph/persist"
+	"github.com/0xmhha/knowledge-system/internal/graph/temporal"
 )
 
 func newBuildCmd() *cobra.Command {
 	var src, out, outTag, atCommit, dbDsn, filesFrom, policyFile, securityPatternFile, scopePath string
 	var projectID, snapshotID, datasetID, fileManifestDigest, capturePolicyDigest, sourceMode, logicalSrcRoot string
 	var langs, filesFromMain, solInclude, excludes []string
-	var noCache, force, rebuildMetrics, strictValidate, lockPropagation, failOnParseErrors bool
+	var noCache, force, rebuildMetrics, strictValidate, lockPropagation, reflectLinks, failOnParseErrors bool
 	var temporalDepth int
 	cmd := &cobra.Command{
 		Use:   "build",
@@ -62,6 +65,12 @@ func newBuildCmd() *cobra.Command {
 			// exclusive with --files-from (an explicit filter file).
 			var generatedFilter *filterlist.FilterList
 			var goBuild *detect.GoBuild
+			// fileRoles carries each scoped file's role to the build, so
+			// is_test follows the scope and not the file's name alone.
+			var fileRoles buildpipe.FileRoles
+			// spaces says which repository a pull request number belongs
+			// to, from the scope's history section.
+			var spaces temporal.NumberSpaces
 			if scopePath != "" {
 				if filesFrom != "" || len(filesFromMain) > 0 {
 					return fmt.Errorf("--scope cannot be combined with --files-from or --files-from-main")
@@ -71,6 +80,11 @@ func newBuildCmd() *cobra.Command {
 					return err
 				}
 				generatedFilter, goBuild = fl, b
+				spaces = numberSpaces(s.History)
+				fileRoles = make(buildpipe.FileRoles, len(s.Files))
+				for _, f := range s.Files {
+					fileRoles[f.Path] = buildpipe.FileRole(f.Role)
+				}
 				_, _ = fmt.Fprintf(os.Stderr, "ckg: scope %s: %d files for %s/%s cgo=%s\n",
 					s.ConfigID, len(s.Files), b.GOOS, b.GOARCH, b.CGOEnabled)
 			}
@@ -102,10 +116,13 @@ func newBuildCmd() *cobra.Command {
 				FilesFromPath:       filesFrom,
 				Filter:              generatedFilter,
 				GoBuild:             goBuild,
+				FileRoles:           fileRoles,
 				LockPropagation:     lockPropagation,
+				ReflectLinks:        reflectLinks,
 				PolicyFile:          policyFile,
 				SecurityPatternFile: securityPatternFile,
 				TemporalDepth:       temporalDepth,
+				NumberSpaces:        spaces,
 			})
 			if err != nil {
 				return err
@@ -114,16 +131,17 @@ func newBuildCmd() *cobra.Command {
 			// build, so a plain success line would misreport a partial graph
 			// as complete. --fail-on-parse-errors turns that into a hard
 			// failure for CI / reproducible builds.
+			nodes, edges := builtCounts(m, effectiveOut, dbDsn)
 			if m.ParseErrorsCount > 0 {
 				_, _ = fmt.Fprintf(os.Stderr, "ckg: built %d nodes / %d edges into %s (%d files failed to parse and were skipped)\n",
-					m.Stats["nodes"], m.Stats["edges"], effectiveOut, m.ParseErrorsCount)
+					nodes, edges, effectiveOut, m.ParseErrorsCount)
 				if failOnParseErrors {
 					return fmt.Errorf("ckg: %d files failed to parse (--fail-on-parse-errors)", m.ParseErrorsCount)
 				}
 				return nil
 			}
 			_, _ = fmt.Fprintf(os.Stderr, "ckg: built %d nodes / %d edges into %s\n",
-				m.Stats["nodes"], m.Stats["edges"], effectiveOut)
+				nodes, edges, effectiveOut)
 			return nil
 		},
 	}
@@ -141,13 +159,13 @@ func newBuildCmd() *cobra.Command {
 	cmd.Flags().StringVar(&atCommit, "at-commit", "",
 		"build from a specific git commit using git worktree (leaves --src working tree untouched)")
 	cmd.Flags().BoolVar(&force, "force", false,
-		"build over an existing graph.db at the output directory; unchanged files still come from the cache (--no-cache rebuilds everything)")
+		"build over an existing graph.db at the output directory; the build is cold like every build and reuses nothing from it")
 	cmd.Flags().StringSliceVar(&langs, "lang", []string{"auto"}, "languages: auto|go,ts,sol")
 	cmd.Flags().BoolVar(&noCache, "no-cache", false,
-		"bypass A3 incremental cache; full rebuild from scratch")
+		"no effect on the build: every build is cold (parses every file); like --force it builds over an existing graph.db. Kept so existing scripts still parse")
 	cmd.Flags().BoolVar(&rebuildMetrics, "rebuild-metrics", false, "no effect; kept so existing scripts still parse")
 	_ = cmd.Flags().MarkDeprecated("rebuild-metrics",
-		"it has no effect: scores and communities are recomputed by every build that changes a file; use --no-cache to recompute an unchanged tree")
+		"it has no effect: every build recomputes scores and communities")
 	cmd.Flags().StringVar(&dbDsn, "db", "",
 		"PostgreSQL DSN (e.g. postgres://user:pass@host/dbname); if set, store graph in PG instead of local SQLite. DEPRECATED (ADR-0003): SQLite is the sole maintained backend")
 	cmd.Flags().BoolVar(&strictValidate, "strict-validate", false,
@@ -163,11 +181,13 @@ func newBuildCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&excludes, "exclude", nil,
 		"exclude glob(s) applied on top of a --files-from-main filter (repeatable or comma-separated); exclude trumps include")
 	cmd.Flags().BoolVar(&lockPropagation, "lock-propagation", false,
-		"enable Go cross-function lock propagation (DFS depth=5); requires --no-cache to take full effect")
+		"also record fields used in a function called while a mutex is held, where the mutex is still held at the use (up to 5 calls deep; accessed_under_lock edges with dispatch_kind \"propagated\")")
+	cmd.Flags().BoolVar(&reflectLinks, "reflect-links", false,
+		"also link channels held through package reflect (event.Feed subscriptions) to the sends and receives on their holder (sends_to/recvs_from of kind \"reflect\" and the triggers they give); over-approximates: every feed of one type is one holder, so senders are linked to receives of other feeds and of other element types")
 	cmd.Flags().StringVar(&policyFile, "policy-file", "",
 		"path to governance/protocol policy YAML (pkg/policy); enriches the graph with NodePolicy + EdgeGovernedBy rows")
 	cmd.Flags().IntVar(&temporalDepth, "temporal-depth", 0,
-		"max commits per file the temporal pass walks for changed_in/Hunk/blame edges (0 = default 10; higher deepens commit history at ~linear graph-size cost; does not affect node_prs symbol history)")
+		"keep at most this many changed_in edges per file or declaration, newest first (0 = every commit that changed its lines); blame, hunks and node_prs are not capped by it")
 	cmd.Flags().StringVar(&securityPatternFile, "security-pattern-file", "",
 		"path to security risk pattern YAML (pkg/security); enriches the graph with NodeSecurityPattern + EdgeHasSecurityPattern rows")
 	cmd.Flags().BoolVar(&failOnParseErrors, "fail-on-parse-errors", false,
@@ -222,6 +242,27 @@ func checkoutWorktree(repoSrc, commit string) (string, func(), error) {
 	return wtDir, cleanup, nil
 }
 
+// builtCounts returns the node and edge counts a build reports: the rows
+// of the graph.db it wrote, which hold rows the build writes after its
+// manifest counts them (Policy nodes and governed_by edges). A build into
+// PostgreSQL (dsn set), or a graph.db that cannot be read, reports the
+// manifest's counts.
+func builtCounts(m persist.Manifest, outDir, dsn string) (nodes, edges int) {
+	nodes, edges = m.Stats["nodes"], m.Stats["edges"]
+	if dsn != "" {
+		return nodes, edges
+	}
+	store, err := persist.OpenReadOnly(filepath.Join(outDir, "graph.db"))
+	if err != nil {
+		return nodes, edges
+	}
+	defer func() { _ = store.Close() }()
+	if n, e, err := store.RowCounts(); err == nil {
+		return n, e
+	}
+	return nodes, edges
+}
+
 // resolveOutDir applies --out-tag to --out.
 func resolveOutDir(out, tag, srcRoot string) (string, error) {
 	if tag == "" {
@@ -254,4 +295,17 @@ func srcCommitHash(srcRoot string) (string, error) {
 		return "", fmt.Errorf("git log in %s: %w", absRoot, err)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// numberSpaces turns a scope's history section into the build's pull request
+// number spaces; nil gives the zero value (every number is the origin's).
+func numberSpaces(h *buildscope.History) temporal.NumberSpaces {
+	if h == nil {
+		return temporal.NumberSpaces{}
+	}
+	ns := temporal.NumberSpaces{Repo: h.Repo}
+	if h.Upstream != nil {
+		ns.UpstreamRepo, ns.UpstreamBase = h.Upstream.Repo, h.Upstream.Base
+	}
+	return ns
 }
