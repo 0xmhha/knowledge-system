@@ -112,6 +112,9 @@ func (e invEdge) verb() string {
 		}
 		return "may run"
 	case types.EdgeFlowsTo:
+		if e.kind == types.DispatchReflect {
+			return "is subscribed through (reflection; deliveries not followed)"
+		}
 		return "is stored in"
 	case types.EdgeSendsTo:
 		return "sends to"
@@ -841,7 +844,8 @@ func (x *invIndex) valueCard(id string, withTests, compact bool) string {
 	var same []string
 	sameSeen := map[string]bool{}
 	for _, e := range x.adj[id] {
-		if e.typ == types.EdgeFlowsTo && !sameSeen[e.other] {
+		// A reflection holder holds many channels: it is not this one.
+		if e.typ == types.EdgeFlowsTo && e.kind != types.DispatchReflect && !sameSeen[e.other] {
 			sameSeen[e.other] = true
 			same = append(same, x.name(x.nodes[e.other]))
 		}

@@ -132,6 +132,15 @@ type Options struct {
 	// dispatch kind PropagatedLockKind, up to gop.PropagationDepth calls
 	// deep. Default false.
 	LockPropagation bool
+	// ReflectLinks links the channels a field holds through package
+	// reflect (event.Feed subscriptions) to the reflect.Select and
+	// Value.Send/Recv calls on that field: sends_to and recvs_from of kind
+	// reflect, and the triggers they give (gop.DispatchOptions). Every
+	// value of the type declaring the field is one holder, so a send on
+	// one feed is linked to the receives of every feed of the type, of
+	// other element types too. Default false: the holding is recorded
+	// (flows_to of kind reflect) and no sender is linked.
+	ReflectLinks bool
 
 	// PolicyFile is the optional path to a governance/protocol policy
 	// YAML (pkg/policy). When set, the cold build loads + resolves the
@@ -274,7 +283,8 @@ func runCold(opt Options, log *slog.Logger,
 	parseErrs := 0
 	if shouldRun("go", opt.Languages) && len(goFiles) > 0 {
 		log.Debug("pass1.start", "language", "go", "files", len(goFiles))
-		rg, n, err := runGoPipeline(opt.SrcRoot, goFiles, opt.GoBuild, opt.FileRoles, opt.LockPropagation, log)
+		rg, n, err := runGoPipeline(opt.SrcRoot, goFiles, opt.GoBuild, opt.FileRoles,
+			goPasses{lockPropagation: opt.LockPropagation, reflectLinks: opt.ReflectLinks}, log)
 		if err != nil {
 			return persist.Manifest{}, fmt.Errorf("go pipeline: %w", err)
 		}

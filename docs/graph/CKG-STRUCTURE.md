@@ -200,6 +200,7 @@ and count nothing yet.
 | HTTP client matching | `link.MatchHTTPClients` (`link/http_match.go`) | rewires client endpoint placeholders (AMBIGUOUS) to server endpoints |
 | Temporal | `emitTemporalEdges` (`buildpipe/temporal.go`), `temporal/git.go`, `temporal_hunks.go` | Commit and Hunk nodes, `changed_in`, `blame`, `has_hunk`, `adjacent`, `modifies`, patch blobs; capped by `--temporal-depth` (10) and 200 commits for hunks |
 | Lock propagation | `propagateLockedFieldAccess` (`lock_propagation.go`), `--lock-propagation`, cold only | `accessed_under_lock` across calls, depth 5 |
+| Reflection links | `reflectChannels` (`reflect_chans.go`), `--reflect-links`, off by default | `sends_to`/`recvs_from` of kind `reflect` and their `triggers`; every feed of one type is one holder, so senders reach receives of other feeds. Without the flag only the holding is recorded: `flows_to` of kind `reflect` from a channel to the field that holds it |
 | Scores | `score.Compute` (`score/score.go`) | degrees, usage score, PageRank (0.85, 30 iterations, Commit and Hunk excluded) |
 | Package tree | `cluster.BuildPkgTree` | directory and package hierarchy |
 | Topic tree | `cluster.BuildTopicTree` | Leiden communities at gamma 0.5, 1.0, 2.0 (seed 42), named after the highest-PageRank member |

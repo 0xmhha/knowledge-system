@@ -145,7 +145,14 @@ func parseConcurrent(
 // operators can investigate without breaking the build.
 //
 // propagate turns on lock propagation into callees (gop.LockOptions).
-func runGoPipeline(srcRoot string, files []string, goBuild *detect.GoBuild, roles FileRoles, propagate bool, log *slog.Logger) (*parse.ResolvedGraph, int, error) {
+// goPasses are the opt-in Go analyses of a build (Options.LockPropagation,
+// Options.ReflectLinks).
+type goPasses struct {
+	lockPropagation bool
+	reflectLinks    bool
+}
+
+func runGoPipeline(srcRoot string, files []string, goBuild *detect.GoBuild, roles FileRoles, passes goPasses, log *slog.Logger) (*parse.ResolvedGraph, int, error) {
 	p := gop.New(srcRoot)
 	loadStart := time.Now()
 	loadErrs := 0
@@ -209,7 +216,7 @@ func runGoPipeline(srcRoot string, files []string, goBuild *detect.GoBuild, role
 		// The concurrency facts of the same pass (channel operations,
 		// goroutine code, message links) are stored with them, one edge per
 		// distinct (ends, type, kind, line) with the uses counted.
-		dEdges, dFacts, dst := gop.EmitDispatchEdges(p.Pkgs(), rg.Nodes)
+		dEdges, dFacts, dst := gop.EmitDispatchEdgesWith(p.Pkgs(), rg.Nodes, gop.DispatchOptions{ReflectLinks: passes.reflectLinks})
 		rg.Edges = append(rg.Edges, gop.OrderDispatchEdges(append(dEdges, dFacts.Counted()...))...)
 		log.Info("dispatch edges emitted", "interface_method", dst.InterfaceEdges, "func_value", dst.FuncValueEdges,
 			"packages", dst.Packages, "ssa_packages", dst.SSAPackages, "own_errors", dst.OwnErrors, "build_panics", dst.BuildPanics,
@@ -226,7 +233,7 @@ func runGoPipeline(srcRoot string, files []string, goBuild *detect.GoBuild, role
 		// the Channel node of a channel used as a lock, which the dispatch
 		// pass finds), and accessed_under_lock. Before the contract pass,
 		// which reads them.
-		lockFacts, lst := gop.LockFacts(p.Pkgs(), rg.Nodes, gop.LockOptions{Propagate: propagate, ChanLocks: dst.ChanLockOps()})
+		lockFacts, lst := gop.LockFacts(p.Pkgs(), rg.Nodes, gop.LockOptions{Propagate: passes.lockPropagation, ChanLocks: dst.ChanLockOps()})
 		lockEdges := lockFacts.Edges()
 		rg.Edges = append(rg.Edges, lockEdges...)
 		// undecided_functions lock a mutex in control flow the

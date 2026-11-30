@@ -21,7 +21,7 @@ func newBuildCmd() *cobra.Command {
 	var src, out, outTag, atCommit, dbDsn, filesFrom, policyFile, securityPatternFile, scopePath string
 	var projectID, snapshotID, datasetID, fileManifestDigest, capturePolicyDigest, sourceMode, logicalSrcRoot string
 	var langs, filesFromMain, solInclude, excludes []string
-	var noCache, force, rebuildMetrics, strictValidate, lockPropagation, failOnParseErrors bool
+	var noCache, force, rebuildMetrics, strictValidate, lockPropagation, reflectLinks, failOnParseErrors bool
 	var temporalDepth int
 	cmd := &cobra.Command{
 		Use:   "build",
@@ -118,6 +118,7 @@ func newBuildCmd() *cobra.Command {
 				GoBuild:             goBuild,
 				FileRoles:           fileRoles,
 				LockPropagation:     lockPropagation,
+				ReflectLinks:        reflectLinks,
 				PolicyFile:          policyFile,
 				SecurityPatternFile: securityPatternFile,
 				TemporalDepth:       temporalDepth,
@@ -181,6 +182,8 @@ func newBuildCmd() *cobra.Command {
 		"exclude glob(s) applied on top of a --files-from-main filter (repeatable or comma-separated); exclude trumps include")
 	cmd.Flags().BoolVar(&lockPropagation, "lock-propagation", false,
 		"also record fields used in a function called while a mutex is held, where the mutex is still held at the use (up to 5 calls deep; accessed_under_lock edges with dispatch_kind \"propagated\")")
+	cmd.Flags().BoolVar(&reflectLinks, "reflect-links", false,
+		"also link channels held through package reflect (event.Feed subscriptions) to the sends and receives on their holder (sends_to/recvs_from of kind \"reflect\" and the triggers they give); over-approximates: every feed of one type is one holder, so senders are linked to receives of other feeds and of other element types")
 	cmd.Flags().StringVar(&policyFile, "policy-file", "",
 		"path to governance/protocol policy YAML (pkg/policy); enriches the graph with NodePolicy + EdgeGovernedBy rows")
 	cmd.Flags().IntVar(&temporalDepth, "temporal-depth", 0,

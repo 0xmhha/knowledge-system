@@ -11,7 +11,8 @@
 //   - ExecContext: a goroutine (a Goroutine node) and the code it runs.
 //   - ChanOp: a send, receive or close and the origin of its channel (a
 //     make site, a field, a package-level variable); ChanAlias: a channel
-//     stored under another name.
+//     stored under another name; ReflectHold: a channel handed to a field
+//     that holds it through package reflect (a subscription).
 //   - Handles: the code a received message makes run; Received: where the
 //     received value goes; Trigger: a sender and a receive it can wake.
 //   - LockOp: an acquire or release of a mutex; UnderLock: a field used
@@ -100,6 +101,9 @@ const (
 	PropagatedKind = "propagated"
 	// AliasKind marks a ChanAlias (flows_to from a channel's origin).
 	AliasKind = "chan"
+	// ReflectHoldKind marks a ReflectHold (flows_to from a channel's
+	// origin to the field that holds it through reflection).
+	ReflectHoldKind = types.DispatchReflect
 	// SyncAliasKind marks a SyncAlias (flows_to from where a sync
 	// primitive is held to the field or variable it is stored into).
 	SyncAliasKind = "sync"
@@ -240,6 +244,19 @@ type SyncUse struct {
 	Certainty       Certainty
 }
 
+// ReflectHold is a channel of origin Origin handed at Line to Holder, a
+// field that holds it through package reflect (a reflect.Value or a
+// reflect.SelectCase of it, the publish/subscribe pattern of event.Feed).
+// It is not an alias: Holder holds every channel handed to any value of
+// its type, and no send or receive names Holder, so the channel's
+// deliveries are not linked to their senders.
+type ReflectHold struct {
+	Origin, Holder string
+	Line           int
+	File           string
+	Certainty      Certainty
+}
+
 // SyncAlias is a sync primitive held in Holder (where it was made or
 // first held: a local variable, a field, a variable) stored at Line into
 // Store, a field or package-level variable: what operates on Store operates
@@ -344,6 +361,11 @@ func (f SiteLock) edges() []types.Edge {
 func (f SyncUse) edges() []types.Edge {
 	return []types.Edge{{Src: f.Site, Dst: f.Primitive, Type: types.EdgeOperatesOn, Line: f.Line, Count: 1,
 		Confidence: f.Certainty.Confidence(), DispatchKind: string(f.Op), FilePath: f.File}}
+}
+
+func (f ReflectHold) edges() []types.Edge {
+	return []types.Edge{{Src: f.Origin, Dst: f.Holder, Type: types.EdgeFlowsTo, Line: f.Line, Count: 1,
+		Confidence: f.Certainty.Confidence(), DispatchKind: ReflectHoldKind, FilePath: f.File}}
 }
 
 func (f SyncAlias) edges() []types.Edge {

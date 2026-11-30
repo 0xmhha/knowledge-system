@@ -228,11 +228,29 @@ func allBodies(prog *ssa.Program, built []*ssa.Package) map[*ssa.Function]bool {
 	return funcs
 }
 
-// EmitDispatchEdges returns the dispatches_to edges of the loaded packages
-// and their concurrency facts (channel operations, goroutine code, message
-// links) for the graph writer (concfacts). Neither is in storage order: the
-// writer merges them and orders them with OrderDispatchEdges.
+// DispatchOptions tunes EmitDispatchEdgesWith.
+type DispatchOptions struct {
+	// ReflectLinks links the channels a field holds through package
+	// reflect to the reflect.Select, Value.Send and Value.Recv calls on
+	// that field (sends_to and recvs_from of kind reflect) and so to
+	// triggers (reflect_chans.go). The holder is the field, so every value
+	// of the type that declares it is one holder: a send on one feed is
+	// linked to the receives of every feed of the type, of other element
+	// types too. Off by default; the holding itself (ReflectHold) is
+	// recorded either way.
+	ReflectLinks bool
+}
+
+// EmitDispatchEdges is EmitDispatchEdgesWith with the default options.
 func EmitDispatchEdges(pkgs []*packages.Package, nodes []types.Node) ([]types.Edge, concfacts.Facts, DispatchStats) {
+	return EmitDispatchEdgesWith(pkgs, nodes, DispatchOptions{})
+}
+
+// EmitDispatchEdgesWith returns the dispatches_to edges of the loaded
+// packages and their concurrency facts (channel operations, goroutine code,
+// message links) for the graph writer (concfacts). Neither is in storage
+// order: the writer merges them and orders them with OrderDispatchEdges.
+func EmitDispatchEdgesWith(pkgs []*packages.Package, nodes []types.Node, opts DispatchOptions) ([]types.Edge, concfacts.Facts, DispatchStats) {
 	var st DispatchStats
 	if len(pkgs) == 0 {
 		return nil, nil, st
@@ -379,7 +397,7 @@ func EmitDispatchEdges(pkgs []*packages.Package, nodes []types.Node) ([]types.Ed
 	out = append(out, vc...)
 	ch := &chanLinker{prog: prog, cg: cg, nodeOf: nodeOf, values: values, fields: newFieldIndex(prog.Fset, nodes), chans: chans,
 		memo: map[ssa.Value][]chanOrigin{}, started: goroutineStarts(prog, funcs, gors), methodNode: methodNode,
-		inPlace: calledInPlace(funcs), aliasNodes: map[string]*types.Node{}}
+		inPlace: calledInPlace(funcs), aliasNodes: map[string]*types.Node{}, reflectLinks: opts.ReflectLinks}
 	ch.carriedValues(funcs)
 	for fn := range funcs {
 		ch.function(fn, &st)
@@ -463,6 +481,8 @@ func (op chanOp) fact() concfacts.Fact {
 			types.EdgeCloses: concfacts.Close}[op.typ]
 		return concfacts.ChanOp{Actor: src, Origin: dst, OriginKind: op.kind, Dir: dir, Line: op.line, File: file,
 			Certainty: concfacts.Approx(concfacts.ReasonAliasing)}
+	case op.typ == types.EdgeFlowsTo && op.kind == concfacts.ReflectHoldKind:
+		return concfacts.ReflectHold{Origin: src, Holder: dst, Line: op.line, File: file, Certainty: concfacts.Approx(concfacts.ReasonAliasing)}
 	case op.typ == types.EdgeFlowsTo && op.kind == concfacts.ReceivedKind:
 		return concfacts.Received{Receive: src, Use: dst, Line: op.line, File: file, Certainty: concfacts.Approx(concfacts.ReasonBranches)}
 	case op.typ == types.EdgeFlowsTo:
@@ -528,6 +548,8 @@ type chanLinker struct {
 	// sentOn are the channel values sent on a channel of channels, by the
 	// carrier's origin (carriedValues).
 	sentOn map[string][]ssa.Value
+	// reflectLinks is DispatchOptions.ReflectLinks.
+	reflectLinks bool
 }
 
 // calledInPlace returns the function literals of funcs that their parent

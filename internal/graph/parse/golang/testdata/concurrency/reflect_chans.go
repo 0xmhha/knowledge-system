@@ -64,3 +64,15 @@ func XferOffer() {
 	xferPicks <- ch
 	<-ch
 }
+
+// XferHandle subscribes a channel and handles what arrives on it: the feed
+// delivers by reflection, which a default build does not link to a sender.
+func XferHandle(f *xferFeed) {
+	events := make(chan int, 1)
+	f.Subscribe(events)
+	for v := range events {
+		xferUse(v)
+	}
+}
+
+func xferUse(int) {}

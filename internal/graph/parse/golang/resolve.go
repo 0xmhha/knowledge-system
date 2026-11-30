@@ -171,6 +171,10 @@ type LoadOptions struct {
 	// LockPropagation follows the calls made under a lock into their
 	// callees, as ckg build --lock-propagation does (LockOptions.Propagate).
 	LockPropagation bool
+	// ReflectLinks links channels held through reflection to the sends and
+	// receives on their holder, as ckg build --reflect-links does
+	// (DispatchOptions.ReflectLinks).
+	ReflectLinks bool
 }
 
 // LoadAndResolve is a convenience for tests: walks Go files under root,
@@ -260,7 +264,7 @@ func LoadAndResolveWith(root string, opts LoadOptions) (*parse.ResolvedGraph, er
 	// Value uses: reads_field / writes_field and references (see value_access.go).
 	rg.Edges = append(rg.Edges, EmitValueAccessEdges(p.Pkgs(), rg.Nodes)...)
 	// Runtime links: dispatches_to from SSA + VTA (see dispatch.go).
-	dispatch, facts, dst := EmitDispatchEdges(p.Pkgs(), rg.Nodes)
+	dispatch, facts, dst := EmitDispatchEdgesWith(p.Pkgs(), rg.Nodes, DispatchOptions{ReflectLinks: opts.ReflectLinks})
 	rg.Edges = append(rg.Edges, OrderDispatchEdges(append(dispatch, facts.Counted()...))...)
 	// Lock edges: acquires_lock / releases_lock / accessed_under_lock (see
 	// lock_edges.go), after the dispatch pass, which finds channel locks.

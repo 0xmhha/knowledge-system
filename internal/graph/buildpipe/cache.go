@@ -369,7 +369,15 @@ import (
 // second 1.44 entry and of 1.45, together with External call targets in
 // calls and invokes. A graph of either branch alone lacks the other's facts,
 // so neither 1.44 nor 1.45 names this graph. Every build is cold.
-const SchemaVersion = "1.46"
+//
+// 1.47 (2026-11-30): channels held through reflection. A default build no
+// longer derives sends_to and recvs_from of kind reflect, nor the triggers
+// they gave: every feed of one type is one holder, so a send was linked to
+// receives of other feeds and element types. It records the holding
+// instead, flows_to of kind reflect from a channel's origin to the field it
+// is handed to, with the line. ckg build --reflect-links restores the
+// links. Every build is cold.
+const SchemaVersion = "1.47"
 
 // ComputeCacheKey returns the SHA256 of:
 //

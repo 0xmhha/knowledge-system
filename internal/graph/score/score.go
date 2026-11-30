@@ -126,9 +126,12 @@ func pageRank(g *graph.Graph, damping float64, iters int) {
 			continue
 		}
 		// A dispatch marker (an invokes edge from a caller to itself that
-		// says it calls through a function value) names no dependency.
+		// says it calls through a function value) names no dependency, and
+		// a channel handed to a reflection holder (flows_to of kind
+		// reflect) was not part of the measured ranks.
 		if statementLink[e.Type] || e.Type == types.EdgeDispatchesTo && e.DispatchKind == "type_hierarchy" ||
-			e.Type == types.EdgeFlowsTo && e.DispatchKind == types.DispatchReceived || types.IsDispatchMarker(e) {
+			e.Type == types.EdgeFlowsTo && (e.DispatchKind == types.DispatchReceived || e.DispatchKind == types.DispatchReflect) ||
+			types.IsDispatchMarker(e) {
 			continue
 		}
 		out[si] = append(out[si], di)

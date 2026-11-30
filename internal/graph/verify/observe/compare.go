@@ -332,6 +332,11 @@ func Compare(dir string, g GraphReader, samples int) (Report, error) {
 		return r
 	}
 	for _, e := range edges(types.EdgeFlowsTo) {
+		// A field that holds channels through reflection holds every
+		// channel handed to any value of its type: it names none of them.
+		if e.DispatchKind == types.DispatchReflect {
+			continue
+		}
 		a, b := find(e.Src), find(e.Dst)
 		if a != b {
 			parent[a] = b

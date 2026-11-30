@@ -2,6 +2,7 @@ package execflow
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -1170,7 +1171,58 @@ func (t *tracer) unsentNote(s *step) (string, error) {
 		}
 		return "closed when the context " + t.g.name(prim) + " is cancelled: cancel at " + shortListN(at, peerOpsShown), nil
 	}
+	if held, err := t.reflectHolders(s.node); err != nil || len(held) > 0 {
+		return "handed to " + shortListN(held, peerOpsShown) + ", a field that holds it through reflection (a subscription, such as an event.Feed): " +
+			"what is delivered through it is not followed, so no sender is named", err
+	}
 	return t.noSender(), nil
+}
+
+// reflectHolders names the fields that hold the channel n through
+// reflection, each with where the channel is handed to it: flows_to of
+// kind reflect from n or from a name flows_to of kind chan joins to it.
+func (t *tracer) reflectHolders(n types.Node) ([]string, error) {
+	if n.ID == "" {
+		return nil, nil
+	}
+	names := []string{n.ID}
+	in, err := t.g.inOf(n.ID, types.EdgeFlowsTo)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range in {
+		if e.DispatchKind == concfacts.AliasKind {
+			names = append(names, e.Src)
+		}
+	}
+	out, err := t.g.batchOut([]string{n.ID}, types.EdgeFlowsTo)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range out {
+		if e.DispatchKind == concfacts.AliasKind {
+			names = append(names, e.Dst)
+		}
+	}
+	held, err := t.g.batchOut(names, types.EdgeFlowsTo)
+	if err != nil {
+		return nil, err
+	}
+	var at []string
+	for _, e := range held {
+		if e.DispatchKind != concfacts.ReflectHoldKind {
+			continue
+		}
+		h, ok, err := t.g.node(e.Dst)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			at = append(at, fmt.Sprintf("%s (%s:%d)", t.g.name(h), e.FilePath, e.Line))
+		}
+	}
+	sort.Strings(at)
+	return slices.Compact(at), nil
 }
 
 // shortList joins the first wokenByShown names and counts the rest.

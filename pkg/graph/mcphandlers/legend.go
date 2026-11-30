@@ -106,7 +106,7 @@ func addLegend(out map[string]any, nodes []types.Node, edges []types.Edge) {
 var rowLegend = map[string]string{
 	"by":        "by: what woke the receive: send (a value arrives; send_line is the send) or close (the channel was closed; close_line is the close: every receive wakes and gets the zero value, ok false)",
 	"certain":   "certain false, reason aliasing: the send (or close) and the receive may be on this channel only as far as the analysis cannot tell it from other channels made at the same place",
-	wokenByKey:  "woken_by, for a receive no send in the build reaches: timer (the runtime sends when the timer made at timer_made_at fires), cancel (the context's Done channel, closed when the context made at context_made_at is cancelled by the calls in cancelled_by; done_stored_at when the channel is kept in a field), subscription (the channel is handed to the call at subscribed_at; what is delivered through it, an event.Feed by reflection, is not followed)",
+	wokenByKey:  "woken_by, for a receive no send in the build reaches: timer (the runtime sends when the timer made at timer_made_at fires), cancel (the context's Done channel, closed when the context made at context_made_at is cancelled by the calls in cancelled_by; done_stored_at when the channel is kept in a field), subscription (the channel is handed at subscribed_at to held_by, a field that holds it through reflection, such as an event.Feed; what is delivered through it is not followed, so no sender is named)",
 	noSenderKey: "no_sender_in_build true: nothing in the build sends on or closes the channel as far as the graph knows (a channel of code outside the build)",
 }
 

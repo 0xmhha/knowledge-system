@@ -352,3 +352,30 @@ func TestContextHoldsDeclarations(t *testing.T) {
 		t.Fatalf("no answer: %v", out)
 	}
 }
+
+// TestReflectSubscriptionRow: on a default build, the receive on a channel
+// handed to a feed that delivers by reflection names no sender and does not
+// say no_sender_in_build: it says the channel is held through reflection,
+// by which field and where it is handed to it, from the holding fact.
+func TestReflectSubscriptionRow(t *testing.T) {
+	s := messagesFixture(t)
+	callers := callTool(t, s, "find_callers", map[string]any{"qname": "mutex_fixture.xferUse", "depth": 1})
+	rows := asSlice(callers[handledByKey])
+	if len(rows) != 1 {
+		t.Fatalf("handled_by of xferUse: %v", callers[handledByKey])
+	}
+	row := rows[0].(map[string]any)
+	if row["woken_by"] != wokenBySubscription || row["senders"] != nil || row[noSenderKey] != nil {
+		t.Errorf("subscription row: %v", row)
+	}
+	if by := asString(row[heldByKey]); !strings.Contains(by, "xferFeed.inbox") {
+		t.Errorf("held_by %s, want the feed's inbox field", by)
+	}
+	if at := asString(row[subscribedAtKey]); !strings.Contains(at, "reflect_chans.go:16") {
+		t.Errorf("subscribed_at %s, want the store in Subscribe", at)
+	}
+	legend, _ := callers[legendKey].(map[string]any)
+	if text, _ := legend[wokenByKey].(string); !strings.Contains(text, "held_by") || !strings.Contains(text, "through reflection") {
+		t.Errorf("legend for woken_by does not say what the row says: %q", text)
+	}
+}

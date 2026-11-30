@@ -129,7 +129,10 @@ func RunsFuncKinds() []SyncOp { return []SyncOp{SyncOnceDo, SyncAfterFunc, SyncW
 // the field, so every channel subscribed to any value of the type is one a
 // send on any value of it reaches; triggers from these edges follow the
 // usual rule (one edge per make site both sides can be, "~aliasing" when
-// several).
+// several). Those links are made only by ckg build --reflect-links: they
+// join every feed of one type. Every build records the holding itself, a
+// flows_to edge of this kind from the channel's origin to the field that
+// holds it, with the line where it is handed over.
 const DispatchReflect = "reflect"
 
 // IsDispatchMarker reports whether e is the marker of a dynamic call: an

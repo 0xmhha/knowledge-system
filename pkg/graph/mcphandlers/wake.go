@@ -2,6 +2,7 @@ package mcphandlers
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -229,18 +230,22 @@ func ownersOf(reader store.Reader, sites []types.Node) (map[string]types.Node, e
 const (
 	wokenBySubscription = "subscription"
 	subscribedAtKey     = "subscribed_at"
-	subscribeCallKey    = "subscribe_call"
+	heldByKey           = "held_by"
 	doneStoredAtKey     = "done_stored_at"
-	subscribePrefix     = "Subscribe"
 )
+
+// subscriptionNote is the note of a receive on a channel a field holds
+// through reflection.
+const subscriptionNote = "the channel is handed to a field that holds it through reflection (a subscription, such as an event.Feed); " +
+	"what is delivered through it is not followed in the graph, so its senders are not named"
 
 // heldChannelWake says what wakes a receive no send in the build reaches,
 // from where its channel is kept: a field that holds a context's Done
 // channel (written on the line of a ctx.Done() call) is closed when the
-// context is cancelled; a channel handed to a call named Subscribe... (an
-// event.Feed subscription) is delivered to by the feed, by reflection,
-// which the graph does not follow. Both are read off lines: the write or
-// read of the channel and the call on that line.
+// context is cancelled, read off the write of the field and the call on
+// that line; a channel handed to a field that holds it through reflection
+// (flows_to of kind reflect: an event.Feed subscription) is delivered to
+// by reflection, which the graph does not follow.
 func heldChannelWake(reader store.Reader, recv types.Node) (map[string]any, bool, error) {
 	owners, err := ownersOf(reader, []types.Node{recv})
 	if err != nil {
@@ -262,7 +267,7 @@ func heldChannelWake(reader store.Reader, recv types.Node) (map[string]any, bool
 		if row, ok, err := doneStored(reader, ch); err != nil || ok {
 			return row, ok, err
 		}
-		if row, ok, err := subscribed(reader, ch); err != nil || ok {
+		if row, ok, err := reflectHeld(reader, ch); err != nil || ok {
 			return row, ok, err
 		}
 	}
@@ -338,62 +343,61 @@ func doneStored(reader store.Reader, ch types.Node) (map[string]any, bool, error
 	return nil, false, nil
 }
 
-// subscribed reports a channel handed to a call whose callee's name starts
-// with Subscribe, on a line that reads it: a field read there, or the local
-// variable a make site is assigned to.
-func subscribed(reader store.Reader, ch types.Node) (map[string]any, bool, error) {
-	var uses []lineAt
-	switch ch.Type {
-	case types.NodeField, types.NodeVariable:
-		u, err := lineUses(reader, ch.ID, types.EdgeReadsField)
+// reflectHeld reports a channel handed to a field that holds it through
+// reflection: a flows_to edge of kind reflect from the channel, or from a
+// name of it that a flows_to of kind chan joins to it (the make site of a
+// channel stored in a field, or the field it is stored in). The row names
+// the holding field and the line where the channel is handed to it.
+func reflectHeld(reader store.Reader, ch types.Node) (map[string]any, bool, error) {
+	names := []string{ch.ID}
+	for _, reverse := range []bool{true, false} {
+		edges, _, err := edgesAt(reader, []string{ch.ID}, reverse, types.EdgeFlowsTo)
 		if err != nil {
 			return nil, false, err
 		}
-		uses = u
-	case types.NodeChannel:
-		// The local variable declared on the make's line.
-		owners, err := ownersOf(reader, []types.Node{ch})
-		if err != nil {
-			return nil, false, err
-		}
-		o, ok := owners[ch.ID]
-		if !ok {
-			return nil, false, nil
-		}
-		_, locals, err := edgesAt(reader, []string{o.ID}, false, types.EdgeDefines)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, l := range locals {
-			if l.Type == types.NodeLocalVariable && l.StartLine == ch.StartLine && l.FilePath == ch.FilePath {
-				u, err := lineUses(reader, l.ID, types.EdgeReferences)
-				if err != nil {
-					return nil, false, err
-				}
-				uses = append(uses, u...)
+		for _, e := range edges {
+			if e.DispatchKind != concfacts.AliasKind {
+				continue
+			}
+			if reverse {
+				names = append(names, e.Src)
+			} else {
+				names = append(names, e.Dst)
 			}
 		}
 	}
-	for _, u := range uses {
-		sites, err := sitesOn(reader, u)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, s := range sites {
-			calls, callees, err := edgesAt(reader, []string{s.ID}, false, types.EdgeSiteCalls)
-			if err != nil {
-				return nil, false, err
-			}
-			for _, c := range calls {
-				if n, ok := callees[c.Dst]; ok && strings.HasPrefix(n.Name, subscribePrefix) {
-					return map[string]any{wokenByKey: wokenBySubscription, subscribedAtKey: place(s),
-						subscribeCallKey: store.PrintedName(reader, n),
-						"note":           "the channel is handed to a subscription; what is delivered through it (an event.Feed sends by reflection) is not followed in the graph"}, true, nil
-				}
-			}
+	edges, holders, err := edgesAt(reader, names, false, types.EdgeFlowsTo)
+	if err != nil {
+		return nil, false, err
+	}
+	var held []types.Edge
+	for _, e := range edges {
+		if e.DispatchKind == concfacts.ReflectHoldKind && slices.Contains(names, e.Src) {
+			held = append(held, e)
 		}
 	}
-	return nil, false, nil
+	if len(held) == 0 {
+		return nil, false, nil
+	}
+	sort.Slice(held, func(i, j int) bool {
+		if held[i].FilePath != held[j].FilePath {
+			return held[i].FilePath < held[j].FilePath
+		}
+		if held[i].Line != held[j].Line {
+			return held[i].Line < held[j].Line
+		}
+		return held[i].Dst < held[j].Dst
+	})
+	by := make([]string, 0, len(held))
+	at := make([]string, 0, len(held))
+	for _, e := range held {
+		if h, ok := holders[e.Dst]; ok {
+			by = append(by, store.PrintedName(reader, h))
+		}
+		at = append(at, fmt.Sprintf("%s:%d", e.FilePath, e.Line))
+	}
+	return map[string]any{wokenByKey: wokenBySubscription, heldByKey: slices.Compact(by), subscribedAtKey: slices.Compact(at),
+		"note": subscriptionNote}, true, nil
 }
 
 // cancelOfAll is cancelOf over the contexts a ctx.Done() call may be on (a

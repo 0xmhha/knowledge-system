@@ -33,7 +33,14 @@ import (
 //
 // The holder is the field, as for every channel: all values of the type
 // that declares it are one holder, so every channel subscribed to any feed
-// of a type is one a Send on any feed of that type delivers to.
+// of a type is one a Send on any feed of that type delivers to, whatever
+// its element type. That links senders to receives they cannot reach (a
+// wallet event to a transaction channel of another feed), so the second
+// rule runs only with DispatchOptions.ReflectLinks (ckg build
+// --reflect-links). The first rule always runs and is recorded as it is:
+// a flows_to edge of kind reflect from the channel's origin to the field a
+// store hands it to (ReflectHold), with the line of the store, which says
+// the channel is delivered to through reflection and by whom it is held.
 
 // reflectPkgPath is the import path of package reflect.
 const reflectPkgPath = "reflect"
@@ -77,10 +84,13 @@ func (c *chanLinker) reflectChannels(funcs map[*ssa.Function]bool, nodes []types
 		for _, b := range fn.Blocks {
 			for _, in := range b.Instrs {
 				if st, ok := in.(*ssa.Store); ok {
-					r.store(st)
+					r.store(fn, st)
 				}
 			}
 		}
+	}
+	if !c.reflectLinks {
+		return
 	}
 	r.close()
 	ix := newSiteIndex(nodes)
@@ -114,8 +124,9 @@ func holdsReflectValue(t gotypes.Type) bool {
 	return false
 }
 
-// store records what a store into a reflect-held field puts there.
-func (r *reflectFlow) store(st *ssa.Store) {
+// store records what a store into a reflect-held field puts there, and
+// adds a ReflectHold for each channel it hands to the field.
+func (r *reflectFlow) store(fn *ssa.Function, st *ssa.Store) {
 	fa, ok := st.Addr.(*ssa.FieldAddr)
 	if !ok {
 		return
@@ -137,6 +148,7 @@ func (r *reflectFlow) store(st *ssa.Store) {
 	chans, from := r.slice(st.Val, 0, 0)
 	for _, h := range chans {
 		r.hold(field.ID, h)
+		r.c.reflectHold(fn, st.Pos(), h.origin, field)
 	}
 	for _, f := range from {
 		if f != field.ID {
@@ -362,6 +374,20 @@ func (r *reflectFlow) use(fn *ssa.Function, call ssa.CallInstruction, ix *siteIn
 			r.c.reflectOp(fn, op.typ, pos, h.origin, site)
 		}
 	}
+}
+
+// reflectHold records that the channel of origin o is handed to field, a
+// reflect-held field, by a store at pos in fn (ReflectHold).
+func (c *chanLinker) reflectHold(fn *ssa.Function, pos token.Pos, o chanOrigin, field *types.Node) {
+	where := c.nodeOf(fn)
+	if where == nil || o.node == nil || o.node.ID == field.ID {
+		return
+	}
+	line := 0
+	if pos.IsValid() {
+		line = c.prog.Fset.Position(pos).Line
+	}
+	c.ops = append(c.ops, chanOp{src: o.node, dst: field, typ: types.EdgeFlowsTo, kind: reflectKind, line: line, file: where.FilePath})
 }
 
 // reflectOp adds one channel operation done through reflection: the event
