@@ -1783,17 +1783,93 @@ func decodeCKX1ForMultiLang(ws *fixtureWorkspace, c Case, toolUsed, raw, relPref
 			}
 
 		case "relations":
+			colIdx := make(map[string]int, len(sec.Fields))
+			for i, f := range sec.Fields {
+				colIdx[f] = i
+			}
+			getCol := func(row []string, name string, fallback int) string {
+				if idx, ok := colIdx[name]; ok && idx < len(row) {
+					return row[idx]
+				}
+				if fallback >= 0 && fallback < len(row) {
+					return row[fallback]
+				}
+				return ""
+			}
+			_, hasSrcCol := colIdx["src_qname"]
 			for _, row := range sec.Rows {
 				if len(row) < 7 {
 					continue
 				}
-				dir := row[0]
-				edgeKind := row[1]
-				prov := row[2]
-				fromLine, _ := strconv.Atoi(row[3])
-				targetQName := row[4]
-				file := row[5]
-				startLine, _ := parseSpanStr(row[6])
+				dir := getCol(row, "dir", 0)
+				edgeKind := getCol(row, "edge", 1)
+				prov := getCol(row, "provenance", 2)
+				fromLine, _ := strconv.Atoi(getCol(row, "from_line", 3))
+				srcQName := ""
+				if hasSrcCol {
+					srcQName = getCol(row, "src_qname", -1)
+				}
+				targetQName := getCol(row, "target_qname", 4)
+				file := getCol(row, "file", 5)
+				startLine, _ := parseSpanStr(getCol(row, "span", 6))
+
+				// In 9-field CKX1, both src_qname and target_qname are explicit;
+				// file/span describe the neighbor endpoint (src for IN, target for OUT).
+				if hasSrcCol && srcQName != "" && targetQName != "" {
+					var srcID, dstID string
+					if dir == "IN" {
+						srcID = srcQName
+						if ws != nil {
+							srcID = ws.resolveCanonicalID(srcQName, file, startLine)
+						}
+						dstID = targetQName
+						if ws != nil {
+							dstID = ws.resolveCanonicalID(targetQName, "", 0)
+						}
+						addSym(srcID)
+						if srcQName != srcID {
+							addSym(srcQName)
+						}
+						if file != "" && startLine > 0 {
+							addSym(fmt.Sprintf("%s@%s:%d", srcID, file, startLine))
+							addCit(file, startLine)
+						}
+						addSym(dstID)
+						if targetQName != dstID {
+							addSym(targetQName)
+						}
+					} else {
+						srcID = srcQName
+						if ws != nil {
+							srcID = ws.resolveCanonicalID(srcQName, "", 0)
+						}
+						dstID = targetQName
+						if ws != nil {
+							dstID = ws.resolveCanonicalID(targetQName, file, startLine)
+						}
+						addSym(srcID)
+						if srcQName != srcID {
+							addSym(srcQName)
+						}
+						addSym(dstID)
+						if targetQName != dstID {
+							addSym(targetQName)
+						}
+						if file != "" && startLine > 0 {
+							addSym(fmt.Sprintf("%s@%s:%d", dstID, file, startLine))
+							addCit(file, startLine)
+						}
+					}
+					addEdge(fmt.Sprintf("%s:%s->%s", edgeKind, srcID, dstID))
+					if edgeKind == "has_decorator" {
+						addEdge(fmt.Sprintf("annotated:%s->%s", srcID, dstID))
+					}
+					if edgeKind == "exports" && strings.Contains(prov, "re_exports") {
+						srcMod := strings.TrimSuffix(srcID, ":<module>")
+						addEdge(fmt.Sprintf("re_exports:%s->%s", srcMod, dstID))
+					}
+					continue
+				}
 
 				targetID := targetQName
 				if ws != nil {
