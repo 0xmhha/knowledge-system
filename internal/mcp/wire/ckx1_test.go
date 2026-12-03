@@ -328,3 +328,117 @@ func TestCKX1_TokenAndByteSavingsVsCompactJSON(t *testing.T) {
 		t.Fatalf("CKX1 token reduction = %.1f%%, want >= 25.0%%", tokenReduction*100)
 	}
 }
+
+func TestFormatCard_NineFieldRelationsRoundTripAndSavings(t *testing.T) {
+	type jsonRelRow9 struct {
+		Dir           string `json:"dir"`
+		Edge          string `json:"edge"`
+		Provenance    string `json:"provenance"`
+		FromLine      int    `json:"from_line"`
+		SrcQName      string `json:"src_qname"`
+		TargetQName   string `json:"target_qname"`
+		File          string `json:"file"`
+		Span          string `json:"span"`
+		ElidedSummary string `json:"elided_summary"`
+	}
+	type jsonPayload9 struct {
+		Tool      string        `json:"tool"`
+		Mode      string        `json:"mode"`
+		Layer     string        `json:"layer"`
+		Config    string        `json:"config"`
+		Relations []jsonRelRow9 `json:"relations"`
+	}
+
+	var rels []Relation
+	var jsonRels []jsonRelRow9
+	for i := range 20 {
+		dir := "OUT"
+		edge := "calls"
+		srcQ := fmt.Sprintf("core.(*Router).Dispatch%02d", i)
+		dstQ := fmt.Sprintf("core.(*Handler).Execute%02d", i)
+		if i%2 == 1 {
+			dir = "IN"
+			edge = "dispatches_to"
+			srcQ, dstQ = dstQ, srcQ
+		}
+		// Include one row with empty ElidedSummary and one with special characters.
+		summary := fmt.Sprintf("func Execute%02d(ctx context.Context) error { /* 24 lines */ }", i)
+		if i == 0 {
+			summary = ""
+		} else if i == 3 {
+			summary = "line1\twith_tab\nand\\slash"
+		}
+		file := fmt.Sprintf("core/router/handler_%02d.go", i%5)
+		span := fmt.Sprintf("%d-%d", 50+i*10, 75+i*10)
+		rels = append(rels, Relation{
+			Dir:           dir,
+			Edge:          edge,
+			Provenance:    "static_flow:vta",
+			FromLine:      100 + i*3,
+			SrcQName:      srcQ,
+			TargetQName:   dstQ,
+			File:          file,
+			Span:          span,
+			ElidedSummary: summary,
+		})
+		jsonRels = append(jsonRels, jsonRelRow9{
+			Dir:           dir,
+			Edge:          edge,
+			Provenance:    "static_flow:vta",
+			FromLine:      100 + i*3,
+			SrcQName:      srcQ,
+			TargetQName:   dstQ,
+			File:          file,
+			Span:          span,
+			ElidedSummary: summary,
+		})
+	}
+
+	card := Card{
+		Header: Header{
+			Tool:   "code_flow",
+			Mode:   "both",
+			Layer:  "production",
+			Config: "linux-amd64",
+		},
+		Relations: rels,
+	}
+
+	wireText := FormatCard(card)
+	wantHeader := "CKX1 section=relations fields=dir,edge,provenance,from_line,src_qname,target_qname,file,span,elided_summary"
+	if !strings.Contains(wireText, wantHeader) {
+		t.Fatalf("missing 9-field relations header %q\noutput:\n%s", wantHeader, wireText)
+	}
+
+	decoded, err := Decode(wireText)
+	if err != nil {
+		t.Fatalf("Decode 9-field wire failed: %v\n%s", err, wireText)
+	}
+	wantDoc := BuildCardDocument(card)
+	if !reflect.DeepEqual(decoded, wantDoc) {
+		t.Fatalf("9-field round-trip mismatch:\ngot:  %+v\nwant: %+v", decoded, wantDoc)
+	}
+
+	jsonBytes, err := json.Marshal(jsonPayload9{
+		Tool:      "code_flow",
+		Mode:      "both",
+		Layer:     "production",
+		Config:    "linux-amd64",
+		Relations: jsonRels,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byteReduction := 1.0 - float64(len(wireText))/float64(len(jsonBytes))
+	ckxTokens := estimateTokens(wireText)
+	jsonTokens := estimateTokens(string(jsonBytes))
+	tokenReduction := 1.0 - float64(ckxTokens)/float64(jsonTokens)
+	t.Logf("20-row 9-field table: compactJSON=%d bytes (%d est. tokens), CKX1=%d bytes (%d est. tokens), byte_reduction=%.1f%%, token_reduction=%.1f%%",
+		len(jsonBytes), jsonTokens, len(wireText), ckxTokens, byteReduction*100, tokenReduction*100)
+	if byteReduction < 0.25 {
+		t.Fatalf("9-field CKX1 byte reduction = %.1f%%, want >= 25.0%%", byteReduction*100)
+	}
+	if tokenReduction < 0.25 {
+		t.Fatalf("9-field CKX1 token reduction = %.1f%%, want >= 25.0%%", tokenReduction*100)
+	}
+}

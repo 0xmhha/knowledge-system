@@ -169,7 +169,6 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 	if err != nil {
 		return nil, fmt.Errorf("load edges: %w", err)
 	}
-	adjSeen := make(map[[2]int64]struct{})
 	for eRows.Next() {
 		var e model.Edge
 		var kindID, prov, cross int
@@ -188,13 +187,6 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 		vc.edgesByDst[e.DstPK] = append(vc.edgesByDst[e.DstPK], e)
 		if !e.IsCrossLayer && e.KindID != model.EdgeTests {
 			vc.prodEdges = append(vc.prodEdges, e)
-			if e.SrcPK != 0 && e.DstPK != 0 && e.SrcPK != e.DstPK {
-				key := [2]int64{e.SrcPK, e.DstPK}
-				if _, ok := adjSeen[key]; !ok {
-					adjSeen[key] = struct{}{}
-					vc.prodOutAdj[e.SrcPK] = append(vc.prodOutAdj[e.SrcPK], e.DstPK)
-				}
-			}
 		}
 	}
 	if err := eRows.Err(); err != nil {
@@ -202,6 +194,30 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 		return nil, fmt.Errorf("iterate edges: %w", err)
 	}
 	_ = eRows.Close()
+
+	// Build VTA/DI-filtered production forward adjacency for ALTSearchPath.
+	adjSeen := make(map[[2]int64]struct{})
+	for _, e := range vc.prodEdges {
+		if e.SrcPK == 0 || e.DstPK == 0 || e.SrcPK == e.DstPK {
+			continue
+		}
+		if e.KindID == model.EdgeImports {
+			continue
+		}
+		if e.KindID == model.EdgeContains {
+			if src, ok := vc.byPK[e.SrcPK]; ok && (src.Kind == "file" || src.Kind == "module") {
+				continue
+			}
+		}
+		if e.KindID == model.EdgeDispatchesTo && isCHADecoyEdge(e) && vc.hasStrongDispatch(e.SrcPK) {
+			continue
+		}
+		key := [2]int64{e.SrcPK, e.DstPK}
+		if _, ok := adjSeen[key]; !ok {
+			adjSeen[key] = struct{}{}
+			vc.prodOutAdj[e.SrcPK] = append(vc.prodOutAdj[e.SrcPK], e.DstPK)
+		}
+	}
 
 	// Compute Provenance-Weighted HITS on production graph.
 	vc.hits = score.ComputeHITSWithOptions(vc.allSymbols, vc.edges, score.DefaultHITSOptions())
@@ -386,6 +402,40 @@ func (vc *viewCache) hasProductionActivity(symPK int64) bool {
 			continue
 		}
 		if dst, ok := vc.byPK[e.DstPK]; ok && dst.Kind != "file" && dst.Kind != "module" {
+			return true
+		}
+	}
+	return false
+}
+
+func isCHADecoyEdge(e model.Edge) bool {
+	if e.KindID != model.EdgeDispatchesTo {
+		return false
+	}
+	dk := strings.ToLower(e.DispatchKind)
+	if dk == "type_hierarchy" || dk == "cha" {
+		return true
+	}
+	return dk == "" && e.Provenance <= model.TierTypeHierarchy
+}
+
+func isStrongDispatchEdge(e model.Edge) bool {
+	if e.KindID != model.EdgeDispatchesTo {
+		return false
+	}
+	dk := strings.ToLower(e.DispatchKind)
+	if dk == "vta" || dk == "di" {
+		return true
+	}
+	if dk == "type_hierarchy" || dk == "cha" {
+		return false
+	}
+	return e.Provenance >= model.TierRuntimeObserved
+}
+
+func (vc *viewCache) hasStrongDispatch(symPK int64) bool {
+	for _, e := range vc.edgesBySrc[symPK] {
+		if isStrongDispatchEdge(e) {
 			return true
 		}
 	}

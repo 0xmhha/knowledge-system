@@ -578,3 +578,477 @@ func TestImpactIncludeTestsFlag_And_LocateFTSSemanticKinds(t *testing.T) {
 		t.Fatalf("expected non-abstained test-layer match for TestTxPoolReorgReset, got %+v", testLocateRes)
 	}
 }
+
+func buildExtendedTestWorkspace(t *testing.T) *composer.Engine {
+	t.Helper()
+	ctx := context.Background()
+
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "cafebabe", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+	if err := st.InsertBuildConfig(model.BuildConfig{ConfigBit: 0, ConfigID: "multi-lang", BuildSystem: "mixed"}); err != nil {
+		t.Fatalf("InsertBuildConfig: %v", err)
+	}
+
+	// Large Go function (> 60 lines) to test budget trimming & <= 2000 line caps.
+	var longBody strings.Builder
+	longBody.WriteString("package vault\n\nimport \"sync\"\n\ntype Vault struct {\n\tmu sync.Mutex\n\tbalance uint64\n}\n\n")
+	longBody.WriteString("func (v *Vault) SafeDeposit(amt uint64) {\n\tv.mu.Lock()\n\tdefer v.mu.Unlock()\n")
+	for i := 0; i < 65; i++ {
+		longBody.WriteString("\tv.balance += 1\n")
+	}
+	longBody.WriteString("}\n\nfunc (v *Vault) UnsafeSweep() {\n\tv.balance = 0\n")
+	for i := 0; i < 28; i++ {
+		longBody.WriteString("\tv.balance += 0\n")
+	}
+	longBody.WriteString("}\n\n")
+	for i := 0; i < 8; i++ {
+		longBody.WriteString("func (v *Vault) Helper")
+		longBody.WriteString(string(rune('A' + i)))
+		longBody.WriteString("() { /* helper step with enough text to test elision summary compaction */ }\n")
+	}
+
+	rxSrc := "static int parse_frame(const char* buf) {\n\treturn buf[0];\n}\n"
+	txSrc := "static int parse_frame(const char* buf) {\n\treturn buf[1];\n}\n"
+	cppSrc := "void Handle(const Request& req, Response& resp) {}\nvoid Handle(int code) {}\n"
+	javaSrc := "@Service class StripeGateway implements Gateway { public void charge(String k, long amt) {} }\nclass InMemoryMockGateway implements Gateway { public void charge(String k, long amt) {} }\nclass LedgerService { Gateway gw; void transfer(String k, long a) { gw.charge(k, a); } }\n"
+	embedSrc := "package exec\ntype BaseExecutor struct{}\nfunc (b *BaseExecutor) Apply() {}\ntype FastExecutor struct { BaseExecutor }\n"
+	flowSrc := "package pipe\nfunc Entry() { Emit() }\nfunc Emit() { OnEvent() }\nfunc OnEvent() {}\nfunc RegHook() {}\n"
+	protoSrc := "message TxReq { uint64 amount = 1; }\nservice TxSvc { rpc Submit(TxReq) returns (TxReq); }\n"
+	tsSrc := "export function formatAmt(v: number) { return String(v); }\nexport { formatAmt } from './util';\nexport function App() { return formatAmt(1); }\n"
+
+	files := []model.FileBlob{
+		{FileID: identity.FileID(vg, "pkg/vault/vault.go"), ViewGen: vg, FilePath: "pkg/vault/vault.go", Language: "go", Layer: model.LayerProduction, Content: []byte(longBody.String())},
+		{FileID: identity.FileID(vg, "net/rx.c"), ViewGen: vg, FilePath: "net/rx.c", Language: "c", Layer: model.LayerProduction, Content: []byte(rxSrc)},
+		{FileID: identity.FileID(vg, "net/tx.c"), ViewGen: vg, FilePath: "net/tx.c", Language: "c", Layer: model.LayerProduction, Content: []byte(txSrc)},
+		{FileID: identity.FileID(vg, "svc/router.cpp"), ViewGen: vg, FilePath: "svc/router.cpp", Language: "cpp", Layer: model.LayerProduction, Content: []byte(cppSrc)},
+		{FileID: identity.FileID(vg, "java/Pay.java"), ViewGen: vg, FilePath: "java/Pay.java", Language: "java", Layer: model.LayerProduction, Content: []byte(javaSrc)},
+		{FileID: identity.FileID(vg, "pkg/exec/exec.go"), ViewGen: vg, FilePath: "pkg/exec/exec.go", Language: "go", Layer: model.LayerProduction, Content: []byte(embedSrc)},
+		{FileID: identity.FileID(vg, "pkg/pipe/pipe.go"), ViewGen: vg, FilePath: "pkg/pipe/pipe.go", Language: "go", Layer: model.LayerProduction, Content: []byte(flowSrc)},
+		{FileID: identity.FileID(vg, "api/tx.proto"), ViewGen: vg, FilePath: "api/tx.proto", Language: "proto", Layer: model.LayerProduction, Content: []byte(protoSrc)},
+		{FileID: identity.FileID(vg, "web/util.ts"), ViewGen: vg, FilePath: "web/util.ts", Language: "ts", Layer: model.LayerProduction, Content: []byte(tsSrc)},
+		{FileID: identity.FileID(vg, "pkg/vault/vault_test.go"), ViewGen: vg, FilePath: "pkg/vault/vault_test.go", Language: "go", Layer: model.LayerTest, Content: []byte("package vault\nfunc TestA() {}\nfunc TestB() {}\nfunc TestC() {}\nfunc TestD() {}\n")},
+	}
+	if err := st.InsertFileBlobs(files); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	var syms []model.Symbol
+	addSym := func(id, lang, kind, name, qname, file string, start, end int, sig string, layer model.Layer) model.Symbol {
+		s := model.Symbol{
+			SymPK:         identity.SymPK(id),
+			ViewGen:       vg,
+			SymbolID:      id,
+			Language:      lang,
+			Kind:          kind,
+			Name:          name,
+			SimpleName:    name,
+			QualifiedName: qname,
+			FileID:        identity.FileID(vg, file),
+			FilePath:      file,
+			StartLine:     start,
+			EndLine:       end,
+			Layer:         layer,
+			Signature:     sig,
+			Provenance:    model.TierCompilerVerified,
+		}
+		syms = append(syms, s)
+		return s
+	}
+
+	// Vault + co-writers
+	sBalance := addSym("go:app/vault:Vault.balance", "go", "field", "balance", "vault.Vault.balance", "pkg/vault/vault.go", 7, 7, "balance uint64", model.LayerProduction)
+	sMu := addSym("go:app/vault:Vault.mu", "go", "field", "mu", "vault.Vault.mu", "pkg/vault/vault.go", 6, 6, "mu sync.Mutex", model.LayerProduction)
+	sSafe := addSym("go:app/vault:(*Vault).SafeDeposit", "go", "callable", "SafeDeposit", "vault.(*Vault).SafeDeposit", "pkg/vault/vault.go", 10, 78, "func (v *Vault) SafeDeposit(amt uint64)", model.LayerProduction)
+	sUnsafe := addSym("go:app/vault:(*Vault).UnsafeSweep", "go", "callable", "UnsafeSweep", "vault.(*Vault).UnsafeSweep", "pkg/vault/vault.go", 80, 110, "func (v *Vault) UnsafeSweep()", model.LayerProduction)
+	var helperSyms []model.Symbol
+	for i := 0; i < 8; i++ {
+		hName := "Helper" + string(rune('A'+i))
+		helperSyms = append(helperSyms, addSym("go:app/vault:(*Vault)."+hName, "go", "callable", hName, "vault.(*Vault)."+hName, "pkg/vault/vault.go", 112+i, 112+i, "func (v *Vault) "+hName+"()", model.LayerProduction))
+	}
+	for i, tn := range []string{"TestA", "TestB", "TestC", "TestD"} {
+		addSym("go:app/vault_test:"+tn, "go", "callable", tn, "vault_test."+tn, "pkg/vault/vault_test.go", 2+i, 2+i, "func "+tn+"()", model.LayerTest)
+	}
+
+	// C static TU siblings
+	sRxParse := addSym("c:tu:net/rx.c:parse_frame", "c", "callable", "parse_frame", "net/rx.c::parse_frame", "net/rx.c", 1, 3, "static int parse_frame(const char* buf)", model.LayerProduction)
+	_ = addSym("c:tu:net/tx.c:parse_frame", "c", "callable", "parse_frame", "net/tx.c::parse_frame", "net/tx.c", 1, 3, "static int parse_frame(const char* buf)", model.LayerProduction)
+
+	// C++ & Java overloads
+	sCppReq := addSym("cpp:svc:Router::Handle#(const Request&,Response&)", "cpp", "callable", "Handle", "Router::Handle#(const Request&,Response&)", "svc/router.cpp", 1, 1, "void Handle(const Request& req, Response& resp)", model.LayerProduction)
+	_ = addSym("cpp:svc:Router::Handle#(int)", "cpp", "callable", "Handle", "Router::Handle#(int)", "svc/router.cpp", 2, 2, "void Handle(int code)", model.LayerProduction)
+
+	// Java DI vs mock decoy
+	sGw := addSym("java:com.acme:Gateway", "java", "interface", "Gateway", "com.acme.Gateway", "java/Pay.java", 1, 1, "interface Gateway", model.LayerProduction)
+	sGwCharge := addSym("java:com.acme:Gateway.charge#(java.lang.String,long)", "java", "callable", "charge", "com.acme.Gateway.charge#(java.lang.String,long)", "java/Pay.java", 1, 1, "void charge(String k, long amt)", model.LayerProduction)
+	sStripe := addSym("java:com.acme:StripeGateway", "java", "type", "StripeGateway", "com.acme.StripeGateway", "java/Pay.java", 1, 1, "class StripeGateway", model.LayerProduction)
+	sStripe.AttrsJSON = `{"decorators":["@Service"]}`
+	syms[len(syms)-1] = sStripe
+	sStripeCharge := addSym("java:com.acme:StripeGateway.charge#(java.lang.String,long)", "java", "callable", "charge", "com.acme.StripeGateway.charge#(java.lang.String,long)", "java/Pay.java", 1, 1, "public void charge(String k, long amt)", model.LayerProduction)
+	sMockGw := addSym("java:com.acme:InMemoryMockGateway", "java", "type", "InMemoryMockGateway", "com.acme.InMemoryMockGateway", "java/Pay.java", 2, 2, "class InMemoryMockGateway", model.LayerProduction)
+	sMockCharge := addSym("java:com.acme:InMemoryMockGateway.charge#(java.lang.String,long)", "java", "callable", "charge", "com.acme.InMemoryMockGateway.charge#(java.lang.String,long)", "java/Pay.java", 2, 2, "public void charge(String k, long amt)", model.LayerProduction)
+	sLedgerTransfer := addSym("java:com.acme:LedgerService.transfer#(java.lang.String,long)", "java", "callable", "transfer", "com.acme.LedgerService.transfer#(java.lang.String,long)", "java/Pay.java", 3, 3, "void transfer(String k, long a)", model.LayerProduction)
+
+	// Embedded promoted method
+	sBase := addSym("go:app/exec:BaseExecutor", "go", "type", "BaseExecutor", "exec.BaseExecutor", "pkg/exec/exec.go", 2, 2, "type BaseExecutor struct{}", model.LayerProduction)
+	sBaseApply := addSym("go:app/exec:(*BaseExecutor).Apply", "go", "callable", "Apply", "exec.(*BaseExecutor).Apply", "pkg/exec/exec.go", 3, 3, "func (b *BaseExecutor) Apply()", model.LayerProduction)
+	sFast := addSym("go:app/exec:FastExecutor", "go", "type", "FastExecutor", "exec.FastExecutor", "pkg/exec/exec.go", 4, 4, "type FastExecutor struct { BaseExecutor }", model.LayerProduction)
+
+	// Multi-edge flow
+	sEntry := addSym("go:app/pipe:Entry", "go", "callable", "Entry", "pipe.Entry", "pkg/pipe/pipe.go", 2, 2, "func Entry()", model.LayerProduction)
+	sEmit := addSym("go:app/pipe:Emit", "go", "callable", "Emit", "pipe.Emit", "pkg/pipe/pipe.go", 3, 3, "func Emit()", model.LayerProduction)
+	sOnEvt := addSym("go:app/pipe:OnEvent", "go", "callable", "OnEvent", "pipe.OnEvent", "pkg/pipe/pipe.go", 4, 4, "func OnEvent()", model.LayerProduction)
+	sReg := addSym("go:app/pipe:RegHook", "go", "callable", "RegHook", "pipe.RegHook", "pkg/pipe/pipe.go", 5, 5, "func RegHook()", model.LayerProduction)
+
+	// Proto 2-hop impact & TS barrel 2-hop impact
+	sProtoField := addSym("proto:api/tx.proto:TxReq.amount", "proto", "field", "amount", "TxReq.amount", "api/tx.proto", 1, 1, "uint64 amount = 1;", model.LayerProduction)
+	sProtoMsg := addSym("proto:api/tx.proto:TxReq", "proto", "type", "TxReq", "TxReq", "api/tx.proto", 1, 1, "message TxReq", model.LayerProduction)
+	sProtoRPC := addSym("proto:api/tx.proto:TxSvc.Submit", "proto", "callable", "Submit", "TxSvc.Submit", "api/tx.proto", 2, 2, "rpc Submit(TxReq)", model.LayerProduction)
+
+	sTsUtil := addSym("ts:web/util.ts:formatAmt", "ts", "callable", "formatAmt", "web/util.ts:formatAmt", "web/util.ts", 1, 1, "export function formatAmt(v: number)", model.LayerProduction)
+	sTsBarrel := addSym("ts:web/index.ts:<module>", "ts", "module", "index", "web/index.ts:<module>", "web/util.ts", 2, 2, "", model.LayerProduction)
+	sTsApp := addSym("ts:web/App.tsx:App", "ts", "callable", "App", "web/App.tsx:App", "web/util.ts", 3, 3, "export function App()", model.LayerProduction)
+
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+
+	edges := []model.Edge{
+		// Vault co-writers + lock + helpers
+		{ViewGen: vg, SrcPK: sSafe.SymPK, DstPK: sMu.SymPK, KindID: model.EdgeAcquiresLock, Line: 11, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: sSafe.SymPK, DstPK: sBalance.SymPK, KindID: model.EdgeWritesField, Line: 14, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: sUnsafe.SymPK, DstPK: sBalance.SymPK, KindID: model.EdgeWritesField, Line: 81, Provenance: model.TierCompilerVerified},
+		// C static TU edge so rx.c parse_frame has production activity
+		{ViewGen: vg, SrcPK: sRxParse.SymPK, DstPK: sEntry.SymPK, KindID: model.EdgeCalls, Line: 2, Provenance: model.TierASTStructural},
+		// C++ overload activity
+		{ViewGen: vg, SrcPK: sCppReq.SymPK, DstPK: sEntry.SymPK, KindID: model.EdgeCalls, Line: 1, Provenance: model.TierASTStructural},
+		// Java DI vs mock decoy
+		{ViewGen: vg, SrcPK: sLedgerTransfer.SymPK, DstPK: sGwCharge.SymPK, KindID: model.EdgeCalls, Line: 3, Provenance: model.TierASTStructural},
+		{ViewGen: vg, SrcPK: sLedgerTransfer.SymPK, DstPK: sStripeCharge.SymPK, KindID: model.EdgeDispatchesTo, Line: 3, Provenance: model.TierStaticFlow, DispatchKind: "di"},
+		{ViewGen: vg, SrcPK: sGwCharge.SymPK, DstPK: sStripeCharge.SymPK, KindID: model.EdgeDispatchesTo, Line: 1, Provenance: model.TierStaticFlow, DispatchKind: "di"},
+		{ViewGen: vg, SrcPK: sGwCharge.SymPK, DstPK: sMockCharge.SymPK, KindID: model.EdgeDispatchesTo, Line: 1, Provenance: model.TierTypeHierarchy, DispatchKind: "type_hierarchy"},
+		{ViewGen: vg, SrcPK: sStripe.SymPK, DstPK: sGw.SymPK, KindID: model.EdgeImplements, Line: 1, Provenance: model.TierASTStructural},
+		{ViewGen: vg, SrcPK: sMockGw.SymPK, DstPK: sGw.SymPK, KindID: model.EdgeImplements, Line: 2, Provenance: model.TierASTStructural},
+		{ViewGen: vg, SrcPK: sStripeCharge.SymPK, DstPK: sGwCharge.SymPK, KindID: model.EdgeOverrides, Line: 1, Provenance: model.TierASTStructural},
+		{ViewGen: vg, SrcPK: sMockCharge.SymPK, DstPK: sGwCharge.SymPK, KindID: model.EdgeOverrides, Line: 2, Provenance: model.TierASTStructural},
+		// Embedded promoted method
+		{ViewGen: vg, SrcPK: sFast.SymPK, DstPK: sBase.SymPK, KindID: model.EdgeExtends, Line: 4, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: sBaseApply.SymPK, DstPK: sBase.SymPK, KindID: model.EdgeReferences, Line: 3, Provenance: model.TierCompilerVerified},
+		// Multi-edge flow
+		{ViewGen: vg, SrcPK: sEntry.SymPK, DstPK: sEmit.SymPK, KindID: model.EdgeCalls, Line: 2, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: sEmit.SymPK, DstPK: sOnEvt.SymPK, KindID: model.EdgeSendsTo, Line: 3, Provenance: model.TierStaticFlow},
+		{ViewGen: vg, SrcPK: sOnEvt.SymPK, DstPK: sReg.SymPK, KindID: model.EdgeTriggers, Line: 4, Provenance: model.TierStaticFlow},
+		{ViewGen: vg, SrcPK: sReg.SymPK, DstPK: sOnEvt.SymPK, KindID: model.EdgeRegisters, Line: 5, Provenance: model.TierASTStructural},
+		// Proto & TS barrel 2-hop impact
+		{ViewGen: vg, SrcPK: sProtoMsg.SymPK, DstPK: sProtoField.SymPK, KindID: model.EdgeContains, Line: 1, Provenance: model.TierASTStructural},
+		{ViewGen: vg, SrcPK: sProtoRPC.SymPK, DstPK: sProtoMsg.SymPK, KindID: model.EdgeUsesType, Line: 2, Provenance: model.TierASTStructural},
+		{ViewGen: vg, SrcPK: sTsBarrel.SymPK, DstPK: sTsUtil.SymPK, KindID: model.EdgeExports, Line: 2, Provenance: model.TierASTStructural, DispatchKind: "re_exports:formatAmt"},
+		{ViewGen: vg, SrcPK: sTsApp.SymPK, DstPK: sTsBarrel.SymPK, KindID: model.EdgeCalls, Line: 3, Provenance: model.TierASTStructural},
+	}
+	for _, hs := range helperSyms {
+		edges = append(edges, model.Edge{ViewGen: vg, SrcPK: sSafe.SymPK, DstPK: hs.SymPK, KindID: model.EdgeCalls, Line: 15, Provenance: model.TierCompilerVerified})
+	}
+	for _, tn := range []string{"TestA", "TestB", "TestC", "TestD"} {
+		edges = append(edges, model.Edge{ViewGen: vg, SrcPK: identity.SymPK("go:app/vault_test:" + tn), DstPK: sSafe.SymPK, KindID: model.EdgeTests, Line: 2, Provenance: model.TierCompilerVerified, IsCrossLayer: true})
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.InsertSafetyFindings([]model.SafetyFinding{
+		{ViewGen: vg, SymPK: sUnsafe.SymPK, Category: "safety", RuleID: "UNPROTECTED_SHARED_WRITE", Severity: "high", FileLine: 81, EvidenceJSON: "writes Vault.balance without holding Vault.mu", Provenance: model.TierStaticFlow},
+		{ViewGen: vg, SymPK: sSafe.SymPK, Category: "logic", RuleID: "DISCARDED_ERROR_RETURN", Severity: "low", FileLine: 16, EvidenceJSON: "minor low finding", Provenance: model.TierASTStructural},
+	}); err != nil {
+		t.Fatalf("InsertSafetyFindings: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	br := vector.NewBridge(st, vector.NewLocalHashEmbedder(256))
+	// Index a verified constraint on Vault
+	_ = br.IndexChunk(ctx, model.VectorChunk{
+		ChunkID: "domain:#900", SourceKind: "invariant", Language: "go",
+		Title: "Vault.balance lock invariant", BodyText: "All writes to Vault.balance MUST hold Vault.mu.", Verified: true,
+	}, []model.ChunkSymbolLink{
+		{ChunkID: "domain:#900", SymbolID: sSafe.SymbolID, Role: "constrains", Weight: 1.0, Provenance: "human_verified"},
+	})
+	_ = br.IndexChunk(ctx, model.VectorChunk{
+		ChunkID: "doc:unverified", SourceKind: "doc", Language: "go",
+		Title: "Optional note", BodyText: "Supplementary doc note.", Verified: false,
+	}, []model.ChunkSymbolLink{
+		{ChunkID: "doc:unverified", SymbolID: sSafe.SymbolID, Role: "describes", Weight: 0.5, Provenance: "deterministic"},
+	})
+
+	eng, err := composer.NewEngine(st, br, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	return eng
+}
+
+func TestComposer_BudgetTrimmingOrderPreservesRelationsAndTopCore(t *testing.T) {
+	eng := buildExtendedTestWorkspace(t)
+	ctx := context.Background()
+
+	// At budget 2000 with MaxCore=2: Top-1 body is capped <= 45 lines and secondary body <= 25 lines.
+	res2000, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query:        "SafeDeposit",
+		Mode:         "root_cause",
+		MaxCore:      2,
+		BudgetTokens: 2000,
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext(2000): %v", err)
+	}
+	if res2000.Abstained || len(res2000.Card.Bodies) == 0 {
+		t.Fatalf("expected non-abstained body at budget 2000, got %d bodies (abstained=%v)", len(res2000.Card.Bodies), res2000.Abstained)
+	}
+	if len(res2000.Card.Bodies[0].Lines) > 45 {
+		t.Fatalf("expected Body[0] capped <= 45 lines when budget <= 2000, got %d", len(res2000.Card.Bodies[0].Lines))
+	}
+	if len(res2000.Card.Bodies) >= 2 && len(res2000.Card.Bodies[1].Lines) > 25 {
+		t.Fatalf("expected Body[1] capped <= 25 lines when budget <= 2000, got %d", len(res2000.Card.Bodies[1].Lines))
+	}
+
+	// Tighter budget (1550, MaxCore=3): trims RelatedTests > 2 and secondary Bodies BEFORE dropping Relations,
+	// compacts ElidedSummary, and never drops Core[0], High Alerts, or Verified Constraints.
+	res, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query:        "SafeDeposit",
+		Mode:         "root_cause",
+		MaxCore:      3,
+		BudgetTokens: 1550,
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext(1550): %v", err)
+	}
+	if res.Abstained {
+		t.Fatalf("unexpected abstention")
+	}
+	if res.UsedTokens > 1550 {
+		t.Fatalf("UsedTokens = %d > budget 1550", res.UsedTokens)
+	}
+	if len(res.Card.Core) == 0 || len(res.Card.Bodies) == 0 {
+		t.Fatalf("Core Top-1 and Body[0] must never be dropped, got core=%d bodies=%d", len(res.Card.Core), len(res.Card.Bodies))
+	}
+	if len(res.Card.Bodies) > 1 {
+		t.Fatalf("expected secondary Bodies trimmed before Relations under tight budget, got %d bodies (used=%d)", len(res.Card.Bodies), res.UsedTokens)
+	}
+	if len(res.Card.Relations) < 4 {
+		t.Fatalf("expected Relations preserved under tight budget (got %d, used=%d)", len(res.Card.Relations), res.UsedTokens)
+	}
+	for _, r := range res.Card.Relations {
+		if r.SrcQName == "" || r.TargetQName == "" {
+			t.Fatalf("expected SrcQName and TargetQName populated on every relation, got %+v", r)
+		}
+	}
+	hasHighAlert := false
+	for _, a := range res.Card.Alerts {
+		if a.Severity == "HIGH" && a.RuleID == "UNPROTECTED_SHARED_WRITE" {
+			hasHighAlert = true
+		}
+	}
+	if !hasHighAlert {
+		t.Fatalf("expected HIGH alert from co-writer preserved, got %+v", res.Card.Alerts)
+	}
+	hasVerified := false
+	for _, c := range res.Card.Constraints {
+		if c.Verified == "verified" {
+			hasVerified = true
+		}
+	}
+	if !hasVerified {
+		t.Fatalf("expected verified constraint preserved, got %+v", res.Card.Constraints)
+	}
+	if _, err := wire.Decode(res.CKX1); err != nil {
+		t.Fatalf("wire.Decode failed: %v", err)
+	}
+}
+
+func TestComposer_FileTUQualifierAndOverloadDisambiguation(t *testing.T) {
+	eng := buildExtendedTestWorkspace(t)
+	ctx := context.Background()
+
+	// 1. File/TU qualifier filtering: C static sibling in net/tx.c must be excluded.
+	cRes, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query: "In net/rx.c, why does parse_frame fail?",
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext(net/rx.c): %v", err)
+	}
+	if cRes.Abstained || len(cRes.CoreSymbols) == 0 {
+		t.Fatalf("expected non-abstained result for net/rx.c parse_frame")
+	}
+	for _, cs := range cRes.CoreSymbols {
+		if strings.Contains(cs.SymbolID, "net/tx.c") {
+			t.Fatalf("foreign TU static symbol leaked into CoreSymbols: %+v", cs)
+		}
+	}
+	if !strings.Contains(cRes.CoreSymbols[0].SymbolID, "net/rx.c") {
+		t.Fatalf("expected net/rx.c:parse_frame as Core[0], got %+v", cRes.CoreSymbols[0])
+	}
+
+	// 2. Signature / Overload matching: C++ Handle(const Request&, Response&) excludes Handle(int).
+	ovRes, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query: "Router::Handle(const Request&, Response&)",
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext(overload): %v", err)
+	}
+	if ovRes.Abstained || len(ovRes.CoreSymbols) == 0 {
+		t.Fatalf("expected non-abstained overload match")
+	}
+	for _, cs := range ovRes.CoreSymbols {
+		if strings.Contains(cs.SymbolID, "#(int)") {
+			t.Fatalf("non-matching overload Handle#(int) leaked into CoreSymbols: %+v", cs)
+		}
+	}
+	if !strings.Contains(ovRes.CoreSymbols[0].SymbolID, "Request") {
+		t.Fatalf("expected Request overload as Core[0], got %+v", ovRes.CoreSymbols[0])
+	}
+}
+
+func TestComposer_DIDecoyExclusion_PromotedMethod_CoWriter_Flow_Impact(t *testing.T) {
+	eng := buildExtendedTestWorkspace(t)
+	ctx := context.Background()
+
+	// 3. DI Decoy Exclusion: LedgerService.transfer -> StripeGateway.charge, excluding InMemoryMockGateway.
+	diRes, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query: "LedgerService.transfer",
+		Mode:  "multi_hop",
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext(DI): %v", err)
+	}
+	for _, cs := range diRes.CoreSymbols {
+		if strings.Contains(cs.SymbolID, "InMemoryMockGateway") {
+			t.Fatalf("mock decoy leaked into CoreSymbols: %+v", cs)
+		}
+	}
+	for _, rel := range diRes.Card.Relations {
+		if strings.Contains(rel.SrcQName, "InMemoryMockGateway") || strings.Contains(rel.TargetQName, "InMemoryMockGateway") {
+			t.Fatalf("mock decoy leaked into Relations: %+v", rel)
+		}
+	}
+
+	// 4. Embedded Promoted Method Lookup: FastExecutor.Apply -> BaseExecutor.Apply + FastExecutor + extends.
+	embRes, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query: "(*FastExecutor).Apply",
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext(embedded): %v", err)
+	}
+	if embRes.Abstained {
+		t.Fatalf("expected non-abstained promoted method lookup, got %+v", embRes)
+	}
+	hasBaseApply, hasFastType := false, false
+	for _, cs := range embRes.CoreSymbols {
+		if strings.Contains(cs.SymbolID, "BaseExecutor).Apply") {
+			hasBaseApply = true
+		}
+		if strings.Contains(cs.SymbolID, "FastExecutor") {
+			hasFastType = true
+		}
+	}
+	if !hasBaseApply || !hasFastType {
+		t.Fatalf("expected both BaseExecutor.Apply and FastExecutor in CoreSymbols, got %+v", embRes.CoreSymbols)
+	}
+	hasExtendsRel := false
+	for _, rel := range embRes.Card.Relations {
+		if rel.Edge == "extends" && strings.Contains(rel.SrcQName, "FastExecutor") && strings.Contains(rel.TargetQName, "BaseExecutor") {
+			hasExtendsRel = true
+		}
+	}
+	if !hasExtendsRel {
+		t.Fatalf("expected extends relation FastExecutor -> BaseExecutor, got %+v", embRes.Card.Relations)
+	}
+
+	// 5. Shared-field co-writer expansion in VerifyLogic: SafeDeposit surfaces UnsafeSweep + alert + salient edges.
+	verRes, err := eng.VerifyLogic(ctx, composer.VerifyLogicRequest{Query: "SafeDeposit"})
+	if err != nil {
+		t.Fatalf("VerifyLogic(SafeDeposit): %v", err)
+	}
+	hasCoWriterRel := false
+	hasLockRel := false
+	for _, rel := range verRes.Card.Relations {
+		if rel.SrcQName == "" || rel.TargetQName == "" {
+			t.Fatalf("VerifyLogic relation missing SrcQName/TargetQName: %+v", rel)
+		}
+		if rel.Edge == "writes_field" && strings.Contains(rel.SrcQName, "UnsafeSweep") {
+			hasCoWriterRel = true
+		}
+		if rel.Edge == "acquires_lock" {
+			hasLockRel = true
+		}
+	}
+	if !hasCoWriterRel || !hasLockRel {
+		t.Fatalf("expected UnsafeSweep co-writer relation and acquires_lock relation, got %+v", verRes.Card.Relations)
+	}
+
+	// 6. TraceFlow records every hop with explicit SrcQName & TargetQName (calls, sends_to, triggers, registers).
+	flowRes, err := eng.TraceFlow(ctx, composer.FlowRequest{From: "pipe.Entry", Direction: "forward", Depth: 4})
+	if err != nil {
+		t.Fatalf("TraceFlow: %v", err)
+	}
+	seenEdgeKinds := map[string]bool{}
+	for _, rel := range flowRes.Card.Relations {
+		if rel.SrcQName == "" || rel.TargetQName == "" {
+			t.Fatalf("TraceFlow relation missing SrcQName/TargetQName: %+v", rel)
+		}
+		seenEdgeKinds[rel.Edge] = true
+	}
+	for _, wantKind := range []string{"calls", "sends_to", "triggers", "registers"} {
+		if !seenEdgeKinds[wantKind] {
+			t.Fatalf("TraceFlow missing hop kind %q in relations: %+v", wantKind, flowRes.Card.Relations)
+		}
+	}
+
+	// 7. ComputeImpact emits 1-hop & 2-hop chain edges with explicit SrcQName & TargetQName.
+	impProto, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "TxReq.amount", Depth: 3})
+	if err != nil {
+		t.Fatalf("ComputeImpact(TxReq.amount): %v", err)
+	}
+	hasD1Contains, hasD2UsesType := false, false
+	for _, rel := range impProto.Card.Relations {
+		if rel.SrcQName == "" || rel.TargetQName == "" {
+			t.Fatalf("ComputeImpact relation missing SrcQName/TargetQName: %+v", rel)
+		}
+		if rel.Edge == "contains" && strings.Contains(rel.SrcQName, "TxReq") && strings.Contains(rel.TargetQName, "TxReq.amount") {
+			hasD1Contains = true
+		}
+		if rel.Edge == "uses_type" && strings.Contains(rel.SrcQName, "TxSvc.Submit") && strings.Contains(rel.TargetQName, "TxReq") {
+			hasD2UsesType = true
+		}
+	}
+	if !hasD1Contains || !hasD2UsesType {
+		t.Fatalf("expected 1-hop contains & 2-hop uses_type impact chain, got %+v", impProto.Card.Relations)
+	}
+
+	impTS, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "formatAmt", Depth: 3})
+	if err != nil {
+		t.Fatalf("ComputeImpact(formatAmt): %v", err)
+	}
+	hasExportsChain := false
+	for _, rel := range impTS.Card.Relations {
+		if rel.Edge == "exports" && strings.Contains(rel.SrcQName, "index.ts") && strings.Contains(rel.TargetQName, "formatAmt") {
+			hasExportsChain = true
+		}
+	}
+	if !hasExportsChain {
+		t.Fatalf("expected exports impact relation in TS barrel chain, got %+v", impTS.Card.Relations)
+	}
+}

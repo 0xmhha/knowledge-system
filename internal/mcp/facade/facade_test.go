@@ -582,23 +582,56 @@ func decodeCKX1ToCaseResponse(t *testing.T, caseID, toolUsed, raw string, latenc
 				}
 			}
 		case "relations":
+			colIdx := make(map[string]int, len(sec.Fields))
+			for i, f := range sec.Fields {
+				colIdx[f] = i
+			}
+			getCol := func(row []string, name string, fallback int) string {
+				if idx, ok := colIdx[name]; ok && idx < len(row) {
+					return row[idx]
+				}
+				if fallback >= 0 && fallback < len(row) {
+					return row[fallback]
+				}
+				return ""
+			}
+			hasSrcCol := false
+			if _, ok := colIdx["src_qname"]; ok {
+				hasSrcCol = true
+			}
 			for _, row := range sec.Rows {
 				if len(row) < 7 {
 					continue
 				}
-				dir := row[0]
-				edgeKind := row[1]
-				fromLine, _ := strconv.Atoi(row[3])
-				targetQName := row[4]
-				file := row[5]
-				startLine, _ := parseSpanRange(row[6])
-				if file != "" && startLine > 0 {
-					addSym(fmt.Sprintf("%s@%s:%d", targetQName, file, startLine))
-					addCit(file, startLine)
-				} else {
-					addSym(targetQName)
+				dir := getCol(row, "dir", 0)
+				edgeKind := getCol(row, "edge", 1)
+				fromLine, _ := strconv.Atoi(getCol(row, "from_line", 3))
+				srcQName := ""
+				if hasSrcCol {
+					srcQName = getCol(row, "src_qname", -1)
 				}
-				// Reconstruct edge string for scorer.
+				targetQName := getCol(row, "target_qname", 4)
+				file := getCol(row, "file", 5)
+				startLine, _ := parseSpanRange(getCol(row, "span", 6))
+
+				// In 9-field CKX1, IN rows set src_qname=caller (at file:span) and target_qname=callee.
+				neighborQName := targetQName
+				if hasSrcCol && dir == "IN" && srcQName != "" {
+					neighborQName = srcQName
+				}
+				if file != "" && startLine > 0 {
+					addSym(fmt.Sprintf("%s@%s:%d", neighborQName, file, startLine))
+					addCit(file, startLine)
+				} else if neighborQName != "" {
+					addSym(neighborQName)
+				}
+				if hasSrcCol && srcQName != "" && targetQName != "" {
+					addSym(srcQName)
+					addSym(targetQName)
+					addEdge(fmt.Sprintf("%s:%s->%s", edgeKind, srcQName, targetQName))
+					continue
+				}
+				// Legacy 8-field fallback: reconstruct edge string from core symbol.
 				coreQ := ""
 				if len(coreQNames) > 0 {
 					coreQ = coreQNames[0]
