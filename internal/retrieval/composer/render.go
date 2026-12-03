@@ -1,0 +1,266 @@
+package composer
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"unicode"
+
+	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
+	"github.com/0xmhha/knowledge-system/internal/mcp/wire"
+	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+)
+
+const defaultBudgetTokens = 2800
+
+func renderBudgetedCard(card wire.Card, budgetTokens int) (string, wire.Card, int) {
+	if budgetTokens <= 0 {
+		budgetTokens = defaultBudgetTokens
+	}
+	card.Header.BudgetTokens = budgetTokens
+	if card.Header.Layer == "" {
+		card.Header.Layer = string(model.LayerProduction)
+	}
+
+	encoded := wire.FormatCard(card)
+	used := EstimateTokens(encoded)
+
+	for used > budgetTokens {
+		trimmed := false
+		switch {
+		case len(card.RelatedTests) > 2:
+			card.RelatedTests = card.RelatedTests[:len(card.RelatedTests)-1]
+			trimmed = true
+		case len(card.Relations) > 2:
+			card.Relations = card.Relations[:len(card.Relations)-1]
+			trimmed = true
+		case len(card.Bodies) > 1:
+			card.Bodies = card.Bodies[:len(card.Bodies)-1]
+			trimmed = true
+		case len(card.Relations) > 0:
+			card.Relations = card.Relations[:len(card.Relations)-1]
+			trimmed = true
+		case trimOneUnverifiedConstraint(&card):
+			trimmed = true
+		case trimOneLowAlert(&card):
+			trimmed = true
+		}
+		if !trimmed {
+			break
+		}
+		encoded = wire.FormatCard(card)
+		used = EstimateTokens(encoded)
+	}
+
+	sum := sha256.Sum256([]byte(encoded))
+	card.Header.Hash = "sha256:" + hex.EncodeToString(sum[:3])
+	card.Header.UsedTokens = used
+	encoded = wire.FormatCard(card)
+	used = EstimateTokens(encoded)
+	if used != card.Header.UsedTokens {
+		card.Header.UsedTokens = used
+		encoded = wire.FormatCard(card)
+	}
+	return encoded, card, used
+}
+
+func trimOneUnverifiedConstraint(card *wire.Card) bool {
+	for i := len(card.Constraints) - 1; i >= 0; i-- {
+		if card.Constraints[i].Verified != "verified" {
+			card.Constraints = append(card.Constraints[:i], card.Constraints[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func trimOneLowAlert(card *wire.Card) bool {
+	for i := len(card.Alerts) - 1; i >= 0; i-- {
+		sev := strings.ToLower(card.Alerts[i].Severity)
+		if sev != "critical" && sev != "high" {
+			card.Alerts = append(card.Alerts[:i], card.Alerts[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func buildAnchoredBody(vc *viewCache, store *sqlite.Store, sym model.Symbol, maxLines int) (wire.BodyBlock, bool) {
+	if sym.FileID == 0 || sym.StartLine <= 0 {
+		return wire.BodyBlock{}, false
+	}
+	fb, ok, err := vc.getFileBlob(store, sym.FileID)
+	if err != nil || !ok || len(fb.Content) == 0 {
+		return wire.BodyBlock{}, false
+	}
+	endLine := sym.EndLine
+	if endLine < sym.StartLine {
+		endLine = sym.StartLine
+	}
+	if maxLines > 0 && endLine-sym.StartLine+1 > maxLines {
+		endLine = sym.StartLine + maxLines - 1
+	}
+	src := sqlite.SliceLines(fb.Content, fb.LineOffsets, sym.StartLine, endLine)
+	if src == "" {
+		return wire.BodyBlock{}, false
+	}
+	return wire.AnchorBody(sym.FilePath, sym.StartLine, src), true
+}
+
+func buildElidedSummary(vc *viewCache, store *sqlite.Store, sym model.Symbol, salientLine int) string {
+	if sym.FileID == 0 || sym.StartLine <= 0 {
+		if sym.Signature != "" {
+			return sym.Signature
+		}
+		return canonicalDisplayQName(sym)
+	}
+	fb, ok, err := vc.getFileBlob(store, sym.FileID)
+	if err != nil || !ok || len(fb.Content) == 0 {
+		if sym.Signature != "" {
+			return sym.Signature
+		}
+		return canonicalDisplayQName(sym)
+	}
+	endLine := sym.EndLine
+	if endLine < sym.StartLine {
+		endLine = sym.StartLine
+	}
+	if endLine-sym.StartLine+1 > 80 {
+		endLine = sym.StartLine + 79
+	}
+	src := sqlite.SliceLines(fb.Content, fb.LineOffsets, sym.StartLine, endLine)
+	if src == "" {
+		return sym.Signature
+	}
+
+	opts := treesitter.DefaultElideOptions()
+	opts.MaxLines = 6
+	if salientLine > 0 {
+		opts.SalientLines = map[int]bool{salientLine: true}
+	}
+	elided := treesitter.ElideBody(sym.Language, src, sym.StartLine, opts)
+	compact := compactElidedText(elided.Text, 180)
+	if compact == "" && sym.Signature != "" {
+		return sym.Signature
+	}
+	return compact
+}
+
+func compactElidedText(text string, maxChars int) string {
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	parts := make([]string, 0, len(lines))
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		parts = append(parts, t)
+	}
+	joined := strings.Join(parts, " ; ")
+	if maxChars > 0 && len(joined) > maxChars {
+		return joined[:maxChars-3] + "..."
+	}
+	return joined
+}
+
+func formatSpan(sym model.Symbol) string {
+	if sym.StartLine <= 0 {
+		return "0-0"
+	}
+	end := sym.EndLine
+	if end < sym.StartLine {
+		end = sym.StartLine
+	}
+	return fmt.Sprintf("%d-%d", sym.StartLine, end)
+}
+
+func formatProvenance(e model.Edge) string {
+	base := e.Provenance.String()
+	if e.DispatchKind != "" {
+		return base + ":" + e.DispatchKind
+	}
+	return base
+}
+
+// EstimateTokens provides a deterministic BPE-approximated token counter tuned
+// to cl100k_base characteristics.
+func EstimateTokens(text string) int {
+	if text == "" {
+		return 0
+	}
+	tokens := 0
+	runes := []rune(text)
+	i := 0
+	for i < len(runes) {
+		r := runes[i]
+		switch {
+		case unicode.IsSpace(r):
+			j := i + 1
+			for j < len(runes) && unicode.IsSpace(runes[j]) && runes[j] != '\n' {
+				j++
+			}
+			if r == '\n' {
+				tokens++
+			} else {
+				tokens += (j - i + 3) / 4
+			}
+			i = j
+		case unicode.IsDigit(r):
+			j := i + 1
+			for j < len(runes) && unicode.IsDigit(runes[j]) {
+				j++
+			}
+			tokens += (j - i + 2) / 3
+			i = j
+		case isASCIILetter(r):
+			j := i + 1
+			for j < len(runes) && isASCIILetter(runes[j]) {
+				if unicode.IsUpper(runes[j]) && unicode.IsLower(runes[j-1]) && j-i >= 2 {
+					break
+				}
+				j++
+			}
+			tokens += (j - i + 4) / 5
+			i = j
+		case r > 127:
+			if (r >= 0xAC00 && r <= 0xD7AF) || (r >= 0x4E00 && r <= 0x9FFF) {
+				tokens += 2
+			} else {
+				tokens++
+			}
+			i++
+		default:
+			if i+1 < len(runes) && isCommonPunctPair(r, runes[i+1]) {
+				tokens++
+				i += 2
+			} else {
+				tokens++
+				i++
+			}
+		}
+	}
+	return tokens
+}
+
+func isASCIILetter(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+}
+
+func isCommonPunctPair(a, b rune) bool {
+	pairs := [][2]rune{
+		{':', '='}, {'-', '>'}, {'<', '-'}, {'=', '='}, {'!', '='},
+		{'"', ':'}, {'"', ','}, {'{', '}'}, {'(', ')'}, {'[', ']'},
+		{'/', '/'}, {'\r', '\n'},
+	}
+	for _, p := range pairs {
+		if a == p[0] && b == p[1] {
+			return true
+		}
+	}
+	return false
+}
