@@ -1,0 +1,15 @@
+syntax = "proto3";
+package txapi;
+
+message SubmitTxRequest {
+  uint64 gas_tip_cap = 1;
+  bytes payload = 2;
+}
+
+message SubmitTxResponse {
+  string tx_hash = 1;
+}
+
+service TxService {
+  rpc SubmitTx(SubmitTxRequest) returns (SubmitTxResponse);
+}

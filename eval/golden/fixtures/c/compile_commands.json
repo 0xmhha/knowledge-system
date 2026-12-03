@@ -1,0 +1,17 @@
+[
+  {
+    "directory": "",
+    "file": "crypto/sha256_avx2.c",
+    "arguments": ["clang", "-DUSE_AVX2", "-Iinclude", "-c", "crypto/sha256_avx2.c"]
+  },
+  {
+    "directory": "",
+    "file": "crypto/sha256_ref.c",
+    "arguments": ["clang", "-Iinclude", "-c", "crypto/sha256_ref.c"]
+  },
+  {
+    "directory": "",
+    "file": "net/frame.c",
+    "arguments": ["clang", "-Iinclude", "-c", "net/frame.c"]
+  }
+]
