@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/0xmhha/knowledge-system/internal/analysis/rules"
+	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/mcp/wire"
@@ -344,17 +346,19 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 	}
 	pprScores := score.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, score.DefaultPPROptions())
 
-	coreSyms := selectCoreSymbols(vc, cls, recall, pprScores, maxCore)
+	coreSyms, decoyPKs := selectCoreSymbolsWithDecoys(vc, cls, recall, pprScores, maxCore)
 	if len(coreSyms) == 0 {
 		return e.buildAbstainedContextResult(vc, cls, budget), nil
 	}
 
-	// Collect surrounding edges (IN & OUT), VTA vs CHA filtered, and test-layer isolation.
-	relations, edgeSummaries, neighborSyms, relatedTests, unknownNotes := collectNeighborhood(vc, e.store, coreSyms, pprScores)
+	// Collect surrounding edges (IN & OUT), VTA/DI vs CHA filtered, co-writers, and test-layer isolation.
+	safetyOrRoot := cls.NeedsSafetyCheck || cls.Kind == router.KindRootCause
+	relations, edgeSummaries, neighborSyms, coWriterSyms, relatedTests, unknownNotes := collectNeighborhood(vc, e.store, coreSyms, pprScores, safetyOrRoot, decoyPKs)
 
 	// Stage 4: Safety / Liveness / Logic / Security Findings on Core Symbols
-	// (expanding to 1-hop writers/callers only when core symbols are data fields/types with 0 direct findings).
-	alerts, wireAlerts := collectCoreAlerts(vc, coreSyms, neighborSyms)
+	// (including shared-field co-writers when safety/root-cause is active, and
+	// expanding to 1-hop writers/callers when core symbols are data fields/types with 0 direct findings).
+	alerts, wireAlerts := collectCoherentCoreAlerts(vc, cls, coreSyms, neighborSyms, coWriterSyms, "")
 
 	// Stage 5: Bidirectional N:M Constraints & 3NF Change History.
 	constraints, wireConstraints := e.collectConstraintsAndHistory(ctx, vc, coreSyms, recall.vectorHits, cls.NeedsRationale, true, 0)
@@ -374,10 +378,7 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 			Authority:  vc.hitsEffectiveScore(sym),
 			Provenance: sym.Provenance.String(),
 		})
-		maxLines := 75
-		if i > 0 {
-			maxLines = 45
-		}
+		maxLines := anchoredBodyLineCap(i, budget, 75, 45)
 		if bb, ok := buildAnchoredBody(vc, e.store, sym, maxLines); ok {
 			bodies = append(bodies, bb)
 		}
@@ -580,7 +581,8 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 				Provenance: sym.Provenance.String(),
 			})
 			if len(bodies) < 3 {
-				if bb, ok := buildAnchoredBody(vc, e.store, sym, 60); ok {
+				maxLines := anchoredBodyLineCap(len(bodies), budget, 60, 60)
+				if bb, ok := buildAnchoredBody(vc, e.store, sym, maxLines); ok {
 					bodies = append(bodies, bb)
 				}
 			}
@@ -649,7 +651,7 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 
 	var coreSyms []model.Symbol
 	for _, c := range recall.ranked {
-		if sym, ok := vc.byID[c.ID]; ok && sym.Layer == model.LayerProduction {
+		if sym, ok := vc.byID[c.ID]; ok && sym.Layer == model.LayerProduction && !recall.suppressedPKs[sym.SymPK] {
 			coreSyms = append(coreSyms, sym)
 			// When an exact qualified seed matched, trace from that exact seed
 			// rather than pulling unrelated same-name symbols from other packages.
@@ -665,6 +667,9 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 		return abstainedFlowResult(vc, budget, "ABSTAINED: flow source symbol not found in indexed workspace"), nil
 	}
 
+	explicitlyNamed := buildExplicitNamePKSet(vc, cls.ExtractedSymbols)
+	decoyPKs := computeVTADIDecoySet(vc, coreSyms, explicitlyNamed)
+
 	var pathSyms []model.Symbol
 	var pathEdges []EdgeSummary
 	var pathRelations []wire.Relation
@@ -672,8 +677,12 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 	if strings.TrimSpace(req.To) != "" {
 		toCls := router.Classify(req.To)
 		toRecall, err := e.recallSeeds(ctx, vc, req.To, toCls, model.LayerProduction, recallModeOpts{})
-		if err == nil && len(toRecall.ranked) > 0 {
-			if toSym, ok := vc.byID[toRecall.ranked[0].ID]; ok {
+		if err == nil {
+			for _, tc := range toRecall.ranked {
+				toSym, ok := vc.byID[tc.ID]
+				if !ok || toRecall.suppressedPKs[toSym.SymPK] || decoyPKs[toSym.SymPK] {
+					continue
+				}
 				pks, _, found := score.ALTSearchPath(vc.prodOutAdj, vc.reachByPK, coreSyms[0].SymPK, toSym.SymPK, 0)
 				if found {
 					for i, pk := range pks {
@@ -682,42 +691,43 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 						}
 						if i+1 < len(pks) {
 							u, v := pks[i], pks[i+1]
-							for _, edge := range vc.edgesBySrc[u] {
-								if edge.DstPK == v {
-									srcS := vc.byPK[u]
-									dstS := vc.byPK[v]
-									pathEdges = append(pathEdges, EdgeSummary{
-										Kind:       edge.KindID.String(),
-										SrcQName:   canonicalDisplayQName(srcS),
-										DstQName:   canonicalDisplayQName(dstS),
-										Line:       edge.Line,
-										Provenance: formatProvenance(edge),
-									})
-									pathRelations = append(pathRelations, wire.Relation{
-										Dir:           "OUT",
-										Edge:          edge.KindID.String(),
-										Provenance:    formatProvenance(edge),
-										FromLine:      edge.Line,
-										TargetQName:   canonicalDisplayQName(dstS),
-										File:          dstS.FilePath,
-										Span:          formatSpan(dstS),
-										ElidedSummary: buildElidedSummary(vc, e.store, dstS, edge.Line),
-									})
-									break
-								}
+							if edge, okEdge := pickBestFlowEdge(vc, u, v); okEdge {
+								srcS := vc.byPK[u]
+								dstS := vc.byPK[v]
+								srcQ := canonicalDisplayQName(srcS)
+								dstQ := canonicalDisplayQName(dstS)
+								pathEdges = append(pathEdges, EdgeSummary{
+									Kind:       edge.KindID.String(),
+									SrcQName:   srcQ,
+									DstQName:   dstQ,
+									Line:       edge.Line,
+									Provenance: formatProvenance(edge),
+								})
+								pathRelations = append(pathRelations, wire.Relation{
+									Dir:           "OUT",
+									Edge:          edge.KindID.String(),
+									Provenance:    formatProvenance(edge),
+									FromLine:      edge.Line,
+									SrcQName:      srcQ,
+									TargetQName:   dstQ,
+									File:          dstS.FilePath,
+									Span:          formatSpan(dstS),
+									ElidedSummary: buildElidedSummary(vc, e.store, dstS, edge.Line),
+								})
 							}
 						}
 					}
 				}
+				break
 			}
 		}
 	}
 
-	// BFS flow expansion from coreSyms up to depth hops (VTA-filtered).
-	relations, edgeSummaries, neighborSyms, relatedTests, unknownNotes := walkFlowGraph(vc, e.store, coreSyms, dir, depth)
+	// BFS flow expansion from coreSyms up to depth hops (VTA/DI-filtered).
+	relations, edgeSummaries, neighborSyms, relatedTests, unknownNotes := walkFlowGraph(vc, e.store, coreSyms, dir, depth, decoyPKs)
 	if len(pathRelations) > 0 {
-		relations = append(pathRelations, relations...)
-		edgeSummaries = append(pathEdges, edgeSummaries...)
+		relations = mergeUniqueRelations(pathRelations, relations)
+		edgeSummaries = mergeUniqueEdgeSummaries(pathEdges, edgeSummaries)
 	}
 
 	alerts, wireAlerts := collectCoreAlerts(vc, coreSyms, neighborSyms)
@@ -737,7 +747,8 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 			Provenance: sym.Provenance.String(),
 		})
 		if i < 2 {
-			if bb, ok := buildAnchoredBody(vc, e.store, sym, 80); ok {
+			maxLines := anchoredBodyLineCap(i, budget, 80, 80)
+			if bb, ok := buildAnchoredBody(vc, e.store, sym, maxLines); ok {
 				bodies = append(bodies, bb)
 			}
 		}
@@ -821,11 +832,16 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 			if edge.IsCrossLayer || edge.KindID == model.EdgeTests {
 				continue
 			}
+			s, ok := vc.byPK[edge.SrcPK]
+			if !ok {
+				continue
+			}
+			if edge.KindID == model.EdgeContains && (s.Kind == "file" || s.Kind == "module") {
+				continue
+			}
 			if !d1Set[edge.SrcPK] {
 				d1Set[edge.SrcPK] = true
-				if s, ok := vc.byPK[edge.SrcPK]; ok {
-					d1Callers = append(d1Callers, s)
-				}
+				d1Callers = append(d1Callers, s)
 			}
 		}
 	}
@@ -841,15 +857,16 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 
 	edgeByCaller := make(map[int64]model.Edge)
 	for _, edge := range vc.edgesByDst[targetSym.SymPK] {
-		if !edge.IsCrossLayer && edge.KindID != model.EdgeTests {
-			if _, exists := edgeByCaller[edge.SrcPK]; !exists {
-				edgeByCaller[edge.SrcPK] = edge
-			}
+		if edge.IsCrossLayer || edge.KindID == model.EdgeTests {
+			continue
+		}
+		if prev, exists := edgeByCaller[edge.SrcPK]; !exists || edgeImpactPriority(edge) > edgeImpactPriority(prev) {
+			edgeByCaller[edge.SrcPK] = edge
 		}
 	}
 
 	relations := make([]wire.Relation, 0, len(d1Callers)+len(d2Callers))
-	edgeSummaries := make([]EdgeSummary, 0, len(d1Callers))
+	edgeSummaries := make([]EdgeSummary, 0, len(d1Callers)+len(d2Callers))
 	targetQName := canonicalDisplayQName(targetSym)
 
 	for _, caller := range d1Callers {
@@ -875,7 +892,8 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 			Edge:          edgeName,
 			Provenance:    prov,
 			FromLine:      line,
-			TargetQName:   callerQName,
+			SrcQName:      callerQName,
+			TargetQName:   targetQName,
 			File:          caller.FilePath,
 			Span:          formatSpan(caller),
 			ElidedSummary: caller.Signature,
@@ -885,12 +903,49 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 		if len(relations) >= 24 {
 			break
 		}
+		callerQName := canonicalDisplayQName(caller)
+		var bestD2Edge model.Edge
+		hasD2Edge := false
+		for _, e := range vc.edgesBySrc[caller.SymPK] {
+			if e.IsCrossLayer || e.KindID == model.EdgeTests {
+				continue
+			}
+			if !d1Set[e.DstPK] {
+				continue
+			}
+			if !hasD2Edge || edgeImpactPriority(e) > edgeImpactPriority(bestD2Edge) {
+				bestD2Edge = e
+				hasD2Edge = true
+			}
+		}
+		edgeName := "d2_dependent"
+		prov := caller.Provenance.String()
+		line := caller.StartLine
+		dstQName := targetQName
+		if hasD2Edge {
+			edgeName = bestD2Edge.KindID.String()
+			prov = formatProvenance(bestD2Edge)
+			if bestD2Edge.Line > 0 {
+				line = bestD2Edge.Line
+			}
+			if inter, ok := vc.byPK[bestD2Edge.DstPK]; ok {
+				dstQName = canonicalDisplayQName(inter)
+			}
+			edgeSummaries = append(edgeSummaries, EdgeSummary{
+				Kind:       edgeName,
+				SrcQName:   callerQName,
+				DstQName:   dstQName,
+				Line:       line,
+				Provenance: prov,
+			})
+		}
 		relations = append(relations, wire.Relation{
 			Dir:           "IN",
-			Edge:          "d2_dependent",
-			Provenance:    caller.Provenance.String(),
-			FromLine:      caller.StartLine,
-			TargetQName:   canonicalDisplayQName(caller),
+			Edge:          edgeName,
+			Provenance:    prov,
+			FromLine:      line,
+			SrcQName:      callerQName,
+			TargetQName:   dstQName,
 			File:          caller.FilePath,
 			Span:          formatSpan(caller),
 			ElidedSummary: caller.Signature,
@@ -979,14 +1034,14 @@ func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*Veri
 		}
 	}
 	ppr := score.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, score.DefaultPPROptions())
-	coreSyms := selectCoreSymbols(vc, cls, recall, ppr, 3)
+	coreSyms, decoyPKs := selectCoreSymbolsWithDecoys(vc, cls, recall, ppr, 3)
 	if len(coreSyms) == 0 {
 		return abstainedVerifyLogicResult(vc, budget, "ABSTAINED: verification target not found in indexed workspace"), nil
 	}
 
-	relations, edgeSummaries, neighborSyms, relatedTests, unknownNotes := collectNeighborhood(vc, e.store, coreSyms, ppr)
+	relations, edgeSummaries, neighborSyms, coWriterSyms, relatedTests, unknownNotes := collectNeighborhood(vc, e.store, coreSyms, ppr, true, decoyPKs)
 
-	alerts, wireAlerts := collectCoherentCoreAlerts(vc, cls, coreSyms, neighborSyms, req.Category)
+	alerts, wireAlerts := collectCoherentCoreAlerts(vc, cls, coreSyms, neighborSyms, coWriterSyms, req.Category)
 	if len(alerts) == 0 && req.OnDemandDir != "" {
 		onDemand, odErr := (&rules.Analyzer{}).AnalyzePackageDir(req.OnDemandDir)
 		if odErr == nil {
@@ -1048,7 +1103,8 @@ func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*Veri
 			Provenance: sym.Provenance.String(),
 		})
 		if i < 3 {
-			if bb, ok := buildAnchoredBody(vc, e.store, sym, 80); ok {
+			maxLines := anchoredBodyLineCap(i, budget, 80, 80)
+			if bb, ok := buildAnchoredBody(vc, e.store, sym, maxLines); ok {
 				bodies = append(bodies, bb)
 			}
 		}
@@ -1420,6 +1476,7 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 		OverrideAlpha: &alpha,
 		MaxPerFile:    6,
 	})
+	applyQueryDisambiguation(vc, query, &out)
 	return out, nil
 }
 
@@ -1441,9 +1498,13 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 		}
 	}
 
+	// Strip trailing parameter signature (e.g. "Handle(int,long)" or "Handle#(int,long)")
+	// while keeping Go receiver prefixes "(*Type).Method" intact.
+	normLookup := stripOverloadSuffix(norm)
+
 	// 2. QualifiedName exact match (including normalized receiver variants).
 	var qMatches []model.Symbol
-	for _, v := range qnameVariants(norm) {
+	for _, v := range qnameVariants(normLookup) {
 		if syms, ok := vc.byQName[v]; ok {
 			for _, s := range syms {
 				if layer == "" || s.Layer == layer {
@@ -1455,7 +1516,7 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 
 	// 3. Parse qualifier + simpleName (e.g., "core.Genesis", "bn256.PairingCheck",
 	//    "FastExecutor.Apply", "consensus.Engine.VerifyHeader", "(*TxPool).ReorgReset").
-	qual, simple := splitQualAndSimple(norm)
+	qual, simple := splitQualAndSimple(normLookup)
 	if simple != "" {
 		cands := vc.bySimpleLow[strings.ToLower(simple)]
 		for _, s := range cands {
@@ -1474,14 +1535,22 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 
 	// Deduplicate.
 	dedup := dedupSymbols(qMatches)
+	directCount := len(dedup)
 
 	// Promoted method resolution (e.g. FastExecutor.Apply -> (*BaseExecutor).Apply):
 	// If qualifier names a struct that embeds another type, or a promoted symbol
 	// shares the same (FileID, StartLine) as the underlying method, surface the
-	// underlying method with high score!
+	// underlying method (and the embedding type when no direct method existed) with high score!
+	promotedBaseTypePKs := make(map[int64]bool)
 	if qual != "" && simple != "" {
-		promoted := resolvePromotedTargets(vc, qual, simple, dedup, layer)
-		dedup = dedupSymbols(append(dedup, promoted...))
+		promotedMethods, embeddingTypes := resolvePromotedTargets(vc, qual, simple, dedup, layer)
+		dedup = dedupSymbols(append(dedup, promotedMethods...))
+		if directCount == 0 && len(promotedMethods) > 0 {
+			for _, ts := range embeddingTypes {
+				promotedBaseTypePKs[ts.SymPK] = true
+			}
+			dedup = dedupSymbols(append(dedup, embeddingTypes...))
+		}
 	}
 
 	if len(dedup) == 0 {
@@ -1515,6 +1584,13 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 		if qual != "" && qualifierMatches(s, qual) {
 			sc += 0.35
 		}
+		if promotedBaseTypePKs[s.SymPK] {
+			// Embedding struct is included alongside the promoted Base.Method (slightly below the method).
+			sc += 0.10
+		} else if directCount == 0 && qual != "" {
+			// Promoted target method found via embedded base type.
+			sc += 0.30
+		}
 		if s.SubKind == "promoted" {
 			// Slightly prefer the declaring method over promoted alias if both present.
 			sc -= 0.05
@@ -1527,56 +1603,92 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 	return out, suppressedPKs
 }
 
-func resolvePromotedTargets(vc *viewCache, qual, simple string, existing []model.Symbol, layer model.Layer) []model.Symbol {
-	var extra []model.Symbol
+func resolvePromotedTargets(vc *viewCache, qual, simple string, existing []model.Symbol, layer model.Layer) (methods []model.Symbol, embeddingTypes []model.Symbol) {
 	// Case 1: Co-located symbol at same (FileID, StartLine) or linked via defines/calls.
 	for _, s := range existing {
 		if s.FileID != 0 && s.StartLine > 0 {
 			for _, peer := range vc.byFileSpan[s.FileID] {
 				if peer.SymPK != s.SymPK && peer.StartLine == s.StartLine && strings.EqualFold(peer.SimpleName, simple) {
-					extra = append(extra, peer)
+					methods = append(methods, peer)
 				}
 			}
 		}
 		for _, edge := range vc.edgesBySrc[s.SymPK] {
 			if edge.KindID == model.EdgeDefines || edge.KindID == model.EdgeCalls || edge.KindID == model.EdgeReferences {
 				if dst, ok := vc.byPK[edge.DstPK]; ok && strings.EqualFold(dst.SimpleName, simple) {
-					extra = append(extra, dst)
+					methods = append(methods, dst)
 				}
 			}
 		}
 	}
 
-	// Case 2: Struct `qual` has uses_type / extends / references edge to embedded type `Base`,
-	// which declares method `simple`.
+	// Case 2: Struct/Type `qual` has EdgeExtends / uses_type / references / contains->uses_type
+	// to embedded base type `Base` (up to 3 hops), which declares method `simple`.
 	qualSimple := qual
 	if dot := strings.LastIndex(qualSimple, "."); dot >= 0 {
 		qualSimple = qualSimple[dot+1:]
 	}
+	if colon := strings.LastIndex(qualSimple, "::"); colon >= 0 {
+		qualSimple = qualSimple[colon+2:]
+	}
 	qualSimple = strings.Trim(qualSimple, "(*)")
+	hasPkgQual := qualSimple != strings.Trim(qual, "(*)")
+
 	for _, typeSym := range vc.bySimpleLow[strings.ToLower(qualSimple)] {
 		if layer != "" && typeSym.Layer != layer {
 			continue
 		}
-		for _, edge := range vc.edgesBySrc[typeSym.SymPK] {
-			if edge.KindID != model.EdgeUsesType && edge.KindID != model.EdgeExtends && edge.KindID != model.EdgeReferences && edge.KindID != model.EdgeContains {
-				continue
-			}
-			embType, ok := vc.byPK[edge.DstPK]
-			if !ok {
-				continue
-			}
+		if hasPkgQual && !qualifierMatches(typeSym, qual) {
+			continue
+		}
+		baseTypes := collectEmbeddedBaseTypes(vc, typeSym.SymPK, 3)
+		for _, embType := range baseTypes {
 			for _, cand := range vc.bySimpleLow[strings.ToLower(simple)] {
-				if cand.Layer != model.LayerProduction {
+				if cand.Layer != model.LayerProduction && (layer == "" || cand.Layer != layer) {
 					continue
 				}
-				if qualifierMatches(cand, embType.SimpleName) {
-					extra = append(extra, cand)
+				if cand.FileID == embType.FileID || qualifierMatches(cand, embType.QualifiedName) || qualifierMatches(cand, embType.SimpleName) {
+					methods = append(methods, cand)
+					embeddingTypes = append(embeddingTypes, typeSym)
 				}
 			}
 		}
 	}
-	return extra
+	return dedupSymbols(methods), dedupSymbols(embeddingTypes)
+}
+
+func collectEmbeddedBaseTypes(vc *viewCache, startPK int64, maxDepth int) []model.Symbol {
+	visited := map[int64]bool{startPK: true}
+	type qItem struct {
+		pk    int64
+		depth int
+	}
+	queue := []qItem{{pk: startPK, depth: 0}}
+	var bases []model.Symbol
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		if cur.depth >= maxDepth {
+			continue
+		}
+		for _, edge := range vc.edgesBySrc[cur.pk] {
+			if edge.KindID != model.EdgeExtends && edge.KindID != model.EdgeUsesType && edge.KindID != model.EdgeReferences && edge.KindID != model.EdgeContains {
+				continue
+			}
+			dst, ok := vc.byPK[edge.DstPK]
+			if !ok || visited[dst.SymPK] {
+				continue
+			}
+			visited[dst.SymPK] = true
+			if dst.Kind == "type" || dst.Kind == "interface" || dst.Kind == "struct" || dst.Kind == "class" {
+				bases = append(bases, dst)
+				queue = append(queue, qItem{pk: dst.SymPK, depth: cur.depth + 1})
+			} else if edge.KindID == model.EdgeContains {
+				// Embedded field inside a struct: follow Field -[uses_type]-> Base.
+				queue = append(queue, qItem{pk: dst.SymPK, depth: cur.depth + 1})
+			}
+		}
+	}
+	return bases
 }
 
 func qualifierMatches(sym model.Symbol, qual string) bool {
@@ -1587,6 +1699,13 @@ func qualifierMatches(sym model.Symbol, qual string) bool {
 	qnameLow := strings.ToLower(sym.QualifiedName)
 	idLow := strings.ToLower(sym.SymbolID)
 	fileLow := strings.ToLower(filepath.ToSlash(sym.FilePath))
+
+	// Direct file/path match for qualifiers like "net/rx.c" or "handler.hpp".
+	if strings.Contains(qNorm, "/") || reSourceFileExt.MatchString(qNorm) {
+		if strings.Contains(fileLow, qNorm) || strings.Contains(idLow, qNorm) {
+			return true
+		}
+	}
 
 	// Split dotted qualifier parts (e.g. "consensus.Engine" -> ["consensus", "engine"]).
 	parts := strings.FieldsFunc(qNorm, func(r rune) bool {
@@ -1807,18 +1926,24 @@ func identifierExistsInWorkspace(vc *viewCache, ident string, layer model.Layer)
 	if s, ok := vc.byID[norm]; ok && layerAllowed(s) {
 		return true
 	}
-	if syms, ok := vc.byQName[norm]; ok {
+	normLookup := stripOverloadSuffix(norm)
+	if syms, ok := vc.byQName[normLookup]; ok {
 		for _, s := range syms {
 			if layerAllowed(s) {
 				return true
 			}
 		}
 	}
-	qual, simple := splitQualAndSimple(norm)
+	qual, simple := splitQualAndSimple(normLookup)
 	if simple != "" {
 		cands := vc.bySimpleLow[strings.ToLower(simple)]
 		for _, s := range cands {
 			if layerAllowed(s) && (qual == "" || qualifierMatches(s, qual)) {
+				return true
+			}
+		}
+		if qual != "" {
+			if methods, _ := resolvePromotedTargets(vc, qual, simple, nil, layer); len(methods) > 0 {
 				return true
 			}
 		}
@@ -1827,12 +1952,18 @@ func identifierExistsInWorkspace(vc *viewCache, ident string, layer model.Layer)
 }
 
 func selectCoreSymbols(vc *viewCache, cls router.Classification, recall recallBundle, pprScores map[int64]float64, maxCore int) []model.Symbol {
+	core, _ := selectCoreSymbolsWithDecoys(vc, cls, recall, pprScores, maxCore)
+	return core
+}
+
+func selectCoreSymbolsWithDecoys(vc *viewCache, cls router.Classification, recall recallBundle, pprScores map[int64]float64, maxCore int) ([]model.Symbol, map[int64]bool) {
 	type scored struct {
 		sym   model.Symbol
 		score float64
 	}
 	seen := make(map[int64]bool)
 	var pool []scored
+	var poolSyms []model.Symbol
 
 	for _, c := range recall.ranked {
 		sym, ok := vc.byID[c.ID]
@@ -1854,6 +1985,7 @@ func selectCoreSymbols(vc *viewCache, cls router.Classification, recall recallBu
 			sc += 0.25
 		}
 		pool = append(pool, scored{sym: sym, score: sc})
+		poolSyms = append(poolSyms, sym)
 	}
 
 	// Include top PPR neighbors if pool is small (e.g. multi-hop root-cause or registration).
@@ -1866,10 +1998,26 @@ func selectCoreSymbols(vc *viewCache, cls router.Classification, recall recallBu
 			if !ok || sym.Layer != model.LayerProduction || sym.Kind == "file" || sym.Kind == "module" {
 				continue
 			}
+			if recall.suppressedPKs[pk] {
+				continue
+			}
 			seen[pk] = true
 			pool = append(pool, scored{sym: sym, score: 0.30 * ppr})
+			poolSyms = append(poolSyms, sym)
 		}
 	}
+
+	explicitlyNamed := buildExplicitNamePKSet(vc, cls.ExtractedSymbols)
+	decoyPKs := computeVTADIDecoySet(vc, poolSyms, explicitlyNamed)
+
+	filtered := pool[:0]
+	for _, p := range pool {
+		if decoyPKs[p.sym.SymPK] {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+	pool = filtered
 
 	sort.Slice(pool, func(i, j int) bool {
 		if pool[i].score != pool[j].score {
@@ -1885,7 +2033,7 @@ func selectCoreSymbols(vc *viewCache, cls router.Classification, recall recallBu
 			break
 		}
 	}
-	return out
+	return out, decoyPKs
 }
 
 func collectNeighborhood(
@@ -1893,7 +2041,9 @@ func collectNeighborhood(
 	store *sqlite.Store,
 	coreSyms []model.Symbol,
 	pprScores map[int64]float64,
-) ([]wire.Relation, []EdgeSummary, []model.Symbol, []wire.RelatedTest, []string) {
+	safetyOrRootCause bool,
+	decoyPKs map[int64]bool,
+) ([]wire.Relation, []EdgeSummary, []model.Symbol, []model.Symbol, []wire.RelatedTest, []string) {
 	coreSet := make(map[int64]bool, len(coreSyms))
 	for _, s := range coreSyms {
 		coreSet[s.SymPK] = true
@@ -1910,24 +2060,21 @@ func collectNeighborhood(
 	var unknownNotes []string
 	seenRel := make(map[string]bool)
 	neighborMap := make(map[int64]model.Symbol)
+	coWriterMap := make(map[int64]model.Symbol)
 
 	for _, core := range coreSyms {
-		// Pre-check whether this symbol has VTA/verified dispatches_to edges.
-		hasVTA := false
+		coreQ := canonicalDisplayQName(core)
+		// Pre-check whether this symbol has VTA/DI/verified dispatches_to edges.
+		hasVTA := vc.hasStrongDispatch(core.SymPK)
 		hasCHA := false
 		for _, e := range vc.edgesBySrc[core.SymPK] {
-			if e.KindID != model.EdgeDispatchesTo {
-				continue
-			}
-			dk := strings.ToLower(e.DispatchKind)
-			if dk == "type_hierarchy" || dk == "cha" {
+			if e.KindID == model.EdgeDispatchesTo && isCHADecoyEdge(e) {
 				hasCHA = true
-			} else {
-				hasVTA = true
+				break
 			}
 		}
 		if !hasVTA && hasCHA {
-			unknownNotes = append(unknownNotes, fmt.Sprintf("interface dispatch for %s uses type_hierarchy (CHA) fallback", canonicalDisplayQName(core)))
+			unknownNotes = append(unknownNotes, fmt.Sprintf("interface dispatch for %s uses type_hierarchy (CHA) fallback", coreQ))
 		}
 
 		// Outgoing edges (production + outside boundary callees).
@@ -1935,17 +2082,17 @@ func collectNeighborhood(
 			if edge.KindID == model.EdgeTests || edge.KindID == model.EdgeContains || edge.KindID == model.EdgeImports {
 				continue
 			}
-			if edge.KindID == model.EdgeDispatchesTo && hasVTA {
-				dk := strings.ToLower(edge.DispatchKind)
-				if dk == "type_hierarchy" || dk == "cha" {
-					continue
-				}
+			if edge.KindID == model.EdgeDispatchesTo && hasVTA && isCHADecoyEdge(edge) {
+				continue
 			}
 			dst, ok := vc.byPK[edge.DstPK]
 			if !ok {
 				continue
 			}
 			if dst.Layer == model.LayerTest || dst.Layer == model.LayerGenerated {
+				continue
+			}
+			if decoyPKs[dst.SymPK] {
 				continue
 			}
 			key := fmt.Sprintf("OUT|%d|%d|%d|%d", core.SymPK, edge.KindID, dst.SymPK, edge.Line)
@@ -1956,8 +2103,13 @@ func collectNeighborhood(
 			neighborMap[dst.SymPK] = dst
 
 			prio := score.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[dst.SymPK]
-			if edge.KindID == model.EdgeDispatchesTo || edge.KindID == model.EdgeCalls || edge.KindID == model.EdgeWritesField || edge.KindID == model.EdgeAcquiresLock {
+			if safetyOrRootCause && isSafetyConcurrencyEdge(edge.KindID) {
+				prio += 0.45
+			} else if isSalientRelationEdge(edge.KindID) {
 				prio += 0.25
+			}
+			if edge.KindID == model.EdgeExtends {
+				prio += 0.20
 			}
 
 			dstQ := canonicalDisplayQName(dst)
@@ -1967,6 +2119,7 @@ func collectNeighborhood(
 					Edge:          edge.KindID.String(),
 					Provenance:    formatProvenance(edge),
 					FromLine:      edge.Line,
+					SrcQName:      coreQ,
 					TargetQName:   dstQ,
 					File:          dst.FilePath,
 					Span:          formatSpan(dst),
@@ -1974,7 +2127,7 @@ func collectNeighborhood(
 				},
 				summary: EdgeSummary{
 					Kind:       edge.KindID.String(),
-					SrcQName:   canonicalDisplayQName(core),
+					SrcQName:   coreQ,
 					DstQName:   dstQ,
 					Line:       edge.Line,
 					Provenance: formatProvenance(edge),
@@ -1982,6 +2135,62 @@ func collectNeighborhood(
 				neighbor: dst,
 				priority: prio,
 			})
+
+			// Shared-field co-writer expansion: when safety/root-cause is active and
+			// a core symbol writes field F, surface sibling production writers of F.
+			if safetyOrRootCause && edge.KindID == model.EdgeWritesField {
+				fieldSym := dst
+				fieldQ := dstQ
+				for _, wEdge := range vc.edgesByDst[fieldSym.SymPK] {
+					if wEdge.KindID != model.EdgeWritesField || wEdge.SrcPK == core.SymPK {
+						continue
+					}
+					if decoyPKs[wEdge.SrcPK] {
+						continue
+					}
+					writer, okW := vc.byPK[wEdge.SrcPK]
+					if !okW || writer.Layer != model.LayerProduction || writer.Kind == "file" || writer.Kind == "module" {
+						continue
+					}
+					coWriterMap[writer.SymPK] = writer
+					neighborMap[writer.SymPK] = writer
+					if coreSet[writer.SymPK] {
+						continue
+					}
+					wKey := fmt.Sprintf("CW|%d|%d|%d|%d", writer.SymPK, wEdge.KindID, fieldSym.SymPK, wEdge.Line)
+					if seenRel[wKey] {
+						continue
+					}
+					seenRel[wKey] = true
+					wQ := canonicalDisplayQName(writer)
+					wPrio := score.ProvenanceTierWeight(wEdge.Provenance, wEdge.DispatchKind) + pprScores[writer.SymPK] + 0.40
+					if len(vc.findings[writer.SymPK]) > 0 {
+						wPrio += 0.25
+					}
+					cands = append(cands, relCand{
+						rel: wire.Relation{
+							Dir:           "IN",
+							Edge:          wEdge.KindID.String(),
+							Provenance:    formatProvenance(wEdge),
+							FromLine:      wEdge.Line,
+							SrcQName:      wQ,
+							TargetQName:   fieldQ,
+							File:          writer.FilePath,
+							Span:          formatSpan(writer),
+							ElidedSummary: buildElidedSummary(vc, store, writer, wEdge.Line),
+						},
+						summary: EdgeSummary{
+							Kind:       wEdge.KindID.String(),
+							SrcQName:   wQ,
+							DstQName:   fieldQ,
+							Line:       wEdge.Line,
+							Provenance: formatProvenance(wEdge),
+						},
+						neighbor: writer,
+						priority: wPrio,
+					})
+				}
+			}
 		}
 
 		// Incoming edges (production callers, field writers, invocators).
@@ -1989,8 +2198,14 @@ func collectNeighborhood(
 			if edge.KindID == model.EdgeTests || edge.KindID == model.EdgeContains || edge.KindID == model.EdgeImports {
 				continue
 			}
+			if edge.KindID == model.EdgeDispatchesTo && isCHADecoyEdge(edge) && vc.hasStrongDispatch(edge.SrcPK) {
+				continue
+			}
 			src, ok := vc.byPK[edge.SrcPK]
 			if !ok || src.Layer != model.LayerProduction {
+				continue
+			}
+			if decoyPKs[src.SymPK] {
 				continue
 			}
 			key := fmt.Sprintf("IN|%d|%d|%d|%d", src.SymPK, edge.KindID, core.SymPK, edge.Line)
@@ -2001,6 +2216,11 @@ func collectNeighborhood(
 			neighborMap[src.SymPK] = src
 
 			prio := score.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[src.SymPK] + 0.15
+			if safetyOrRootCause && isSafetyConcurrencyEdge(edge.KindID) {
+				prio += 0.35
+			} else if isSalientRelationEdge(edge.KindID) && safetyOrRootCause {
+				prio += 0.20
+			}
 			srcQ := canonicalDisplayQName(src)
 			cands = append(cands, relCand{
 				rel: wire.Relation{
@@ -2008,7 +2228,8 @@ func collectNeighborhood(
 					Edge:          edge.KindID.String(),
 					Provenance:    formatProvenance(edge),
 					FromLine:      edge.Line,
-					TargetQName:   srcQ,
+					SrcQName:      srcQ,
+					TargetQName:   coreQ,
 					File:          src.FilePath,
 					Span:          formatSpan(src),
 					ElidedSummary: buildElidedSummary(vc, store, src, edge.Line),
@@ -2016,7 +2237,7 @@ func collectNeighborhood(
 				summary: EdgeSummary{
 					Kind:       edge.KindID.String(),
 					SrcQName:   srcQ,
-					DstQName:   canonicalDisplayQName(core),
+					DstQName:   coreQ,
 					Line:       edge.Line,
 					Provenance: formatProvenance(edge),
 				},
@@ -2030,11 +2251,18 @@ func collectNeighborhood(
 		if cands[i].priority != cands[j].priority {
 			return cands[i].priority > cands[j].priority
 		}
+		if cands[i].rel.SrcQName != cands[j].rel.SrcQName {
+			return cands[i].rel.SrcQName < cands[j].rel.SrcQName
+		}
 		return cands[i].rel.TargetQName < cands[j].rel.TargetQName
 	})
 
-	if len(cands) > 10 {
-		cands = cands[:10]
+	maxRels := 10
+	if safetyOrRootCause {
+		maxRels = 12
+	}
+	if len(cands) > maxRels {
+		cands = cands[:maxRels]
 	}
 
 	relations := make([]wire.Relation, 0, len(cands))
@@ -2050,9 +2278,13 @@ func collectNeighborhood(
 			neighbors = append(neighbors, s)
 		}
 	}
+	coWriters := make([]model.Symbol, 0, len(coWriterMap))
+	for _, s := range coWriterMap {
+		coWriters = append(coWriters, s)
+	}
 
 	relatedTests := collectRelatedTests(vc, coreSet)
-	return relations, edgeSummaries, neighbors, relatedTests, unknownNotes
+	return relations, edgeSummaries, neighbors, coWriters, relatedTests, unknownNotes
 }
 
 func walkFlowGraph(
@@ -2061,6 +2293,7 @@ func walkFlowGraph(
 	seeds []model.Symbol,
 	dir string,
 	maxDepth int,
+	decoyPKs map[int64]bool,
 ) ([]wire.Relation, []EdgeSummary, []model.Symbol, []wire.RelatedTest, []string) {
 	visited := make(map[int64]bool, len(seeds))
 	queue := make([]struct {
@@ -2086,29 +2319,19 @@ func walkFlowGraph(
 		if cur.depth >= maxDepth {
 			continue
 		}
+		curQ := canonicalDisplayQName(cur.sym)
 		if dir == "forward" || dir == "both" {
-			hasVTA := false
-			for _, e := range vc.edgesBySrc[cur.sym.SymPK] {
-				if e.KindID == model.EdgeDispatchesTo {
-					dk := strings.ToLower(e.DispatchKind)
-					if dk != "type_hierarchy" && dk != "cha" {
-						hasVTA = true
-						break
-					}
-				}
-			}
-			for _, e := range vc.edgesBySrc[cur.sym.SymPK] {
+			hasVTA := vc.hasStrongDispatch(cur.sym.SymPK)
+			outEdges := sortedFlowEdges(vc.edgesBySrc[cur.sym.SymPK])
+			for _, e := range outEdges {
 				if e.KindID == model.EdgeTests || e.KindID == model.EdgeContains || e.KindID == model.EdgeImports {
 					continue
 				}
-				if e.KindID == model.EdgeDispatchesTo && hasVTA {
-					dk := strings.ToLower(e.DispatchKind)
-					if dk == "type_hierarchy" || dk == "cha" {
-						continue
-					}
+				if e.KindID == model.EdgeDispatchesTo && hasVTA && isCHADecoyEdge(e) {
+					continue
 				}
 				dst, ok := vc.byPK[e.DstPK]
-				if !ok || dst.Layer == model.LayerTest || dst.Layer == model.LayerGenerated {
+				if !ok || dst.Layer == model.LayerTest || dst.Layer == model.LayerGenerated || decoyPKs[dst.SymPK] {
 					continue
 				}
 				key := fmt.Sprintf("OUT|%d|%d|%d|%d", cur.sym.SymPK, e.KindID, dst.SymPK, e.Line)
@@ -2120,6 +2343,7 @@ func walkFlowGraph(
 						Edge:          e.KindID.String(),
 						Provenance:    formatProvenance(e),
 						FromLine:      e.Line,
+						SrcQName:      curQ,
 						TargetQName:   dstQ,
 						File:          dst.FilePath,
 						Span:          formatSpan(dst),
@@ -2127,7 +2351,7 @@ func walkFlowGraph(
 					})
 					summaries = append(summaries, EdgeSummary{
 						Kind:       e.KindID.String(),
-						SrcQName:   canonicalDisplayQName(cur.sym),
+						SrcQName:   curQ,
 						DstQName:   dstQ,
 						Line:       e.Line,
 						Provenance: formatProvenance(e),
@@ -2145,12 +2369,16 @@ func walkFlowGraph(
 		}
 
 		if dir == "backward" || dir == "both" {
-			for _, e := range vc.edgesByDst[cur.sym.SymPK] {
+			inEdges := sortedFlowEdges(vc.edgesByDst[cur.sym.SymPK])
+			for _, e := range inEdges {
 				if e.KindID == model.EdgeTests || e.KindID == model.EdgeContains || e.KindID == model.EdgeImports {
 					continue
 				}
+				if e.KindID == model.EdgeDispatchesTo && isCHADecoyEdge(e) && vc.hasStrongDispatch(e.SrcPK) {
+					continue
+				}
 				src, ok := vc.byPK[e.SrcPK]
-				if !ok || src.Layer != model.LayerProduction {
+				if !ok || src.Layer != model.LayerProduction || decoyPKs[src.SymPK] {
 					continue
 				}
 				key := fmt.Sprintf("IN|%d|%d|%d|%d", src.SymPK, e.KindID, cur.sym.SymPK, e.Line)
@@ -2162,7 +2390,8 @@ func walkFlowGraph(
 						Edge:          e.KindID.String(),
 						Provenance:    formatProvenance(e),
 						FromLine:      e.Line,
-						TargetQName:   srcQ,
+						SrcQName:      srcQ,
+						TargetQName:   curQ,
 						File:          src.FilePath,
 						Span:          formatSpan(src),
 						ElidedSummary: buildElidedSummary(vc, store, src, e.Line),
@@ -2170,7 +2399,7 @@ func walkFlowGraph(
 					summaries = append(summaries, EdgeSummary{
 						Kind:       e.KindID.String(),
 						SrcQName:   srcQ,
-						DstQName:   canonicalDisplayQName(cur.sym),
+						DstQName:   curQ,
 						Line:       e.Line,
 						Provenance: formatProvenance(e),
 					})
@@ -2185,7 +2414,7 @@ func walkFlowGraph(
 				}
 			}
 		}
-		if len(relations) >= 24 {
+		if len(relations) >= 36 {
 			break
 		}
 	}
@@ -2227,10 +2456,10 @@ func collectRelatedTests(vc *viewCache, targetPKs map[int64]bool) []wire.Related
 }
 
 func collectCoreAlerts(vc *viewCache, coreSyms, neighborSyms []model.Symbol) ([]AlertItem, []wire.Alert) {
-	return collectCoherentCoreAlerts(vc, router.Classification{}, coreSyms, neighborSyms, "")
+	return collectCoherentCoreAlerts(vc, router.Classification{}, coreSyms, neighborSyms, nil, "")
 }
 
-func collectCoherentCoreAlerts(vc *viewCache, cls router.Classification, coreSyms, neighborSyms []model.Symbol, category string) ([]AlertItem, []wire.Alert) {
+func collectCoherentCoreAlerts(vc *viewCache, cls router.Classification, coreSyms, neighborSyms, coWriterSyms []model.Symbol, category string) ([]AlertItem, []wire.Alert) {
 	if len(coreSyms) == 0 {
 		return nil, nil
 	}
@@ -2246,13 +2475,34 @@ func collectCoherentCoreAlerts(vc *viewCache, cls router.Classification, coreSym
 	}
 
 	alertScope := []model.Symbol{coreSyms[0]}
+	scopeSeen := map[int64]bool{coreSyms[0].SymPK: true}
 	for _, s := range coreSyms[1:] {
-		if connected[s.SymPK] || symbolNamedInQuery(s, cls.ExtractedSymbols) {
+		if (connected[s.SymPK] || symbolNamedInQuery(s, cls.ExtractedSymbols)) && !scopeSeen[s.SymPK] {
+			scopeSeen[s.SymPK] = true
 			alertScope = append(alertScope, s)
 		}
 	}
 
 	items, wireAlerts := collectAlertsForSymbolsFiltered(vc, alertScope, category)
+	if (cls.NeedsSafetyCheck || cls.Kind == router.KindRootCause) && len(coWriterSyms) > 0 {
+		var cwScope []model.Symbol
+		for _, w := range coWriterSyms {
+			if !scopeSeen[w.SymPK] {
+				cwScope = append(cwScope, w)
+			}
+		}
+		if len(cwScope) > 0 {
+			cwItems, _ := collectAlertsForSymbolsFiltered(vc, cwScope, category)
+			onlySharedWrite := len(items) > 0
+			for _, it := range cwItems {
+				if onlySharedWrite && !isSharedWriteRule(it.RuleID) {
+					continue
+				}
+				items = append(items, it)
+			}
+			items, wireAlerts = dedupAndSortAlerts(items)
+		}
+	}
 	if len(items) > 0 {
 		return items, wireAlerts
 	}
@@ -2267,6 +2517,50 @@ func collectCoherentCoreAlerts(vc *viewCache, cls router.Classification, coreSym
 	}
 	if hasNonCallableCore {
 		return collectAlertsForSymbolsFiltered(vc, neighborSyms, category)
+	}
+	return items, wireAlerts
+}
+
+func isSharedWriteRule(ruleID string) bool {
+	switch ruleID {
+	case "UNPROTECTED_SHARED_WRITE", "UNGUARDED_STATE_MUTATION", "LOCK_ORDER_INVERSION":
+		return true
+	default:
+		return false
+	}
+}
+
+func dedupAndSortAlerts(in []AlertItem) ([]AlertItem, []wire.Alert) {
+	seen := make(map[string]bool, len(in))
+	items := make([]AlertItem, 0, len(in))
+	for _, it := range in {
+		key := it.RuleID + "|" + it.FileLine
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		items = append(items, it)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		ri := severityRank(items[i].Severity)
+		rj := severityRank(items[j].Severity)
+		if ri != rj {
+			return ri > rj
+		}
+		if items[i].FileLine != items[j].FileLine {
+			return items[i].FileLine < items[j].FileLine
+		}
+		return items[i].RuleID < items[j].RuleID
+	})
+	wireAlerts := make([]wire.Alert, len(items))
+	for i, it := range items {
+		wireAlerts[i] = wire.Alert{
+			Severity: strings.ToUpper(it.Severity),
+			Category: strings.ToUpper(it.Category),
+			RuleID:   it.RuleID,
+			FileLine: it.FileLine,
+			Evidence: it.Evidence,
+		}
 	}
 	return items, wireAlerts
 }
@@ -2536,19 +2830,55 @@ func resolveSingleTargetFast(vc *viewCache, rawTarget string) (model.Symbol, boo
 			idents = cls.ExtractedSymbols
 		}
 	}
+	var allCands []scoredSym
+	seen := make(map[int64]bool)
 	for _, ident := range idents {
 		cands, _ := lookupSymbolCandidates(vc, ident, model.LayerProduction, true)
-		if len(cands) > 0 {
-			sort.Slice(cands, func(i, j int) bool {
-				if cands[i].score != cands[j].score {
-					return cands[i].score > cands[j].score
-				}
-				return cands[i].sym.SymPK < cands[j].sym.SymPK
-			})
-			return cands[0].sym, true
+		for _, c := range cands {
+			if !seen[c.sym.SymPK] {
+				seen[c.sym.SymPK] = true
+				allCands = append(allCands, c)
+			}
 		}
 	}
-	return model.Symbol{}, false
+	if len(allCands) == 0 {
+		return model.Symbol{}, false
+	}
+	fileQuals := extractFileQualifiers(q)
+	paramHints := extractOverloadParamHints(q)
+	hasFileMatch := false
+	if len(fileQuals) > 0 {
+		for _, c := range allCands {
+			if symMatchesFileQualifiers(c.sym, fileQuals) {
+				hasFileMatch = true
+				break
+			}
+		}
+	}
+	hasOverloadMatch := false
+	if len(paramHints) > 0 {
+		for _, c := range allCands {
+			if symMatchesOverloadHints(c.sym, paramHints) {
+				hasOverloadMatch = true
+				break
+			}
+		}
+	}
+	for i := range allCands {
+		if hasFileMatch && symMatchesFileQualifiers(allCands[i].sym, fileQuals) {
+			allCands[i].score += 0.60
+		}
+		if hasOverloadMatch && symMatchesOverloadHints(allCands[i].sym, paramHints) {
+			allCands[i].score += 0.60
+		}
+	}
+	sort.Slice(allCands, func(i, j int) bool {
+		if allCands[i].score != allCands[j].score {
+			return allCands[i].score > allCands[j].score
+		}
+		return allCands[i].sym.SymPK < allCands[j].sym.SymPK
+	})
+	return allCands[0].sym, true
 }
 
 func tokenizeQueryTerms(q string) []string {
@@ -2596,4 +2926,648 @@ func compactSingleLine(s string, maxLen int) string {
 		return s[:maxLen-3] + "..."
 	}
 	return s
+}
+
+// --- General Scope, Overload, DI/VTA & Flow Helpers ---
+
+var (
+	reSourceFileExt = regexp.MustCompile(`(?i)\b[A-Za-z0-9_.-]+\.(?:go|c|h|cc|cpp|hpp|cxx|hxx|rs|py|ts|tsx|js|jsx|mjs|cjs|java|sol|proto)\b`)
+	rePathFragment  = regexp.MustCompile(`[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+`)
+)
+
+func applyQueryDisambiguation(vc *viewCache, query string, out *recallBundle) {
+	if out == nil || len(out.ranked) == 0 {
+		return
+	}
+
+	// 1. File / TU qualifier filtering.
+	fileQuals := extractFileQualifiers(query)
+	if len(fileQuals) > 0 {
+		matchedNames := make(map[string]bool)
+		matchedPKs := make(map[int64]bool)
+		for _, c := range out.ranked {
+			sym, ok := vc.byID[c.ID]
+			if !ok {
+				continue
+			}
+			if symMatchesFileQualifiers(sym, fileQuals) {
+				matchedPKs[sym.SymPK] = true
+				if sym.SimpleName != "" {
+					matchedNames[strings.ToLower(sym.SimpleName)] = true
+				}
+			}
+		}
+		if len(matchedPKs) > 0 {
+			connected := make(map[int64]bool)
+			for pk := range matchedPKs {
+				connected[pk] = true
+				for _, e := range vc.edgesBySrc[pk] {
+					connected[e.DstPK] = true
+				}
+				for _, e := range vc.edgesByDst[pk] {
+					connected[e.SrcPK] = true
+				}
+			}
+			filtered := out.ranked[:0]
+			for _, c := range out.ranked {
+				sym, ok := vc.byID[c.ID]
+				if !ok {
+					continue
+				}
+				if matchedPKs[sym.SymPK] {
+					c.Score += 0.45
+					filtered = append(filtered, c)
+					continue
+				}
+				// Suppress conflicting siblings from other files/TUs and foreign C static TU symbols.
+				if matchedNames[strings.ToLower(sym.SimpleName)] || strings.Contains(sym.SymbolID, ":tu:") {
+					out.suppressedPKs[sym.SymPK] = true
+					continue
+				}
+				if !connected[sym.SymPK] {
+					c.Score *= 0.40
+				}
+				filtered = append(filtered, c)
+			}
+			out.ranked = filtered
+		}
+	}
+
+	// 2. Signature / Overload matching.
+	paramHints := extractOverloadParamHints(query)
+	if len(paramHints) > 0 {
+		matchedNames := make(map[string]bool)
+		matchedPKs := make(map[int64]bool)
+		for _, c := range out.ranked {
+			sym, ok := vc.byID[c.ID]
+			if !ok {
+				continue
+			}
+			if symMatchesOverloadHints(sym, paramHints) {
+				matchedPKs[sym.SymPK] = true
+				if sym.SimpleName != "" {
+					matchedNames[strings.ToLower(sym.SimpleName)] = true
+				}
+			}
+		}
+		if len(matchedPKs) > 0 {
+			filtered := out.ranked[:0]
+			for _, c := range out.ranked {
+				sym, ok := vc.byID[c.ID]
+				if !ok {
+					continue
+				}
+				if matchedPKs[sym.SymPK] {
+					c.Score += 0.50
+					filtered = append(filtered, c)
+					continue
+				}
+				if matchedNames[strings.ToLower(sym.SimpleName)] {
+					out.suppressedPKs[sym.SymPK] = true
+					continue
+				}
+				filtered = append(filtered, c)
+			}
+			out.ranked = filtered
+		}
+	}
+
+	sort.Slice(out.ranked, func(i, j int) bool {
+		if out.ranked[i].Score != out.ranked[j].Score {
+			return out.ranked[i].Score > out.ranked[j].Score
+		}
+		return out.ranked[i].ID < out.ranked[j].ID
+	})
+}
+
+func extractFileQualifiers(query string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(s string) {
+		s = strings.Trim(strings.TrimSpace(s), `"'(),;`)
+		if s == "" || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+			return
+		}
+		// Strip trailing :line or :sym from path/file.c:func
+		if idx := strings.IndexByte(s, ':'); idx > 0 {
+			s = s[:idx]
+		}
+		low := strings.ToLower(s)
+		if low == "" || seen[low] {
+			return
+		}
+		seen[low] = true
+		out = append(out, s)
+	}
+	for _, m := range rePathFragment.FindAllString(query, -1) {
+		add(m)
+	}
+	for _, m := range reSourceFileExt.FindAllString(query, -1) {
+		add(m)
+	}
+	return out
+}
+
+func symMatchesFileQualifiers(sym model.Symbol, quals []string) bool {
+	fp := strings.ToLower(filepath.ToSlash(sym.FilePath))
+	id := strings.ToLower(sym.SymbolID)
+	base := filepath.Base(fp)
+	for _, q := range quals {
+		qLow := strings.ToLower(filepath.ToSlash(q))
+		if qLow == "" {
+			continue
+		}
+		if strings.Contains(qLow, "/") {
+			if strings.Contains(fp, qLow) || strings.Contains(id, qLow) {
+				return true
+			}
+			continue
+		}
+		if base == qLow || strings.HasSuffix(fp, "/"+qLow) ||
+			strings.Contains(id, "tu:"+qLow+":") ||
+			strings.Contains(id, "/"+qLow+":") ||
+			strings.Contains(id, ":"+qLow+":") {
+			return true
+		}
+	}
+	return false
+}
+
+func stripOverloadSuffix(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasSuffix(s, ")") {
+		return s
+	}
+	depth := 0
+	openIdx := -1
+	for i := len(s) - 1; i >= 0; i-- {
+		switch s[i] {
+		case ')':
+			depth++
+		case '(':
+			depth--
+			if depth == 0 {
+				openIdx = i
+			}
+		}
+		if openIdx >= 0 {
+			break
+		}
+	}
+	if openIdx <= 0 {
+		return s
+	}
+	prefix := strings.TrimSuffix(s[:openIdx], "#")
+	if prefix == "" || strings.HasSuffix(prefix, ":") || strings.HasSuffix(prefix, ".") {
+		return s
+	}
+	return prefix
+}
+
+func extractOverloadParamHints(query string) [][]string {
+	var hints [][]string
+	for i := 0; i < len(query); i++ {
+		if query[i] != '(' {
+			continue
+		}
+		// Find matching ')'
+		depth := 0
+		end := -1
+		for j := i; j < len(query); j++ {
+			if query[j] == '(' {
+				depth++
+			} else if query[j] == ')' {
+				depth--
+				if depth == 0 {
+					end = j
+					break
+				}
+			}
+		}
+		if end < 0 {
+			continue
+		}
+		// Skip Go receiver prefixes like "(*TxPool).Method" or "(LiveBFT).VerifyHeader".
+		if end+1 < len(query) && query[end+1] == '.' {
+			i = end
+			continue
+		}
+		inside := strings.TrimSpace(query[i+1 : end])
+		if inside == "" {
+			// Treat empty "()" as a 0-arg hint only when attached to an identifier (e.g. "foo()").
+			if i > 0 && isIdentChar(query[i-1]) {
+				hints = append(hints, []string{})
+			}
+			i = end
+			continue
+		}
+		// Ignore parenthesized natural-language asides (> 4 params or long prose words without type punctuation/commas).
+		params := splitParamsTopLevel(inside)
+		if len(params) > 0 && len(params) <= 8 {
+			hints = append(hints, params)
+		}
+		i = end
+	}
+	return hints
+}
+
+func isIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '>'
+}
+
+func splitParamsTopLevel(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "void" {
+		return []string{}
+	}
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '<':
+			depth++
+		case ')', ']', '>':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				if part := strings.TrimSpace(s[start:i]); part != "" {
+					out = append(out, part)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if part := strings.TrimSpace(s[start:]); part != "" {
+		out = append(out, part)
+	}
+	return out
+}
+
+func extractCandidateParams(sym model.Symbol) ([]string, bool) {
+	if sym.SymbolID != "" {
+		if p, err := identity.Parse(sym.SymbolID); err == nil && p.OverloadSig != "" {
+			sig := strings.TrimSpace(p.OverloadSig)
+			if strings.HasPrefix(sig, "(") && strings.HasSuffix(sig, ")") {
+				return splitParamsTopLevel(sig[1 : len(sig)-1]), true
+			}
+		}
+	}
+	sig := strings.TrimSpace(sym.Signature)
+	if sig == "" {
+		return nil, false
+	}
+	startSearch := 0
+	// For Go methods "func (recv) Name(params)", skip receiver "(recv)".
+	if strings.HasPrefix(sig, "func (") || strings.HasPrefix(sig, "func(") {
+		if firstClose := strings.IndexByte(sig, ')'); firstClose > 0 {
+			startSearch = firstClose + 1
+		}
+	}
+	openIdx := strings.IndexByte(sig[startSearch:], '(')
+	if openIdx < 0 {
+		return nil, false
+	}
+	openIdx += startSearch
+	depth := 0
+	closeIdx := -1
+	for i := openIdx; i < len(sig); i++ {
+		if sig[i] == '(' {
+			depth++
+		} else if sig[i] == ')' {
+			depth--
+			if depth == 0 {
+				closeIdx = i
+				break
+			}
+		}
+	}
+	if closeIdx < 0 {
+		return nil, false
+	}
+	return splitParamsTopLevel(sig[openIdx+1 : closeIdx]), true
+}
+
+func symMatchesOverloadHints(sym model.Symbol, hints [][]string) bool {
+	cParams, ok := extractCandidateParams(sym)
+	if !ok {
+		return false
+	}
+	for _, qParams := range hints {
+		if overloadParamsMatch(qParams, cParams) {
+			return true
+		}
+	}
+	return false
+}
+
+func overloadParamsMatch(qParams, cParams []string) bool {
+	if len(qParams) != len(cParams) {
+		return false
+	}
+	if len(qParams) == 0 {
+		return true
+	}
+	for i := range qParams {
+		qt := tokenizeParamType(qParams[i])
+		ct := tokenizeParamType(cParams[i])
+		if len(qt) == 0 {
+			return false
+		}
+		cSet := make(map[string]bool, len(ct))
+		for _, tok := range ct {
+			cSet[tok] = true
+		}
+		for _, tok := range qt {
+			if !cSet[tok] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func tokenizeParamType(p string) []string {
+	low := strings.ToLower(strings.TrimSpace(p))
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(low); i++ {
+		c := low[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+			cur.WriteByte(c)
+			continue
+		}
+		flush()
+		if c == '&' || c == '*' || c == '[' || c == ']' {
+			out = append(out, string(c))
+		}
+	}
+	flush()
+	return out
+}
+
+func buildExplicitNamePKSet(vc *viewCache, extracted []string) map[int64]bool {
+	out := make(map[int64]bool)
+	for _, ident := range extracted {
+		norm := stripOverloadSuffix(stripGenericParams(strings.TrimSpace(ident)))
+		qual, simple := splitQualAndSimple(norm)
+		if qual == "" || simple == "" {
+			continue
+		}
+		for _, s := range vc.bySimpleLow[strings.ToLower(simple)] {
+			if qualifierMatches(s, qual) {
+				out[s.SymPK] = true
+			}
+		}
+	}
+	return out
+}
+
+func computeVTADIDecoySet(vc *viewCache, pool []model.Symbol, explicitlyNamed map[int64]bool) map[int64]bool {
+	decoys := make(map[int64]bool)
+	if len(pool) == 0 {
+		return decoys
+	}
+
+	hubPKs := make(map[int64]bool, len(pool)*2)
+	for _, s := range pool {
+		hubPKs[s.SymPK] = true
+		for _, e := range vc.edgesBySrc[s.SymPK] {
+			if e.KindID == model.EdgeCalls || e.KindID == model.EdgeInvokes || e.KindID == model.EdgeDispatchesTo || e.KindID == model.EdgeImplements || e.KindID == model.EdgeOverrides {
+				hubPKs[e.DstPK] = true
+			}
+		}
+		for _, e := range vc.edgesByDst[s.SymPK] {
+			if e.KindID == model.EdgeCalls || e.KindID == model.EdgeInvokes || e.KindID == model.EdgeDispatchesTo || e.KindID == model.EdgeImplements || e.KindID == model.EdgeOverrides {
+				hubPKs[e.SrcPK] = true
+			}
+		}
+	}
+
+	for hubPK := range hubPKs {
+		strongTargets := make(map[int64]bool)
+		chaTargets := make(map[int64]bool)
+
+		for _, e := range vc.edgesBySrc[hubPK] {
+			if e.KindID != model.EdgeDispatchesTo {
+				continue
+			}
+			if isStrongDispatchEdge(e) {
+				strongTargets[e.DstPK] = true
+			} else if isCHADecoyEdge(e) {
+				chaTargets[e.DstPK] = true
+			}
+		}
+		for _, e := range vc.edgesByDst[hubPK] {
+			if e.KindID == model.EdgeImplements || e.KindID == model.EdgeOverrides {
+				if isDIServiceOrBean(vc, e.SrcPK) {
+					strongTargets[e.SrcPK] = true
+				} else {
+					chaTargets[e.SrcPK] = true
+				}
+			}
+		}
+		if len(strongTargets) == 0 || len(chaTargets) == 0 {
+			continue
+		}
+		for candPK := range chaTargets {
+			if strongTargets[candPK] || explicitlyNamed[candPK] {
+				continue
+			}
+			if !hasNonDecoyProductionRefs(vc, candPK, hubPK) {
+				decoys[candPK] = true
+			}
+		}
+	}
+	return decoys
+}
+
+func isDIServiceOrBean(vc *viewCache, symPK int64) bool {
+	for _, e := range vc.edgesByDst[symPK] {
+		if e.KindID == model.EdgeDispatchesTo && isStrongDispatchEdge(e) {
+			return true
+		}
+	}
+	for _, e := range vc.edgesBySrc[symPK] {
+		if e.KindID == model.EdgeHasDecorator {
+			if dst, ok := vc.byPK[e.DstPK]; ok {
+				low := strings.ToLower(dst.Name + " " + dst.QualifiedName)
+				if strings.Contains(low, "service") || strings.Contains(low, "component") || strings.Contains(low, "repository") {
+					return true
+				}
+			}
+		}
+	}
+	if sym, ok := vc.byPK[symPK]; ok && sym.AttrsJSON != "" {
+		low := strings.ToLower(sym.AttrsJSON)
+		if strings.Contains(low, "@service") || strings.Contains(low, "@component") || strings.Contains(low, "@repository") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonDecoyProductionRefs(vc *viewCache, candPK, hubPK int64) bool {
+	for _, e := range vc.edgesByDst[candPK] {
+		if e.SrcPK == hubPK || e.IsCrossLayer || e.KindID == model.EdgeTests {
+			continue
+		}
+		src, ok := vc.byPK[e.SrcPK]
+		if !ok || src.Layer != model.LayerProduction {
+			continue
+		}
+		switch e.KindID {
+		case model.EdgeCalls, model.EdgeInvokes, model.EdgeInstantiates:
+			return true
+		case model.EdgeDispatchesTo:
+			if isStrongDispatchEdge(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pickBestFlowEdge(vc *viewCache, srcPK, dstPK int64) (model.Edge, bool) {
+	var best model.Edge
+	found := false
+	hasVTA := vc.hasStrongDispatch(srcPK)
+	for _, e := range vc.edgesBySrc[srcPK] {
+		if e.DstPK != dstPK || e.IsCrossLayer || e.KindID == model.EdgeTests {
+			continue
+		}
+		if e.KindID == model.EdgeDispatchesTo && hasVTA && isCHADecoyEdge(e) {
+			continue
+		}
+		if !found || flowEdgePriority(e) > flowEdgePriority(best) {
+			best = e
+			found = true
+		}
+	}
+	return best, found
+}
+
+func sortedFlowEdges(edges []model.Edge) []model.Edge {
+	if len(edges) <= 1 {
+		return edges
+	}
+	cp := make([]model.Edge, len(edges))
+	copy(cp, edges)
+	sort.SliceStable(cp, func(i, j int) bool {
+		pi := flowEdgePriority(cp[i])
+		pj := flowEdgePriority(cp[j])
+		if pi != pj {
+			return pi > pj
+		}
+		return cp[i].Line < cp[j].Line
+	})
+	return cp
+}
+
+func flowEdgePriority(e model.Edge) int {
+	base := int(e.Provenance) * 10
+	if e.KindID == model.EdgeDispatchesTo && isStrongDispatchEdge(e) {
+		base += 50
+	}
+	switch e.KindID {
+	case model.EdgeDispatchesTo, model.EdgeCalls, model.EdgeInvokes,
+		model.EdgeSendsTo, model.EdgeRecvsFrom, model.EdgeTriggers,
+		model.EdgeFlowsTo, model.EdgeRegisters, model.EdgeSpawns,
+		model.EdgeAwaits, model.EdgeServes, model.EdgeRequests,
+		model.EdgeBindsTo, model.EdgeLinksTo, model.EdgeHandles,
+		model.EdgeHandlesMessage, model.EdgeRPCCalls, model.EdgeHTTPCalls,
+		model.EdgeGRPCCalls, model.EdgeRunsFunc:
+		return base + 40
+	case model.EdgeWritesField, model.EdgeReadsField, model.EdgeAcquiresLock,
+		model.EdgeReleasesLock, model.EdgePropagatesError, model.EdgeTimeoutPath,
+		model.EdgeCancellationPath:
+		return base + 20
+	default:
+		return base
+	}
+}
+
+func edgeImpactPriority(e model.Edge) float64 {
+	w := score.ProvenanceTierWeight(e.Provenance, e.DispatchKind)
+	if isSalientRelationEdge(e.KindID) {
+		w += 0.20
+	}
+	return w
+}
+
+func isSafetyConcurrencyEdge(kind model.EdgeKindID) bool {
+	switch kind {
+	case model.EdgeWritesField, model.EdgeReadsField,
+		model.EdgeAcquiresLock, model.EdgeReleasesLock, model.EdgeAccessedUnderLock,
+		model.EdgeSendsTo, model.EdgeRecvsFrom, model.EdgeAwaits,
+		model.EdgeFlowsTo, model.EdgeTriggers, model.EdgeSpawns,
+		model.EdgeCloses, model.EdgePropagatesError, model.EdgeRunsUnderLock:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSalientRelationEdge(kind model.EdgeKindID) bool {
+	switch kind {
+	case model.EdgeWritesField, model.EdgeReadsField,
+		model.EdgeAcquiresLock, model.EdgeReleasesLock, model.EdgeAccessedUnderLock,
+		model.EdgeSendsTo, model.EdgeRecvsFrom, model.EdgeAwaits,
+		model.EdgeCalls, model.EdgeInvokes, model.EdgeDispatchesTo,
+		model.EdgeFlowsTo, model.EdgeTriggers, model.EdgeSpawns,
+		model.EdgeCloses, model.EdgePropagatesError, model.EdgeRunsUnderLock,
+		model.EdgeRegisters, model.EdgeServes, model.EdgeRequests,
+		model.EdgeBindsTo, model.EdgeLinksTo:
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeUniqueRelations(primary, secondary []wire.Relation) []wire.Relation {
+	seen := make(map[string]bool, len(primary)+len(secondary))
+	out := make([]wire.Relation, 0, len(primary)+len(secondary))
+	add := func(r wire.Relation) {
+		key := fmt.Sprintf("%s|%s|%s|%s|%d", r.Dir, r.Edge, r.SrcQName, r.TargetQName, r.FromLine)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, r)
+	}
+	for _, r := range primary {
+		add(r)
+	}
+	for _, r := range secondary {
+		add(r)
+	}
+	return out
+}
+
+func mergeUniqueEdgeSummaries(primary, secondary []EdgeSummary) []EdgeSummary {
+	seen := make(map[string]bool, len(primary)+len(secondary))
+	out := make([]EdgeSummary, 0, len(primary)+len(secondary))
+	add := func(e EdgeSummary) {
+		key := fmt.Sprintf("%s|%s|%s|%d", e.Kind, e.SrcQName, e.DstQName, e.Line)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, e)
+	}
+	for _, e := range primary {
+		add(e)
+	}
+	for _, e := range secondary {
+		add(e)
+	}
+	return out
 }

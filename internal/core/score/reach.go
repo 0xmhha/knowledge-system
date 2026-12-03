@@ -154,6 +154,15 @@ func ComputeReachIndex(viewGen int64, symbols []model.Symbol, edges []model.Edge
 	}
 	pks = sortedPKs
 
+	isFileOrModule := make([]bool, n)
+	for _, sym := range symbols {
+		if sym.Kind == "file" || sym.Kind == "module" {
+			if idx, ok := pkToIdx[sym.SymPK]; ok {
+				isFileOrModule[idx] = true
+			}
+		}
+	}
+
 	fwdAdj := make([][]int, n)
 	revAdj := make([][]int, n)
 	undirAdj := make([][]int, n)
@@ -171,6 +180,12 @@ func ComputeReachIndex(viewGen int64, symbols []model.Symbol, edges []model.Edge
 		si, ok1 := pkToIdx[e.SrcPK]
 		di, ok2 := pkToIdx[e.DstPK]
 		if !ok1 || !ok2 {
+			continue
+		}
+		// Skip structural file/module containment (e.g. file -> fn) so files/packages
+		// do not pollute symbol blast-radius, while preserving type/message/service
+		// containment (e.g. Proto Message -> Field, Class -> Method).
+		if e.KindID == model.EdgeContains && isFileOrModule[si] {
 			continue
 		}
 		fwdAdj[si] = append(fwdAdj[si], di)
@@ -435,6 +450,13 @@ func isReachDependentEdge(kind model.EdgeKindID) bool {
 		model.EdgeRecvsFrom,
 		model.EdgeTriggers,
 		model.EdgeFlowsTo,
+		model.EdgeRegisters,
+		model.EdgeLinksTo,
+		model.EdgeBindsTo,
+		model.EdgeServes,
+		model.EdgeRequests,
+		model.EdgeContains,
+		model.EdgeExports,
 		model.EdgeRPCCalls,
 		model.EdgeHTTPCalls,
 		model.EdgeGRPCCalls:

@@ -250,11 +250,18 @@ func looksLikeGRPCClientContainer(container, filePath string) bool {
 
 func looksLikeClientTargetExpr(expr string) bool {
 	low := strings.ToLower(expr)
-	return strings.Contains(low, "client.") || strings.Contains(low, "stub.") || strings.Contains(low, "grpc")
+	return strings.Contains(low, "client.") ||
+		strings.Contains(low, "stub.") ||
+		strings.Contains(low, "grpc") ||
+		strings.Contains(low, "rpc.") ||
+		strings.Contains(low, "service.")
 }
 
 func trailingMemberIdent(expr string) string {
 	expr = strings.TrimSpace(expr)
+	if paren := strings.IndexByte(expr, '('); paren >= 0 {
+		expr = strings.TrimSpace(expr[:paren])
+	}
 	if idx := strings.LastIndexByte(expr, '.'); idx >= 0 {
 		return strings.TrimSpace(expr[idx+1:])
 	}
@@ -333,22 +340,79 @@ func (*ProtoFrontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, 
 		ConfigID:     scope.ConfigID,
 		Dependencies: make(map[string][]string),
 	}
+
+	type parsedProto struct {
+		rel string
+		res protoParseResult
+	}
+	parsed := make([]parsedProto, 0, len(scope.Files))
+	globalMsgByName := make(map[string]string)
+	msgFileByID := make(map[string]string)
 	pkgSet := make(map[string]bool)
+
 	for _, sf := range scope.Files {
 		rel := filepath.ToSlash(sf.Path)
-		if len(changedSet) > 0 && !changedSet[rel] {
-			continue
-		}
 		raw, err := readLinkerScopedContent(scope.Root, sf)
 		if err != nil {
 			return spi.SemanticUnit{}, fmt.Errorf("frontends/linkers: read %s: %w", sf.Path, err)
 		}
-		fu := ParseProto(sf, raw)
-		if fu.Package != "" {
-			pkgSet[fu.Package] = true
+		pr := parseProtoDetailed(sf, raw)
+		if pr.unit.Package != "" {
+			pkgSet[pr.unit.Package] = true
 		}
-		unit.Symbols = append(unit.Symbols, fu.Symbols...)
-		unit.Edges = append(unit.Edges, fu.Edges...)
+		for name, id := range pr.msgSymByName {
+			if _, exists := globalMsgByName[name]; !exists {
+				globalMsgByName[name] = id
+			}
+			if pr.unit.Package != "" {
+				globalMsgByName[pr.unit.Package+"."+name] = id
+			}
+			msgFileByID[id] = rel
+		}
+		parsed = append(parsed, parsedProto{rel: rel, res: pr})
+	}
+
+	edgeSeen := make(map[string]bool)
+	addUnitEdge := func(e spi.EdgeSpec) {
+		key := fmt.Sprintf("%s|%d|%s|%d|%s", e.SrcSymbolID, e.KindID, e.DstSymbolID, e.Line, e.DispatchKind)
+		if edgeSeen[key] {
+			return
+		}
+		edgeSeen[key] = true
+		unit.Edges = append(unit.Edges, e)
+	}
+
+	for _, pp := range parsed {
+		isDirty := len(changedSet) == 0 || changedSet[pp.rel]
+		if isDirty {
+			unit.Symbols = append(unit.Symbols, pp.res.unit.Symbols...)
+			for _, e := range pp.res.unit.Edges {
+				addUnitEdge(e)
+			}
+		}
+		for _, pending := range pp.res.pendingRPCs {
+			for _, typName := range []string{pending.reqType, pending.respType} {
+				targetID := resolveProtoMessageID(typName, pp.res.unit.Package, pp.res.msgSymByName)
+				if targetID == "" {
+					targetID = resolveProtoMessageID(typName, pp.res.unit.Package, globalMsgByName)
+				}
+				if targetID == "" {
+					continue
+				}
+				dstFile := msgFileByID[targetID]
+				if len(changedSet) > 0 && !isDirty && !changedSet[dstFile] {
+					continue
+				}
+				addUnitEdge(spi.EdgeSpec{
+					SrcSymbolID:  pending.rpcID,
+					DstSymbolID:  targetID,
+					KindID:       model.EdgeUsesType,
+					Line:         pending.line,
+					Provenance:   spi.TierASTStructural,
+					DispatchKind: "proto_rpc_param",
+				})
+			}
+		}
 	}
 	for p := range pkgSet {
 		unit.Packages = append(unit.Packages, p)
@@ -400,8 +464,48 @@ var (
 	protoFieldRe   = regexp.MustCompile(`^\s*(?:repeated\s+|optional\s+|required\s+)?([A-Za-z0-9_.<>]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\d+`)
 )
 
+type pendingProtoRPC struct {
+	rpcID    string
+	reqType  string
+	respType string
+	line     int
+}
+
+type protoParseResult struct {
+	unit         spi.FastUnit
+	msgSymByName map[string]string
+	pendingRPCs  []pendingProtoRPC
+}
+
+func resolveProtoMessageID(typName, pkgName string, msgSymByName map[string]string) string {
+	t := strings.TrimSpace(strings.TrimPrefix(typName, "."))
+	if t == "" {
+		return ""
+	}
+	if id, ok := msgSymByName[t]; ok {
+		return id
+	}
+	if pkgName != "" {
+		if short, ok := strings.CutPrefix(t, pkgName+"."); ok {
+			if id, ok := msgSymByName[short]; ok {
+				return id
+			}
+		}
+	}
+	if dot := strings.LastIndexByte(t, '.'); dot >= 0 {
+		if id, ok := msgSymByName[t[dot+1:]]; ok {
+			return id
+		}
+	}
+	return ""
+}
+
 // ParseProto parses Protobuf services, RPCs, messages, enums, and fields into a FastUnit.
 func ParseProto(sf spi.ScopedFile, content []byte) spi.FastUnit {
+	return parseProtoDetailed(sf, content).unit
+}
+
+func parseProtoDetailed(sf spi.ScopedFile, content []byte) protoParseResult {
 	rel := filepath.ToSlash(sf.Path)
 	layer := sf.Layer
 	if layer == "" {
@@ -417,6 +521,7 @@ func ParseProto(sf spi.ScopedFile, content []byte) spi.FastUnit {
 	}
 	var stack []scopeItem
 	msgSymByName := make(map[string]string)
+	var pendingRPCs []pendingProtoRPC
 
 	inBlockComment := false
 	for idx, rawLine := range lines {
@@ -458,8 +563,10 @@ func ParseProto(sf spi.ScopedFile, content []byte) spi.FastUnit {
 		} else if m := protoMessageRe.FindStringSubmatch(trim); len(m) == 2 {
 			msgName := m[1]
 			fullName := msgName
+			var parentMsgID string
 			if len(stack) > 0 && stack[len(stack)-1].kind == "message" {
 				fullName = stack[len(stack)-1].name + "." + msgName
+				parentMsgID = stack[len(stack)-1].id
 			}
 			id := identity.Format(identity.Parts{Lang: identity.LangProto, ModuleID: rel, SymbolPath: fullName})
 			msgSymByName[msgName] = id
@@ -480,6 +587,16 @@ func ParseProto(sf spi.ScopedFile, content []byte) spi.FastUnit {
 				Provenance:    spi.TierASTStructural,
 				IsReachable:   true,
 			})
+			if parentMsgID != "" {
+				fu.Edges = append(fu.Edges, spi.EdgeSpec{
+					SrcSymbolID:  parentMsgID,
+					DstSymbolID:  id,
+					KindID:       model.EdgeContains,
+					Line:         lineNo,
+					Provenance:   spi.TierASTStructural,
+					DispatchKind: "proto_message",
+				})
+			}
 			stack = append(stack, scopeItem{kind: "message", name: fullName, id: id})
 			if strings.Contains(trim, "}") {
 				stack = stack[:len(stack)-1]
@@ -537,17 +654,12 @@ func ParseProto(sf spi.ScopedFile, content []byte) spi.FastUnit {
 					Line:        lineNo,
 					Provenance:  spi.TierASTStructural,
 				})
-				for _, typName := range []string{reqType, respType} {
-					if targetID, ok := msgSymByName[typName]; ok {
-						fu.Edges = append(fu.Edges, spi.EdgeSpec{
-							SrcSymbolID: id,
-							DstSymbolID: targetID,
-							KindID:      model.EdgeUsesType,
-							Line:        lineNo,
-							Provenance:  spi.TierASTStructural,
-						})
-					}
-				}
+				pendingRPCs = append(pendingRPCs, pendingProtoRPC{
+					rpcID:    id,
+					reqType:  reqType,
+					respType: respType,
+					line:     lineNo,
+				})
 			}
 		} else if len(stack) > 0 && stack[len(stack)-1].kind == "message" {
 			if m := protoFieldRe.FindStringSubmatch(trim); len(m) == 3 {
@@ -571,6 +683,14 @@ func ParseProto(sf spi.ScopedFile, content []byte) spi.FastUnit {
 					Provenance:    spi.TierASTStructural,
 					IsReachable:   true,
 				})
+				fu.Edges = append(fu.Edges, spi.EdgeSpec{
+					SrcSymbolID:  msg.id,
+					DstSymbolID:  id,
+					KindID:       model.EdgeContains,
+					Line:         lineNo,
+					Provenance:   spi.TierASTStructural,
+					DispatchKind: "proto_field",
+				})
 			}
 		}
 
@@ -593,7 +713,28 @@ func ParseProto(sf spi.ScopedFile, content []byte) spi.FastUnit {
 			}
 		}
 	}
-	return fu
+
+	// Resolve RPC request/response message edges after all messages in file are collected.
+	for _, pending := range pendingRPCs {
+		for _, typName := range []string{pending.reqType, pending.respType} {
+			if targetID := resolveProtoMessageID(typName, fu.Package, msgSymByName); targetID != "" {
+				fu.Edges = append(fu.Edges, spi.EdgeSpec{
+					SrcSymbolID:  pending.rpcID,
+					DstSymbolID:  targetID,
+					KindID:       model.EdgeUsesType,
+					Line:         pending.line,
+					Provenance:   spi.TierASTStructural,
+					DispatchKind: "proto_rpc_param",
+				})
+			}
+		}
+	}
+
+	return protoParseResult{
+		unit:         fu,
+		msgSymByName: msgSymByName,
+		pendingRPCs:  pendingRPCs,
+	}
 }
 
 func stripProtoLineComment(line string, inBlock *bool) string {

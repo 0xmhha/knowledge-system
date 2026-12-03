@@ -33,11 +33,18 @@ func renderBudgetedCard(card wire.Card, budgetTokens int) (string, wire.Card, in
 		case len(card.RelatedTests) > 2:
 			card.RelatedTests = card.RelatedTests[:len(card.RelatedTests)-1]
 			trimmed = true
-		case len(card.Relations) > 2:
-			card.Relations = card.Relations[:len(card.Relations)-1]
-			trimmed = true
 		case len(card.Bodies) > 1:
 			card.Bodies = card.Bodies[:len(card.Bodies)-1]
+			trimmed = true
+		case compactOneRelationSummary(&card, 64):
+			trimmed = true
+		case len(card.Relations) > 6:
+			card.Relations = card.Relations[:len(card.Relations)-1]
+			trimmed = true
+		case compactOneRelationSummary(&card, 0):
+			trimmed = true
+		case len(card.Relations) > 2:
+			card.Relations = card.Relations[:len(card.Relations)-1]
 			trimmed = true
 		case len(card.Relations) > 0:
 			card.Relations = card.Relations[:len(card.Relations)-1]
@@ -45,6 +52,11 @@ func renderBudgetedCard(card wire.Card, budgetTokens int) (string, wire.Card, in
 		case trimOneUnverifiedConstraint(&card):
 			trimmed = true
 		case trimOneLowAlert(&card):
+			trimmed = true
+		case len(card.RelatedTests) > 0:
+			card.RelatedTests = card.RelatedTests[:len(card.RelatedTests)-1]
+			trimmed = true
+		case trimTopBodyTail(&card, 20):
 			trimmed = true
 		}
 		if !trimmed {
@@ -64,6 +76,75 @@ func renderBudgetedCard(card wire.Card, budgetTokens int) (string, wire.Card, in
 		encoded = wire.FormatCard(card)
 	}
 	return encoded, card, used
+}
+
+func compactOneRelationSummary(card *wire.Card, maxChars int) bool {
+	bestIdx := -1
+	bestLen := maxChars
+	for i, r := range card.Relations {
+		if len(r.ElidedSummary) > bestLen {
+			bestLen = len(r.ElidedSummary)
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return false
+	}
+	if maxChars <= 0 {
+		card.Relations[bestIdx].ElidedSummary = ""
+		return true
+	}
+	card.Relations[bestIdx].ElidedSummary = shrinkSummaryToStub(card.Relations[bestIdx].ElidedSummary, maxChars)
+	return true
+}
+
+func shrinkSummaryToStub(s string, maxChars int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxChars {
+		return s
+	}
+	for _, sep := range []string{"{", " ; "} {
+		if idx := strings.Index(s, sep); idx >= 10 && idx <= maxChars {
+			return strings.TrimSpace(s[:idx])
+		}
+	}
+	if maxChars <= 3 {
+		return ""
+	}
+	return s[:maxChars-3] + "..."
+}
+
+func trimTopBodyTail(card *wire.Card, minLines int) bool {
+	if len(card.Bodies) == 0 || len(card.Bodies[0].Lines) <= minLines {
+		return false
+	}
+	b := &card.Bodies[0]
+	newLen := len(b.Lines) - 10
+	if newLen < minLines {
+		newLen = minLines
+	}
+	b.Lines = b.Lines[:newLen]
+	b.EndLine = b.Lines[newLen-1].Line
+	return true
+}
+
+func anchoredBodyLineCap(index, budgetTokens, defaultFirst, defaultRest int) int {
+	if budgetTokens > 0 && budgetTokens <= 2000 {
+		if index == 0 {
+			if defaultFirst > 45 {
+				return 45
+			}
+			return defaultFirst
+		}
+		if defaultRest > 25 {
+			return 25
+		}
+		return defaultRest
+	}
+	if index == 0 {
+		return defaultFirst
+	}
+	return defaultRest
 }
 
 func trimOneUnverifiedConstraint(card *wire.Card) bool {

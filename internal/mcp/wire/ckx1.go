@@ -86,6 +86,7 @@ type Relation struct {
 	Edge          string
 	Provenance    string
 	FromLine      int
+	SrcQName      string
 	TargetQName   string
 	File          string
 	Span          string
@@ -188,23 +189,48 @@ func BuildCardDocument(card Card) Document {
 		})
 	}
 	if len(card.Relations) > 0 {
+		hasSrcQName := false
+		for _, r := range card.Relations {
+			if r.SrcQName != "" {
+				hasSrcQName = true
+				break
+			}
+		}
+		fields := []string{"dir", "edge", "provenance", "from_line", "target_qname", "file", "span", "elided_summary"}
+		if hasSrcQName {
+			fields = []string{"dir", "edge", "provenance", "from_line", "src_qname", "target_qname", "file", "span", "elided_summary"}
+		}
 		rows := make([][]string, len(card.Relations))
 		for i, r := range card.Relations {
-			rows[i] = []string{
-				r.Dir,
-				r.Edge,
-				r.Provenance,
-				strconv.Itoa(r.FromLine),
-				r.TargetQName,
-				r.File,
-				r.Span,
-				r.ElidedSummary,
+			if hasSrcQName {
+				rows[i] = []string{
+					r.Dir,
+					r.Edge,
+					r.Provenance,
+					strconv.Itoa(r.FromLine),
+					r.SrcQName,
+					r.TargetQName,
+					r.File,
+					r.Span,
+					r.ElidedSummary,
+				}
+			} else {
+				rows[i] = []string{
+					r.Dir,
+					r.Edge,
+					r.Provenance,
+					strconv.Itoa(r.FromLine),
+					r.TargetQName,
+					r.File,
+					r.Span,
+					r.ElidedSummary,
+				}
 			}
 		}
 		doc.Sections = append(doc.Sections, Section{
 			Name:    "relations",
 			Comment: "SURROUNDING_GRAPH (AST-Elided Neighbors — signatures & relevant control/lock/write lines only)",
-			Fields:  []string{"dir", "edge", "provenance", "from_line", "target_qname", "file", "span", "elided_summary"},
+			Fields:  fields,
 			Rows:    rows,
 		})
 	}

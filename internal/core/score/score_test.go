@@ -509,3 +509,87 @@ func containsInt64(s []int64, target int64) bool {
 	}
 	return false
 }
+
+func TestComputeReachIndex_ExtendedCrossLangAndBarrelEdges(t *testing.T) {
+	// Scenario 1: Proto Field(1) <-contains- ProtoMessage(2) <-uses_type- ProtoRPC(3) <-serves- Server(4) & <-requests- Client(5)
+	// Also test file(90) -contains-> Field(1) is ignored so files do not pollute D1PKs.
+	protoField := model.Symbol{SymPK: 1, ViewGen: 1, SymbolID: "proto:api/tx.proto:TxReq.amount", Kind: "field", Name: "amount", SimpleName: "amount", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+	protoMsg := model.Symbol{SymPK: 2, ViewGen: 1, SymbolID: "proto:api/tx.proto:TxReq", Kind: "type", Name: "TxReq", SimpleName: "TxReq", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+	protoRPC := model.Symbol{SymPK: 3, ViewGen: 1, SymbolID: "proto:api/tx.proto:TxSvc.Submit", Kind: "callable", Name: "Submit", SimpleName: "Submit", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+	goServer := model.Symbol{SymPK: 4, ViewGen: 1, SymbolID: "go:app/srv:(*Server).Submit", Kind: "callable", Name: "Submit", SimpleName: "Submit", Layer: model.LayerProduction, Provenance: model.TierStaticFlow}
+	tsClient := model.Symbol{SymPK: 5, ViewGen: 1, SymbolID: "ts:web/api.ts:submitTx", Kind: "callable", Name: "submitTx", SimpleName: "submitTx", Layer: model.LayerProduction, Provenance: model.TierStaticFlow}
+	fileNode := model.Symbol{SymPK: 90, ViewGen: 1, SymbolID: "proto:api/tx.proto:<file>", Kind: "file", Name: "tx.proto", SimpleName: "tx.proto", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+
+	// Scenario 2: TS Util(10) <-exports- Barrel(11) <-calls- Component(12)
+	tsUtil := model.Symbol{SymPK: 10, ViewGen: 1, SymbolID: "ts:lib/util.ts:formatAmt", Kind: "callable", Name: "formatAmt", SimpleName: "formatAmt", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+	tsBarrel := model.Symbol{SymPK: 11, ViewGen: 1, SymbolID: "ts:lib/index.ts:<module>", Kind: "module", Name: "index", SimpleName: "index", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+	tsComp := model.Symbol{SymPK: 12, ViewGen: 1, SymbolID: "ts:ui/App.tsx:App", Kind: "callable", Name: "App", SimpleName: "App", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+
+	// Scenario 3: Solidity ABI binds_to, CGo links_to, callback registers
+	solFn := model.Symbol{SymPK: 20, ViewGen: 1, SymbolID: "sol:Vault.sol:Vault.deposit", Kind: "callable", Name: "deposit", SimpleName: "deposit", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+	goBind := model.Symbol{SymPK: 21, ViewGen: 1, SymbolID: "go:gov:(*Transactor).Deposit", Kind: "callable", Name: "Deposit", SimpleName: "Deposit", Layer: model.LayerProduction, Provenance: model.TierStaticFlow}
+	cSym := model.Symbol{SymPK: 30, ViewGen: 1, SymbolID: "c:ext:crypto_verify", Kind: "callable", Name: "crypto_verify", SimpleName: "crypto_verify", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+	goFFI := model.Symbol{SymPK: 31, ViewGen: 1, SymbolID: "go:crypto:Verify", Kind: "callable", Name: "Verify", SimpleName: "Verify", Layer: model.LayerProduction, Provenance: model.TierStaticFlow}
+	regSym := model.Symbol{SymPK: 40, ViewGen: 1, SymbolID: "c:net:register_ops", Kind: "callable", Name: "register_ops", SimpleName: "register_ops", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+	cbSym := model.Symbol{SymPK: 41, ViewGen: 1, SymbolID: "c:tu:net/rx.c:on_frame", Kind: "callable", Name: "on_frame", SimpleName: "on_frame", Layer: model.LayerProduction, Provenance: model.TierASTStructural}
+
+	symbols := []model.Symbol{
+		protoField, protoMsg, protoRPC, goServer, tsClient, fileNode,
+		tsUtil, tsBarrel, tsComp,
+		solFn, goBind, cSym, goFFI, regSym, cbSym,
+	}
+	edges := []model.Edge{
+		{ViewGen: 1, SrcPK: 90, DstPK: 1, KindID: model.EdgeContains, Provenance: model.TierASTStructural},
+		{ViewGen: 1, SrcPK: 2, DstPK: 1, KindID: model.EdgeContains, Provenance: model.TierASTStructural},
+		{ViewGen: 1, SrcPK: 3, DstPK: 2, KindID: model.EdgeUsesType, Provenance: model.TierASTStructural},
+		{ViewGen: 1, SrcPK: 4, DstPK: 3, KindID: model.EdgeServes, Provenance: model.TierStaticFlow, DispatchKind: "proto_grpc"},
+		{ViewGen: 1, SrcPK: 5, DstPK: 3, KindID: model.EdgeRequests, Provenance: model.TierStaticFlow, DispatchKind: "proto_grpc"},
+		{ViewGen: 1, SrcPK: 11, DstPK: 10, KindID: model.EdgeExports, Provenance: model.TierASTStructural, DispatchKind: "re_exports:formatAmt"},
+		{ViewGen: 1, SrcPK: 12, DstPK: 11, KindID: model.EdgeCalls, Provenance: model.TierASTStructural},
+		{ViewGen: 1, SrcPK: 21, DstPK: 20, KindID: model.EdgeBindsTo, Provenance: model.TierStaticFlow, DispatchKind: "sol_abi"},
+		{ViewGen: 1, SrcPK: 31, DstPK: 30, KindID: model.EdgeLinksTo, Provenance: model.TierStaticFlow, DispatchKind: "cgo_ffi"},
+		{ViewGen: 1, SrcPK: 41, DstPK: 40, KindID: model.EdgeRegisters, Provenance: model.TierASTStructural},
+	}
+
+	entries := score.ComputeReachIndex(1, symbols, edges, score.DefaultReachOptions())
+	byPK := make(map[int64]model.ReachEntry, len(entries))
+	for _, e := range entries {
+		byPK[e.TargetPK] = e
+	}
+
+	// Proto field -> Message (D1), RPC (D2), Server & Client (D3Count=2); file node 90 excluded.
+	fEntry := byPK[1]
+	if !reflect.DeepEqual(fEntry.D1PKs, []int64{2}) {
+		t.Fatalf("Proto field D1PKs = %v, want [2] (file node must not pollute)", fEntry.D1PKs)
+	}
+	if !reflect.DeepEqual(fEntry.D2PKs, []int64{3}) {
+		t.Fatalf("Proto field D2PKs = %v, want [3]", fEntry.D2PKs)
+	}
+	if fEntry.D3Count != 2 {
+		t.Fatalf("Proto field D3Count = %d, want 2 (Server + Client via EdgeServes/EdgeRequests)", fEntry.D3Count)
+	}
+
+	// Proto RPC directly sees Server(4) and Client(5) in D1PKs.
+	if !reflect.DeepEqual(byPK[3].D1PKs, []int64{4, 5}) {
+		t.Fatalf("Proto RPC D1PKs = %v, want [4 5]", byPK[3].D1PKs)
+	}
+
+	// TS Util -> Barrel(11) in D1, Component(12) in D2.
+	if !reflect.DeepEqual(byPK[10].D1PKs, []int64{11}) {
+		t.Fatalf("TS Util D1PKs = %v, want [11]", byPK[10].D1PKs)
+	}
+	if !reflect.DeepEqual(byPK[10].D2PKs, []int64{12}) {
+		t.Fatalf("TS Util D2PKs = %v, want [12]", byPK[10].D2PKs)
+	}
+
+	// Solidity ABI, CGo FFI, Registers.
+	if !reflect.DeepEqual(byPK[20].D1PKs, []int64{21}) {
+		t.Fatalf("Solidity fn D1PKs = %v, want [21] (EdgeBindsTo)", byPK[20].D1PKs)
+	}
+	if !reflect.DeepEqual(byPK[30].D1PKs, []int64{31}) {
+		t.Fatalf("CGo extern D1PKs = %v, want [31] (EdgeLinksTo)", byPK[30].D1PKs)
+	}
+	if !reflect.DeepEqual(byPK[40].D1PKs, []int64{41}) {
+		t.Fatalf("Registry D1PKs = %v, want [41] (EdgeRegisters)", byPK[40].D1PKs)
+	}
+}

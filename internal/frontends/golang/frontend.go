@@ -824,10 +824,57 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 	type namedTypeCandidate struct {
 		symID   string
 		typ     types.Type
+		fset    *token.FileSet
 		fileRel string
 		layer   model.Layer
 	}
 	var namedTypes []namedTypeCandidate
+
+	type funcRegTarget struct {
+		symID   string
+		name    string
+		pkgPath string
+	}
+	type pendingRegEdge struct {
+		srcSymID string
+		srcFile  string
+		line     int
+		target   funcRegTarget
+	}
+	varRegs := make(map[string][]funcRegTarget)
+	varRegSeen := make(map[string]map[string]bool)
+	var pendingRegEdges []pendingRegEdge
+
+	addFuncReg := func(varKey string, fn *types.Func, srcSymID, srcFile string, line int) {
+		if varKey == "" || fn == nil {
+			return
+		}
+		fn = fn.Origin()
+		calleeID := formatTypeFuncSymbolID(fn)
+		if calleeID == "" {
+			return
+		}
+		pkgPath := "builtin"
+		if fn.Pkg() != nil && fn.Pkg().Path() != "" {
+			pkgPath = fn.Pkg().Path()
+		}
+		tgt := funcRegTarget{symID: calleeID, name: fn.Name(), pkgPath: pkgPath}
+		if varRegSeen[varKey] == nil {
+			varRegSeen[varKey] = make(map[string]bool)
+		}
+		if !varRegSeen[varKey][calleeID] {
+			varRegSeen[varKey][calleeID] = true
+			varRegs[varKey] = append(varRegs[varKey], tgt)
+		}
+		if srcSymID != "" {
+			pendingRegEdges = append(pendingRegEdges, pendingRegEdge{
+				srcSymID: srcSymID,
+				srcFile:  srcFile,
+				line:     line,
+				target:   tgt,
+			})
+		}
+	}
 
 	// Pass 1: Collect declarations for all in-scope files in loaded packages.
 	for _, p := range loadedPkgs {
@@ -900,6 +947,7 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 									namedTypes = append(namedTypes, namedTypeCandidate{
 										symID:   symID,
 										typ:     def.Type(),
+										fset:    p.Fset,
 										fileRel: relPath,
 										layer:   layer,
 									})
@@ -1038,7 +1086,7 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 							if doc == nil && len(d.Specs) == 1 {
 								doc = d.Doc
 							}
-							for _, ident := range s.Names {
+							for idx, ident := range s.Names {
 								if ident == nil || ident.Name == "_" {
 									continue
 								}
@@ -1050,6 +1098,12 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 								inScopeSymIDs[symID] = layer
 								fileLayerBySym[symID] = layer
 								symFileByID[symID] = relPath
+								if d.Tok == token.VAR && idx < len(s.Values) && s.Values[idx] != nil {
+									if vr, ok := p.TypesInfo.Defs[ident].(*types.Var); ok && vr != nil {
+										varKey := formatTypeVarSymbolID(vr, "")
+										collectCompositeFuncRegs(p, s.Values[idx], varKey, symID, relPath, addFuncReg)
+									}
+								}
 								if emit {
 									sig := d.Tok.String() + " " + ident.Name
 									if def := p.TypesInfo.Defs[ident]; def != nil && def.Type() != nil {
@@ -1195,10 +1249,58 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 		unit.Edges = append(unit.Edges, e)
 	}
 
-	// Pass 2: Implements edges between concrete types and interfaces in scope.
+	// Pass 2: Implements edges between concrete types and interfaces in scope,
+	// and Extends edges for embedded struct/interface fields.
 	for _, nt := range namedTypes {
 		if nt.typ == nil {
 			continue
+		}
+		if st, ok := nt.typ.Underlying().(*types.Struct); ok {
+			for i := 0; i < st.NumFields(); i++ {
+				f := st.Field(i)
+				if !f.Embedded() {
+					continue
+				}
+				ft := types.Unalias(f.Type())
+				if ptr, isPtr := ft.(*types.Pointer); isPtr {
+					ft = types.Unalias(ptr.Elem())
+				}
+				embNamed, ok := ft.(*types.Named)
+				if !ok || embNamed.Obj() == nil {
+					continue
+				}
+				embNamed = embNamed.Origin()
+				obj := embNamed.Obj()
+				pkgPath := "builtin"
+				if obj.Pkg() != nil && obj.Pkg().Path() != "" {
+					pkgPath = obj.Pkg().Path()
+				}
+				embID := identity.Format(identity.Parts{
+					Lang:       identity.LangGo,
+					ModuleID:   pkgPath,
+					SymbolPath: obj.Name(),
+				})
+				if len(dirtySet) == 0 || dirtySet[nt.fileRel] || (symFileByID[embID] != "" && dirtySet[symFileByID[embID]]) {
+					extKind := "type"
+					extLangKind := "Go External Type"
+					switch embNamed.Underlying().(type) {
+					case *types.Struct:
+						extLangKind = "Go External Struct"
+					case *types.Interface:
+						extKind = "interface"
+						extLangKind = "Go External Interface"
+					}
+					ensureExternal(embID, obj.Name(), extKind, extLangKind, pkgPath)
+					addEdge(spi.EdgeSpec{
+						SrcSymbolID:  nt.symID,
+						DstSymbolID:  embID,
+						KindID:       model.EdgeExtends,
+						Line:         posLine(nt.fset, f.Pos()),
+						Provenance:   spi.TierCompilerVerified,
+						DispatchKind: "embed",
+					})
+				}
+			}
 		}
 		ptrTyp := types.NewPointer(nt.typ)
 		for _, ic := range ifaces {
@@ -1218,20 +1320,119 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 		}
 	}
 
-	// Pass 3: Function body analysis (calls, invokes, field reads/writes, concurrency, StmtFacts, unresolved).
+	// Pass 3: Function body analysis (calls, invokes, field reads/writes, concurrency,
+	// function-value registries, field-channel aliasing, StmtFacts, unresolved).
+	type funcValueCallSite struct {
+		callerSymID string
+		callerFile  string
+		varKey      string
+		line        int
+	}
+	type chanOpSite struct {
+		symID   string
+		fileRel string
+		line    int
+	}
+	var funcValCalls []funcValueCallSite
+	chanSends := make(map[string][]chanOpSite)
+	chanRecvs := make(map[string][]chanOpSite)
+
 	invokedIfaces := make(map[string]bool)
 	for _, b := range bodies {
-		if !b.emitBody {
+		res := analyzeBodySemantic(b.pkg, b.decl.Body, b.ownerSymID, b.layer, b.emitBody, ensureExternal)
+		if b.emitBody {
+			unit.StmtFacts = append(unit.StmtFacts, res.facts...)
+			for _, e := range res.edges {
+				addEdge(e)
+			}
+			unit.UnresolvedRefs = append(unit.UnresolvedRefs, res.unres...)
+			for id := range res.invoked {
+				invokedIfaces[id] = true
+			}
+		}
+		for _, reg := range res.funcRegs {
+			addFuncReg(reg.varKey, reg.fn, b.ownerSymID, b.relPath, reg.line)
+		}
+		for _, fc := range res.funcValCalls {
+			funcValCalls = append(funcValCalls, funcValueCallSite{
+				callerSymID: b.ownerSymID,
+				callerFile:  b.relPath,
+				varKey:      fc.varKey,
+				line:        fc.line,
+			})
+		}
+		for _, cs := range res.chanFieldSends {
+			chanSends[cs.chID] = append(chanSends[cs.chID], chanOpSite{
+				symID:   b.ownerSymID,
+				fileRel: b.relPath,
+				line:    cs.line,
+			})
+		}
+		for _, cr := range res.chanFieldRecvs {
+			chanRecvs[cr.chID] = append(chanRecvs[cr.chID], chanOpSite{
+				symID:   b.ownerSymID,
+				fileRel: b.relPath,
+				line:    cr.line,
+			})
+		}
+	}
+
+	// Emit EdgeRegisters (func_value) from variable/initializer symbols to registered callees.
+	for _, pr := range pendingRegEdges {
+		dstFile := symFileByID[pr.target.symID]
+		if len(dirtySet) == 0 || dirtySet[pr.srcFile] || (dstFile != "" && dirtySet[dstFile]) {
+			ensureExternal(pr.target.symID, pr.target.name, "callable", "Go External Callable", pr.target.pkgPath)
+			addEdge(spi.EdgeSpec{
+				SrcSymbolID:  pr.srcSymID,
+				DstSymbolID:  pr.target.symID,
+				KindID:       model.EdgeRegisters,
+				Line:         pr.line,
+				Provenance:   spi.TierStaticFlow,
+				DispatchKind: "func_value",
+			})
+		}
+	}
+
+	// Emit EdgeDispatchesTo (func_value) from m[k](...) callers to registered target functions.
+	for _, fc := range funcValCalls {
+		for _, tgt := range varRegs[fc.varKey] {
+			dstFile := symFileByID[tgt.symID]
+			if len(dirtySet) == 0 || dirtySet[fc.callerFile] || (dstFile != "" && dirtySet[dstFile]) {
+				ensureExternal(tgt.symID, tgt.name, "callable", "Go External Callable", tgt.pkgPath)
+				addEdge(spi.EdgeSpec{
+					SrcSymbolID:  fc.callerSymID,
+					DstSymbolID:  tgt.symID,
+					KindID:       model.EdgeDispatchesTo,
+					Line:         fc.line,
+					Provenance:   spi.TierStaticFlow,
+					DispatchKind: "func_value",
+				})
+			}
+		}
+	}
+
+	// Emit EdgeTriggers (chan_field) from senders on a channel field C to receivers on C.
+	for chID, sends := range chanSends {
+		recvs := chanRecvs[chID]
+		if len(recvs) == 0 {
 			continue
 		}
-		facts, edges, unres, invoked := analyzeBodySemantic(b.pkg, b.decl.Body, b.ownerSymID, b.layer, ensureExternal)
-		unit.StmtFacts = append(unit.StmtFacts, facts...)
-		for _, e := range edges {
-			addEdge(e)
-		}
-		unit.UnresolvedRefs = append(unit.UnresolvedRefs, unres...)
-		for id := range invoked {
-			invokedIfaces[id] = true
+		for _, s := range sends {
+			for _, r := range recvs {
+				if s.symID == r.symID {
+					continue
+				}
+				if len(dirtySet) == 0 || dirtySet[s.fileRel] || dirtySet[r.fileRel] {
+					addEdge(spi.EdgeSpec{
+						SrcSymbolID:  s.symID,
+						DstSymbolID:  r.symID,
+						KindID:       model.EdgeTriggers,
+						Line:         s.line,
+						Provenance:   spi.TierStaticFlow,
+						DispatchKind: "chan_field",
+					})
+				}
+			}
 		}
 	}
 
@@ -1395,14 +1596,50 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 	return unit, nil
 }
 
+type bodyFuncReg struct {
+	varKey string
+	fn     *types.Func
+	line   int
+}
+
+type bodyFuncValCall struct {
+	varKey string
+	line   int
+}
+
+type bodyChanOp struct {
+	chID string
+	line int
+}
+
+type bodyAnalysisResult struct {
+	facts          []spi.StmtFactSpec
+	edges          []spi.EdgeSpec
+	unres          []spi.UnresolvedRefSpec
+	invoked        map[string]bool
+	funcRegs       []bodyFuncReg
+	funcValCalls   []bodyFuncValCall
+	chanFieldSends []bodyChanOp
+	chanFieldRecvs []bodyChanOp
+}
+
 func analyzeBodySemantic(
 	pkg *packages.Package,
 	body *ast.BlockStmt,
 	ownerSymID string,
 	layer model.Layer,
+	emitBody bool,
 	ensureExternal func(symID, name, kind, langKind, pkgPath string),
-) (facts []spi.StmtFactSpec, edges []spi.EdgeSpec, unres []spi.UnresolvedRefSpec, invoked map[string]bool) {
-	invoked = make(map[string]bool)
+) bodyAnalysisResult {
+	res := bodyAnalysisResult{
+		invoked: make(map[string]bool),
+	}
+	ensureExt := func(symID, name, kind, langKind, pkgPath string) {
+		if emitBody && ensureExternal != nil {
+			ensureExternal(symID, name, kind, langKind, pkgPath)
+		}
+	}
+
 	fset := pkg.Fset
 	var parentStack []int
 	loopDepth := 0
@@ -1426,9 +1663,12 @@ func analyzeBodySemantic(
 		return parentStack[len(parentStack)-1]
 	}
 	pushFact := func(kind model.FactKindID, start, end int, targetID, meta string, flags uint32) int {
+		if !emitBody {
+			return -1
+		}
 		id := ord
 		ord++
-		facts = append(facts, spi.StmtFactSpec{
+		res.facts = append(res.facts, spi.StmtFactSpec{
 			OwnerSymbolID:  ownerSymID,
 			StmtOrd:        id,
 			ParentOrd:      parentOrd(),
@@ -1460,33 +1700,45 @@ func analyzeBodySemantic(
 		if v.Pkg() != nil {
 			pkgPath = v.Pkg().Path()
 		}
-		ensureExternal(fID, v.Name(), "field", "Go External Field", pkgPath)
+		ensureExt(fID, v.Name(), "field", "Go External Field", pkgPath)
 		return fID, v.Name()
 	}
 
-	resolveChanOrVarTarget := func(expr ast.Expr) string {
+	type chanTarget struct {
+		symID   string
+		isField bool
+	}
+	localChanAlias := make(map[*types.Var]chanTarget)
+	localFuncAlias := make(map[*types.Var]string)
+
+	resolveChanOrVarTarget := func(expr ast.Expr) (string, bool) {
 		if expr == nil || pkg.TypesInfo == nil {
-			return ""
+			return "", false
 		}
-		switch x := expr.(type) {
+		switch x := unwrapParensExpr(expr).(type) {
 		case *ast.SelectorExpr:
 			fid, _ := resolveSelectorField(x)
 			if fid != "" {
-				return fid
+				return fid, true
 			}
 			if v, ok := pkg.TypesInfo.Uses[x.Sel].(*types.Var); ok && v.Pkg() != nil && !v.IsField() && isPackageLevelVar(v) {
 				vid := formatTypeVarSymbolID(v, "")
-				ensureExternal(vid, v.Name(), "variable", "Go External Variable", v.Pkg().Path())
-				return vid
+				ensureExt(vid, v.Name(), "variable", "Go External Variable", v.Pkg().Path())
+				return vid, false
 			}
 		case *ast.Ident:
-			if v, ok := pkg.TypesInfo.Uses[x].(*types.Var); ok && v.Pkg() != nil && isPackageLevelVar(v) {
-				vid := formatTypeVarSymbolID(v, "")
-				ensureExternal(vid, v.Name(), "variable", "Go External Variable", v.Pkg().Path())
-				return vid
+			if v, ok := pkg.TypesInfo.Uses[x].(*types.Var); ok {
+				if alias, ok := localChanAlias[v]; ok {
+					return alias.symID, alias.isField
+				}
+				if v.Pkg() != nil && isPackageLevelVar(v) {
+					vid := formatTypeVarSymbolID(v, "")
+					ensureExt(vid, v.Name(), "variable", "Go External Variable", v.Pkg().Path())
+					return vid, false
+				}
 			}
 		}
-		return ""
+		return "", false
 	}
 
 	// Track LHS expressions of assignments/incdec to distinguish writes from reads.
@@ -1507,6 +1759,60 @@ func analyzeBodySemantic(
 		return true
 	})
 
+	recordFuncReg := func(varKey string, fn *types.Func, _ string, _ string, line int) {
+		if varKey == "" || fn == nil {
+			return
+		}
+		res.funcRegs = append(res.funcRegs, bodyFuncReg{
+			varKey: varKey,
+			fn:     fn,
+			line:   line,
+		})
+	}
+
+	recordVarAssignment := func(lhs, rhs ast.Expr) {
+		if lhs == nil || rhs == nil || pkg.TypesInfo == nil {
+			return
+		}
+		uLhs := unwrapParensExpr(lhs)
+		uRhs := unwrapParensExpr(rhs)
+
+		// 1. Track local channel alias: ch := b.events
+		if id, ok := uLhs.(*ast.Ident); ok {
+			var v *types.Var
+			if def, ok := pkg.TypesInfo.Defs[id].(*types.Var); ok {
+				v = def
+			} else if use, ok := pkg.TypesInfo.Uses[id].(*types.Var); ok {
+				v = use
+			}
+			if v != nil {
+				if chID, isField := resolveChanOrVarTarget(uRhs); chID != "" {
+					localChanAlias[v] = chanTarget{symID: chID, isField: isField}
+				}
+				if idxRhs, ok := uRhs.(*ast.IndexExpr); ok {
+					if srcKey := resolveVarKey(pkg, idxRhs.X, ownerSymID); srcKey != "" {
+						localFuncAlias[v] = srcKey
+					}
+				}
+			}
+		}
+
+		// 2. Map/slice index assignment: m[k] = handlerFn (or composite literal).
+		if idxLhs, ok := uLhs.(*ast.IndexExpr); ok {
+			if varKey := resolveVarKey(pkg, idxLhs.X, ownerSymID); varKey != "" {
+				collectCompositeFuncRegs(pkg, uRhs, varKey, ownerSymID, "", recordFuncReg)
+			}
+			return
+		}
+
+		// 3. Direct composite literal assignment: m = map[K]func(){...} or r.handlers = ...
+		if _, isComp := uRhs.(*ast.CompositeLit); isComp {
+			if varKey := resolveVarKey(pkg, uLhs, ownerSymID); varKey != "" {
+				collectCompositeFuncRegs(pkg, uRhs, varKey, ownerSymID, "", recordFuncReg)
+			}
+		}
+	}
+
 	recordCall := func(call *ast.CallExpr, inGoStmt bool) {
 		line := posLine(fset, call.Pos())
 		endLine := posLine(fset, call.End())
@@ -1515,8 +1821,8 @@ func analyzeBodySemantic(
 		if id, ok := call.Fun.(*ast.Ident); ok {
 			if _, isBuiltin := pkg.TypesInfo.Uses[id].(*types.Builtin); isBuiltin {
 				if id.Name == "close" && len(call.Args) == 1 {
-					if chID := resolveChanOrVarTarget(call.Args[0]); chID != "" {
-						edges = append(edges, spi.EdgeSpec{
+					if chID, _ := resolveChanOrVarTarget(call.Args[0]); chID != "" {
+						res.edges = append(res.edges, spi.EdgeSpec{
 							SrcSymbolID: ownerSymID,
 							DstSymbolID: chID,
 							KindID:      model.EdgeCloses,
@@ -1537,14 +1843,14 @@ func analyzeBodySemantic(
 			if fn.Pkg() != nil {
 				pkgPath = fn.Pkg().Path()
 			}
-			ensureExternal(targetID, fn.Name(), "callable", "Go External Callable", pkgPath)
+			ensureExt(targetID, fn.Name(), "callable", "Go External Callable", pkgPath)
 
 			edgeKind := model.EdgeCalls
 			if isIface {
 				edgeKind = model.EdgeInvokes
-				invoked[targetID] = true
+				res.invoked[targetID] = true
 			}
-			edges = append(edges, spi.EdgeSpec{
+			res.edges = append(res.edges, spi.EdgeSpec{
 				SrcSymbolID: ownerSymID,
 				DstSymbolID: targetID,
 				KindID:      edgeKind,
@@ -1552,7 +1858,7 @@ func analyzeBodySemantic(
 				Provenance:  spi.TierCompilerVerified,
 			})
 			if inGoStmt {
-				edges = append(edges, spi.EdgeSpec{
+				res.edges = append(res.edges, spi.EdgeSpec{
 					SrcSymbolID: ownerSymID,
 					DstSymbolID: targetID,
 					KindID:      model.EdgeSpawns,
@@ -1563,13 +1869,13 @@ func analyzeBodySemantic(
 
 			// Lock acquire / release detection.
 			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && isSyncMutexMethod(fn) {
-				lockTarget := resolveChanOrVarTarget(sel.X)
+				lockTarget, _ := resolveChanOrVarTarget(sel.X)
 				switch fn.Name() {
 				case "Lock", "RLock":
 					pushFact(model.FactLockAcq, line, endLine, lockTarget, fn.Name(), currentFlags())
 					lockDepth++
 					if lockTarget != "" {
-						edges = append(edges, spi.EdgeSpec{
+						res.edges = append(res.edges, spi.EdgeSpec{
 							SrcSymbolID: ownerSymID,
 							DstSymbolID: lockTarget,
 							KindID:      model.EdgeAcquiresLock,
@@ -1584,7 +1890,7 @@ func analyzeBodySemantic(
 					}
 					pushFact(model.FactLockRel, line, endLine, lockTarget, fn.Name(), currentFlags())
 					if lockTarget != "" {
-						edges = append(edges, spi.EdgeSpec{
+						res.edges = append(res.edges, spi.EdgeSpec{
 							SrcSymbolID: ownerSymID,
 							DstSymbolID: lockTarget,
 							KindID:      model.EdgeReleasesLock,
@@ -1604,10 +1910,37 @@ func analyzeBodySemantic(
 			return
 		}
 
+		// Function-value index call m[k](...), struct field call s.fn(...), or aliased local h := m[k]; h(...).
+		switch fun := unwrapParensExpr(call.Fun).(type) {
+		case *ast.IndexExpr:
+			if varKey := resolveVarKey(pkg, fun.X, ownerSymID); varKey != "" {
+				res.funcValCalls = append(res.funcValCalls, bodyFuncValCall{
+					varKey: varKey,
+					line:   line,
+				})
+			}
+		case *ast.SelectorExpr:
+			if varKey := resolveVarKey(pkg, fun, ownerSymID); varKey != "" {
+				res.funcValCalls = append(res.funcValCalls, bodyFuncValCall{
+					varKey: varKey,
+					line:   line,
+				})
+			}
+		case *ast.Ident:
+			if v, ok := pkg.TypesInfo.Uses[fun].(*types.Var); ok {
+				if srcKey := localFuncAlias[v]; srcKey != "" {
+					res.funcValCalls = append(res.funcValCalls, bodyFuncValCall{
+						varKey: srcKey,
+						line:   line,
+					})
+				}
+			}
+		}
+
 		// Dynamic call through function value, closure, or unresolved expr.
 		written := exprStringCompact(call.Fun)
-		if written != "" {
-			unres = append(unres, spi.UnresolvedRefSpec{
+		if written != "" && emitBody {
+			res.unres = append(res.unres, spi.UnresolvedRefSpec{
 				SrcSymbolID:   ownerSymID,
 				Line:          line,
 				WrittenTarget: written,
@@ -1632,6 +1965,8 @@ func analyzeBodySemantic(
 					walkStmt(x.Body)
 				}
 				return false
+			case *ast.CompositeLit:
+				collectCompositeFuncRegs(pkg, x, "", ownerSymID, "", recordFuncReg)
 			case *ast.CallExpr:
 				recordCall(x, false)
 			case *ast.SelectorExpr:
@@ -1640,7 +1975,7 @@ func analyzeBodySemantic(
 					if writePos[x.Sel.Pos()] {
 						kind = model.EdgeWritesField
 					}
-					edges = append(edges, spi.EdgeSpec{
+					res.edges = append(res.edges, spi.EdgeSpec{
 						SrcSymbolID: ownerSymID,
 						DstSymbolID: fid,
 						KindID:      kind,
@@ -1650,16 +1985,20 @@ func analyzeBodySemantic(
 				}
 			case *ast.UnaryExpr:
 				if x.Op == token.ARROW {
-					chID := resolveChanOrVarTarget(x.X)
-					pushFact(model.FactChanRecv, posLine(fset, x.Pos()), posLine(fset, x.End()), chID, "chan_recv", currentFlags())
+					chID, isField := resolveChanOrVarTarget(x.X)
+					line := posLine(fset, x.Pos())
+					pushFact(model.FactChanRecv, line, posLine(fset, x.End()), chID, "chan_recv", currentFlags())
 					if chID != "" {
-						edges = append(edges, spi.EdgeSpec{
+						res.edges = append(res.edges, spi.EdgeSpec{
 							SrcSymbolID: ownerSymID,
 							DstSymbolID: chID,
 							KindID:      model.EdgeRecvsFrom,
-							Line:        posLine(fset, x.Pos()),
+							Line:        line,
 							Provenance:  spi.TierCompilerVerified,
 						})
+						if isField {
+							res.chanFieldRecvs = append(res.chanFieldRecvs, bodyChanOp{chID: chID, line: line})
+						}
 					}
 				}
 			}
@@ -1689,7 +2028,9 @@ func analyzeBodySemantic(
 			if s.Else != nil {
 				walkStmt(s.Else)
 			}
-			parentStack = parentStack[:len(parentStack)-1]
+			if len(parentStack) > 0 {
+				parentStack = parentStack[:len(parentStack)-1]
+			}
 		case *ast.ForStmt:
 			if s.Init != nil {
 				walkStmt(s.Init)
@@ -1705,8 +2046,29 @@ func analyzeBodySemantic(
 				walkStmt(s.Body)
 			}
 			loopDepth--
-			parentStack = parentStack[:len(parentStack)-1]
+			if len(parentStack) > 0 {
+				parentStack = parentStack[:len(parentStack)-1]
+			}
 		case *ast.RangeStmt:
+			if pkg.TypesInfo != nil {
+				if t := pkg.TypesInfo.TypeOf(s.X); t != nil {
+					if _, isChan := t.Underlying().(*types.Chan); isChan {
+						if chID, isField := resolveChanOrVarTarget(s.X); chID != "" {
+							line := posLine(fset, s.Pos())
+							res.edges = append(res.edges, spi.EdgeSpec{
+								SrcSymbolID: ownerSymID,
+								DstSymbolID: chID,
+								KindID:      model.EdgeRecvsFrom,
+								Line:        line,
+								Provenance:  spi.TierCompilerVerified,
+							})
+							if isField {
+								res.chanFieldRecvs = append(res.chanFieldRecvs, bodyChanOp{chID: chID, line: line})
+							}
+						}
+					}
+				}
+			}
 			walkExpr(s.X)
 			id := pushFact(model.FactLoop, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "range", currentFlags())
 			parentStack = append(parentStack, id)
@@ -1715,7 +2077,9 @@ func analyzeBodySemantic(
 				walkStmt(s.Body)
 			}
 			loopDepth--
-			parentStack = parentStack[:len(parentStack)-1]
+			if len(parentStack) > 0 {
+				parentStack = parentStack[:len(parentStack)-1]
+			}
 		case *ast.SwitchStmt:
 			if s.Init != nil {
 				walkStmt(s.Init)
@@ -1726,7 +2090,9 @@ func analyzeBodySemantic(
 			if s.Body != nil {
 				walkStmt(s.Body)
 			}
-			parentStack = parentStack[:len(parentStack)-1]
+			if len(parentStack) > 0 {
+				parentStack = parentStack[:len(parentStack)-1]
+			}
 		case *ast.TypeSwitchStmt:
 			if s.Init != nil {
 				walkStmt(s.Init)
@@ -1739,14 +2105,18 @@ func analyzeBodySemantic(
 			if s.Body != nil {
 				walkStmt(s.Body)
 			}
-			parentStack = parentStack[:len(parentStack)-1]
+			if len(parentStack) > 0 {
+				parentStack = parentStack[:len(parentStack)-1]
+			}
 		case *ast.SelectStmt:
 			id := pushFact(model.FactSwitchSelect, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "select", currentFlags())
 			parentStack = append(parentStack, id)
 			if s.Body != nil {
 				walkStmt(s.Body)
 			}
-			parentStack = parentStack[:len(parentStack)-1]
+			if len(parentStack) > 0 {
+				parentStack = parentStack[:len(parentStack)-1]
+			}
 		case *ast.CaseClause:
 			for _, sub := range s.Body {
 				walkStmt(sub)
@@ -1764,7 +2134,9 @@ func analyzeBodySemantic(
 			if s.Call != nil {
 				walkExpr(s.Call)
 			}
-			parentStack = parentStack[:len(parentStack)-1]
+			if len(parentStack) > 0 {
+				parentStack = parentStack[:len(parentStack)-1]
+			}
 		case *ast.GoStmt:
 			id := pushFact(model.FactGoSpawn, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "go", currentFlags())
 			parentStack = append(parentStack, id)
@@ -1777,26 +2149,37 @@ func analyzeBodySemantic(
 					walkStmt(fl.Body)
 				}
 			}
-			parentStack = parentStack[:len(parentStack)-1]
+			if len(parentStack) > 0 {
+				parentStack = parentStack[:len(parentStack)-1]
+			}
 		case *ast.SendStmt:
-			chID := resolveChanOrVarTarget(s.Chan)
-			pushFact(model.FactChanSend, posLine(fset, s.Pos()), posLine(fset, s.End()), chID, "chan_send", currentFlags())
+			chID, isField := resolveChanOrVarTarget(s.Chan)
+			line := posLine(fset, s.Pos())
+			pushFact(model.FactChanSend, line, posLine(fset, s.End()), chID, "chan_send", currentFlags())
 			if chID != "" {
-				edges = append(edges, spi.EdgeSpec{
+				res.edges = append(res.edges, spi.EdgeSpec{
 					SrcSymbolID: ownerSymID,
 					DstSymbolID: chID,
 					KindID:      model.EdgeSendsTo,
-					Line:        posLine(fset, s.Pos()),
+					Line:        line,
 					Provenance:  spi.TierCompilerVerified,
 				})
+				if isField {
+					res.chanFieldSends = append(res.chanFieldSends, bodyChanOp{chID: chID, line: line})
+				}
 			}
 			walkExpr(s.Chan)
 			walkExpr(s.Value)
 		case *ast.AssignStmt:
-			for _, lhs := range s.Lhs {
+			for idx, lhs := range s.Lhs {
 				if sel, ok := unwrapParensExpr(lhs).(*ast.SelectorExpr); ok {
 					fid, fname := resolveSelectorField(sel)
 					pushFact(model.FactFieldWrite, posLine(fset, s.Pos()), posLine(fset, s.End()), fid, fname, currentFlags())
+				}
+				if idx < len(s.Rhs) {
+					recordVarAssignment(lhs, s.Rhs[idx])
+				} else if len(s.Rhs) == 1 {
+					recordVarAssignment(lhs, s.Rhs[0])
 				}
 				walkExpr(lhs)
 			}
@@ -1809,6 +2192,23 @@ func analyzeBodySemantic(
 				pushFact(model.FactFieldWrite, posLine(fset, s.Pos()), posLine(fset, s.End()), fid, fname, currentFlags())
 			}
 			walkExpr(s.X)
+		case *ast.DeclStmt:
+			if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for idx, name := range vs.Names {
+						if idx < len(vs.Values) && vs.Values[idx] != nil {
+							recordVarAssignment(name, vs.Values[idx])
+						}
+					}
+					for _, val := range vs.Values {
+						walkExpr(val)
+					}
+				}
+			}
 		case *ast.ReturnStmt:
 			pushFact(model.FactJumpReturn, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "return", currentFlags())
 			for _, r := range s.Results {
@@ -1823,7 +2223,121 @@ func analyzeBodySemantic(
 
 	walkStmt(body)
 	_ = layer
-	return facts, edges, unres, invoked
+	return res
+}
+
+func resolveFuncRef(pkg *packages.Package, e ast.Expr) *types.Func {
+	if pkg == nil || pkg.TypesInfo == nil || e == nil {
+		return nil
+	}
+	switch v := unwrapParensExpr(e).(type) {
+	case *ast.Ident:
+		if fn, ok := pkg.TypesInfo.Uses[v].(*types.Func); ok && fn != nil {
+			return fn.Origin()
+		}
+	case *ast.SelectorExpr:
+		if sel := pkg.TypesInfo.Selections[v]; sel != nil {
+			if fn, ok := sel.Obj().(*types.Func); ok && fn != nil {
+				return fn.Origin()
+			}
+		}
+		if fn, ok := pkg.TypesInfo.Uses[v.Sel].(*types.Func); ok && fn != nil {
+			return fn.Origin()
+		}
+	case *ast.IndexExpr:
+		fn, _ := resolveGenericCallee(pkg, v.X)
+		return fn
+	case *ast.IndexListExpr:
+		fn, _ := resolveGenericCallee(pkg, v.X)
+		return fn
+	}
+	return nil
+}
+
+func resolveVarKey(pkg *packages.Package, expr ast.Expr, ownerSymID string) string {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return ""
+	}
+	switch v := unwrapParensExpr(expr).(type) {
+	case *ast.Ident:
+		var vr *types.Var
+		if obj, ok := pkg.TypesInfo.Uses[v].(*types.Var); ok {
+			vr = obj
+		} else if obj, ok := pkg.TypesInfo.Defs[v].(*types.Var); ok {
+			vr = obj
+		}
+		if vr == nil {
+			return ""
+		}
+		if isPackageLevelVar(vr) {
+			return formatTypeVarSymbolID(vr, "")
+		}
+		if ownerSymID != "" {
+			return fmt.Sprintf("local:%s:%p", ownerSymID, vr)
+		}
+	case *ast.SelectorExpr:
+		if sel := pkg.TypesInfo.Selections[v]; sel != nil {
+			if vr, ok := sel.Obj().(*types.Var); ok && vr != nil && vr.IsField() {
+				return formatTypeVarSymbolID(vr, findFieldOwnerTypeName(sel.Recv(), vr))
+			}
+		}
+		if vr, ok := pkg.TypesInfo.Uses[v.Sel].(*types.Var); ok && vr != nil {
+			if vr.IsField() {
+				return formatTypeVarSymbolID(vr, findFieldOwnerTypeName(pkg.TypesInfo.TypeOf(v.X), vr))
+			}
+			if isPackageLevelVar(vr) {
+				return formatTypeVarSymbolID(vr, "")
+			}
+		}
+	}
+	return ""
+}
+
+func collectCompositeFuncRegs(
+	pkg *packages.Package,
+	expr ast.Expr,
+	varKey string,
+	srcSymID string,
+	srcFile string,
+	add func(varKey string, fn *types.Func, srcSymID, srcFile string, line int),
+) {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil || add == nil {
+		return
+	}
+	u := unwrapParensExpr(expr)
+	if fn := resolveFuncRef(pkg, u); fn != nil {
+		if varKey != "" {
+			add(varKey, fn, srcSymID, srcFile, posLine(pkg.Fset, u.Pos()))
+		}
+		return
+	}
+	cl, ok := u.(*ast.CompositeLit)
+	if !ok {
+		return
+	}
+	clType := pkg.TypesInfo.TypeOf(cl)
+	for _, elt := range cl.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			fieldKey := ""
+			if clType != nil {
+				if keyIdent, ok := unwrapParensExpr(kv.Key).(*ast.Ident); ok {
+					if fv, ok := pkg.TypesInfo.Uses[keyIdent].(*types.Var); ok && fv != nil && fv.IsField() {
+						fieldKey = formatTypeVarSymbolID(fv, findFieldOwnerTypeName(clType, fv))
+					}
+				}
+			}
+			if fieldKey != "" {
+				collectCompositeFuncRegs(pkg, kv.Value, fieldKey, srcSymID, srcFile, add)
+			}
+			if varKey != "" && fieldKey != varKey {
+				collectCompositeFuncRegs(pkg, kv.Value, varKey, srcSymID, srcFile, add)
+			}
+			continue
+		}
+		if varKey != "" {
+			collectCompositeFuncRegs(pkg, elt, varKey, srcSymID, srcFile, add)
+		}
+	}
 }
 
 func runVTA(
