@@ -18,6 +18,7 @@ import (
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	server "github.com/mark3labs/mcp-go/server"
 
+	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
 	"github.com/0xmhha/knowledge-system/pkg/graph/store"
 	"github.com/0xmhha/knowledge-system/pkg/graph/types"
 )
@@ -250,13 +251,24 @@ func matchLine(rx *regexp.Regexp, text string, guard uint8) [][]int {
 }
 
 type codeIndex struct {
-	decls  []codeDecl
-	byFile map[string][]int // indexes into decls
-	idOnce sync.Once
-	byID   map[string]int // node id -> index into decls, see byNodeID
+	decls       []codeDecl
+	byFile      map[string][]int // indexes into decls
+	idOnce      sync.Once
+	byID        map[string]int // node id -> index into decls, see byNodeID
+	trigramOnce sync.Once
+	trigrams    *trigram.Index
 	// isTest is the graph's test file rule (store.TestFileRule).
 	isTest func(file string) bool
 }
+
+// batchCodeReader is an optional fast path implemented by SQLite stores to
+// load all nodes and blobs for the requested languages in two SQL queries
+// instead of 2*N per-file queries.
+type batchCodeReader interface {
+	BatchAllCode(langs []string) (nodesByFile map[string][]types.Node, blobsByFile map[string]map[string][]byte, err error)
+}
+
+var codeSearchLanguages = []string{"go", "sol", "ts", "js"}
 
 // buildCodeIndex loads every searchable declaration and its source.
 func buildCodeIndex(reader store.Reader) (*codeIndex, error) {
@@ -265,23 +277,47 @@ func buildCodeIndex(reader store.Reader) (*codeIndex, error) {
 		return nil, err
 	}
 	idx := &codeIndex{byFile: map[string][]int{}, isTest: isTest}
-	seenFile := map[string]bool{}
 	var longCalls []types.Node
-	for _, lang := range []string{"go", "sol", "ts", "js"} {
-		files, err := reader.DistinctFilePaths(lang)
+
+	rawReader := reader
+	safeWrap := false
+	if w, ok := reader.(*llmSafeReader); ok {
+		rawReader = w.Reader
+		safeWrap = true
+	}
+
+	if br, ok := rawReader.(batchCodeReader); ok {
+		nodesByFile, blobsByFile, err := br.BatchAllCode(codeSearchLanguages)
 		if err != nil {
 			return nil, err
 		}
+		files := slices.Collect(maps.Keys(nodesByFile))
+		sort.Strings(files)
 		for _, f := range files {
-			if seenFile[f] {
-				continue
+			nodes := nodesByFile[f]
+			if safeWrap {
+				nodes = filterLLMSafe(nodes)
 			}
-			seenFile[f] = true
-			sites, err := idx.addFile(reader, f)
+			longCalls = append(longCalls, idx.addFileData(f, nodes, blobsByFile[f])...)
+		}
+	} else {
+		seenFile := map[string]bool{}
+		for _, lang := range codeSearchLanguages {
+			files, err := reader.DistinctFilePaths(lang)
 			if err != nil {
 				return nil, err
 			}
-			longCalls = append(longCalls, sites...)
+			for _, f := range files {
+				if seenFile[f] {
+					continue
+				}
+				seenFile[f] = true
+				sites, err := idx.addFile(reader, f)
+				if err != nil {
+					return nil, err
+				}
+				longCalls = append(longCalls, sites...)
+			}
 		}
 	}
 	// One lookup for the call sites of every file: edges are indexed by
@@ -304,6 +340,12 @@ func (x *codeIndex) addFile(reader store.Reader, f string) ([]types.Node, error)
 	if err != nil {
 		return nil, err
 	}
+	return x.addFileData(f, nodes, blobs), nil
+}
+
+// addFileData indexes the searchable declarations of file f from preloaded
+// nodes and blobs, returning multi-line call sites for addLateCalls.
+func (x *codeIndex) addFileData(f string, nodes []types.Node, blobs map[string][]byte) []types.Node {
 	first := len(x.decls)
 	copies := map[store.DeclSite][]string{}
 	var longCalls, enclosers []types.Node
@@ -378,7 +420,7 @@ func (x *codeIndex) addFile(reader store.Reader, f string) ([]types.Node, error)
 		guardLines(added, whole, apart)
 	}
 	x.markOwnership(x.byFile[f])
-	return longCalls, nil
+	return longCalls
 }
 
 // guardLines marks, on the lines that hold several stored texts side by
@@ -1039,15 +1081,16 @@ func searchCode(reader store.Reader, idx *codeIndex, a searchCodeArgs) (map[stri
 		return h
 	}
 	totalMatches := 0
-	for i, d := range idx.decls {
+	scanDecl := func(i int) {
+		d := idx.decls[i]
 		n := d.node
 		if !inFile(n.FilePath) {
 			skippedPath++
-			continue
+			return
 		}
 		if a.tests == "exclude" && d.test || a.tests == "only" && !d.test {
 			skippedTests++
-			continue
+			return
 		}
 		// A blank declaration (`var _ I = (*T)(nil)`) has text to search
 		// but no name to match.
@@ -1067,7 +1110,7 @@ func searchCode(reader store.Reader, idx *codeIndex, a searchCodeArgs) (map[stri
 			}
 		}
 		if a.in == "name" {
-			continue
+			return
 		}
 		for k, own := range d.lines {
 			// The pattern runs over the fullest text stored for the line,
@@ -1109,6 +1152,24 @@ func searchCode(reader store.Reader, idx *codeIndex, a searchCodeArgs) (map[stri
 			for _, m := range ms {
 				h.terms[strings.ToLower(m)] = true
 			}
+		}
+	}
+
+	if tri := idx.trigramIndex(); tri != nil {
+		if cands, exact := tri.QueryRegex(rx.String()); exact {
+			for _, docID := range cands {
+				if int(docID) < len(idx.decls) {
+					scanDecl(int(docID))
+				}
+			}
+		} else {
+			for i := range idx.decls {
+				scanDecl(i)
+			}
+		}
+	} else {
+		for i := range idx.decls {
+			scanDecl(i)
 		}
 	}
 	// hits is a map; start from index order so ties keep it.
@@ -2329,4 +2390,85 @@ func (x *codeIndex) byNodeID() map[string]int {
 		}
 	})
 	return x.byID
+}
+
+// trigramIndex lazily builds and returns the trigram inverted index over all
+// indexed declarations (qualified name + header + full source lines).
+func (x *codeIndex) trigramIndex() *trigram.Index {
+	x.trigramOnce.Do(func() {
+		tri := trigram.New()
+		var sb strings.Builder
+		for i := range x.decls {
+			d := &x.decls[i]
+			sb.Reset()
+			if d.node.QualifiedName != "" {
+				sb.WriteString(d.node.QualifiedName)
+				sb.WriteByte('\n')
+			}
+			if d.header != "" {
+				sb.WriteString(d.header)
+				sb.WriteByte('\n')
+			}
+			for k, own := range d.lines {
+				if w, ok := d.full[k]; ok {
+					sb.WriteString(w)
+				} else {
+					sb.WriteString(own)
+				}
+				sb.WriteByte('\n')
+			}
+			tri.Add(uint32(i), sb.String())
+		}
+		x.trigrams = tri
+	})
+	return x.trigrams
+}
+
+// relatedTestsForHits returns up to limit test declarations that directly call
+// or reference any of hitIDs, keeping test symbols isolated from production hits.
+func relatedTestsForHits(reader store.Reader, idx *codeIndex, hitIDs []string, limit int) []map[string]any {
+	if len(hitIDs) == 0 || limit <= 0 {
+		return nil
+	}
+	edges, err := reader.QueryEdgesForNodes(hitIDs)
+	if err != nil {
+		return nil
+	}
+	isHit := make(map[string]bool, len(hitIDs))
+	for _, id := range hitIDs {
+		isHit[id] = true
+	}
+	byID := idx.byNodeID()
+	seenTest := make(map[string]bool)
+	var testNodes []types.Node
+	for _, e := range edges {
+		if !reasonEdges[e.Type] || !isHit[e.Dst] || isHit[e.Src] {
+			continue
+		}
+		di, ok := byID[e.Src]
+		if !ok || !idx.decls[di].test {
+			continue
+		}
+		n := idx.decls[di].node
+		if seenTest[n.ID] {
+			continue
+		}
+		seenTest[n.ID] = true
+		testNodes = append(testNodes, n)
+	}
+	sort.Slice(testNodes, func(i, j int) bool {
+		return expansionOrder(testNodes[i], testNodes[j])
+	})
+	if len(testNodes) > limit {
+		testNodes = testNodes[:limit]
+	}
+	out := make([]map[string]any, 0, len(testNodes))
+	for _, n := range testNodes {
+		out = append(out, map[string]any{
+			"qname": store.PrintedName(reader, n),
+			"file":  n.FilePath,
+			"line":  n.StartLine,
+		})
+	}
+	return out
 }

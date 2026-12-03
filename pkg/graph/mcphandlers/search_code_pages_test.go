@@ -28,11 +28,7 @@ func callToolRaw(t *testing.T, store persist.StoreReader, name string, args map[
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
-	raw, err := json.Marshal(res.StructuredContent)
-	if err != nil {
-		t.Fatalf("%s: %v", name, err)
-	}
-	return raw
+	return resultJSONBytes(t, res)
 }
 
 // callToolText returns the text of a tool's answer, errors included.

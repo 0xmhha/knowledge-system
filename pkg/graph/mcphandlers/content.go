@@ -30,10 +30,13 @@ const (
 )
 
 // DefaultContentMode is the mode a server runs with unless told otherwise.
-const DefaultContentMode = ContentBoth
+// ContentText sends only the single text block, avoiding ContentBoth's 2x
+// wire duplication (~50% wire byte reduction). ContentBoth and
+// ContentStructured remain supported via SetContentMode / --content.
+const DefaultContentMode = ContentText
 
 // ContentModes lists the modes in the order the help gives them.
-var ContentModes = []ContentMode{ContentBoth, ContentText, ContentStructured}
+var ContentModes = []ContentMode{ContentText, ContentBoth, ContentStructured}
 
 // proseKey is the structuredContent key that holds a prose answer (the
 // investigate tools answer in text): structuredContent must be an object.

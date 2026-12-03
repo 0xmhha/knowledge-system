@@ -13,6 +13,25 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/graph/persist"
 )
 
+func resultJSONBytes(t *testing.T, res *mcp.CallToolResult) []byte {
+	t.Helper()
+	if res == nil {
+		t.Fatal("nil CallToolResult")
+	}
+	if res.StructuredContent != nil {
+		raw, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			t.Fatalf("marshal StructuredContent: %v", err)
+		}
+		return raw
+	}
+	if text, n := resultText(res); n > 0 {
+		return []byte(text)
+	}
+	t.Fatal("CallToolResult has neither StructuredContent nor TextContent")
+	return nil
+}
+
 func callTool(t *testing.T, store persist.StoreReader, name string, args map[string]any) map[string]any {
 	t.Helper()
 	s := server.NewMCPServer("test", "0")
@@ -28,7 +47,7 @@ func callTool(t *testing.T, store persist.StoreReader, name string, args map[str
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
-	raw, _ := json.Marshal(res.StructuredContent)
+	raw := resultJSONBytes(t, res)
 	var out map[string]any
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("%s: %v", name, err)

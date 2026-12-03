@@ -64,6 +64,13 @@ func (s *sqliteStore) Migrate() error {
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_nodes_canonical_id ON nodes(canonical_id)`); err != nil {
 		return fmt.Errorf("create idx_nodes_canonical_id: %w", err)
 	}
+	// Composite covering indexes for directional edge walks (Wave 1B).
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_edges_src_type_line ON edges(src, type, line, dst, count, dispatch_kind)`); err != nil {
+		return fmt.Errorf("create idx_edges_src_type_line: %w", err)
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_edges_dst_type_line ON edges(dst, type, line, src, count, dispatch_kind)`); err != nil {
+		return fmt.Errorf("create idx_edges_dst_type_line: %w", err)
+	}
 	return nil
 }
 

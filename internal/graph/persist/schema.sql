@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS edges (
 CREATE INDEX IF NOT EXISTS idx_edges_src  ON edges(src);
 CREATE INDEX IF NOT EXISTS idx_edges_dst  ON edges(dst);
 CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(type);
+CREATE INDEX IF NOT EXISTS idx_edges_src_type_line ON edges(src, type, line, dst, count, dispatch_kind);
+CREATE INDEX IF NOT EXISTS idx_edges_dst_type_line ON edges(dst, type, line, src, count, dispatch_kind);
 
 CREATE TABLE IF NOT EXISTS pkg_tree (
   parent_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,

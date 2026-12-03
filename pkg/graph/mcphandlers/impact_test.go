@@ -318,15 +318,12 @@ func TestImpact_DepthCap(t *testing.T) {
 		"seed_qname": "a.Greet",
 		"depth":      float64(10),
 	})
-	if res == nil || res.StructuredContent == nil {
-		t.Fatalf("expected structured result; got %+v", res)
+	var payload map[string]any
+	if err := json.Unmarshal(resultJSONBytes(t, res), &payload); err != nil {
+		t.Fatalf("unmarshal impact result: %v", err)
 	}
-	payload, ok := res.StructuredContent.(map[string]any)
-	if !ok {
-		t.Fatalf("structured content wrong type: %T", res.StructuredContent)
-	}
-	got, _ := payload["depth"].(int)
-	if got != impactDepthCap {
+	got, _ := payload["depth"].(float64)
+	if int(got) != impactDepthCap {
 		t.Errorf("response depth=%v want %v", payload["depth"], impactDepthCap)
 	}
 }
@@ -340,8 +337,11 @@ func TestImpact_DepthCap_Floor(t *testing.T) {
 		"seed_qname": "a.Greet",
 		"depth":      float64(0),
 	})
-	payload, _ := res.StructuredContent.(map[string]any)
-	if got, _ := payload["depth"].(int); got != 1 {
+	var payload map[string]any
+	if err := json.Unmarshal(resultJSONBytes(t, res), &payload); err != nil {
+		t.Fatalf("unmarshal impact result: %v", err)
+	}
+	if got, _ := payload["depth"].(float64); int(got) != 1 {
 		t.Errorf("depth=0 should clamp to 1; got %v", payload["depth"])
 	}
 }
