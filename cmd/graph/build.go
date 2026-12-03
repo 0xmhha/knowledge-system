@@ -21,7 +21,7 @@ func newBuildCmd() *cobra.Command {
 	var src, out, outTag, atCommit, dbDsn, filesFrom, policyFile, securityPatternFile, scopePath string
 	var projectID, snapshotID, datasetID, fileManifestDigest, capturePolicyDigest, sourceMode, logicalSrcRoot string
 	var langs, filesFromMain, solInclude, excludes []string
-	var noCache, force, rebuildMetrics, strictValidate, lockPropagation, reflectLinks, failOnParseErrors bool
+	var noCache, force, rebuildMetrics, strictValidate, lockPropagation, reflectLinks, failOnParseErrors, v2 bool
 	var temporalDepth int
 	cmd := &cobra.Command{
 		Use:   "build",
@@ -42,6 +42,23 @@ func newBuildCmd() *cobra.Command {
 			effectiveOut, err := resolveOutDir(out, outTag, effectiveSrc)
 			if err != nil {
 				return err
+			}
+
+			if v2 {
+				if dbDsn != "" {
+					return fmt.Errorf("--v2 does not support --db (SQLite graph_v2.db only)")
+				}
+				if filesFrom != "" || len(filesFromMain) > 0 {
+					return fmt.Errorf("--v2 cannot be combined with --files-from or --files-from-main")
+				}
+				return runBuildV2(cmd.Context(), buildV2Options{
+					SrcRoot:   effectiveSrc,
+					OutDir:    effectiveOut,
+					ScopePath: scopePath,
+					Languages: langs,
+					Force:     force,
+					NoCache:   noCache,
+				})
 			}
 
 			if !force && !noCache && graphExists(effectiveOut) {
@@ -192,6 +209,8 @@ func newBuildCmd() *cobra.Command {
 		"path to security risk pattern YAML (pkg/security); enriches the graph with NodeSecurityPattern + EdgeHasSecurityPattern rows")
 	cmd.Flags().BoolVar(&failOnParseErrors, "fail-on-parse-errors", false,
 		"exit non-zero if any source file fails to parse (default: skip the file and report the count); use in CI to reject partial graphs")
+	cmd.Flags().BoolVar(&v2, "v2", false,
+		"build CKS v2 normalized graph (graph_v2.db) using the hexagonal SPI frontends and orchestrator")
 	_ = cmd.MarkFlagRequired("src")
 	_ = cmd.MarkFlagRequired("out")
 	return cmd
