@@ -1,0 +1,2240 @@
+package golang
+
+import (
+	"context"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/callgraph"
+	"golang.org/x/tools/go/callgraph/vta"
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/ssa/ssautil"
+
+	"github.com/0xmhha/knowledge-system/internal/analysis/rules"
+	"github.com/0xmhha/knowledge-system/internal/core/identity"
+	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/internal/core/spi"
+)
+
+// Frontend implements spi.LanguageFrontend for Go using go/parser (Tier A)
+// and go/packages + go/types + SSA/VTA + rules.Analyzer (Tier B).
+type Frontend struct{}
+
+// NewFrontend returns a Go LanguageFrontend.
+func NewFrontend() *Frontend {
+	return &Frontend{}
+}
+
+// Language returns "go".
+func (*Frontend) Language() string {
+	return "go"
+}
+
+// Extensions returns [".go"].
+func (*Frontend) Extensions() []string {
+	return []string{".go"}
+}
+
+// ExtractFast performs sub-5ms AST structural extraction for a single Go file.
+func (*Frontend) ExtractFast(ctx context.Context, file spi.ScopedFile, content []byte) (spi.FastUnit, error) {
+	if err := ctx.Err(); err != nil {
+		return spi.FastUnit{}, err
+	}
+	fset := token.NewFileSet()
+	astFile, err := parser.ParseFile(fset, file.Path, content, parser.ParseComments)
+	if err != nil && astFile == nil {
+		return spi.FastUnit{}, fmt.Errorf("frontends/golang: parse %s: %w", file.Path, err)
+	}
+
+	pkgMod := file.Package
+	if pkgMod == "" && astFile != nil && astFile.Name != nil {
+		pkgMod = astFile.Name.Name
+	}
+	layer := file.Layer
+	if layer == "" {
+		layer = model.LayerProduction
+	}
+
+	unit := spi.FastUnit{
+		File:    file,
+		Package: pkgMod,
+	}
+	if astFile == nil {
+		return unit, nil
+	}
+
+	for _, imp := range astFile.Imports {
+		if imp == nil || imp.Path == nil {
+			continue
+		}
+		if p, err := strconv.Unquote(imp.Path.Value); err == nil && p != "" {
+			unit.Imports = append(unit.Imports, p)
+		}
+	}
+
+	var (
+		initOrd  int
+		blankOrd int
+		declSyms = make(map[string]struct{})
+	)
+
+	addSym := func(sym model.Symbol) {
+		if _, dup := declSyms[sym.SymbolID]; dup {
+			return
+		}
+		declSyms[sym.SymbolID] = struct{}{}
+		unit.Symbols = append(unit.Symbols, sym)
+	}
+
+	for _, decl := range astFile.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			extractFastGenDecl(fset, d, pkgMod, file.Path, layer, addSym)
+		case *ast.FuncDecl:
+			if d.Name == nil {
+				continue
+			}
+			var symPath string
+			var localDisamb string
+			var langKind string
+			if d.Recv != nil && len(d.Recv.List) > 0 {
+				recvStr := formatRecvTypeAST(d.Recv.List[0].Type)
+				symPath = goFuncSymbolPath(recvStr, d.Name.Name)
+				langKind = "Go Method"
+			} else {
+				symPath = d.Name.Name
+				langKind = "Go Function"
+				if d.Name.Name == "init" {
+					initOrd++
+					localDisamb = fmt.Sprintf("%s:%d", file.Path, initOrd)
+				} else if d.Name.Name == "_" {
+					blankOrd++
+					localDisamb = fmt.Sprintf("%s:_fn:%d", file.Path, blankOrd)
+				}
+			}
+
+			symID := identity.Format(identity.Parts{
+				Lang:        identity.LangGo,
+				ModuleID:    pkgMod,
+				SymbolPath:  symPath,
+				LocalDisamb: localDisamb,
+			})
+			qname := pkgMod + ":" + symPath
+			if localDisamb != "" {
+				qname += "@" + localDisamb
+			}
+			addSym(model.Symbol{
+				SymbolID:      symID,
+				Language:      "go",
+				Kind:          "callable",
+				LangKind:      langKind,
+				Name:          d.Name.Name,
+				SimpleName:    d.Name.Name,
+				QualifiedName: qname,
+				FilePath:      file.Path,
+				StartLine:     posLine(fset, d.Pos()),
+				EndLine:       posLine(fset, d.End()),
+				StartByte:     posOffset(fset, d.Pos()),
+				EndByte:       posOffset(fset, d.End()),
+				Layer:         layer,
+				Visibility:    isExportedIdent(d.Name.Name),
+				Signature:     formatFuncSignatureAST(d),
+				DocSummary:    docSummary(d.Doc),
+				SearchTokens:  splitSearchTokens(d.Name.Name, symPath),
+				Provenance:    spi.TierASTStructural,
+				IsReachable:   true,
+			})
+
+			if d.Body != nil {
+				extractLocalTypesAST(fset, d.Body, pkgMod, symPath, file.Path, layer, addSym)
+				facts, directCalls := extractStmtFactsAST(fset, d.Body, symID, pkgMod, layer)
+				unit.StmtFacts = append(unit.StmtFacts, facts...)
+				unit.Edges = append(unit.Edges, directCalls...)
+			}
+		}
+	}
+
+	sortSymbolsDeterministic(unit.Symbols)
+	return unit, nil
+}
+
+func extractFastGenDecl(fset *token.FileSet, d *ast.GenDecl, pkgMod, filePath string, layer model.Layer, addSym func(model.Symbol)) {
+	for _, spec := range d.Specs {
+		switch s := spec.(type) {
+		case *ast.TypeSpec:
+			if s.Name == nil {
+				continue
+			}
+			kind := "type"
+			langKind := "Go Type"
+			switch s.Type.(type) {
+			case *ast.StructType:
+				langKind = "Go Struct"
+			case *ast.InterfaceType:
+				kind = "interface"
+				langKind = "Go Interface"
+			}
+			symID := identity.Format(identity.Parts{
+				Lang:       identity.LangGo,
+				ModuleID:   pkgMod,
+				SymbolPath: s.Name.Name,
+			})
+			doc := s.Doc
+			if doc == nil && len(d.Specs) == 1 {
+				doc = d.Doc
+			}
+			addSym(model.Symbol{
+				SymbolID:      symID,
+				Language:      "go",
+				Kind:          kind,
+				LangKind:      langKind,
+				Name:          s.Name.Name,
+				SimpleName:    s.Name.Name,
+				QualifiedName: pkgMod + ":" + s.Name.Name,
+				FilePath:      filePath,
+				StartLine:     posLine(fset, s.Pos()),
+				EndLine:       posLine(fset, s.End()),
+				StartByte:     posOffset(fset, s.Pos()),
+				EndByte:       posOffset(fset, s.End()),
+				Layer:         layer,
+				Visibility:    isExportedIdent(s.Name.Name),
+				Signature:     "type " + s.Name.Name,
+				DocSummary:    docSummary(doc),
+				SearchTokens:  splitSearchTokens(s.Name.Name),
+				Provenance:    spi.TierASTStructural,
+				IsReachable:   true,
+			})
+
+			switch body := s.Type.(type) {
+			case *ast.StructType:
+				if body.Fields != nil {
+					for _, field := range body.Fields.List {
+						for _, fname := range field.Names {
+							if fname.Name == "_" {
+								continue
+							}
+							fPath := s.Name.Name + "." + fname.Name
+							fID := identity.Format(identity.Parts{
+								Lang:       identity.LangGo,
+								ModuleID:   pkgMod,
+								SymbolPath: fPath,
+							})
+							addSym(model.Symbol{
+								SymbolID:      fID,
+								Language:      "go",
+								Kind:          "field",
+								LangKind:      "Go Field",
+								Name:          fname.Name,
+								SimpleName:    fname.Name,
+								QualifiedName: pkgMod + ":" + fPath,
+								FilePath:      filePath,
+								StartLine:     posLine(fset, field.Pos()),
+								EndLine:       posLine(fset, field.End()),
+								StartByte:     posOffset(fset, field.Pos()),
+								EndByte:       posOffset(fset, field.End()),
+								Layer:         layer,
+								Visibility:    isExportedIdent(fname.Name),
+								Signature:     fname.Name + " " + exprStringCompact(field.Type),
+								DocSummary:    docSummary(field.Doc),
+								SearchTokens:  splitSearchTokens(fname.Name, s.Name.Name),
+								Provenance:    spi.TierASTStructural,
+								IsReachable:   true,
+							})
+						}
+					}
+				}
+			case *ast.InterfaceType:
+				if body.Methods != nil {
+					for _, m := range body.Methods.List {
+						for _, mname := range m.Names {
+							mPath := s.Name.Name + "." + mname.Name
+							mID := identity.Format(identity.Parts{
+								Lang:       identity.LangGo,
+								ModuleID:   pkgMod,
+								SymbolPath: mPath,
+							})
+							addSym(model.Symbol{
+								SymbolID:      mID,
+								Language:      "go",
+								Kind:          "callable",
+								LangKind:      "Go Interface Method",
+								Name:          mname.Name,
+								SimpleName:    mname.Name,
+								QualifiedName: pkgMod + ":" + mPath,
+								FilePath:      filePath,
+								StartLine:     posLine(fset, m.Pos()),
+								EndLine:       posLine(fset, m.End()),
+								StartByte:     posOffset(fset, m.Pos()),
+								EndByte:       posOffset(fset, m.End()),
+								Layer:         layer,
+								Visibility:    isExportedIdent(mname.Name),
+								Signature:     mname.Name + exprStringCompact(m.Type),
+								DocSummary:    docSummary(m.Doc),
+								SearchTokens:  splitSearchTokens(mname.Name, s.Name.Name),
+								Provenance:    spi.TierASTStructural,
+								IsReachable:   true,
+							})
+						}
+					}
+				}
+			}
+
+		case *ast.ValueSpec:
+			kind := "variable"
+			langKind := "Go Variable"
+			if d.Tok == token.CONST {
+				kind = "constant"
+				langKind = "Go Constant"
+			}
+			doc := s.Doc
+			if doc == nil && len(d.Specs) == 1 {
+				doc = d.Doc
+			}
+			for _, ident := range s.Names {
+				if ident == nil || ident.Name == "_" {
+					continue
+				}
+				symID := identity.Format(identity.Parts{
+					Lang:       identity.LangGo,
+					ModuleID:   pkgMod,
+					SymbolPath: ident.Name,
+				})
+				addSym(model.Symbol{
+					SymbolID:      symID,
+					Language:      "go",
+					Kind:          kind,
+					LangKind:      langKind,
+					Name:          ident.Name,
+					SimpleName:    ident.Name,
+					QualifiedName: pkgMod + ":" + ident.Name,
+					FilePath:      filePath,
+					StartLine:     posLine(fset, ident.Pos()),
+					EndLine:       posLine(fset, s.End()),
+					StartByte:     posOffset(fset, ident.Pos()),
+					EndByte:       posOffset(fset, s.End()),
+					Layer:         layer,
+					Visibility:    isExportedIdent(ident.Name),
+					Signature:     d.Tok.String() + " " + ident.Name,
+					DocSummary:    docSummary(doc),
+					SearchTokens:  splitSearchTokens(ident.Name),
+					Provenance:    spi.TierASTStructural,
+					IsReachable:   true,
+				})
+			}
+		}
+	}
+}
+
+func extractLocalTypesAST(fset *token.FileSet, body *ast.BlockStmt, pkgMod, ownerSymPath, filePath string, layer model.Layer, addSym func(model.Symbol)) {
+	ast.Inspect(body, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name == nil {
+			return true
+		}
+		line := posLine(fset, ts.Pos())
+		kind := "type"
+		langKind := "Go Local Type"
+		if _, isIface := ts.Type.(*ast.InterfaceType); isIface {
+			kind = "interface"
+			langKind = "Go Local Interface"
+		}
+		symPath := ownerSymPath + "." + ts.Name.Name
+		disamb := fmt.Sprintf("%s:%d", filePath, line)
+		symID := identity.Format(identity.Parts{
+			Lang:        identity.LangGo,
+			ModuleID:    pkgMod,
+			SymbolPath:  symPath,
+			LocalDisamb: disamb,
+		})
+		addSym(model.Symbol{
+			SymbolID:      symID,
+			Language:      "go",
+			Kind:          kind,
+			LangKind:      langKind,
+			Name:          ts.Name.Name,
+			SimpleName:    ts.Name.Name,
+			QualifiedName: pkgMod + ":" + symPath + "@" + disamb,
+			FilePath:      filePath,
+			StartLine:     line,
+			EndLine:       posLine(fset, ts.End()),
+			StartByte:     posOffset(fset, ts.Pos()),
+			EndByte:       posOffset(fset, ts.End()),
+			Layer:         layer,
+			Visibility:    "local",
+			Signature:     "type " + ts.Name.Name,
+			SearchTokens:  splitSearchTokens(ts.Name.Name, ownerSymPath),
+			Provenance:    spi.TierASTStructural,
+			IsReachable:   true,
+		})
+		return true
+	})
+}
+
+func extractStmtFactsAST(fset *token.FileSet, body *ast.BlockStmt, ownerSymID, pkgMod string, layer model.Layer) ([]spi.StmtFactSpec, []spi.EdgeSpec) {
+	var facts []spi.StmtFactSpec
+	var calls []spi.EdgeSpec
+	var parentStack []int
+	loopDepth := 0
+	lockDepth := 0
+	ord := 0
+
+	currentFlags := func() uint32 {
+		var fl uint32
+		if loopDepth > 0 {
+			fl |= model.FactFlagInLoop
+		}
+		if lockDepth > 0 {
+			fl |= model.FactFlagUnderLock
+		}
+		return fl
+	}
+	parentOrd := func() int {
+		if len(parentStack) == 0 {
+			return -1
+		}
+		return parentStack[len(parentStack)-1]
+	}
+	pushFact := func(kind model.FactKindID, start, end int, targetID, meta string, flags uint32) int {
+		id := ord
+		ord++
+		facts = append(facts, spi.StmtFactSpec{
+			OwnerSymbolID:  ownerSymID,
+			StmtOrd:        id,
+			ParentOrd:      parentOrd(),
+			FactKind:       kind,
+			StartLine:      start,
+			EndLine:        end,
+			TargetSymbolID: targetID,
+			Flags:          flags,
+			MetaTag:        meta,
+		})
+		return id
+	}
+
+	var walkStmt func(st ast.Stmt)
+	var walkExpr func(e ast.Expr)
+
+	walkExpr = func(e ast.Expr) {
+		if e == nil {
+			return
+		}
+		ast.Inspect(e, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncLit:
+				pushFact(model.FactClosureArg, posLine(fset, x.Pos()), posLine(fset, x.End()), "", "closure", currentFlags())
+				if x.Body != nil {
+					walkStmt(x.Body)
+				}
+				return false
+			case *ast.CallExpr:
+				line := posLine(fset, x.Pos())
+				switch fun := x.Fun.(type) {
+				case *ast.Ident:
+					target := identity.Format(identity.Parts{
+						Lang:       identity.LangGo,
+						ModuleID:   pkgMod,
+						SymbolPath: fun.Name,
+					})
+					pushFact(model.FactCallSite, line, posLine(fset, x.End()), target, fun.Name, currentFlags())
+					calls = append(calls, spi.EdgeSpec{
+						SrcSymbolID:  ownerSymID,
+						DstSymbolID:  target,
+						KindID:       model.EdgeCalls,
+						Line:         line,
+						Count:        1,
+						Provenance:   spi.TierASTStructural,
+						IsCrossLayer: layer != model.LayerProduction,
+					})
+				case *ast.SelectorExpr:
+					selName := fun.Sel.Name
+					switch selName {
+					case "Lock", "RLock":
+						pushFact(model.FactLockAcq, line, posLine(fset, x.End()), "", selName, currentFlags())
+						lockDepth++
+					case "Unlock", "RUnlock":
+						if lockDepth > 0 {
+							lockDepth--
+						}
+						pushFact(model.FactLockRel, line, posLine(fset, x.End()), "", selName, currentFlags())
+					default:
+						pushFact(model.FactCallSite, line, posLine(fset, x.End()), "", selName, currentFlags())
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	walkStmt = func(st ast.Stmt) {
+		if st == nil {
+			return
+		}
+		switch s := st.(type) {
+		case *ast.BlockStmt:
+			for _, sub := range s.List {
+				walkStmt(sub)
+			}
+		case *ast.IfStmt:
+			if s.Init != nil {
+				walkStmt(s.Init)
+			}
+			walkExpr(s.Cond)
+			id := pushFact(model.FactIf, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "if", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			if s.Else != nil {
+				walkStmt(s.Else)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.ForStmt:
+			if s.Init != nil {
+				walkStmt(s.Init)
+			}
+			walkExpr(s.Cond)
+			if s.Post != nil {
+				walkStmt(s.Post)
+			}
+			id := pushFact(model.FactLoop, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "for", currentFlags())
+			parentStack = append(parentStack, id)
+			loopDepth++
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			loopDepth--
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.RangeStmt:
+			walkExpr(s.X)
+			id := pushFact(model.FactLoop, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "range", currentFlags())
+			parentStack = append(parentStack, id)
+			loopDepth++
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			loopDepth--
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.SwitchStmt:
+			if s.Init != nil {
+				walkStmt(s.Init)
+			}
+			walkExpr(s.Tag)
+			id := pushFact(model.FactSwitchSelect, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "switch", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.TypeSwitchStmt:
+			if s.Init != nil {
+				walkStmt(s.Init)
+			}
+			if s.Assign != nil {
+				walkStmt(s.Assign)
+			}
+			id := pushFact(model.FactSwitchSelect, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "type_switch", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.SelectStmt:
+			id := pushFact(model.FactSwitchSelect, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "select", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.CaseClause:
+			for _, sub := range s.Body {
+				walkStmt(sub)
+			}
+		case *ast.CommClause:
+			if s.Comm != nil {
+				walkStmt(s.Comm)
+			}
+			for _, sub := range s.Body {
+				walkStmt(sub)
+			}
+		case *ast.DeferStmt:
+			id := pushFact(model.FactDefer, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "defer", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Call != nil {
+				walkExpr(s.Call)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.GoStmt:
+			id := pushFact(model.FactGoSpawn, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "go", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Call != nil {
+				walkExpr(s.Call)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.SendStmt:
+			pushFact(model.FactChanSend, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "chan_send", currentFlags())
+			walkExpr(s.Chan)
+			walkExpr(s.Value)
+		case *ast.AssignStmt:
+			for _, lhs := range s.Lhs {
+				if sel, ok := lhs.(*ast.SelectorExpr); ok {
+					pushFact(model.FactFieldWrite, posLine(fset, s.Pos()), posLine(fset, s.End()), "", sel.Sel.Name, currentFlags())
+				}
+			}
+			for _, rhs := range s.Rhs {
+				walkExpr(rhs)
+			}
+		case *ast.IncDecStmt:
+			if sel, ok := s.X.(*ast.SelectorExpr); ok {
+				pushFact(model.FactFieldWrite, posLine(fset, s.Pos()), posLine(fset, s.End()), "", sel.Sel.Name, currentFlags())
+			}
+			walkExpr(s.X)
+		case *ast.ReturnStmt:
+			pushFact(model.FactJumpReturn, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "return", currentFlags())
+			for _, r := range s.Results {
+				walkExpr(r)
+			}
+		case *ast.BranchStmt:
+			pushFact(model.FactJumpReturn, posLine(fset, s.Pos()), posLine(fset, s.End()), "", s.Tok.String(), currentFlags())
+		case *ast.ExprStmt:
+			if u, ok := s.X.(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+				pushFact(model.FactChanRecv, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "chan_recv", currentFlags())
+			}
+			walkExpr(s.X)
+		case *ast.DeclStmt:
+			// local type/var decls
+		}
+	}
+
+	walkStmt(body)
+	return facts, calls
+}
+
+// Dependencies returns the file -> []dependency files map combining Go
+// same-package peer files (package_peer) and imported local package files (import).
+func (*Frontend) Dependencies(ctx context.Context, scope spi.BuildScope) (map[string][]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pkgProdFiles := make(map[string][]string)
+	pkgAllFiles := make(map[string][]string)
+	for _, sf := range scope.Files {
+		if sf.Language != "go" {
+			continue
+		}
+		pkgAllFiles[sf.Package] = append(pkgAllFiles[sf.Package], sf.Path)
+		if sf.Layer != model.LayerTest {
+			pkgProdFiles[sf.Package] = append(pkgProdFiles[sf.Package], sf.Path)
+		}
+	}
+
+	fset := token.NewFileSet()
+	deps := make(map[string][]string, len(scope.Files))
+	for _, sf := range scope.Files {
+		if sf.Language != "go" {
+			continue
+		}
+		depSet := make(map[string]struct{})
+		if sf.Layer == model.LayerTest {
+			for _, peer := range pkgAllFiles[sf.Package] {
+				if peer != sf.Path {
+					depSet[peer] = struct{}{}
+				}
+			}
+			if basePkg, ok := strings.CutSuffix(sf.Package, "_test"); ok {
+				for _, pf := range pkgProdFiles[basePkg] {
+					if pf != sf.Path {
+						depSet[pf] = struct{}{}
+					}
+				}
+			}
+		} else {
+			for _, peer := range pkgProdFiles[sf.Package] {
+				if peer != sf.Path {
+					depSet[peer] = struct{}{}
+				}
+			}
+		}
+
+		absPath := sf.AbsPath
+		if absPath == "" && scope.Root != "" {
+			absPath = filepath.Join(scope.Root, filepath.FromSlash(sf.Path))
+		}
+		if src, err := os.ReadFile(absPath); err == nil {
+			if af, err := parser.ParseFile(fset, absPath, src, parser.ImportsOnly); err == nil && af != nil {
+				for _, imp := range af.Imports {
+					if imp == nil || imp.Path == nil {
+						continue
+					}
+					impPath, err := strconv.Unquote(imp.Path.Value)
+					if err != nil {
+						continue
+					}
+					for _, target := range pkgProdFiles[impPath] {
+						if target != sf.Path {
+							depSet[target] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+
+		list := make([]string, 0, len(depSet))
+		for d := range depSet {
+			list = append(list, d)
+		}
+		sort.Strings(list)
+		deps[sf.Path] = list
+	}
+	return deps, nil
+}
+
+// EnrichSemantic runs go/packages + go/types + SSA/VTA (or CHA fallback) +
+// rules.Analyzer to produce compiler-verified SemanticUnit data.
+func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, changedFiles []string) (spi.SemanticUnit, error) {
+	if err := ctx.Err(); err != nil {
+		return spi.SemanticUnit{}, err
+	}
+	if scope.Root == "" {
+		return spi.SemanticUnit{}, fmt.Errorf("frontends/golang: BuildScope.Root is empty")
+	}
+
+	scopedByPath := make(map[string]spi.ScopedFile, len(scope.Files))
+	hasTests := false
+	for _, sf := range scope.Files {
+		if sf.Language != "go" {
+			continue
+		}
+		scopedByPath[sf.Path] = sf
+		if sf.Layer == model.LayerTest {
+			hasTests = true
+		}
+	}
+
+	dirtySet := make(map[string]bool, len(changedFiles))
+	dirtyPkgs := make(map[string]bool)
+	for _, cf := range changedFiles {
+		norm := filepath.ToSlash(cf)
+		dirtySet[norm] = true
+		if sf, ok := scopedByPath[norm]; ok && sf.Package != "" {
+			pkgPattern := strings.TrimSuffix(sf.Package, "_test")
+			dirtyPkgs[pkgPattern] = true
+		}
+	}
+
+	patterns := []string{"./..."}
+	if len(dirtySet) > 0 && len(dirtyPkgs) > 0 {
+		patterns = make([]string, 0, len(dirtyPkgs))
+		for p := range dirtyPkgs {
+			patterns = append(patterns, p)
+		}
+		sort.Strings(patterns)
+	}
+
+	pkgs, err := loadGoPackages(ctx, scope, patterns, hasTests)
+	if err != nil {
+		return spi.SemanticUnit{}, err
+	}
+
+	// Partition loaded packages cleanly so test variants do not duplicate production files.
+	var (
+		prodPkgs   []*packages.Package
+		loadedPkgs []*packages.Package
+		pkgNames   = make(map[string]struct{})
+	)
+	for _, p := range pkgs {
+		if p == nil || p.Fset == nil || p.TypesInfo == nil {
+			continue
+		}
+		if p.ForTest != "" && strings.HasSuffix(p.PkgPath, ".test") {
+			continue // synthetic testmain package
+		}
+		loadedPkgs = append(loadedPkgs, p)
+		if p.ForTest == "" {
+			prodPkgs = append(prodPkgs, p)
+		}
+		pkgNames[p.PkgPath] = struct{}{}
+	}
+
+	unit := spi.SemanticUnit{
+		Language: "go",
+		ConfigID: scope.ConfigID,
+	}
+	for pk := range pkgNames {
+		unit.Packages = append(unit.Packages, pk)
+	}
+	sort.Strings(unit.Packages)
+
+	symMap := make(map[string]model.Symbol)
+	extSyms := make(map[string]model.Symbol)
+	inScopeSymIDs := make(map[string]model.Layer)
+	fileLayerBySym := make(map[string]model.Layer)
+	symFileByID := make(map[string]string)
+
+	ensureExternal := func(symID, name, kind, langKind, pkgPath string) {
+		if _, exists := inScopeSymIDs[symID]; exists {
+			return
+		}
+		if _, exists := extSyms[symID]; exists {
+			return
+		}
+		extSyms[symID] = model.Symbol{
+			SymbolID:      symID,
+			Language:      "go",
+			Kind:          "external",
+			LangKind:      langKind,
+			SubKind:       kind,
+			Name:          name,
+			SimpleName:    identity.SimpleName(symID),
+			QualifiedName: pkgPath + ":" + name,
+			Layer:         model.LayerOutside,
+			Visibility:    isExportedIdent(name),
+			SearchTokens:  splitSearchTokens(name, pkgPath),
+			Provenance:    spi.TierCompilerVerified,
+			IsReachable:   true,
+		}
+	}
+
+	// Track per-file decls and resolved bodies.
+	type bodyItem struct {
+		pkg        *packages.Package
+		file       *ast.File
+		relPath    string
+		layer      model.Layer
+		decl       *ast.FuncDecl
+		ownerSymID string
+		emitBody   bool
+	}
+	var bodies []bodyItem
+	type interfaceCandidate struct {
+		ifaceID string
+		iface   *types.Interface
+		pkgPath string
+		layer   model.Layer
+	}
+	var ifaces []interfaceCandidate
+	type namedTypeCandidate struct {
+		symID   string
+		typ     types.Type
+		fileRel string
+		layer   model.Layer
+	}
+	var namedTypes []namedTypeCandidate
+
+	// Pass 1: Collect declarations for all in-scope files in loaded packages.
+	for _, p := range loadedPkgs {
+		isInternalTestVariant := p.ForTest != "" && !strings.HasSuffix(p.PkgPath, "_test")
+		pkgMod := p.PkgPath
+
+		for _, file := range p.Syntax {
+			if file == nil {
+				continue
+			}
+			fname := p.Fset.Position(file.Pos()).Filename
+			relPath := normalizeRelPath(scope.Root, fname)
+			sf, ok := scopedByPath[relPath]
+			if !ok {
+				continue
+			}
+			if isInternalTestVariant && sf.Layer != model.LayerTest {
+				continue
+			}
+			emit := len(dirtySet) == 0 || dirtySet[relPath]
+			layer := sf.Layer
+			if layer == "" {
+				layer = model.LayerProduction
+			}
+
+			var initOrd, blankOrd int
+			for _, decl := range file.Decls {
+				switch d := decl.(type) {
+				case *ast.GenDecl:
+					for _, spec := range d.Specs {
+						switch s := spec.(type) {
+						case *ast.TypeSpec:
+							if s.Name == nil {
+								continue
+							}
+							kind := "type"
+							langKind := "Go Type"
+							var ifaceObj *types.Interface
+							switch st := s.Type.(type) {
+							case *ast.StructType:
+								langKind = "Go Struct"
+							case *ast.InterfaceType:
+								kind = "interface"
+								langKind = "Go Interface"
+								if def := p.TypesInfo.Defs[s.Name]; def != nil {
+									if iface, ok := def.Type().Underlying().(*types.Interface); ok {
+										ifaceObj = iface
+									}
+								}
+								_ = st
+							}
+							symID := identity.Format(identity.Parts{
+								Lang:       identity.LangGo,
+								ModuleID:   pkgMod,
+								SymbolPath: s.Name.Name,
+							})
+							inScopeSymIDs[symID] = layer
+							fileLayerBySym[symID] = layer
+							symFileByID[symID] = relPath
+
+							if def := p.TypesInfo.Defs[s.Name]; def != nil {
+								if ifaceObj != nil {
+									ifaces = append(ifaces, interfaceCandidate{
+										ifaceID: symID,
+										iface:   ifaceObj,
+										pkgPath: pkgMod,
+										layer:   layer,
+									})
+								} else if kind == "type" {
+									namedTypes = append(namedTypes, namedTypeCandidate{
+										symID:   symID,
+										typ:     def.Type(),
+										fileRel: relPath,
+										layer:   layer,
+									})
+								}
+							}
+
+							if emit {
+								doc := s.Doc
+								if doc == nil && len(d.Specs) == 1 {
+									doc = d.Doc
+								}
+								symMap[symID] = model.Symbol{
+									SymbolID:      symID,
+									Language:      "go",
+									Kind:          kind,
+									LangKind:      langKind,
+									Name:          s.Name.Name,
+									SimpleName:    s.Name.Name,
+									QualifiedName: pkgMod + ":" + s.Name.Name,
+									FilePath:      relPath,
+									StartLine:     posLine(p.Fset, s.Pos()),
+									EndLine:       posLine(p.Fset, s.End()),
+									StartByte:     posOffset(p.Fset, s.Pos()),
+									EndByte:       posOffset(p.Fset, s.End()),
+									Layer:         layer,
+									Visibility:    isExportedIdent(s.Name.Name),
+									Signature:     "type " + s.Name.Name,
+									DocSummary:    docSummary(doc),
+									SearchTokens:  splitSearchTokens(s.Name.Name),
+									Provenance:    spi.TierCompilerVerified,
+									IsReachable:   true,
+								}
+							}
+
+							// Fields and interface methods.
+							switch body := s.Type.(type) {
+							case *ast.StructType:
+								if body.Fields != nil {
+									for _, field := range body.Fields.List {
+										for _, fname := range field.Names {
+											if fname.Name == "_" {
+												continue
+											}
+											fPath := s.Name.Name + "." + fname.Name
+											fID := identity.Format(identity.Parts{
+												Lang:       identity.LangGo,
+												ModuleID:   pkgMod,
+												SymbolPath: fPath,
+											})
+											inScopeSymIDs[fID] = layer
+											fileLayerBySym[fID] = layer
+											symFileByID[fID] = relPath
+											if emit {
+												sig := fname.Name + " " + exprStringCompact(field.Type)
+												if def := p.TypesInfo.Defs[fname]; def != nil {
+													sig = fname.Name + " " + types.TypeString(def.Type(), types.RelativeTo(p.Types))
+												}
+												symMap[fID] = model.Symbol{
+													SymbolID:      fID,
+													Language:      "go",
+													Kind:          "field",
+													LangKind:      "Go Field",
+													Name:          fname.Name,
+													SimpleName:    fname.Name,
+													QualifiedName: pkgMod + ":" + fPath,
+													FilePath:      relPath,
+													StartLine:     posLine(p.Fset, field.Pos()),
+													EndLine:       posLine(p.Fset, field.End()),
+													StartByte:     posOffset(p.Fset, field.Pos()),
+													EndByte:       posOffset(p.Fset, field.End()),
+													Layer:         layer,
+													Visibility:    isExportedIdent(fname.Name),
+													Signature:     sig,
+													DocSummary:    docSummary(field.Doc),
+													SearchTokens:  splitSearchTokens(fname.Name, s.Name.Name),
+													Provenance:    spi.TierCompilerVerified,
+													IsReachable:   true,
+												}
+											}
+										}
+									}
+								}
+							case *ast.InterfaceType:
+								if body.Methods != nil {
+									for _, m := range body.Methods.List {
+										for _, mname := range m.Names {
+											mPath := s.Name.Name + "." + mname.Name
+											mID := identity.Format(identity.Parts{
+												Lang:       identity.LangGo,
+												ModuleID:   pkgMod,
+												SymbolPath: mPath,
+											})
+											inScopeSymIDs[mID] = layer
+											fileLayerBySym[mID] = layer
+											symFileByID[mID] = relPath
+											if emit {
+												sig := mname.Name + exprStringCompact(m.Type)
+												if def := p.TypesInfo.Defs[mname]; def != nil {
+													sig = mname.Name + strings.TrimPrefix(types.TypeString(def.Type(), types.RelativeTo(p.Types)), "func")
+												}
+												symMap[mID] = model.Symbol{
+													SymbolID:      mID,
+													Language:      "go",
+													Kind:          "callable",
+													LangKind:      "Go Interface Method",
+													Name:          mname.Name,
+													SimpleName:    mname.Name,
+													QualifiedName: pkgMod + ":" + mPath,
+													FilePath:      relPath,
+													StartLine:     posLine(p.Fset, m.Pos()),
+													EndLine:       posLine(p.Fset, m.End()),
+													StartByte:     posOffset(p.Fset, m.Pos()),
+													EndByte:       posOffset(p.Fset, m.End()),
+													Layer:         layer,
+													Visibility:    isExportedIdent(mname.Name),
+													Signature:     sig,
+													DocSummary:    docSummary(m.Doc),
+													SearchTokens:  splitSearchTokens(mname.Name, s.Name.Name),
+													Provenance:    spi.TierCompilerVerified,
+													IsReachable:   true,
+												}
+											}
+										}
+									}
+								}
+							}
+
+						case *ast.ValueSpec:
+							kind := "variable"
+							langKind := "Go Variable"
+							if d.Tok == token.CONST {
+								kind = "constant"
+								langKind = "Go Constant"
+							}
+							doc := s.Doc
+							if doc == nil && len(d.Specs) == 1 {
+								doc = d.Doc
+							}
+							for _, ident := range s.Names {
+								if ident == nil || ident.Name == "_" {
+									continue
+								}
+								symID := identity.Format(identity.Parts{
+									Lang:       identity.LangGo,
+									ModuleID:   pkgMod,
+									SymbolPath: ident.Name,
+								})
+								inScopeSymIDs[symID] = layer
+								fileLayerBySym[symID] = layer
+								symFileByID[symID] = relPath
+								if emit {
+									sig := d.Tok.String() + " " + ident.Name
+									if def := p.TypesInfo.Defs[ident]; def != nil && def.Type() != nil {
+										sig += " " + types.TypeString(def.Type(), types.RelativeTo(p.Types))
+									}
+									symMap[symID] = model.Symbol{
+										SymbolID:      symID,
+										Language:      "go",
+										Kind:          kind,
+										LangKind:      langKind,
+										Name:          ident.Name,
+										SimpleName:    ident.Name,
+										QualifiedName: pkgMod + ":" + ident.Name,
+										FilePath:      relPath,
+										StartLine:     posLine(p.Fset, ident.Pos()),
+										EndLine:       posLine(p.Fset, s.End()),
+										StartByte:     posOffset(p.Fset, ident.Pos()),
+										EndByte:       posOffset(p.Fset, s.End()),
+										Layer:         layer,
+										Visibility:    isExportedIdent(ident.Name),
+										Signature:     sig,
+										DocSummary:    docSummary(doc),
+										SearchTokens:  splitSearchTokens(ident.Name),
+										Provenance:    spi.TierCompilerVerified,
+										IsReachable:   true,
+									}
+								}
+							}
+						}
+					}
+
+				case *ast.FuncDecl:
+					if d.Name == nil {
+						continue
+					}
+					var symPath, localDisamb, langKind string
+					if d.Recv != nil && len(d.Recv.List) > 0 {
+						recvStr := formatRecvTypeAST(d.Recv.List[0].Type)
+						symPath = goFuncSymbolPath(recvStr, d.Name.Name)
+						langKind = "Go Method"
+					} else {
+						symPath = d.Name.Name
+						langKind = "Go Function"
+						if d.Name.Name == "init" {
+							initOrd++
+							localDisamb = fmt.Sprintf("%s:%d", relPath, initOrd)
+						} else if d.Name.Name == "_" {
+							blankOrd++
+							localDisamb = fmt.Sprintf("%s:_fn:%d", relPath, blankOrd)
+						}
+					}
+					symID := identity.Format(identity.Parts{
+						Lang:        identity.LangGo,
+						ModuleID:    pkgMod,
+						SymbolPath:  symPath,
+						LocalDisamb: localDisamb,
+					})
+					inScopeSymIDs[symID] = layer
+					fileLayerBySym[symID] = layer
+					symFileByID[symID] = relPath
+
+					if emit {
+						qname := pkgMod + ":" + symPath
+						if localDisamb != "" {
+							qname += "@" + localDisamb
+						}
+						sig := formatFuncSignatureAST(d)
+						if def := p.TypesInfo.Defs[d.Name]; def != nil {
+							sig = types.TypeString(def.Type(), types.RelativeTo(p.Types))
+						}
+						symMap[symID] = model.Symbol{
+							SymbolID:      symID,
+							Language:      "go",
+							Kind:          "callable",
+							LangKind:      langKind,
+							Name:          d.Name.Name,
+							SimpleName:    d.Name.Name,
+							QualifiedName: qname,
+							FilePath:      relPath,
+							StartLine:     posLine(p.Fset, d.Pos()),
+							EndLine:       posLine(p.Fset, d.End()),
+							StartByte:     posOffset(p.Fset, d.Pos()),
+							EndByte:       posOffset(p.Fset, d.End()),
+							Layer:         layer,
+							Visibility:    isExportedIdent(d.Name.Name),
+							Signature:     sig,
+							DocSummary:    docSummary(d.Doc),
+							SearchTokens:  splitSearchTokens(d.Name.Name, symPath),
+							Provenance:    spi.TierCompilerVerified,
+							IsReachable:   true,
+						}
+						if d.Body != nil {
+							extractLocalTypesAST(p.Fset, d.Body, pkgMod, symPath, relPath, layer, func(sym model.Symbol) {
+								sym.Provenance = spi.TierCompilerVerified
+								inScopeSymIDs[sym.SymbolID] = layer
+								fileLayerBySym[sym.SymbolID] = layer
+								symFileByID[sym.SymbolID] = relPath
+								symMap[sym.SymbolID] = sym
+							})
+						}
+					}
+					if d.Body != nil {
+						bodies = append(bodies, bodyItem{
+							pkg:        p,
+							file:       file,
+							relPath:    relPath,
+							layer:      layer,
+							decl:       d,
+							ownerSymID: symID,
+							emitBody:   emit,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	edgeSeen := make(map[string]int)
+	addEdge := func(e spi.EdgeSpec) {
+		if e.SrcSymbolID == "" || e.DstSymbolID == "" || e.SrcSymbolID == e.DstSymbolID {
+			return
+		}
+		if e.Count <= 0 {
+			e.Count = 1
+		}
+		srcLayer, okS := fileLayerBySym[e.SrcSymbolID]
+		if !okS {
+			srcLayer = model.LayerOutside
+		}
+		dstLayer, okD := fileLayerBySym[e.DstSymbolID]
+		if !okD {
+			dstLayer = model.LayerOutside
+		}
+		e.IsCrossLayer = srcLayer != model.LayerProduction || dstLayer != model.LayerProduction
+		key := fmt.Sprintf("%s|%d|%s|%d|%s", e.SrcSymbolID, e.KindID, e.DstSymbolID, e.Line, e.DispatchKind)
+		if idx, exists := edgeSeen[key]; exists {
+			if e.Provenance > unit.Edges[idx].Provenance {
+				unit.Edges[idx].Provenance = e.Provenance
+			}
+			return
+		}
+		edgeSeen[key] = len(unit.Edges)
+		unit.Edges = append(unit.Edges, e)
+	}
+
+	// Pass 2: Implements edges between concrete types and interfaces in scope.
+	for _, nt := range namedTypes {
+		if nt.typ == nil {
+			continue
+		}
+		ptrTyp := types.NewPointer(nt.typ)
+		for _, ic := range ifaces {
+			if ic.iface == nil || ic.iface.NumMethods() == 0 {
+				continue
+			}
+			if types.Implements(nt.typ, ic.iface) || types.Implements(ptrTyp, ic.iface) {
+				if len(dirtySet) == 0 || dirtySet[nt.fileRel] {
+					addEdge(spi.EdgeSpec{
+						SrcSymbolID: nt.symID,
+						DstSymbolID: ic.ifaceID,
+						KindID:      model.EdgeImplements,
+						Provenance:  spi.TierCompilerVerified,
+					})
+				}
+			}
+		}
+	}
+
+	// Pass 3: Function body analysis (calls, invokes, field reads/writes, concurrency, StmtFacts, unresolved).
+	invokedIfaces := make(map[string]bool)
+	for _, b := range bodies {
+		if !b.emitBody {
+			continue
+		}
+		facts, edges, unres, invoked := analyzeBodySemantic(b.pkg, b.decl.Body, b.ownerSymID, b.layer, ensureExternal)
+		unit.StmtFacts = append(unit.StmtFacts, facts...)
+		for _, e := range edges {
+			addEdge(e)
+		}
+		unit.UnresolvedRefs = append(unit.UnresolvedRefs, unres...)
+		for id := range invoked {
+			invokedIfaces[id] = true
+		}
+	}
+
+	// Pass 4: SSA + VTA dynamic dispatch (or CHA fallback when no entrypoint or VTA unavailable).
+	vtaResolved := make(map[string]map[string]bool) // ifaceMethodID -> concreteMethodID
+	hasEntry := len(scope.EntryPoints) > 0
+	if hasEntry && len(prodPkgs) > 0 {
+		vtaEdges, resolvedMap := runVTA(prodPkgs, inScopeSymIDs, symFileByID, dirtySet, ensureExternal)
+		for ifaceID, targets := range resolvedMap {
+			if vtaResolved[ifaceID] == nil {
+				vtaResolved[ifaceID] = make(map[string]bool)
+			}
+			for t := range targets {
+				vtaResolved[ifaceID][t] = true
+			}
+		}
+		for _, e := range vtaEdges {
+			addEdge(e)
+		}
+	}
+
+	// CHA fallback:
+	// - When no entry points exist, emit TierTypeHierarchy candidates for all implementations.
+	// - When entry points exist, only emit TierTypeHierarchy for invoked interfaces that have no VTA targets
+	//   (or unreached candidates, keeping VTA distinct via dispatch_kind="vta" vs "type_hierarchy").
+	if !hasEntry {
+		for _, ic := range ifaces {
+			if ic.iface == nil || ic.iface.NumMethods() == 0 {
+				continue
+			}
+			for _, nt := range namedTypes {
+				if nt.typ == nil {
+					continue
+				}
+				var recvType types.Type
+				if types.Implements(nt.typ, ic.iface) {
+					recvType = nt.typ
+				} else if types.Implements(types.NewPointer(nt.typ), ic.iface) {
+					recvType = types.NewPointer(nt.typ)
+				}
+				if recvType == nil {
+					continue
+				}
+				for i := 0; i < ic.iface.NumMethods(); i++ {
+					im := ic.iface.Method(i)
+					ifaceMethodID := identity.Format(identity.Parts{
+						Lang:       identity.LangGo,
+						ModuleID:   ic.pkgPath,
+						SymbolPath: strings.TrimPrefix(ic.ifaceID, "go:"+ic.pkgPath+":") + "." + im.Name(),
+					})
+					selObj, _, _ := types.LookupFieldOrMethod(recvType, true, im.Pkg(), im.Name())
+					if fn, ok := selObj.(*types.Func); ok {
+						concID := formatTypeFuncSymbolID(fn)
+						if len(dirtySet) == 0 || dirtySet[nt.fileRel] {
+							addEdge(spi.EdgeSpec{
+								SrcSymbolID:  ifaceMethodID,
+								DstSymbolID:  concID,
+								KindID:       model.EdgeDispatchesTo,
+								Provenance:   spi.TierTypeHierarchy,
+								DispatchKind: "type_hierarchy",
+							})
+						}
+					}
+				}
+			}
+		}
+	} else {
+		// Record CHA fallback candidates only for invoked interfaces that received 0 VTA targets.
+		for _, ic := range ifaces {
+			if ic.iface == nil || ic.iface.NumMethods() == 0 {
+				continue
+			}
+			for i := 0; i < ic.iface.NumMethods(); i++ {
+				im := ic.iface.Method(i)
+				ifaceMethodID := identity.Format(identity.Parts{
+					Lang:       identity.LangGo,
+					ModuleID:   ic.pkgPath,
+					SymbolPath: strings.TrimPrefix(ic.ifaceID, "go:"+ic.pkgPath+":") + "." + im.Name(),
+				})
+				if !invokedIfaces[ifaceMethodID] || len(vtaResolved[ifaceMethodID]) > 0 {
+					continue
+				}
+				for _, nt := range namedTypes {
+					if nt.typ == nil {
+						continue
+					}
+					var recvType types.Type
+					if types.Implements(nt.typ, ic.iface) {
+						recvType = nt.typ
+					} else if types.Implements(types.NewPointer(nt.typ), ic.iface) {
+						recvType = types.NewPointer(nt.typ)
+					}
+					if recvType == nil {
+						continue
+					}
+					selObj, _, _ := types.LookupFieldOrMethod(recvType, true, im.Pkg(), im.Name())
+					if fn, ok := selObj.(*types.Func); ok {
+						concID := formatTypeFuncSymbolID(fn)
+						if len(dirtySet) == 0 || dirtySet[nt.fileRel] {
+							addEdge(spi.EdgeSpec{
+								SrcSymbolID:  ifaceMethodID,
+								DstSymbolID:  concID,
+								KindID:       model.EdgeDispatchesTo,
+								Provenance:   spi.TierTypeHierarchy,
+								DispatchKind: "type_hierarchy",
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 5: Static safety, liveness, logic, and security rules via rules.Analyzer.
+	if len(prodPkgs) > 0 {
+		analyzer := &rules.Analyzer{IncludeTests: false, IncludeGenerated: false}
+		rawFindings := analyzer.AnalyzeGoPackages(prodPkgs)
+		qnameToSymID := make(map[string]string, len(symMap))
+		for id, sym := range symMap {
+			if sym.Kind == "callable" {
+				qnameToSymID[sym.QualifiedName] = id
+			}
+		}
+		for _, f := range rawFindings {
+			relF := normalizeRelPath(scope.Root, f.FilePath)
+			if len(dirtySet) > 0 && !dirtySet[relF] {
+				continue
+			}
+			symID := qnameToSymID[f.SymbolQName]
+			if symID == "" {
+				// Best-effort match by SymbolQName with canonical format.
+				symID = "go:" + f.SymbolQName
+			}
+			unit.Findings = append(unit.Findings, spi.DiagnosticFinding{
+				SymbolID:    symID,
+				SymbolQName: f.SymbolQName,
+				Category:    f.Category,
+				RuleID:      f.RuleID,
+				Severity:    f.Severity,
+				FilePath:    relF,
+				FileLine:    f.FileLine,
+				Evidence:    f.Evidence,
+				Witness:     append([]string(nil), f.Witness...),
+				Provenance:  spi.ProvenanceTier(f.Provenance),
+			})
+		}
+	}
+
+	for id, sym := range extSyms {
+		if _, exists := symMap[id]; !exists {
+			symMap[id] = sym
+		}
+	}
+	unit.Symbols = make([]model.Symbol, 0, len(symMap))
+	for _, sym := range symMap {
+		unit.Symbols = append(unit.Symbols, sym)
+	}
+	sortSymbolsDeterministic(unit.Symbols)
+	sortEdgesDeterministic(unit.Edges)
+	sortFindingsDeterministic(unit.Findings)
+	return unit, nil
+}
+
+func analyzeBodySemantic(
+	pkg *packages.Package,
+	body *ast.BlockStmt,
+	ownerSymID string,
+	layer model.Layer,
+	ensureExternal func(symID, name, kind, langKind, pkgPath string),
+) (facts []spi.StmtFactSpec, edges []spi.EdgeSpec, unres []spi.UnresolvedRefSpec, invoked map[string]bool) {
+	invoked = make(map[string]bool)
+	fset := pkg.Fset
+	var parentStack []int
+	loopDepth := 0
+	lockDepth := 0
+	ord := 0
+
+	currentFlags := func() uint32 {
+		var fl uint32
+		if loopDepth > 0 {
+			fl |= model.FactFlagInLoop
+		}
+		if lockDepth > 0 {
+			fl |= model.FactFlagUnderLock
+		}
+		return fl
+	}
+	parentOrd := func() int {
+		if len(parentStack) == 0 {
+			return -1
+		}
+		return parentStack[len(parentStack)-1]
+	}
+	pushFact := func(kind model.FactKindID, start, end int, targetID, meta string, flags uint32) int {
+		id := ord
+		ord++
+		facts = append(facts, spi.StmtFactSpec{
+			OwnerSymbolID:  ownerSymID,
+			StmtOrd:        id,
+			ParentOrd:      parentOrd(),
+			FactKind:       kind,
+			StartLine:      start,
+			EndLine:        end,
+			TargetSymbolID: targetID,
+			Flags:          flags,
+			MetaTag:        meta,
+		})
+		return id
+	}
+
+	resolveSelectorField := func(sel *ast.SelectorExpr) (fieldID string, fieldName string) {
+		if sel == nil || pkg.TypesInfo == nil {
+			return "", ""
+		}
+		s := pkg.TypesInfo.Selections[sel]
+		if s == nil {
+			return "", ""
+		}
+		v, ok := s.Obj().(*types.Var)
+		if !ok || !v.IsField() {
+			return "", ""
+		}
+		ownerType := findFieldOwnerTypeName(s.Recv(), v)
+		fID := formatTypeVarSymbolID(v, ownerType)
+		pkgPath := "builtin"
+		if v.Pkg() != nil {
+			pkgPath = v.Pkg().Path()
+		}
+		ensureExternal(fID, v.Name(), "field", "Go External Field", pkgPath)
+		return fID, v.Name()
+	}
+
+	resolveChanOrVarTarget := func(expr ast.Expr) string {
+		if expr == nil || pkg.TypesInfo == nil {
+			return ""
+		}
+		switch x := expr.(type) {
+		case *ast.SelectorExpr:
+			fid, _ := resolveSelectorField(x)
+			if fid != "" {
+				return fid
+			}
+			if v, ok := pkg.TypesInfo.Uses[x.Sel].(*types.Var); ok && v.Pkg() != nil && !v.IsField() && isPackageLevelVar(v) {
+				vid := formatTypeVarSymbolID(v, "")
+				ensureExternal(vid, v.Name(), "variable", "Go External Variable", v.Pkg().Path())
+				return vid
+			}
+		case *ast.Ident:
+			if v, ok := pkg.TypesInfo.Uses[x].(*types.Var); ok && v.Pkg() != nil && isPackageLevelVar(v) {
+				vid := formatTypeVarSymbolID(v, "")
+				ensureExternal(vid, v.Name(), "variable", "Go External Variable", v.Pkg().Path())
+				return vid
+			}
+		}
+		return ""
+	}
+
+	// Track LHS expressions of assignments/incdec to distinguish writes from reads.
+	writePos := make(map[token.Pos]bool)
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if sel, ok := unwrapParensExpr(lhs).(*ast.SelectorExpr); ok {
+					writePos[sel.Sel.Pos()] = true
+				}
+			}
+		case *ast.IncDecStmt:
+			if sel, ok := unwrapParensExpr(x.X).(*ast.SelectorExpr); ok {
+				writePos[sel.Sel.Pos()] = true
+			}
+		}
+		return true
+	})
+
+	recordCall := func(call *ast.CallExpr, inGoStmt bool) {
+		line := posLine(fset, call.Pos())
+		endLine := posLine(fset, call.End())
+
+		// Handle builtin close(ch).
+		if id, ok := call.Fun.(*ast.Ident); ok {
+			if _, isBuiltin := pkg.TypesInfo.Uses[id].(*types.Builtin); isBuiltin {
+				if id.Name == "close" && len(call.Args) == 1 {
+					if chID := resolveChanOrVarTarget(call.Args[0]); chID != "" {
+						edges = append(edges, spi.EdgeSpec{
+							SrcSymbolID: ownerSymID,
+							DstSymbolID: chID,
+							KindID:      model.EdgeCloses,
+							Line:        line,
+							Provenance:  spi.TierCompilerVerified,
+						})
+					}
+				}
+				pushFact(model.FactCallSite, line, endLine, "", id.Name, currentFlags())
+				return
+			}
+		}
+
+		fn, isIface := resolveCalledFuncInfo(pkg, call)
+		if fn != nil {
+			targetID := formatTypeFuncSymbolID(fn)
+			pkgPath := "builtin"
+			if fn.Pkg() != nil {
+				pkgPath = fn.Pkg().Path()
+			}
+			ensureExternal(targetID, fn.Name(), "callable", "Go External Callable", pkgPath)
+
+			edgeKind := model.EdgeCalls
+			if isIface {
+				edgeKind = model.EdgeInvokes
+				invoked[targetID] = true
+			}
+			edges = append(edges, spi.EdgeSpec{
+				SrcSymbolID: ownerSymID,
+				DstSymbolID: targetID,
+				KindID:      edgeKind,
+				Line:        line,
+				Provenance:  spi.TierCompilerVerified,
+			})
+			if inGoStmt {
+				edges = append(edges, spi.EdgeSpec{
+					SrcSymbolID: ownerSymID,
+					DstSymbolID: targetID,
+					KindID:      model.EdgeSpawns,
+					Line:        line,
+					Provenance:  spi.TierCompilerVerified,
+				})
+			}
+
+			// Lock acquire / release detection.
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && isSyncMutexMethod(fn) {
+				lockTarget := resolveChanOrVarTarget(sel.X)
+				switch fn.Name() {
+				case "Lock", "RLock":
+					pushFact(model.FactLockAcq, line, endLine, lockTarget, fn.Name(), currentFlags())
+					lockDepth++
+					if lockTarget != "" {
+						edges = append(edges, spi.EdgeSpec{
+							SrcSymbolID: ownerSymID,
+							DstSymbolID: lockTarget,
+							KindID:      model.EdgeAcquiresLock,
+							Line:        line,
+							Provenance:  spi.TierCompilerVerified,
+						})
+					}
+					return
+				case "Unlock", "RUnlock":
+					if lockDepth > 0 {
+						lockDepth--
+					}
+					pushFact(model.FactLockRel, line, endLine, lockTarget, fn.Name(), currentFlags())
+					if lockTarget != "" {
+						edges = append(edges, spi.EdgeSpec{
+							SrcSymbolID: ownerSymID,
+							DstSymbolID: lockTarget,
+							KindID:      model.EdgeReleasesLock,
+							Line:        line,
+							Provenance:  spi.TierCompilerVerified,
+						})
+					}
+					return
+				}
+			}
+
+			meta := fn.Name()
+			if inGoStmt {
+				meta = "call+go"
+			}
+			pushFact(model.FactCallSite, line, endLine, targetID, meta, currentFlags())
+			return
+		}
+
+		// Dynamic call through function value, closure, or unresolved expr.
+		written := exprStringCompact(call.Fun)
+		if written != "" {
+			unres = append(unres, spi.UnresolvedRefSpec{
+				SrcSymbolID:   ownerSymID,
+				Line:          line,
+				WrittenTarget: written,
+				Reason:        "dynamic",
+			})
+		}
+		pushFact(model.FactCallSite, line, endLine, "", written, currentFlags())
+	}
+
+	var walkExpr func(e ast.Expr)
+	var walkStmt func(st ast.Stmt)
+
+	walkExpr = func(e ast.Expr) {
+		if e == nil {
+			return
+		}
+		ast.Inspect(e, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncLit:
+				pushFact(model.FactClosureArg, posLine(fset, x.Pos()), posLine(fset, x.End()), "", "closure", currentFlags())
+				if x.Body != nil {
+					walkStmt(x.Body)
+				}
+				return false
+			case *ast.CallExpr:
+				recordCall(x, false)
+			case *ast.SelectorExpr:
+				if fid, _ := resolveSelectorField(x); fid != "" {
+					kind := model.EdgeReadsField
+					if writePos[x.Sel.Pos()] {
+						kind = model.EdgeWritesField
+					}
+					edges = append(edges, spi.EdgeSpec{
+						SrcSymbolID: ownerSymID,
+						DstSymbolID: fid,
+						KindID:      kind,
+						Line:        posLine(fset, x.Sel.Pos()),
+						Provenance:  spi.TierCompilerVerified,
+					})
+				}
+			case *ast.UnaryExpr:
+				if x.Op == token.ARROW {
+					chID := resolveChanOrVarTarget(x.X)
+					pushFact(model.FactChanRecv, posLine(fset, x.Pos()), posLine(fset, x.End()), chID, "chan_recv", currentFlags())
+					if chID != "" {
+						edges = append(edges, spi.EdgeSpec{
+							SrcSymbolID: ownerSymID,
+							DstSymbolID: chID,
+							KindID:      model.EdgeRecvsFrom,
+							Line:        posLine(fset, x.Pos()),
+							Provenance:  spi.TierCompilerVerified,
+						})
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	walkStmt = func(st ast.Stmt) {
+		if st == nil {
+			return
+		}
+		switch s := st.(type) {
+		case *ast.BlockStmt:
+			for _, sub := range s.List {
+				walkStmt(sub)
+			}
+		case *ast.IfStmt:
+			if s.Init != nil {
+				walkStmt(s.Init)
+			}
+			walkExpr(s.Cond)
+			id := pushFact(model.FactIf, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "if", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			if s.Else != nil {
+				walkStmt(s.Else)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.ForStmt:
+			if s.Init != nil {
+				walkStmt(s.Init)
+			}
+			walkExpr(s.Cond)
+			if s.Post != nil {
+				walkStmt(s.Post)
+			}
+			id := pushFact(model.FactLoop, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "for", currentFlags())
+			parentStack = append(parentStack, id)
+			loopDepth++
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			loopDepth--
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.RangeStmt:
+			walkExpr(s.X)
+			id := pushFact(model.FactLoop, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "range", currentFlags())
+			parentStack = append(parentStack, id)
+			loopDepth++
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			loopDepth--
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.SwitchStmt:
+			if s.Init != nil {
+				walkStmt(s.Init)
+			}
+			walkExpr(s.Tag)
+			id := pushFact(model.FactSwitchSelect, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "switch", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.TypeSwitchStmt:
+			if s.Init != nil {
+				walkStmt(s.Init)
+			}
+			if s.Assign != nil {
+				walkStmt(s.Assign)
+			}
+			id := pushFact(model.FactSwitchSelect, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "type_switch", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.SelectStmt:
+			id := pushFact(model.FactSwitchSelect, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "select", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Body != nil {
+				walkStmt(s.Body)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.CaseClause:
+			for _, sub := range s.Body {
+				walkStmt(sub)
+			}
+		case *ast.CommClause:
+			if s.Comm != nil {
+				walkStmt(s.Comm)
+			}
+			for _, sub := range s.Body {
+				walkStmt(sub)
+			}
+		case *ast.DeferStmt:
+			id := pushFact(model.FactDefer, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "defer", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Call != nil {
+				walkExpr(s.Call)
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.GoStmt:
+			id := pushFact(model.FactGoSpawn, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "go", currentFlags())
+			parentStack = append(parentStack, id)
+			if s.Call != nil {
+				recordCall(s.Call, true)
+				for _, arg := range s.Call.Args {
+					walkExpr(arg)
+				}
+				if fl, ok := s.Call.Fun.(*ast.FuncLit); ok && fl.Body != nil {
+					walkStmt(fl.Body)
+				}
+			}
+			parentStack = parentStack[:len(parentStack)-1]
+		case *ast.SendStmt:
+			chID := resolveChanOrVarTarget(s.Chan)
+			pushFact(model.FactChanSend, posLine(fset, s.Pos()), posLine(fset, s.End()), chID, "chan_send", currentFlags())
+			if chID != "" {
+				edges = append(edges, spi.EdgeSpec{
+					SrcSymbolID: ownerSymID,
+					DstSymbolID: chID,
+					KindID:      model.EdgeSendsTo,
+					Line:        posLine(fset, s.Pos()),
+					Provenance:  spi.TierCompilerVerified,
+				})
+			}
+			walkExpr(s.Chan)
+			walkExpr(s.Value)
+		case *ast.AssignStmt:
+			for _, lhs := range s.Lhs {
+				if sel, ok := unwrapParensExpr(lhs).(*ast.SelectorExpr); ok {
+					fid, fname := resolveSelectorField(sel)
+					pushFact(model.FactFieldWrite, posLine(fset, s.Pos()), posLine(fset, s.End()), fid, fname, currentFlags())
+				}
+				walkExpr(lhs)
+			}
+			for _, rhs := range s.Rhs {
+				walkExpr(rhs)
+			}
+		case *ast.IncDecStmt:
+			if sel, ok := unwrapParensExpr(s.X).(*ast.SelectorExpr); ok {
+				fid, fname := resolveSelectorField(sel)
+				pushFact(model.FactFieldWrite, posLine(fset, s.Pos()), posLine(fset, s.End()), fid, fname, currentFlags())
+			}
+			walkExpr(s.X)
+		case *ast.ReturnStmt:
+			pushFact(model.FactJumpReturn, posLine(fset, s.Pos()), posLine(fset, s.End()), "", "return", currentFlags())
+			for _, r := range s.Results {
+				walkExpr(r)
+			}
+		case *ast.BranchStmt:
+			pushFact(model.FactJumpReturn, posLine(fset, s.Pos()), posLine(fset, s.End()), "", s.Tok.String(), currentFlags())
+		case *ast.ExprStmt:
+			walkExpr(s.X)
+		}
+	}
+
+	walkStmt(body)
+	_ = layer
+	return facts, edges, unres, invoked
+}
+
+func runVTA(
+	pkgs []*packages.Package,
+	inScopeSymIDs map[string]model.Layer,
+	symFileByID map[string]string,
+	dirtySet map[string]bool,
+	ensureExternal func(symID, name, kind, langKind, pkgPath string),
+) ([]spi.EdgeSpec, map[string]map[string]bool) {
+	resolved := make(map[string]map[string]bool)
+	if len(pkgs) == 0 {
+		return nil, resolved
+	}
+	prog, built := buildSSAProgram(pkgs)
+	if prog == nil || len(built) == 0 {
+		return nil, resolved
+	}
+	funcs := collectSSAFuncs(prog, built)
+	if len(funcs) == 0 {
+		return nil, resolved
+	}
+	cg := vta.CallGraph(funcs, nil)
+
+	ssaFuncToSymID := func(fn *ssa.Function) string {
+		if fn == nil {
+			return ""
+		}
+		for fn.Parent() != nil {
+			fn = fn.Parent()
+		}
+		if orig := fn.Origin(); orig != nil {
+			fn = orig
+		}
+		obj, ok := fn.Object().(*types.Func)
+		if !ok || obj == nil {
+			return ""
+		}
+		return formatTypeFuncSymbolID(obj)
+	}
+
+	var out []spi.EdgeSpec
+	_ = callgraph.GraphVisitEdges(cg, func(e *callgraph.Edge) error {
+		if e.Site == nil || e.Callee == nil || e.Callee.Func == nil || e.Caller == nil || e.Caller.Func == nil {
+			return nil
+		}
+		common := e.Site.Common()
+		if common.StaticCallee() != nil {
+			return nil
+		}
+		if common.IsInvoke() {
+			if m, ok := e.Callee.Func.Object().(*types.Func); ok && isInterfaceMethodFunc(m) {
+				return nil
+			}
+			srcID := formatTypeFuncSymbolID(common.Method)
+			dstID := ssaFuncToSymID(e.Callee.Func)
+			if srcID == "" || dstID == "" {
+				return nil
+			}
+			if _, ok := inScopeSymIDs[srcID]; !ok {
+				pkgPath := ""
+				if common.Method.Pkg() != nil {
+					pkgPath = common.Method.Pkg().Path()
+				}
+				ensureExternal(srcID, common.Method.Name(), "callable", "Go External Interface Method", pkgPath)
+			}
+			if _, ok := inScopeSymIDs[dstID]; !ok {
+				return nil
+			}
+			if resolved[srcID] == nil {
+				resolved[srcID] = make(map[string]bool)
+			}
+			resolved[srcID][dstID] = true
+
+			if len(dirtySet) > 0 && !dirtySet[symFileByID[srcID]] && !dirtySet[symFileByID[dstID]] {
+				return nil
+			}
+			out = append(out, spi.EdgeSpec{
+				SrcSymbolID:  srcID,
+				DstSymbolID:  dstID,
+				KindID:       model.EdgeDispatchesTo,
+				Provenance:   spi.TierStaticFlow,
+				DispatchKind: "vta",
+			})
+			return nil
+		}
+
+		// Func value or closure dispatch.
+		srcID := ssaFuncToSymID(e.Caller.Func)
+		dstID := ssaFuncToSymID(e.Callee.Func)
+		if srcID == "" || dstID == "" || srcID == dstID {
+			return nil
+		}
+		if _, ok := inScopeSymIDs[srcID]; !ok {
+			return nil
+		}
+		if _, ok := inScopeSymIDs[dstID]; !ok {
+			return nil
+		}
+		if len(dirtySet) > 0 && !dirtySet[symFileByID[srcID]] {
+			return nil
+		}
+		line := 0
+		if pos := e.Site.Pos(); pos.IsValid() {
+			line = prog.Fset.Position(pos).Line
+		}
+		out = append(out, spi.EdgeSpec{
+			SrcSymbolID:  srcID,
+			DstSymbolID:  dstID,
+			KindID:       model.EdgeDispatchesTo,
+			Line:         line,
+			Provenance:   spi.TierStaticFlow,
+			DispatchKind: "vta",
+		})
+		return nil
+	})
+
+	return out, resolved
+}
+
+func buildSSAProgram(pkgs []*packages.Package) (*ssa.Program, []*ssa.Package) {
+	unbuildable := make(map[*packages.Package]bool)
+	for {
+		var fset *token.FileSet
+		if len(pkgs) > 0 {
+			fset = pkgs[0].Fset
+		}
+		prog := ssa.NewProgram(fset, ssa.InstantiateGenerics)
+		initial := make(map[*packages.Package]bool, len(pkgs))
+		for _, p := range pkgs {
+			initial[p] = true
+		}
+		type pkgPair struct {
+			loaded *packages.Package
+			ssaPkg *ssa.Package
+		}
+		var bodies []pkgPair
+		packages.Visit(pkgs, nil, func(p *packages.Package) {
+			if p.Types == nil {
+				return
+			}
+			if initial[p] && len(p.Errors) == 0 && p.TypesInfo != nil && len(p.Syntax) > 0 && !unbuildable[p] {
+				bodies = append(bodies, pkgPair{p, prog.CreatePackage(p.Types, p.Syntax, p.TypesInfo, true)})
+				return
+			}
+			prog.CreatePackage(p.Types, nil, nil, true)
+		})
+		var failed *packages.Package
+		for _, b := range bodies {
+			if !safeBuildSSAPkg(b.ssaPkg) {
+				failed = b.loaded
+				break
+			}
+		}
+		if failed != nil {
+			unbuildable[failed] = true
+			continue
+		}
+		out := make([]*ssa.Package, len(bodies))
+		for i, b := range bodies {
+			out[i] = b.ssaPkg
+		}
+		return prog, out
+	}
+}
+
+func safeBuildSSAPkg(p *ssa.Package) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	p.Build()
+	return true
+}
+
+func collectSSAFuncs(prog *ssa.Program, built []*ssa.Package) map[*ssa.Function]bool {
+	funcs := ssautil.AllFunctions(prog)
+	var addFn func(f *ssa.Function)
+	addFn = func(f *ssa.Function) {
+		if f == nil {
+			return
+		}
+		funcs[f] = true
+		for _, a := range f.AnonFuncs {
+			if !funcs[a] {
+				addFn(a)
+			}
+		}
+	}
+	for f := range funcs {
+		for _, a := range f.AnonFuncs {
+			addFn(a)
+		}
+	}
+	for _, p := range built {
+		for _, m := range p.Members {
+			switch x := m.(type) {
+			case *ssa.Function:
+				addFn(x)
+			case *ssa.Type:
+				named, ok := x.Type().(*types.Named)
+				if !ok || named.TypeParams().Len() > 0 {
+					continue
+				}
+				for _, t := range []types.Type{named, types.NewPointer(named)} {
+					ms := prog.MethodSets.MethodSet(t)
+					for i := 0; i < ms.Len(); i++ {
+						addFn(prog.MethodValue(ms.At(i)))
+					}
+				}
+			}
+		}
+	}
+	return funcs
+}
+
+func resolveCalledFuncInfo(pkg *packages.Package, call *ast.CallExpr) (fn *types.Func, isInterface bool) {
+	if pkg == nil || pkg.TypesInfo == nil || call == nil {
+		return nil, false
+	}
+	switch fun := unwrapParensExpr(call.Fun).(type) {
+	case *ast.Ident:
+		if obj, ok := pkg.TypesInfo.Uses[fun].(*types.Func); ok {
+			return obj.Origin(), isInterfaceMethodFunc(obj.Origin())
+		}
+	case *ast.IndexExpr:
+		return resolveGenericCallee(pkg, fun.X)
+	case *ast.IndexListExpr:
+		return resolveGenericCallee(pkg, fun.X)
+	case *ast.SelectorExpr:
+		if sel := pkg.TypesInfo.Selections[fun]; sel != nil {
+			if f, ok := sel.Obj().(*types.Func); ok {
+				orig := f.Origin()
+				return orig, isInterfaceMethodFunc(orig)
+			}
+		}
+		if obj, ok := pkg.TypesInfo.Uses[fun.Sel].(*types.Func); ok {
+			orig := obj.Origin()
+			return orig, isInterfaceMethodFunc(orig)
+		}
+	}
+	return nil, false
+}
+
+func resolveGenericCallee(pkg *packages.Package, target ast.Expr) (*types.Func, bool) {
+	switch t := unwrapParensExpr(target).(type) {
+	case *ast.Ident:
+		if obj, ok := pkg.TypesInfo.Uses[t].(*types.Func); ok {
+			orig := obj.Origin()
+			return orig, isInterfaceMethodFunc(orig)
+		}
+	case *ast.SelectorExpr:
+		if sel := pkg.TypesInfo.Selections[t]; sel != nil {
+			if f, ok := sel.Obj().(*types.Func); ok {
+				orig := f.Origin()
+				return orig, isInterfaceMethodFunc(orig)
+			}
+		}
+		if obj, ok := pkg.TypesInfo.Uses[t.Sel].(*types.Func); ok {
+			orig := obj.Origin()
+			return orig, isInterfaceMethodFunc(orig)
+		}
+	}
+	return nil, false
+}
+
+func findFieldOwnerTypeName(recv types.Type, field *types.Var) string {
+	if recv == nil || field == nil {
+		return ""
+	}
+	t := types.Unalias(recv)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	named, ok := t.(*types.Named)
+	if !ok {
+		return ""
+	}
+	st, ok := named.Underlying().(*types.Struct)
+	if ok {
+		for i := 0; i < st.NumFields(); i++ {
+			if st.Field(i) == field {
+				return named.Obj().Name()
+			}
+		}
+		// Check embedded structs recursively.
+		for i := 0; i < st.NumFields(); i++ {
+			f := st.Field(i)
+			if f.Embedded() {
+				if owner := findFieldOwnerTypeName(f.Type(), field); owner != "" {
+					return owner
+				}
+			}
+		}
+	}
+	return named.Obj().Name()
+}
+
+func isSyncMutexMethod(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != "sync" {
+		return false
+	}
+	switch fn.Name() {
+	case "Lock", "Unlock", "RLock", "RUnlock":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPackageLevelVar(v *types.Var) bool {
+	if v == nil || v.Pkg() == nil {
+		return false
+	}
+	return v.Parent() == v.Pkg().Scope()
+}
+
+func unwrapParensExpr(e ast.Expr) ast.Expr {
+	for {
+		p, ok := e.(*ast.ParenExpr)
+		if !ok {
+			return e
+		}
+		e = p.X
+	}
+}
+
+func loadGoPackages(ctx context.Context, scope spi.BuildScope, patterns []string, tests bool) ([]*packages.Package, error) {
+	var env []string
+	if len(scope.Env) > 0 {
+		env = buildEnvSlice(scope.Env)
+	}
+	var buildFlags []string
+	if len(scope.BuildTags) > 0 {
+		buildFlags = []string{"-tags=" + strings.Join(scope.BuildTags, ",")}
+	}
+	cfg := &packages.Config{
+		Mode: packages.NeedName |
+			packages.NeedFiles |
+			packages.NeedCompiledGoFiles |
+			packages.NeedImports |
+			packages.NeedDeps |
+			packages.NeedTypes |
+			packages.NeedSyntax |
+			packages.NeedTypesInfo |
+			packages.NeedModule,
+		Context:    ctx,
+		Dir:        scope.Root,
+		Env:        env,
+		BuildFlags: buildFlags,
+		Tests:      tests,
+	}
+	pkgs, err := packages.Load(cfg, patterns...)
+	if err != nil {
+		return nil, fmt.Errorf("frontends/golang: packages.Load(%s): %w", scope.Root, err)
+	}
+	return pkgs, nil
+}
+
+func buildEnvSlice(overrides map[string]string) []string {
+	base := os.Environ()
+	envMap := make(map[string]string, len(base)+len(overrides))
+	for _, kv := range base {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	for k, v := range overrides {
+		envMap[k] = v
+	}
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+envMap[k])
+	}
+	return out
+}
+
+func sortEdgesDeterministic(edges []spi.EdgeSpec) {
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].SrcSymbolID != edges[j].SrcSymbolID {
+			return edges[i].SrcSymbolID < edges[j].SrcSymbolID
+		}
+		if edges[i].KindID != edges[j].KindID {
+			return edges[i].KindID < edges[j].KindID
+		}
+		if edges[i].DstSymbolID != edges[j].DstSymbolID {
+			return edges[i].DstSymbolID < edges[j].DstSymbolID
+		}
+		if edges[i].Line != edges[j].Line {
+			return edges[i].Line < edges[j].Line
+		}
+		return edges[i].DispatchKind < edges[j].DispatchKind
+	})
+}
+
+func sortFindingsDeterministic(fs []spi.DiagnosticFinding) {
+	sort.Slice(fs, func(i, j int) bool {
+		if fs[i].FilePath != fs[j].FilePath {
+			return fs[i].FilePath < fs[j].FilePath
+		}
+		if fs[i].FileLine != fs[j].FileLine {
+			return fs[i].FileLine < fs[j].FileLine
+		}
+		if fs[i].RuleID != fs[j].RuleID {
+			return fs[i].RuleID < fs[j].RuleID
+		}
+		return fs[i].SymbolID < fs[j].SymbolID
+	})
+}
