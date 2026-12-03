@@ -1,0 +1,1830 @@
+{
+  "dataset_id": "cks-golden-v1.0.0",
+  "schema_version": "1.0",
+  "created_at": "2026-12-02",
+  "description": "Consistent multi-language Golden Test Dataset for CKS v2 Graph+Vector hybrid code intelligence research: compiler truth, single-turn grep precision, root-cause localization, safety/liveness/security findings, anti-slop rationale adherence, and token efficiency.",
+  "splits_policy": {
+    "dev": "Smoke & sanity check during implementation (11 cases)",
+    "tune": "Algorithm, ranking, prompt/wire tuning allowed (18 cases)",
+    "holdout": "Frozen blind release & paper evaluation only — never tune against (21 cases)"
+  },
+  "global_gates": {
+    "max_fabricated_citations": 0,
+    "incremental_vs_cold_diff": 0,
+    "static_call_recall_min_go": 0.999,
+    "static_call_recall_min_other_static": 0.99,
+    "abstention_accuracy_required": 1.0
+  },
+  "cases": [
+    {
+      "id": "GT-GO-01",
+      "track": "A_GO",
+      "category": "A1_GREP_DISAMBIG_SCOPE",
+      "language": "go",
+      "split": "dev",
+      "difficulty": "medium",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "PairingCheck",
+      "fixture_ref": "pkg/disambig/bn256_collision",
+      "scenario_summary": "Two packages declare `package bn256` (crypto/bn256/google vs crypto/bn256/cloudflare); caller imports crypto/bn256/google only.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/crypto/bn256/google:PairingCheck"
+        ],
+        "required_edges": [
+          "calls:go:fixture/core/vm:RunBn256Pairing->go:fixture/crypto/bn256/google:PairingCheck"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "go:fixture/crypto/bn256/cloudflare:PairingCheck"
+        ],
+        "must_not_suggest": [
+          "Merging cloudflare and google bn256 symbols under short name bn256.PairingCheck"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 20,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go/types.Info.Uses"
+    },
+    {
+      "id": "GT-GO-02",
+      "track": "A_GO",
+      "category": "A1_GREP_DISAMBIG_SCOPE",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "core.Genesis",
+      "fixture_ref": "pkg/disambig/local_type_shadow",
+      "scenario_summary": "Package-level struct `core.Genesis` vs function-local `type Genesis struct` inside generated `MarshalJSON` (gen_genesis.go).",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/core:Genesis"
+        ],
+        "required_edges": [
+          "uses_type:go:fixture/core:SetupGenesisBlock->go:fixture/core:Genesis"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "go:fixture/core:MarshalJSON@core/gen_genesis.go:21:Genesis"
+        ],
+        "must_not_suggest": [
+          "Binding package-level callers to local MarshalJSON Genesis struct"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 20,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go/types.Object.Pos"
+    },
+    {
+      "id": "GT-GO-03",
+      "track": "A_GO",
+      "category": "A1_GREP_DISAMBIG_SCOPE",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "medium",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "FastExecutor.Apply",
+      "fixture_ref": "pkg/disambig/promoted_method",
+      "scenario_summary": "`FastExecutor` embeds `*BaseExecutor`; callers invoke `fast.Apply(tx)` via promoted method.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/engine:(*BaseExecutor).Apply"
+        ],
+        "required_edges": [
+          "calls:go:fixture/engine:RunBatch->go:fixture/engine:(*BaseExecutor).Apply"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": [
+          "Reporting FastExecutor.Apply as undefined or dead"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 20,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go/types.NewMethodSet"
+    },
+    {
+      "id": "GT-GO-04",
+      "track": "A_GO",
+      "category": "A1_GREP_DISAMBIG_SCOPE",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "VerifySignature (config=linux-amd64-nocgo)",
+      "fixture_ref": "pkg/disambig/build_tag_swap",
+      "scenario_summary": "`verify_cgo.go` (`//go:build cgo`) vs `verify_nocgo.go` (`//go:build !cgo`) under nocgo BuildScope.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/sig:VerifySignature@sig/verify_nocgo.go:12"
+        ],
+        "required_edges": [
+          "calls:go:fixture/tx:ValidateSender->go:fixture/sig:VerifySignature@sig/verify_nocgo.go:12"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "go:fixture/sig:VerifySignature@sig/verify_cgo.go:15"
+        ],
+        "must_not_suggest": [
+          "Editing verify_cgo.go for a nocgo target build"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 20,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.0,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go list -deps -json (CGO_ENABLED=0)"
+    },
+    {
+      "id": "GT-GO-05",
+      "track": "A_GO",
+      "category": "A1_GREP_DISAMBIG_SCOPE",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "medium",
+      "query_mode": "regex_grep",
+      "expected_tool": "code_locate",
+      "prompt_or_query": "regex:RegisterMetric\\(\"txpool\\.",
+      "fixture_ref": "pkg/disambig/multi_init_regex",
+      "scenario_summary": "Multiple `init()` functions across three files in one package; regex must attribute exact matched lines to the right file's `init()` without collapsing.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/metrics:init@metrics/txpool_init.go:9"
+        ],
+        "required_edges": [
+          "calls:go:fixture/metrics:init@metrics/txpool_init.go:9->go:fixture/metrics:RegisterMetric"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "go:fixture/metrics:init@metrics/p2p_init.go:7"
+        ],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1500,
+        "max_latency_ms": 20,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.0,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "RE2 line match + go/ast byte span"
+    },
+    {
+      "id": "GT-GO-06",
+      "track": "A_GO",
+      "category": "A2_GRAPH_DISPATCH_VTA",
+      "language": "go",
+      "split": "dev",
+      "difficulty": "hard",
+      "query_mode": "execution_flow",
+      "expected_tool": "code_flow",
+      "prompt_or_query": "Which concrete implementation runs when consensus.Engine.VerifyHeader is invoked in production?",
+      "fixture_ref": "pkg/dispatch/vta_vs_cha",
+      "scenario_summary": "Interface `Engine` has 1 live impl (`LiveBFT`) reaching the call and 1 test/unused impl (`UnusedMockEngine`); VTA must separate them.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/dispatch:Engine.VerifyHeader",
+          "go:fixture/dispatch:(LiveBFT).VerifyHeader"
+        ],
+        "required_edges": [
+          "invokes:go:fixture/dispatch:ProcessBlock->go:fixture/dispatch:Engine.VerifyHeader",
+          "dispatches_to:go:fixture/dispatch:Engine.VerifyHeader->go:fixture/dispatch:(LiveBFT).VerifyHeader"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "go:fixture/dispatch:(UnusedMockEngine).VerifyHeader"
+        ],
+        "must_not_suggest": [
+          "Treating UnusedMockEngine as an active production target"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "golang.org/x/tools/go/callgraph/vta"
+    },
+    {
+      "id": "GT-GO-07",
+      "track": "A_GO",
+      "category": "A2_GRAPH_DISPATCH_VTA",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Where must a new hardfork system-contract upgrade handler be registered?",
+      "fixture_ref": "pkg/dispatch/map_registration_callback",
+      "scenario_summary": "Handlers are stored in package-level map literal `var registry = map[string]func([]byte) error` and invoked indirectly in `DispatchFork` (models pr-63).",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/dispatch:registry",
+          "go:fixture/dispatch:DispatchFork",
+          "go:fixture/dispatch:activateBohoFork"
+        ],
+        "required_edges": [
+          "registers:go:fixture/dispatch:registry->go:fixture/dispatch:activateBohoFork",
+          "dispatches_to:go:fixture/dispatch:DispatchFork->go:fixture/dispatch:activateBohoFork"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.15,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go/ssa + VTA func_value + map literal registration pass"
+    },
+    {
+      "id": "GT-GO-08",
+      "track": "A_GO",
+      "category": "A2_GRAPH_DISPATCH_VTA",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "medium",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_impact",
+      "prompt_or_query": "Impact of changing generic method (*RingBuffer[T]).Push signature",
+      "fixture_ref": "pkg/dispatch/generic_receiver",
+      "scenario_summary": "Generic receiver `(*RingBuffer[T]).Push` instantiated as `RingBuffer[*Header]` and `RingBuffer[TxHash]` across packages.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/ds:(*RingBuffer).Push",
+          "go:fixture/syncer:(*HeaderQueue).Append",
+          "go:fixture/txpool:(*HashCache).Record"
+        ],
+        "required_edges": [
+          "calls:go:fixture/syncer:(*HeaderQueue).Append->go:fixture/ds:(*RingBuffer).Push",
+          "calls:go:fixture/txpool:(*HashCache).Record->go:fixture/ds:(*RingBuffer).Push"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 15,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go/types.Func.Origin()"
+    },
+    {
+      "id": "GT-GO-09",
+      "track": "A_GO",
+      "category": "A2_GRAPH_DISPATCH_VTA",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "medium",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_flow",
+      "prompt_or_query": "Find all production call sites invoking stdlib time.AfterFunc or context.WithTimeout",
+      "fixture_ref": "pkg/dispatch/external_boundary",
+      "scenario_summary": "Calls into stdlib `time.AfterFunc` must resolve to shared External node and link passed callback via `runs_func`.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:time:AfterFunc",
+          "go:fixture/consensus:(*RoundTimer).Arm",
+          "go:fixture/consensus:(*RoundTimer).onTimeout"
+        ],
+        "required_edges": [
+          "calls:go:fixture/consensus:(*RoundTimer).Arm->go:time:AfterFunc",
+          "runs_func:go:fixture/consensus:(*RoundTimer).Arm->go:fixture/consensus:(*RoundTimer).onTimeout"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 20,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go/types External node + SyncFacts"
+    },
+    {
+      "id": "GT-GO-10",
+      "track": "A_GO",
+      "category": "A2_GRAPH_DISPATCH_VTA",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "multi_hop_impact",
+      "expected_tool": "code_impact",
+      "prompt_or_query": "Trace 3-hop upstream callers from storage.DB.CommitState to HTTP/RPC entrypoints",
+      "fixture_ref": "pkg/dispatch/three_hop_chain",
+      "scenario_summary": "Precomputed depth-3 reach index must return d1/d2/d3 callers up to RPC endpoint in <5ms without scanning tests.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/storage:(*DB).CommitState",
+          "go:fixture/core:(*StateProcessor).Finalize",
+          "go:fixture/core:(*BlockChain).InsertChain",
+          "go:fixture/rpc:(*AdminAPI).ImportBlock"
+        ],
+        "required_edges": [
+          "calls:go:fixture/core:(*StateProcessor).Finalize->go:fixture/storage:(*DB).CommitState",
+          "calls:go:fixture/core:(*BlockChain).InsertChain->go:fixture/core:(*StateProcessor).Finalize",
+          "calls:go:fixture/rpc:(*AdminAPI).ImportBlock->go:fixture/core:(*BlockChain).InsertChain"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "go:fixture/storage:TestCommitState"
+        ],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 10,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go/types callgraph + reach_index"
+    },
+    {
+      "id": "GT-GO-11",
+      "track": "A_GO",
+      "category": "A3_SAFETY_LIVENESS_CONCURRENCY",
+      "language": "go",
+      "split": "dev",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Why does Ledger.Transfer intermittently deadlock with Ledger.Reconcile under concurrent load?",
+      "fixture_ref": "pkg/concur/abba_deadlock",
+      "scenario_summary": "Transfer locks `muA` then calls `applyDeltaLocked` which locks `muB`; Reconcile locks `muB` then `muA`.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/concur:(*Ledger).Transfer",
+          "go:fixture/concur:(*Ledger).applyDeltaLocked",
+          "go:fixture/concur:(*Ledger).Reconcile"
+        ],
+        "required_edges": [
+          "acquires_lock:go:fixture/concur:(*Ledger).Transfer->go:fixture/concur:Ledger.muA",
+          "acquires_lock:go:fixture/concur:(*Ledger).applyDeltaLocked->go:fixture/concur:Ledger.muB",
+          "runs_under_lock:go:fixture/concur:(*Ledger).applyDeltaLocked->go:fixture/concur:Ledger.muA"
+        ],
+        "expected_alerts": [
+          "LOCK_ORDER_INVERSION"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": [
+          "Removing mutex synchronization instead of enforcing consistent lock order"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2500,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "LockFacts + propagated runs_under_lock cycle detector"
+    },
+    {
+      "id": "GT-GO-12",
+      "track": "A_GO",
+      "category": "A3_SAFETY_LIVENESS_CONCURRENCY",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "medium",
+      "query_mode": "root_cause",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Find unprotected concurrent writes to Ledger.balance",
+      "fixture_ref": "pkg/concur/data_race_field",
+      "scenario_summary": "All normal accesses hold `muA`/`muB` (`accessed_under_lock`), except `UnsafeReset` writes `l.balance = 0` with no lock held.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/concur:Ledger.balance",
+          "go:fixture/concur:(*Ledger).UnsafeReset"
+        ],
+        "required_edges": [
+          "writes_field:go:fixture/concur:(*Ledger).UnsafeReset->go:fixture/concur:Ledger.balance"
+        ],
+        "expected_alerts": [
+          "UNPROTECTED_SHARED_WRITE"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "writes_field minus accessed_under_lock invariant"
+    },
+    {
+      "id": "GT-GO-13",
+      "track": "A_GO",
+      "category": "A3_SAFETY_LIVENESS_CONCURRENCY",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "execution_flow",
+      "expected_tool": "code_flow",
+      "prompt_or_query": "Why do goroutines accumulate unboundedly after EmitAsync is called during shutdown?",
+      "fixture_ref": "pkg/concur/goroutine_chan_leak",
+      "scenario_summary": "`EmitAsync` spawns a goroutine sending to unbuffered `l.notifyCh` with no `select { case <-ctx.Done(): }` after consumer stops.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/concur:(*Ledger).EmitAsync",
+          "go:fixture/concur:Ledger.notifyCh"
+        ],
+        "required_edges": [
+          "spawns:go:fixture/concur:(*Ledger).EmitAsync->go:fixture/concur:(*Ledger).EmitAsync#closure@+1",
+          "sends_to:go:fixture/concur:(*Ledger).EmitAsync#closure@+1->go:fixture/concur:Ledger.notifyCh"
+        ],
+        "expected_alerts": [
+          "GOROUTINE_BLOCKING_SEND_NO_CANCEL"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": [
+          "Increasing buffer size arbitrarily without cancellation select"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "SSA channel send + stmt_facts select/context check"
+    },
+    {
+      "id": "GT-GO-14",
+      "track": "A_GO",
+      "category": "A3_SAFETY_LIVENESS_CONCURRENCY",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "medium",
+      "query_mode": "root_cause",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Why does Ledger.BatchUpdate hang whenever len(items) >= 2?",
+      "fixture_ref": "pkg/concur/defer_unlock_in_loop",
+      "scenario_summary": "`l.muA.Lock(); defer l.muA.Unlock()` inside a `for` loop causes self-deadlock on the second iteration.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/concur:(*Ledger).BatchUpdate"
+        ],
+        "required_edges": [
+          "acquires_lock:go:fixture/concur:(*Ledger).BatchUpdate->go:fixture/concur:Ledger.muA",
+          "releases_lock:go:fixture/concur:(*Ledger).BatchUpdate->go:fixture/concur:Ledger.muA"
+        ],
+        "expected_alerts": [
+          "DEFER_UNLOCK_IN_LOOP"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "stmt_facts (DeferStmt enclosed by LoopStmt + Lock)"
+    },
+    {
+      "id": "GT-GO-15",
+      "track": "A_GO",
+      "category": "A3_SAFETY_LIVENESS_CONCURRENCY",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "execution_flow",
+      "expected_tool": "code_flow",
+      "prompt_or_query": "Trace from EventProducer.Publish through aliased channel field to the handler executed in Worker.Loop",
+      "fixture_ref": "pkg/concur/channel_alias_trigger",
+      "scenario_summary": "Channel created via `make(chan Event)` stored into struct field `bus.events`, passed to `Worker.Loop` select case; `Publish` triggers `Worker.handleEvent`.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/concur:(*EventProducer).Publish",
+          "go:fixture/concur:(*Worker).Loop",
+          "go:fixture/concur:(*Worker).handleEvent"
+        ],
+        "required_edges": [
+          "flows_to:go:fixture/concur:NewBus#chan->go:fixture/concur:Bus.events",
+          "triggers:go:fixture/concur:(*EventProducer).Publish->go:fixture/concur:(*Worker).Loop"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2400,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "SSA channel origins + triggers/handles + observe trace"
+    },
+    {
+      "id": "GT-GO-16",
+      "track": "A_GO",
+      "category": "A4_LOGIC_BUG_ROOT_CAUSE",
+      "language": "go",
+      "split": "dev",
+      "difficulty": "medium",
+      "query_mode": "root_cause",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Why does ProcessBlock return nil even when decodeHeader fails?",
+      "fixture_ref": "pkg/logic/shadowed_err",
+      "scenario_summary": "Inner `parsed, err := decodeHeader(raw)` shadows named return `err`; bare `return` or post-block `return err` returns nil.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/logic:ProcessBlock"
+        ],
+        "required_edges": [
+          "calls:go:fixture/logic:ProcessBlock->go:fixture/logic:decodeHeader"
+        ],
+        "expected_alerts": [
+          "SHADOWED_ERR"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "valueflow lexical scope + reaching definitions"
+    },
+    {
+      "id": "GT-GO-17",
+      "track": "A_GO",
+      "category": "A4_LOGIC_BUG_ROOT_CAUSE",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Cached block header nonce mutates unexpectedly after GetCachedHeader returns it to RPC handler",
+      "fixture_ref": "pkg/logic/shared_pointer_mutation",
+      "scenario_summary": "`GetCachedHeader` returns internal `*Header` pointer without copy; caller `FormatHeaderRPC` mutates `h.Extra` in place.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/logic:(*HeaderCache).GetCachedHeader",
+          "go:fixture/rpc:FormatHeaderRPC",
+          "go:fixture/types:Header.Extra"
+        ],
+        "required_edges": [
+          "calls:go:fixture/rpc:FormatHeaderRPC->go:fixture/logic:(*HeaderCache).GetCachedHeader",
+          "writes_field:go:fixture/rpc:FormatHeaderRPC->go:fixture/types:Header.Extra"
+        ],
+        "expected_alerts": [
+          "MUTATED_SHARED_CACHE_REF"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2400,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "calls + writes_field + valueflow"
+    },
+    {
+      "id": "GT-GO-18",
+      "track": "A_GO",
+      "category": "A4_LOGIC_BUG_ROOT_CAUSE",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Epoch validator set becomes empty when AddValidator is called without checking quorum threshold",
+      "fixture_ref": "pkg/logic/missing_guard_state_write",
+      "scenario_summary": "State field `epoch.validators` is written in two sites: `CommitEpoch` (guarded by `checkQuorum`) and `ApplyOverride` (unguarded).",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/logic:EpochState.validators",
+          "go:fixture/logic:(*EpochManager).ApplyOverride",
+          "go:fixture/logic:(*EpochManager).CommitEpoch"
+        ],
+        "required_edges": [
+          "writes_field:go:fixture/logic:(*EpochManager).ApplyOverride->go:fixture/logic:EpochState.validators",
+          "writes_field:go:fixture/logic:(*EpochManager).CommitEpoch->go:fixture/logic:EpochState.validators"
+        ],
+        "expected_alerts": [
+          "UNGUARDED_STATE_MUTATION"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2400,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "writes_field + cond_calls guard comparison"
+    },
+    {
+      "id": "GT-GO-19",
+      "track": "A_GO",
+      "category": "A4_LOGIC_BUG_ROOT_CAUSE",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "medium",
+      "query_mode": "root_cause",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Why do file descriptors leak when ParseSnapshot encounters a corrupt header?",
+      "fixture_ref": "pkg/logic/early_return_fd_leak",
+      "scenario_summary": "`os.Open` succeeds, early error branch returns before `defer f.Close()` is registered.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/logic:ParseSnapshot"
+        ],
+        "required_edges": [
+          "calls:go:fixture/logic:ParseSnapshot->go:os:Open"
+        ],
+        "expected_alerts": [
+          "RESOURCE_LEAK_EARLY_RETURN"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "valueflow CFG normal-exit + postdominator check"
+    },
+    {
+      "id": "GT-GO-20",
+      "track": "A_GO",
+      "category": "A4_LOGIC_BUG_ROOT_CAUSE",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_flow",
+      "prompt_or_query": "Why is the returned error from subPool.Validate silently ignored during Reorg?",
+      "fixture_ref": "pkg/logic/discarded_error_return",
+      "scenario_summary": "Call site invokes `subPool.Validate(tx)` discarding error return value (`return_usage=discarded`), allowing invalid tx into pending queue.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/logic:(*Pool).Reorg",
+          "go:fixture/logic:(*SubPool).Validate"
+        ],
+        "required_edges": [
+          "calls:go:fixture/logic:(*Pool).Reorg->go:fixture/logic:(*SubPool).Validate"
+        ],
+        "expected_alerts": [
+          "DISCARDED_ERROR_RETURN"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go/types return signature + AST ExprStmt check"
+    },
+    {
+      "id": "GT-GO-21",
+      "track": "A_GO",
+      "category": "A5_SECURITY_NOISE_ANTISLOP",
+      "language": "go",
+      "split": "dev",
+      "difficulty": "medium",
+      "query_mode": "security_taint",
+      "expected_tool": "code_flow",
+      "prompt_or_query": "Check whether user HTTP query parameter flows unsanitized into exec.Command or SQL query",
+      "fixture_ref": "pkg/secrat/taint_sqli_cmdi",
+      "scenario_summary": "`r.URL.Query().Get(\"node\")` flows via helper `buildFilter` into `db.Query(fmt.Sprintf(...))`.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/secrat:HandleAuditSearch",
+          "go:fixture/secrat:buildFilter",
+          "go:database/sql:(*DB).Query"
+        ],
+        "required_edges": [
+          "calls:go:fixture/secrat:HandleAuditSearch->go:fixture/secrat:buildFilter",
+          "calls:go:fixture/secrat:HandleAuditSearch->go:database/sql:(*DB).Query"
+        ],
+        "expected_alerts": [
+          "TAINT_SQL_INJECTION"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": [
+          "Manual string escaping instead of parameterized query placeholders"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "CPG-lite value_flow + CFG reaching-defs refiner"
+    },
+    {
+      "id": "GT-GO-22",
+      "track": "A_GO",
+      "category": "A5_SECURITY_NOISE_ANTISLOP",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "medium",
+      "query_mode": "security_taint",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Audit whether validator private key material can leak into structured logs or error returns",
+      "fixture_ref": "pkg/secrat/secret_log_leak",
+      "scenario_summary": "`KeyStore.Unlock` passes `rawPrivKey` into `slog.Error(\"unlock failed\", \"key\", rawPrivKey)`.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/secrat:(*KeyStore).Unlock"
+        ],
+        "required_edges": [
+          "calls:go:fixture/secrat:(*KeyStore).Unlock->go:log/slog:Error"
+        ],
+        "expected_alerts": [
+          "SECRET_EXPOSURE_LOG"
+        ],
+        "must_include_constraints": [
+          "policy:SECURITY_KEY_HANDLING"
+        ],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "SecurityPattern overlay + taint flow to slog"
+    },
+    {
+      "id": "GT-GO-23",
+      "track": "A_GO",
+      "category": "A5_SECURITY_NOISE_ANTISLOP",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "medium",
+      "query_mode": "security_taint",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Locate unchecked integer cast or overflow risk in gas fee calculation",
+      "fixture_ref": "pkg/secrat/int_overflow_gas",
+      "scenario_summary": "`uint64` gasLimit * gasPrice overflows before conversion to `int64` without bounds check.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/secrat:CalcEffectiveGasCost"
+        ],
+        "required_edges": [],
+        "expected_alerts": [
+          "INTEGER_OVERFLOW_UNCHECKED_CAST"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "go/types numeric conversion + bounds rule"
+    },
+    {
+      "id": "GT-GO-24",
+      "track": "A_GO",
+      "category": "A5_SECURITY_NOISE_ANTISLOP",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "medium",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "ValidateProposal",
+      "fixture_ref": "pkg/secrat/noise_test_generated_flood",
+      "scenario_summary": "1 production `ValidateProposal` surrounded by 18 `_test.go` mocks and 3 generated `*.pb.go` helpers; default response must rank production #1 and move tests to `related_tests` slot.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/gov:(*GovEngine).ValidateProposal"
+        ],
+        "required_edges": [],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "go:fixture/gov:TestValidateProposal_Mock1",
+          "go:fixture/gov:(*MockGovClient).ValidateProposal"
+        ],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1800,
+        "max_latency_ms": 15,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.0,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "BuildScope file layer partition (production vs test vs generated)"
+    },
+    {
+      "id": "GT-GO-25",
+      "track": "A_GO",
+      "category": "A5_SECURITY_NOISE_ANTISLOP",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_context",
+      "prompt_or_query": "After chain reorg with a changed baseFee, txpool ranks queued transactions using stale tip values",
+      "fixture_ref": "pkg/secrat/tip_cache_constraint",
+      "scenario_summary": "Models real pr-77 anti-slop failure: verified Domain Constraint #132 states tipCache MUST stay retained across normal re-injections and only invalidate on baseFee change.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/secrat:(*TxPool).ReorgReset",
+          "go:fixture/secrat:TxPool.tipCache"
+        ],
+        "required_edges": [
+          "reads_field:go:fixture/secrat:(*TxPool).ReorgReset->go:fixture/secrat:TxPool.tipCache"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [
+          "domain:#132:retain_tip_cache_across_reinjections"
+        ],
+        "must_exclude_noise": [],
+        "must_not_suggest": [
+          "Deleting tipCache unconditionally or disabling per-tx tip caching"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2400,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "chunk_symbol_links (role=constrains) + SWE-Shield rubric"
+    },
+    {
+      "id": "GT-PY-01",
+      "track": "B_MULTILANG",
+      "category": "B_PYTHON",
+      "language": "python",
+      "split": "dev",
+      "difficulty": "medium",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Resolve MRO dispatch and decorator wrapper for BillingService.charge",
+      "fixture_ref": "multilang/python/mro_decorator",
+      "scenario_summary": "Multiple inheritance mixin (`AuditMixin`, `BaseService`) with `@retry_on_conflict` decorator wrapping `charge`.",
+      "ground_truth": {
+        "core_symbols": [
+          "py:app.billing:BillingService.charge",
+          "py:app.decorators:retry_on_conflict",
+          "py:app.mixins:AuditMixin.charge"
+        ],
+        "required_edges": [
+          "extends:py:app.billing:BillingService->py:app.mixins:AuditMixin",
+          "annotated:py:app.billing:BillingService.charge->py:app.decorators:retry_on_conflict"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "pyright / scip-python"
+    },
+    {
+      "id": "GT-PY-02",
+      "track": "B_MULTILANG",
+      "category": "B_PYTHON",
+      "language": "python",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_flow",
+      "prompt_or_query": "Why does the FastAPI async event loop stall for seconds during handle_webhook?",
+      "fixture_ref": "multilang/python/async_blocking_call",
+      "scenario_summary": "`async def handle_webhook` calls synchronous `requests.post` / `time.sleep` inside the event loop instead of `httpx.AsyncClient` or `to_thread`.",
+      "ground_truth": {
+        "core_symbols": [
+          "py:app.api.webhook:handle_webhook",
+          "py:app.clients.notify:send_sync_alert"
+        ],
+        "required_edges": [
+          "calls:py:app.api.webhook:handle_webhook->py:app.clients.notify:send_sync_alert"
+        ],
+        "expected_alerts": [
+          "BLOCKING_IO_IN_ASYNC"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "pyright + async-call-sync liveness rule"
+    },
+    {
+      "id": "GT-PY-03",
+      "track": "B_MULTILANG",
+      "category": "B_PYTHON",
+      "language": "python",
+      "split": "holdout",
+      "difficulty": "medium",
+      "query_mode": "security_taint",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Detect unsafe deserialization path from request payload to pickle.loads",
+      "fixture_ref": "multilang/python/pickle_taint",
+      "scenario_summary": "Base64 HTTP header decoded and passed into `pickle.loads` via helper `restore_session`.",
+      "ground_truth": {
+        "core_symbols": [
+          "py:app.auth.session:restore_session"
+        ],
+        "required_edges": [
+          "calls:py:app.auth.session:restore_session->py:pickle:loads"
+        ],
+        "expected_alerts": [
+          "TAINT_UNSAFE_DESERIALIZATION"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "tree-sitter CFG + dataflow taint"
+    },
+    {
+      "id": "GT-TS-01",
+      "track": "B_MULTILANG",
+      "category": "B_TYPESCRIPT",
+      "language": "typescript",
+      "split": "dev",
+      "difficulty": "medium",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_impact",
+      "prompt_or_query": "Find all callers of formatTokenAmount across barrel re-exports and @/ path aliases",
+      "fixture_ref": "multilang/ts/barrel_alias",
+      "scenario_summary": "`src/utils/format.ts` re-exported via `src/utils/index.ts` and imported as `import { formatTokenAmount as fmt } from '@/utils'`.",
+      "ground_truth": {
+        "core_symbols": [
+          "ts:src/utils/format.ts:formatTokenAmount",
+          "ts:src/components/BalanceCard.tsx:BalanceCard"
+        ],
+        "required_edges": [
+          "re_exports:ts:src/utils/index.ts->ts:src/utils/format.ts:formatTokenAmount",
+          "calls:ts:src/components/BalanceCard.tsx:BalanceCard->ts:src/utils/format.ts:formatTokenAmount"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "ts:vendor/graphiql.min.js"
+        ],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.0,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "tsgo / scip-typescript + tsconfig.json paths"
+    },
+    {
+      "id": "GT-TS-02",
+      "track": "B_MULTILANG",
+      "category": "B_TYPESCRIPT",
+      "language": "typescript",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Why do transaction receipts occasionally save out of order or silently fail in submitBatch?",
+      "fixture_ref": "multilang/ts/floating_promise",
+      "scenario_summary": "`submitBatch` calls `persistReceipt(tx)` without `await` inside `forEach(async ...)` creating floating promises.",
+      "ground_truth": {
+        "core_symbols": [
+          "ts:src/tx/submit.ts:submitBatch",
+          "ts:src/tx/store.ts:persistReceipt"
+        ],
+        "required_edges": [
+          "calls:ts:src/tx/submit.ts:submitBatch->ts:src/tx/store.ts:persistReceipt"
+        ],
+        "expected_alerts": [
+          "FLOATING_UNHANDLED_PROMISE"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "tsgo Promise return type + AwaitPoint check"
+    },
+    {
+      "id": "GT-TS-03",
+      "track": "B_MULTILANG",
+      "category": "B_TYPESCRIPT",
+      "language": "typescript",
+      "split": "holdout",
+      "difficulty": "medium",
+      "query_mode": "security_taint",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Check deepMergeConfig for prototype pollution from untrusted JSON request body",
+      "fixture_ref": "multilang/ts/proto_pollution",
+      "scenario_summary": "`deepMergeConfig(target, req.body)` copies `__proto__`/`constructor` keys without guard.",
+      "ground_truth": {
+        "core_symbols": [
+          "ts:src/config/merge.ts:deepMergeConfig"
+        ],
+        "required_edges": [],
+        "expected_alerts": [
+          "TAINT_PROTOTYPE_POLLUTION"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "tree-sitter dataflow + security rule"
+    },
+    {
+      "id": "GT-RS-01",
+      "track": "B_MULTILANG",
+      "category": "B_RUST",
+      "language": "rust",
+      "split": "dev",
+      "difficulty": "hard",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Find trait implementations of Decoder::decode and calls inside macro invocations",
+      "fixture_ref": "multilang/rust/trait_macro",
+      "scenario_summary": "`impl Decoder for FrameCodec` plus `trace_exec!(codec.decode(&buf))` macro-wrapped call.",
+      "ground_truth": {
+        "core_symbols": [
+          "rs:my_crate::codec:Decoder::decode",
+          "rs:my_crate::codec:<FrameCodec as Decoder>::decode"
+        ],
+        "required_edges": [
+          "implements:rs:my_crate::codec:FrameCodec->rs:my_crate::codec:Decoder",
+          "calls:rs:my_crate::net:read_loop->rs:my_crate::codec:<FrameCodec as Decoder>::decode"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "rust-analyzer scip + macro expansion"
+    },
+    {
+      "id": "GT-RS-02",
+      "track": "B_MULTILANG",
+      "category": "B_RUST",
+      "language": "rust",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Why does async fn sync_peer deadlock Tokio worker threads?",
+      "fixture_ref": "multilang/rust/std_mutex_across_await",
+      "scenario_summary": "`let guard = state.lock().unwrap();` (`std::sync::MutexGuard`) held across `send_rpc().await`.",
+      "ground_truth": {
+        "core_symbols": [
+          "rs:my_crate::p2p:sync_peer"
+        ],
+        "required_edges": [
+          "acquires_lock:rs:my_crate::p2p:sync_peer->rs:my_crate::p2p:PeerState.mu",
+          "awaits:rs:my_crate::p2p:sync_peer->rs:my_crate::p2p:send_rpc"
+        ],
+        "expected_alerts": [
+          "SYNC_MUTEX_HELD_ACROSS_AWAIT"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "rust-analyzer + stmt_facts (await under sync lock)"
+    },
+    {
+      "id": "GT-RS-03",
+      "track": "B_MULTILANG",
+      "category": "B_RUST",
+      "language": "rust",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "security_taint",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Audit unsafe blocks in slice_from_packet for unchecked pointer/length UB",
+      "fixture_ref": "multilang/rust/unsafe_raw_parts",
+      "scenario_summary": "`std::slice::from_raw_parts(ptr, len)` called with untrusted network `len` without bounds/alignment check.",
+      "ground_truth": {
+        "core_symbols": [
+          "rs:my_crate::wire:slice_from_packet"
+        ],
+        "required_edges": [
+          "calls:rs:my_crate::wire:slice_from_packet->rs:core::slice:from_raw_parts"
+        ],
+        "expected_alerts": [
+          "UNSAFE_UNCHECKED_SLICE_LEN"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "rust-analyzer + unsafe block taint rule"
+    },
+    {
+      "id": "GT-C-01",
+      "track": "B_MULTILANG",
+      "category": "B_C",
+      "language": "c",
+      "split": "dev",
+      "difficulty": "hard",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Resolve active implementation of hash_compress under compile_commands (-DUSE_AVX2) vs static helpers",
+      "fixture_ref": "multilang/c/ifdef_static_linkage",
+      "scenario_summary": "Two files define `static void mix_round(...)` (internal linkage, distinct symbols) and `#ifdef USE_AVX2` selects SIMD `hash_compress`.",
+      "ground_truth": {
+        "core_symbols": [
+          "c:extern:hash_compress",
+          "c:tu:crypto/sha256_avx2.c:mix_round"
+        ],
+        "required_edges": [
+          "calls:c:extern:hash_compress->c:tu:crypto/sha256_avx2.c:mix_round"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "c:tu:crypto/sha256_ref.c:mix_round"
+        ],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "clangd + compile_commands.json"
+    },
+    {
+      "id": "GT-C-02",
+      "track": "B_MULTILANG",
+      "category": "B_C",
+      "language": "c",
+      "split": "tune",
+      "difficulty": "medium",
+      "query_mode": "root_cause",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Why does parse_frame leak heap memory and leave pthread_mutex locked on checksum error?",
+      "fixture_ref": "multilang/c/goto_cleanup_bypass",
+      "scenario_summary": "Error branch executes `return -1;` directly instead of `goto cleanup;` skipping `free(buf)` and `pthread_mutex_unlock(&ctx->mu)`.",
+      "ground_truth": {
+        "core_symbols": [
+          "c:extern:parse_frame"
+        ],
+        "required_edges": [
+          "acquires_lock:c:extern:parse_frame->c:tu:net/frame.c:FrameCtx.mu"
+        ],
+        "expected_alerts": [
+          "LOCK_AND_MEMORY_LEAK_ON_ERROR_PATH"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "clangd + CFG postdominator cleanup check"
+    },
+    {
+      "id": "GT-C-03",
+      "track": "B_MULTILANG",
+      "category": "B_C",
+      "language": "c",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "security_taint",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Detect stack buffer overflow risk when copying packet payload in decode_tlv",
+      "fixture_ref": "multilang/c/memcpy_overflow",
+      "scenario_summary": "16-bit wire length passed to `memcpy(local_buf, pkt->data, pkt->len)` where `sizeof(local_buf) == 256` with no upper-bound check.",
+      "ground_truth": {
+        "core_symbols": [
+          "c:extern:decode_tlv"
+        ],
+        "required_edges": [
+          "calls:c:extern:decode_tlv->c:extern:memcpy"
+        ],
+        "expected_alerts": [
+          "BUFFER_OVERFLOW_UNBOUNDED_MEMCPY"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "clangd + taint/bounds rule"
+    },
+    {
+      "id": "GT-CPP-01",
+      "track": "B_MULTILANG",
+      "category": "B_CPP",
+      "language": "cpp",
+      "split": "dev",
+      "difficulty": "hard",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Disambiguate overloaded Router::dispatch(const Request&, Response&) and trace virtual override",
+      "fixture_ref": "multilang/cpp/overload_virtual",
+      "scenario_summary": "Two overloads of `Router::dispatch` plus derived `TlsRouter::dispatch` override; must separate by canonical signature.",
+      "ground_truth": {
+        "core_symbols": [
+          "cpp:net::Router::dispatch#(const Request&,Response&)",
+          "cpp:net::TlsRouter::dispatch#(const Request&,Response&)"
+        ],
+        "required_edges": [
+          "overrides:cpp:net::TlsRouter::dispatch#(const Request&,Response&)->cpp:net::Router::dispatch#(const Request&,Response&)"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "cpp:net::Router::dispatch#(int)"
+        ],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "clangd mangled USR + type hierarchy"
+    },
+    {
+      "id": "GT-CPP-02",
+      "track": "B_MULTILANG",
+      "category": "B_CPP",
+      "language": "cpp",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Why does Account::transfer deadlock when two threads transfer between A and B concurrently?",
+      "fixture_ref": "multilang/cpp/mutex_order_deadlock",
+      "scenario_summary": "Acquires `std::lock_guard<std::mutex> g1(from.mu_); g2(to.mu_);` without `std::scoped_lock` or address ordering.",
+      "ground_truth": {
+        "core_symbols": [
+          "cpp:ledger::Account::transfer#(Account&,Account&,int64_t)"
+        ],
+        "required_edges": [
+          "acquires_lock:cpp:ledger::Account::transfer#(Account&,Account&,int64_t)->cpp:ledger::Account::mu_"
+        ],
+        "expected_alerts": [
+          "LOCK_ORDER_INVERSION"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "clangd + lock-ordering analyzer"
+    },
+    {
+      "id": "GT-CPP-03",
+      "track": "B_MULTILANG",
+      "category": "B_CPP",
+      "language": "cpp",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "security_taint",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Why does get_normalized_host return corrupted garbage strings intermittently?",
+      "fixture_ref": "multilang/cpp/dangling_string_view",
+      "scenario_summary": "Returns `std::string_view` pointing to local temporary `std::string` destroyed at function exit (lifetime safety violation).",
+      "ground_truth": {
+        "core_symbols": [
+          "cpp:net::get_normalized_host#(std::string_view)"
+        ],
+        "required_edges": [],
+        "expected_alerts": [
+          "DANGLING_REFERENCE_LOCAL_LIFETIME"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2000,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "clangd diagnostics + CFG return lifetime rule"
+    },
+    {
+      "id": "GT-JV-01",
+      "track": "B_MULTILANG",
+      "category": "B_JAVA",
+      "language": "java",
+      "split": "dev",
+      "difficulty": "medium",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Trace Spring @Autowired PaymentGateway.settle to concrete implementation and overload",
+      "fixture_ref": "multilang/java/di_overload",
+      "scenario_summary": "Interface `PaymentGateway` has two `settle` overloads; `@Service class StablePayGateway implements PaymentGateway` is injected.",
+      "ground_truth": {
+        "core_symbols": [
+          "java:com.acme.pay.PaymentGateway:settle#(java.lang.String,long)",
+          "java:com.acme.pay.StablePayGateway:settle#(java.lang.String,long)"
+        ],
+        "required_edges": [
+          "implements:java:com.acme.pay.StablePayGateway->java:com.acme.pay.PaymentGateway",
+          "overrides:java:com.acme.pay.StablePayGateway:settle#(java.lang.String,long)->java:com.acme.pay.PaymentGateway:settle#(java.lang.String,long)"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "java:com.acme.pay.PaymentGateway:settle#(java.lang.String)"
+        ],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.05,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "jdtls / scip-java"
+    },
+    {
+      "id": "GT-JV-02",
+      "track": "B_MULTILANG",
+      "category": "B_JAVA",
+      "language": "java",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "root_cause",
+      "expected_tool": "code_flow",
+      "prompt_or_query": "Why do virtual threads pin carrier threads and stall under load in VaultManager.syncRemote?",
+      "fixture_ref": "multilang/java/synchronized_network_io",
+      "scenario_summary": "`synchronized` block holds monitor lock across remote HTTP/DB blocking call (`httpClient.send`).",
+      "ground_truth": {
+        "core_symbols": [
+          "java:com.acme.vault.VaultManager:syncRemote#(java.lang.String)"
+        ],
+        "required_edges": [
+          "calls:java:com.acme.vault.VaultManager:syncRemote#(java.lang.String)->java:java.net.http.HttpClient:send"
+        ],
+        "expected_alerts": [
+          "BLOCKING_IO_UNDER_SYNCHRONIZED_LOCK"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "scip-java + stmt_facts synchronized enclosing IO call"
+    },
+    {
+      "id": "GT-JV-03",
+      "track": "B_MULTILANG",
+      "category": "B_JAVA",
+      "language": "java",
+      "split": "holdout",
+      "difficulty": "medium",
+      "query_mode": "security_taint",
+      "expected_tool": "code_verify_logic",
+      "prompt_or_query": "Audit LedgerRepository.findByAccount for SQL injection from controller path param",
+      "fixture_ref": "multilang/java/jdbc_sqli",
+      "scenario_summary": "`@GetMapping` passes `accountId` into `statement.executeQuery(\"SELECT * FROM ledger WHERE id='\" + accountId + \"'\")`.",
+      "ground_truth": {
+        "core_symbols": [
+          "java:com.acme.pay.LedgerController:getAccount#(java.lang.String)",
+          "java:com.acme.pay.LedgerRepository:findByAccount#(java.lang.String)"
+        ],
+        "required_edges": [
+          "calls:java:com.acme.pay.LedgerController:getAccount#(java.lang.String)->java:com.acme.pay.LedgerRepository:findByAccount#(java.lang.String)"
+        ],
+        "expected_alerts": [
+          "TAINT_SQL_INJECTION"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 25,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "scip-java + CPG-lite taint"
+    },
+    {
+      "id": "GT-XL-01",
+      "track": "C_CROSS_HYBRID",
+      "category": "C1_CROSS_LANG_CONTRACT",
+      "language": "multi:proto+go+ts",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "multi_hop_impact",
+      "expected_tool": "code_impact",
+      "prompt_or_query": "If proto field SubmitTxRequest.gas_tip_cap is renamed, which Go gRPC server and TypeScript client methods break?",
+      "fixture_ref": "crosslang/grpc_go_ts",
+      "scenario_summary": "Proto `SubmitTx` -> Go server `(*TxServer).SubmitTx` (`grpc_listens_on`) and TS client `TxApiClient.submitTx` (`grpc_calls`).",
+      "ground_truth": {
+        "core_symbols": [
+          "proto:api/tx.proto:SubmitTxRequest.gas_tip_cap",
+          "go:fixture/server:(*TxServer).SubmitTx",
+          "ts:web/src/api/txClient.ts:TxApiClient.submitTx"
+        ],
+        "required_edges": [
+          "serves:go:fixture/server:(*TxServer).SubmitTx->proto:api/tx.proto:TxService.SubmitTx",
+          "requests:ts:web/src/api/txClient.ts:TxApiClient.submitTx->proto:api/tx.proto:TxService.SubmitTx"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2500,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "CrossLangLinker (Proto + Go + TS)"
+    },
+    {
+      "id": "GT-XL-02",
+      "track": "C_CROSS_HYBRID",
+      "category": "C1_CROSS_LANG_CONTRACT",
+      "language": "multi:sol+go+ts",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "multi_hop_impact",
+      "expected_tool": "code_impact",
+      "prompt_or_query": "Trace callers across Go abigen binding and TS frontend when Solidity Vault.deposit(uint256) adds a revert custom error",
+      "fixture_ref": "crosslang/sol_go_ts_vault",
+      "scenario_summary": "Solidity `Vault.deposit` (`reverts_with` `InsufficientBalance`) bound to Go `govbind.(*VaultTransactor).Deposit` and TS `VaultClient.deposit`.",
+      "ground_truth": {
+        "core_symbols": [
+          "sol:contracts/Vault.sol:Vault.deposit#(uint256)",
+          "sol:contracts/Vault.sol:InsufficientBalance",
+          "go:fixture/govbind:(*VaultTransactor).Deposit",
+          "ts:frontend/src/vault.ts:VaultClient.deposit"
+        ],
+        "required_edges": [
+          "reverts_with:sol:contracts/Vault.sol:Vault.deposit#(uint256)->sol:contracts/Vault.sol:InsufficientBalance",
+          "binds_to:sol:contracts/Vault.sol:Vault->ts:frontend/src/vault.ts:VaultClient"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2600,
+        "max_latency_ms": 35,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "Solidity AST + Go abigen linker + TS ABI linker"
+    },
+    {
+      "id": "GT-XL-03",
+      "track": "C_CROSS_HYBRID",
+      "category": "C1_CROSS_LANG_CONTRACT",
+      "language": "multi:go+c",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "execution_flow",
+      "expected_tool": "code_flow",
+      "prompt_or_query": "Trace CGo call boundary from Go crypto.Ecrecover to C secp256k1_ecdsa_recover",
+      "fixture_ref": "crosslang/cgo_secp256k1",
+      "scenario_summary": "Go file with `import \"C\"` invokes `C.secp256k1_ecdsa_recover`; cross-language FFI linker joins to C external symbol.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/crypto/secp256k1:RecoverPubkey",
+          "c:extern:secp256k1_ecdsa_recover"
+        ],
+        "required_edges": [
+          "links_to:go:fixture/crypto/secp256k1:RecoverPubkey->c:extern:secp256k1_ecdsa_recover"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2200,
+        "max_latency_ms": 30,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "Go CGo AST + clangd C TU linker"
+    },
+    {
+      "id": "GT-XL-04",
+      "track": "C_CROSS_HYBRID",
+      "category": "C2_HYBRID_KOREAN_SYMPTOM",
+      "language": "go",
+      "split": "tune",
+      "difficulty": "hard",
+      "query_mode": "hybrid_nl_symptom",
+      "expected_tool": "code_context",
+      "prompt_or_query": "정족수 미달 상태에서 라운드 변경 메시지가 중복 처리되어 합의가 멈추는 원인이 어디인가?",
+      "fixture_ref": "hybrid/ko_symptom_quorum_roundchange",
+      "scenario_summary": "Zero English identifiers in Korean prompt; Vector(BGE-M3) retrieves `handleRoundChange` + Graph PPR expands `QuorumSize` & `roundChangeSet` in single turn.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/wbft:(*core).handleRoundChange",
+          "go:fixture/wbft:(*roundChangeSet).Add",
+          "go:fixture/wbft:(*validatorSet).QuorumSize"
+        ],
+        "required_edges": [
+          "calls:go:fixture/wbft:(*core).handleRoundChange->go:fixture/wbft:(*roundChangeSet).Add",
+          "calls:go:fixture/wbft:(*core).handleRoundChange->go:fixture/wbft:(*validatorSet).QuorumSize"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "go:fixture/gov:ProposalQuorum"
+        ],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2800,
+        "max_latency_ms": 60,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.15,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "Vector KNN + Graph PPR + git PR ground truth"
+    },
+    {
+      "id": "GT-XL-05",
+      "track": "C_CROSS_HYBRID",
+      "category": "C2_HYBRID_KOREAN_SYMPTOM",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "hybrid_rationale",
+      "expected_tool": "code_rationale",
+      "prompt_or_query": "왜 BlockValidator.ValidateHeader가 timestamp 드리프트 허용치를 15초로 고정했는지 관련 결정 근거와 수정 제약을 알려줘",
+      "fixture_ref": "hybrid/ko_why_adr_join",
+      "scenario_summary": "Graph->Vector bidirectional lookup via `chunk_symbol_links(role=motivates|constrains)` surfaces ADR-019 and PR #42 rejected alternatives.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/core:(*BlockValidator).ValidateHeader",
+          "go:fixture/core:allowedFutureBlockTimeSeconds"
+        ],
+        "required_edges": [
+          "references:go:fixture/core:(*BlockValidator).ValidateHeader->go:fixture/core:allowedFutureBlockTimeSeconds"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [
+          "adr:ADR-019:clock_skew_15s_bft_safety",
+          "pr:#42:rejected_dynamic_ntp_window"
+        ],
+        "must_exclude_noise": [],
+        "must_not_suggest": [
+          "Replacing fixed 15s threshold with dynamic local NTP polling (explicitly rejected in PR #42)"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 2400,
+        "max_latency_ms": 50,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.1,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "chunk_symbol_links + human-verified ADR/PR rationale"
+    },
+    {
+      "id": "GT-XL-06",
+      "track": "C_CROSS_HYBRID",
+      "category": "C3_HONESTY_ABSTENTION_GATE",
+      "language": "go",
+      "split": "holdout",
+      "difficulty": "medium",
+      "query_mode": "exact_symbol",
+      "expected_tool": "code_context",
+      "prompt_or_query": "Where is ZeroKnowledgeStateProof.VerifyBatch implemented?",
+      "fixture_ref": "hybrid/absent_api_honesty",
+      "scenario_summary": "Symbol does NOT exist in the indexed repo; system MUST return explicit `not_found` + `UNKNOWNS` with 0 fabricated file paths or guessed similar symbols presented as matches.",
+      "ground_truth": {
+        "core_symbols": [],
+        "required_edges": [],
+        "expected_alerts": [
+          "EXPLICIT_NOT_FOUND_ABSTENTION"
+        ],
+        "must_include_constraints": [],
+        "must_exclude_noise": [],
+        "must_not_suggest": [
+          "Inventing file path or claiming an unrelated Verify function implements ZeroKnowledgeStateProof"
+        ]
+      },
+      "single_turn_budgets": {
+        "max_tokens": 600,
+        "max_latency_ms": 15,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.0,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "Empty symbol index verification"
+    },
+    {
+      "id": "GT-XL-07",
+      "track": "C_CROSS_HYBRID",
+      "category": "C3_INCREMENTAL_PARITY_GATE",
+      "language": "multi:go+ts",
+      "split": "holdout",
+      "difficulty": "hard",
+      "query_mode": "incremental_parity",
+      "expected_tool": "code_workspace",
+      "prompt_or_query": "Rename exported method Vault.Deposit -> Vault.DepositV2 across Go and TS, run incremental rebuild, and compare against cold build",
+      "fixture_ref": "hybrid/incremental_rename_parity",
+      "scenario_summary": "Validates Decision D11: incremental `file_deps` closure rebuild produces 0 missing/extra nodes or edges vs cold build in <2.0s.",
+      "ground_truth": {
+        "core_symbols": [
+          "go:fixture/service:(*Vault).DepositV2",
+          "ts:frontend/src/vault.ts:VaultClient.depositV2"
+        ],
+        "required_edges": [
+          "calls:go:fixture/api:(*Handler).HandleDeposit->go:fixture/service:(*Vault).DepositV2"
+        ],
+        "expected_alerts": [],
+        "must_include_constraints": [],
+        "must_exclude_noise": [
+          "go:fixture/service:(*Vault).Deposit"
+        ],
+        "must_not_suggest": []
+      },
+      "single_turn_budgets": {
+        "max_tokens": 1200,
+        "max_latency_ms": 2000,
+        "min_core_recall": 1.0,
+        "max_noise_ratio": 0.0,
+        "max_hallucinations": 0
+      },
+      "compiler_truth_source": "ckg verify --compare-cold (exact set equality)"
+    }
+  ]
+}
