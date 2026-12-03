@@ -95,8 +95,200 @@ func (s *TxServer) SubmitTx(gasTipCap uint64) string {
 	t.Logf("Proto+Go+TS BuildCold: viewGen=%d symbols=%d edges=%d", rep.ViewGen, rep.SymbolsWritten, rep.EdgesWritten)
 
 	edges := queryDBEdges(t, store, rep.ViewGen)
+	assertDBEdge(t, edges, "proto:api/tx.proto:SubmitTxRequest", model.EdgeContains, "proto:api/tx.proto:SubmitTxRequest.gas_tip_cap", "proto_field")
+	assertDBEdge(t, edges, "proto:api/tx.proto:SubmitTxResponse", model.EdgeContains, "proto:api/tx.proto:SubmitTxResponse.tx_hash", "proto_field")
+	assertDBEdge(t, edges, "proto:api/tx.proto:TxService.SubmitTx", model.EdgeUsesType, "proto:api/tx.proto:SubmitTxRequest", "proto_rpc_param")
+	assertDBEdge(t, edges, "proto:api/tx.proto:TxService.SubmitTx", model.EdgeUsesType, "proto:api/tx.proto:SubmitTxResponse", "proto_rpc_param")
 	assertDBEdge(t, edges, "go:example.com/xlgrpc/server:(*TxServer).SubmitTx", model.EdgeServes, "proto:api/tx.proto:TxService.SubmitTx", "proto_grpc")
 	assertDBEdge(t, edges, "ts:web/src/api/txClient.ts:TxApiClient.submitTx", model.EdgeRequests, "proto:api/tx.proto:TxService.SubmitTx", "proto_grpc")
+}
+
+func TestProtoGRPCLinker_FourHopChainAndPascalCamelClient(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+
+	writeLinkerFile(t, filepath.Join(root, "go.mod"), "module example.com/xlgrpc4\n\ngo 1.24\n")
+	// Declare service BEFORE messages (forward reference) and split across imported proto files.
+	writeLinkerFile(t, filepath.Join(root, "api/types.proto"), `syntax = "proto3";
+package rpcapi;
+
+message QueryBalanceRequest {
+  string account = 1;
+}
+
+message QueryBalanceResponse {
+  uint64 wei = 1;
+}
+`)
+	writeLinkerFile(t, filepath.Join(root, "api/node.proto"), `syntax = "proto3";
+package rpcapi;
+import "api/types.proto";
+
+service NodeService {
+  rpc QueryBalance(rpcapi.QueryBalanceRequest) returns (QueryBalanceResponse);
+  rpc SubmitOrder(SubmitOrderRequest) returns (SubmitOrderResponse);
+}
+
+message SubmitOrderRequest {
+  uint64 max_fee = 1;
+}
+
+message SubmitOrderResponse {
+  string order_id = 1;
+}
+`)
+	writeLinkerFile(t, filepath.Join(root, "server/node_server.go"), `package server
+
+type NodeServer struct{}
+
+func (s *NodeServer) QueryBalance(account string) uint64 { return 42 }
+func (s *NodeServer) SubmitOrder(maxFee uint64) string   { return "ord-1" }
+`)
+	writeLinkerFile(t, filepath.Join(root, "web/src/api/nodeClient.ts"), `export class NodeGrpcClient {
+  async QueryBalance(account: string): Promise<number> {
+    return 42;
+  }
+  async submitOrder(maxFee: number): Promise<string> {
+    return String(maxFee);
+  }
+}
+
+export async function runCheckout(client: NodeGrpcClient): Promise<void> {
+  await client.submitOrder(100);
+}
+`)
+
+	goScope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("go Extract: %v", err)
+	}
+	scope := goScope
+	scope.Files = append(scope.Files,
+		spi.ScopedFile{
+			Path:     "api/types.proto",
+			AbsPath:  filepath.Join(root, "api/types.proto"),
+			Language: identity.LangProto,
+			Layer:    model.LayerProduction,
+		},
+		spi.ScopedFile{
+			Path:     "api/node.proto",
+			AbsPath:  filepath.Join(root, "api/node.proto"),
+			Language: identity.LangProto,
+			Layer:    model.LayerProduction,
+		},
+		spi.ScopedFile{
+			Path:     "web/src/api/nodeClient.ts",
+			AbsPath:  filepath.Join(root, "web/src/api/nodeClient.ts"),
+			Language: identity.LangTS,
+			Layer:    model.LayerProduction,
+		},
+	)
+
+	reg := spi.NewRegistry()
+	reg.RegisterFrontend(gofe.NewFrontend())
+	ts := tsfe.NewFrontend()
+	defer ts.Close()
+	reg.RegisterFrontend(ts)
+	reg.RegisterFrontend(linkers.NewProtoFrontend())
+	reg.RegisterLinker(linkers.NewProtoGRPCLinker())
+
+	store := openMigratedStore(t, "proto_4hop.db")
+	defer func() { _ = store.Close() }()
+
+	orch := merge.NewOrchestrator(store, reg)
+	rep, err := orch.BuildCold(ctx, scope)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+
+	edges := queryDBEdges(t, store, rep.ViewGen)
+	// Hop 1: ProtoMessage -[contains/proto_field]-> ProtoField
+	assertDBEdge(t, edges, "proto:api/types.proto:QueryBalanceRequest", model.EdgeContains, "proto:api/types.proto:QueryBalanceRequest.account", "proto_field")
+	assertDBEdge(t, edges, "proto:api/node.proto:SubmitOrderRequest", model.EdgeContains, "proto:api/node.proto:SubmitOrderRequest.max_fee", "proto_field")
+	// Hop 2: ProtoRPC -[uses_type/proto_rpc_param]-> ProtoMessage (cross-file and forward-declared)
+	assertDBEdge(t, edges, "proto:api/node.proto:NodeService.QueryBalance", model.EdgeUsesType, "proto:api/types.proto:QueryBalanceRequest", "proto_rpc_param")
+	assertDBEdge(t, edges, "proto:api/node.proto:NodeService.QueryBalance", model.EdgeUsesType, "proto:api/types.proto:QueryBalanceResponse", "proto_rpc_param")
+	assertDBEdge(t, edges, "proto:api/node.proto:NodeService.SubmitOrder", model.EdgeUsesType, "proto:api/node.proto:SubmitOrderRequest", "proto_rpc_param")
+	assertDBEdge(t, edges, "proto:api/node.proto:NodeService.SubmitOrder", model.EdgeUsesType, "proto:api/node.proto:SubmitOrderResponse", "proto_rpc_param")
+	// Hop 3 & 4: Go Server -[serves]-> ProtoRPC <-[requests]- TS Client (PascalCase + camelCase + call-site)
+	assertDBEdge(t, edges, "go:example.com/xlgrpc4/server:(*NodeServer).QueryBalance", model.EdgeServes, "proto:api/node.proto:NodeService.QueryBalance", "proto_grpc")
+	assertDBEdge(t, edges, "go:example.com/xlgrpc4/server:(*NodeServer).SubmitOrder", model.EdgeServes, "proto:api/node.proto:NodeService.SubmitOrder", "proto_grpc")
+	assertDBEdge(t, edges, "ts:web/src/api/nodeClient.ts:NodeGrpcClient.QueryBalance", model.EdgeRequests, "proto:api/node.proto:NodeService.QueryBalance", "proto_grpc")
+	assertDBEdge(t, edges, "ts:web/src/api/nodeClient.ts:NodeGrpcClient.submitOrder", model.EdgeRequests, "proto:api/node.proto:NodeService.SubmitOrder", "proto_grpc")
+	assertDBEdge(t, edges, "ts:web/src/api/nodeClient.ts:runCheckout", model.EdgeRequests, "proto:api/node.proto:NodeService.SubmitOrder", "proto_grpc")
+
+	// Also verify UnresolvedRef PascalCase & camelCase client calls in ProtoGRPCLinker directly.
+	rpcSymID := "proto:api/node.proto:NodeService.SubmitOrder"
+	callerPascal := "ts:web/src/pages/OrderPage.ts:placeOrderPascal"
+	callerCamel := "ts:web/src/pages/OrderPage.ts:placeOrderCamel"
+	linked, err := linkers.NewProtoGRPCLinker().Link(ctx, []spi.SemanticUnit{
+		{
+			Language: identity.LangProto,
+			Symbols: []model.Symbol{
+				{
+					SymbolID:      rpcSymID,
+					Language:      identity.LangProto,
+					Kind:          "callable",
+					LangKind:      "ProtoRPC",
+					Name:          "SubmitOrder",
+					SimpleName:    "SubmitOrder",
+					QualifiedName: "NodeService.SubmitOrder",
+					FilePath:      "api/node.proto",
+					Layer:         model.LayerProduction,
+				},
+			},
+		},
+		{
+			Language: identity.LangTS,
+			Symbols: []model.Symbol{
+				{
+					SymbolID:      callerPascal,
+					Language:      identity.LangTS,
+					Kind:          "callable",
+					Name:          "placeOrderPascal",
+					SimpleName:    "placeOrderPascal",
+					QualifiedName: "placeOrderPascal",
+					FilePath:      "web/src/pages/OrderPage.ts",
+					Layer:         model.LayerProduction,
+				},
+				{
+					SymbolID:      callerCamel,
+					Language:      identity.LangTS,
+					Kind:          "callable",
+					Name:          "placeOrderCamel",
+					SimpleName:    "placeOrderCamel",
+					QualifiedName: "placeOrderCamel",
+					FilePath:      "web/src/pages/OrderPage.ts",
+					Layer:         model.LayerProduction,
+				},
+			},
+			UnresolvedRefs: []spi.UnresolvedRefSpec{
+				{SrcSymbolID: callerPascal, Line: 10, WrittenTarget: "client.SubmitOrder"},
+				{SrcSymbolID: callerCamel, Line: 20, WrittenTarget: "this.service.submitOrder"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProtoGRPCLinker.Link: %v", err)
+	}
+	hasLinked := func(src string, kind model.EdgeKindID, dst string) bool {
+		srcPK, dstPK := identity.SymPK(src), identity.SymPK(dst)
+		for _, e := range linked {
+			if e.SrcPK == srcPK && e.KindID == kind && e.DstPK == dstPK {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasLinked(callerPascal, model.EdgeRequests, rpcSymID) {
+		t.Fatalf("missing EdgeRequests for PascalCase client.SubmitOrder: %+v", linked)
+	}
+	if !hasLinked(callerCamel, model.EdgeRequests, rpcSymID) {
+		t.Fatalf("missing EdgeRequests for camelCase this.service.submitOrder: %+v", linked)
+	}
 }
 
 func TestSolidityABILinker_EndToEndOrchestrator(t *testing.T) {

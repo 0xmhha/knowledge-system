@@ -74,10 +74,27 @@ pub fn run_pipeline(codec: &FrameCodec, raw: &[u8]) -> usize {
 }
 `)
 
-	writeRsFile(t, filepath.Join(root, "src/worker.rs"), `use std::sync::Mutex;
+	writeRsFile(t, filepath.Join(root, "src/worker.rs"), `use std::sync::{Mutex, RwLock};
 
 pub struct SharedState {
     pub mu: Mutex<i64>,
+    pub rw: RwLock<i64>,
+}
+
+impl SharedState {
+    pub async fn refresh(&self) -> i64 {
+        let v = {
+            let g = self.rw.read().unwrap();
+            *g
+        };
+        self.commit_async(v).await
+    }
+
+    pub async fn commit_async(&self, v: i64) -> i64 {
+        let mut g = self.rw.write().unwrap();
+        *g = v + 1;
+        *g
+    }
 }
 
 pub async fn bad_hold_across_await(state: &SharedState) -> i64 {
@@ -223,6 +240,63 @@ func TestRustFrontend_TraitMacroRulesVerifierAndCompareCold(t *testing.T) {
 	if !hasEdge(runPipelineID, model.EdgeCalls, traitImplSymID, "macro_call") {
 		t.Fatalf("missing macro-internal EdgeCalls run_pipeline -> <FrameCodec as Decoder>::decode")
 	}
+
+	// 2b. Rust Concurrency Graph Edges (EdgeAcquiresLock & EdgeAwaits) in SemanticUnit AND persisted SQLite DB.
+	badHoldID := "rs:my_crate::worker:bad_hold_across_await"
+	refreshID := "rs:my_crate::worker:SharedState::refresh"
+	commitID := "rs:my_crate::worker:SharedState::commit_async"
+	asyncStepID := "rs:my_crate::worker:async_io_step"
+	muFieldID := "rs:my_crate::worker:SharedState::mu"
+	rwFieldID := "rs:my_crate::worker:SharedState::rw"
+	cleanTokioID := "rs:my_crate::worker:clean_tokio_mutex"
+	cleanTokioLockID := "rs:my_crate::worker:clean_tokio_mutex::mu"
+
+	if !hasEdge(badHoldID, model.EdgeAcquiresLock, muFieldID, "rust_lock") {
+		t.Fatalf("missing EdgeAcquiresLock bad_hold_across_await -> SharedState::mu")
+	}
+	if !hasEdge(refreshID, model.EdgeAcquiresLock, rwFieldID, "rust_lock") {
+		t.Fatalf("missing EdgeAcquiresLock SharedState::refresh -> SharedState::rw (.read())")
+	}
+	if !hasEdge(commitID, model.EdgeAcquiresLock, rwFieldID, "rust_lock") {
+		t.Fatalf("missing EdgeAcquiresLock SharedState::commit_async -> SharedState::rw (.write())")
+	}
+	if !hasEdge(cleanTokioID, model.EdgeAcquiresLock, cleanTokioLockID, "rust_lock") {
+		t.Fatalf("missing synthetic EdgeAcquiresLock clean_tokio_mutex -> mu")
+	}
+	if !hasEdge(badHoldID, model.EdgeAwaits, asyncStepID, "rust_await") {
+		t.Fatalf("missing EdgeAwaits bad_hold_across_await -> async_io_step")
+	}
+	if !hasEdge(badHoldID, model.EdgeCalls, asyncStepID, "") {
+		t.Fatalf("missing EdgeCalls bad_hold_across_await -> async_io_step alongside EdgeAwaits")
+	}
+	if !hasEdge(refreshID, model.EdgeAwaits, commitID, "rust_await") {
+		t.Fatalf("missing EdgeAwaits SharedState::refresh -> SharedState::commit_async")
+	}
+	if !hasEdge(refreshID, model.EdgeCalls, commitID, "") {
+		t.Fatalf("missing EdgeCalls SharedState::refresh -> SharedState::commit_async alongside EdgeAwaits")
+	}
+
+	// Verify persisted SQLite DB edges for EdgeAcquiresLock & EdgeAwaits.
+	assertDBEdge := func(src string, kind model.EdgeKindID, dst string, dispatch string) {
+		t.Helper()
+		var cnt int
+		err := incStore.DB().QueryRow(`
+			SELECT COUNT(*)
+			FROM edges e
+			JOIN symbols s1 ON s1.sym_pk = e.src_pk
+			JOIN symbols s2 ON s2.sym_pk = e.dst_pk
+			WHERE e.view_gen = ? AND s1.symbol_id = ? AND e.kind_id = ? AND s2.symbol_id = ? AND e.dispatch_kind = ?
+		`, coldRep.ViewGen, src, int(kind), dst, dispatch).Scan(&cnt)
+		if err != nil || cnt == 0 {
+			t.Fatalf("missing persisted DB edge (%s -[%s/%s]-> %s) err=%v cnt=%d", src, kind.String(), dispatch, dst, err, cnt)
+		}
+	}
+	assertDBEdge(badHoldID, model.EdgeAcquiresLock, muFieldID, "rust_lock")
+	assertDBEdge(refreshID, model.EdgeAcquiresLock, rwFieldID, "rust_lock")
+	assertDBEdge(commitID, model.EdgeAcquiresLock, rwFieldID, "rust_lock")
+	assertDBEdge(cleanTokioID, model.EdgeAcquiresLock, cleanTokioLockID, "rust_lock")
+	assertDBEdge(badHoldID, model.EdgeAwaits, asyncStepID, "rust_await")
+	assertDBEdge(refreshID, model.EdgeAwaits, commitID, "rust_await")
 
 	// 3. Deterministic rules + 0 FP on clean code!
 	var mutexFindings, unsafeFindings int

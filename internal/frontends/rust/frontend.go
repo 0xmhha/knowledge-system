@@ -748,13 +748,16 @@ func isIdentPart(c byte) bool {
 // --- Rust Structural Parser Representation ---
 
 type rsCallSite struct {
-	callee    string // raw callee: "foo", "crate::a::b", "Type::fn", "recv.method"
-	recv      string // for method calls: receiver expression head ("self", "codec", etc.)
-	method    string // for method calls: method name
-	isMethod  bool
-	isMacro   bool
-	inMacro   bool
-	line      int
+	callee        string // raw callee: "foo", "crate::a::b", "Type::fn", "recv.method"
+	recv          string // for method calls: receiver expression head ("self", "codec", etc.)
+	method        string // for method calls: method name
+	lockRecvChain []string
+	isMethod      bool
+	isMacro       bool
+	inMacro       bool
+	isAwaited     bool
+	isLockCall    bool
+	line          int
 }
 
 type rsImplDecl struct {
@@ -1930,17 +1933,28 @@ func scanTokenSliceCalls(toks []rsToken, inMacro bool, calls *[]rsCallSite, macr
 				callParen = findMatchingBracket(toks, callParen+1, n, "<", ">") + 1
 			}
 			if callParen < n && toks[callParen].text == "(" {
+				closeParen := findMatchingBracket(toks, callParen, n, "(", ")")
+				isAwaited := closeParen+2 < n && toks[closeParen+1].text == "." && toks[closeParen+2].text == "await"
+				isZeroArg := callParen+1 < n && toks[callParen+1].text == ")"
+				isLockCall := isZeroArg && (methodName == "lock" || methodName == "read" || methodName == "write")
 				recv := ""
 				if i-1 >= 0 && toks[i-1].kind == rsTokIdent {
 					recv = toks[i-1].text
 				}
+				var lockChain []string
+				if isLockCall {
+					lockChain = collectBackwardDotChain(toks, i-1)
+				}
 				*calls = append(*calls, rsCallSite{
-					callee:   recv + "." + methodName,
-					recv:     recv,
-					method:   methodName,
-					isMethod: true,
-					inMacro:  inMacro,
-					line:     toks[i+1].line,
+					callee:        recv + "." + methodName,
+					recv:          recv,
+					method:        methodName,
+					lockRecvChain: lockChain,
+					isMethod:      true,
+					inMacro:       inMacro,
+					isAwaited:     isAwaited,
+					isLockCall:    isLockCall,
+					line:          toks[i+1].line,
 				})
 			}
 			continue
@@ -1967,16 +1981,32 @@ func scanTokenSliceCalls(toks []rsToken, inMacro bool, calls *[]rsCallSite, macr
 				if endPath == i && isIgnoredRustCallIdent(tok.text) {
 					continue
 				}
+				closeParen := findMatchingBracket(toks, after, n, "(", ")")
+				isAwaited := closeParen+2 < n && toks[closeParen+1].text == "." && toks[closeParen+2].text == "await"
 				callee := collectPathRange(toks, i, endPath)
 				*calls = append(*calls, rsCallSite{
-					callee:  callee,
-					inMacro: inMacro,
-					line:    tok.line,
+					callee:    callee,
+					inMacro:   inMacro,
+					isAwaited: isAwaited,
+					line:      tok.line,
 				})
 				i = endPath
 			}
 		}
 	}
+}
+
+func collectBackwardDotChain(toks []rsToken, idx int) []string {
+	if idx < 0 || idx >= len(toks) || toks[idx].kind != rsTokIdent {
+		return nil
+	}
+	chain := []string{toks[idx].text}
+	k := idx - 1
+	for k >= 1 && toks[k].text == "." && toks[k-1].kind == rsTokIdent {
+		chain = append([]string{toks[k-1].text}, chain...)
+		k -= 2
+	}
+	return chain
 }
 
 func isIgnoredRustCallIdent(name string) bool {
@@ -2200,11 +2230,33 @@ func resolveRustFileEdges(
 						Provenance:   spi.TierASTStructural,
 						DispatchKind: "macro",
 					})
+					if c.isAwaited {
+						edges = append(edges, spi.EdgeSpec{
+							SrcSymbolID:  fn.sym.SymbolID,
+							DstSymbolID:  targetSym.SymbolID,
+							KindID:       model.EdgeAwaits,
+							Line:         c.line,
+							Provenance:   spi.TierASTStructural,
+							DispatchKind: "rust_await",
+						})
+					}
 				}
 				continue
 			}
 
 			if c.isMethod {
+				if c.isLockCall && fn.sym.Kind != "module" && len(c.lockRecvChain) > 0 {
+					if lockID := resolveRustLockTarget(fn, c.lockRecvChain, pf, byMod, idx, addOutside); lockID != "" {
+						edges = append(edges, spi.EdgeSpec{
+							SrcSymbolID:  fn.sym.SymbolID,
+							DstSymbolID:  lockID,
+							KindID:       model.EdgeAcquiresLock,
+							Line:         c.line,
+							Provenance:   spi.TierASTStructural,
+							DispatchKind: "rust_lock",
+						})
+					}
+				}
 				dispatchKind := ""
 				if c.inMacro {
 					dispatchKind = "macro_call"
@@ -2218,6 +2270,16 @@ func resolveRustFileEdges(
 						Provenance:   spi.TierASTStructural,
 						DispatchKind: dispatchKind,
 					})
+					if c.isAwaited {
+						edges = append(edges, spi.EdgeSpec{
+							SrcSymbolID:  fn.sym.SymbolID,
+							DstSymbolID:  targetID,
+							KindID:       model.EdgeAwaits,
+							Line:         c.line,
+							Provenance:   spi.TierASTStructural,
+							DispatchKind: "rust_await",
+						})
+					}
 				}
 				continue
 			}
@@ -2236,6 +2298,16 @@ func resolveRustFileEdges(
 					Provenance:   spi.TierASTStructural,
 					DispatchKind: dk,
 				})
+				if c.isAwaited {
+					edges = append(edges, spi.EdgeSpec{
+						SrcSymbolID:  fn.sym.SymbolID,
+						DstSymbolID:  targetSym.SymbolID,
+						KindID:       model.EdgeAwaits,
+						Line:         c.line,
+						Provenance:   spi.TierASTStructural,
+						DispatchKind: "rust_await",
+					})
+				}
 				continue
 			}
 
@@ -2248,11 +2320,90 @@ func resolveRustFileEdges(
 					Line:        c.line,
 					Provenance:  spi.TierASTStructural,
 				})
+				if c.isAwaited {
+					edges = append(edges, spi.EdgeSpec{
+						SrcSymbolID:  fn.sym.SymbolID,
+						DstSymbolID:  extID,
+						KindID:       model.EdgeAwaits,
+						Line:         c.line,
+						Provenance:   spi.TierASTStructural,
+						DispatchKind: "rust_await",
+					})
+				}
 			}
 		}
 	}
 
 	return dedupSortRustEdges(edges)
+}
+
+func resolveRustLockTarget(
+	fn *rsParsedFunc,
+	chain []string,
+	pf *parsedRustFile,
+	byMod map[string]*parsedRustFile,
+	idx *rustProjectIndex,
+	addOutside func(modID, symPath, kind, simple string) string,
+) string {
+	if len(chain) == 0 {
+		return ""
+	}
+	fnSymPath := fn.sym.SimpleName
+	if p, err := identity.Parse(fn.sym.SymbolID); err == nil && p.SymbolPath != "" {
+		fnSymPath = p.SymbolPath
+	}
+
+	if len(chain) >= 2 {
+		curType := ""
+		switch chain[0] {
+		case "self", "Self":
+			curType = fn.implType
+		default:
+			if ty, ok := fn.varTypes[chain[0]]; ok {
+				curType = ty
+			} else if fn.implType != "" {
+				curType = idx.fieldTypes[fn.implType+"."+chain[0]]
+			}
+		}
+		for _, seg := range chain[1 : len(chain)-1] {
+			if curType == "" {
+				break
+			}
+			curType = idx.fieldTypes[curType+"."+seg]
+		}
+		fieldName := chain[len(chain)-1]
+		if curType != "" {
+			fieldPath := curType + "::" + fieldName
+			if s, ok := lookupMethodAcrossModules(fieldPath, curType, pf, byMod, idx); ok {
+				return s.SymbolID
+			}
+			return addOutside(fn.modPath, fieldPath, "field", fieldName)
+		}
+		// Fallback to unique in-project struct field with matching name.
+		var fieldCands []model.Symbol
+		for _, s := range idx.bySimple[fieldName] {
+			if s.Kind == "field" {
+				fieldCands = append(fieldCands, s)
+			}
+		}
+		if len(fieldCands) == 1 {
+			return fieldCands[0].SymbolID
+		}
+		return addOutside(fn.modPath, fnSymPath+"::"+strings.Join(chain, "."), "mutex", fieldName)
+	}
+
+	// Single identifier receiver: e.g. `GLOBAL_LOCK.lock()` or `mu.lock()`.
+	ident := chain[0]
+	if s, ok := pf.declByPath[ident]; ok && (s.Kind == "variable" || s.Kind == "constant") {
+		return s.SymbolID
+	}
+	if useFull, ok := pf.useBindings[ident]; ok {
+		resolved := resolveRustUsePath(pf.modPath, pf.crateName, useFull)
+		if s, ok := resolveRustFullPath(resolved, pf, byMod, idx); ok {
+			return s.SymbolID
+		}
+	}
+	return addOutside(fn.modPath, fnSymPath+"::"+ident, "mutex", ident)
 }
 
 func resolveRustMethodCall(

@@ -289,3 +289,237 @@ func TestFrontend_DependenciesAndVerifierRecall(t *testing.T) {
 		t.Fatalf("misresolved = %d, want 0", misresolved)
 	}
 }
+
+func TestFrontend_EmbedRegistryNestedFieldsAndChanTriggers(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+
+	writeGoTestFile := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	writeGoTestFile("go.mod", "module example.com/edgecomplete\n\ngo 1.24\n")
+	writeGoTestFile("pkg/edges/embed.go", `package edges
+
+type BaseEngine struct {
+	id string
+}
+
+type PtrMetrics struct {
+	count int
+}
+
+type Runner interface {
+	Run()
+}
+
+type DerivedEngine struct {
+	BaseEngine
+	*PtrMetrics
+	Runner
+}
+`)
+	writeGoTestFile("pkg/edges/registry.go", `package edges
+
+type Handler func(int) int
+
+type Hooks struct {
+	OnStart Handler
+}
+
+var (
+	staticHandlers = map[string]Handler{
+		"alpha": handleAlpha,
+	}
+	pipelineSteps = []Handler{stepOne}
+	defaultHooks  = Hooks{OnStart: handleStart}
+)
+
+type Router struct {
+	routes map[string]Handler
+}
+
+func init() {
+	staticHandlers["beta"] = handleBeta
+}
+
+func (r *Router) RegisterRoutes() {
+	r.routes["gamma"] = handleGamma
+}
+
+func Dispatch(r *Router, key string, x int) int {
+	a := staticHandlers[key](x)
+	b := pipelineSteps[0](a)
+	c := r.routes[key](b)
+	h := staticHandlers[key]
+	d := h(c)
+	return defaultHooks.OnStart(d)
+}
+
+func handleAlpha(x int) int { return x + 1 }
+func handleBeta(x int) int  { return x + 2 }
+func handleGamma(x int) int { return x + 3 }
+func stepOne(x int) int     { return x * 2 }
+func handleStart(x int) int { return x }
+`)
+	writeGoTestFile("pkg/edges/fields_chan.go", `package edges
+
+type InnerState struct {
+	validators []string
+}
+
+type Manager struct {
+	state *InnerState
+}
+
+type Header struct {
+	Extra []byte
+}
+
+func UpdateFields(m *Manager, h *Header, vals []string, extra []byte) {
+	m.state.validators = vals
+	h.Extra = extra
+}
+
+type Bus struct {
+	notifyCh chan string
+	events   chan int
+}
+
+func EmitNotify(b *Bus, msg string, code int) {
+	b.notifyCh <- msg
+	b.events <- code
+}
+
+func ConsumeEvents(b *Bus) int {
+	ch := b.events
+	select {
+	case ev := <-ch:
+		return ev
+	default:
+		return <-b.notifyChLenFallback(b)
+	}
+}
+
+func (b *Bus) notifyChLenFallback(bus *Bus) chan int {
+	return bus.events
+}
+
+func DirectRecv(b *Bus) (string, int) {
+	s := <-b.notifyCh
+	select {
+	case v := <-b.events:
+		return s, v
+	default:
+		return s, 0
+	}
+}
+`)
+
+	scope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	fe := NewFrontend()
+	unit, err := fe.EnrichSemantic(ctx, scope, nil)
+	if err != nil {
+		t.Fatalf("EnrichSemantic: %v", err)
+	}
+
+	hasEdge := func(src string, kind model.EdgeKindID, dst string, prov spi.ProvenanceTier, dispatch string) bool {
+		for _, e := range unit.Edges {
+			if e.SrcSymbolID == src && e.KindID == kind && e.DstSymbolID == dst {
+				if (prov == 0 || e.Provenance == prov) && (dispatch == "" || e.DispatchKind == dispatch) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	mod := "go:example.com/edgecomplete/pkg/edges:"
+
+	// 1. Struct embedding EdgeExtends (value, pointer, and interface).
+	if !hasEdge(mod+"DerivedEngine", model.EdgeExtends, mod+"BaseEngine", spi.TierCompilerVerified, "embed") {
+		t.Fatalf("missing EdgeExtends DerivedEngine -> BaseEngine")
+	}
+	if !hasEdge(mod+"DerivedEngine", model.EdgeExtends, mod+"PtrMetrics", spi.TierCompilerVerified, "embed") {
+		t.Fatalf("missing EdgeExtends DerivedEngine -> PtrMetrics")
+	}
+	if !hasEdge(mod+"DerivedEngine", model.EdgeExtends, mod+"Runner", spi.TierCompilerVerified, "embed") {
+		t.Fatalf("missing EdgeExtends DerivedEngine -> Runner")
+	}
+
+	// 2. Registry EdgeRegisters + EdgeDispatchesTo(func_value).
+	initSym := mod + "init@pkg/edges/registry.go:1"
+	if !hasEdge(mod+"staticHandlers", model.EdgeRegisters, mod+"handleAlpha", spi.TierStaticFlow, "func_value") {
+		t.Fatalf("missing EdgeRegisters staticHandlers -> handleAlpha")
+	}
+	if !hasEdge(mod+"pipelineSteps", model.EdgeRegisters, mod+"stepOne", spi.TierStaticFlow, "func_value") {
+		t.Fatalf("missing EdgeRegisters pipelineSteps -> stepOne")
+	}
+	if !hasEdge(mod+"defaultHooks", model.EdgeRegisters, mod+"handleStart", spi.TierStaticFlow, "func_value") {
+		t.Fatalf("missing EdgeRegisters defaultHooks -> handleStart")
+	}
+	if !hasEdge(initSym, model.EdgeRegisters, mod+"handleBeta", spi.TierStaticFlow, "func_value") {
+		t.Fatalf("missing EdgeRegisters init -> handleBeta")
+	}
+	if !hasEdge(mod+"(*Router).RegisterRoutes", model.EdgeRegisters, mod+"handleGamma", spi.TierStaticFlow, "func_value") {
+		t.Fatalf("missing EdgeRegisters RegisterRoutes -> handleGamma")
+	}
+
+	dispatchSym := mod + "Dispatch"
+	for _, callee := range []string{"handleAlpha", "handleBeta", "handleGamma", "stepOne", "handleStart"} {
+		if !hasEdge(dispatchSym, model.EdgeDispatchesTo, mod+callee, spi.TierStaticFlow, "func_value") {
+			t.Fatalf("missing EdgeDispatchesTo(func_value) Dispatch -> %s", callee)
+		}
+	}
+
+	// 3. Nested selector field writes + intermediate field reads.
+	updateSym := mod + "UpdateFields"
+	if !hasEdge(updateSym, model.EdgeWritesField, mod+"InnerState.validators", spi.TierCompilerVerified, "") {
+		t.Fatalf("missing EdgeWritesField UpdateFields -> InnerState.validators")
+	}
+	if !hasEdge(updateSym, model.EdgeReadsField, mod+"Manager.state", spi.TierCompilerVerified, "") {
+		t.Fatalf("missing EdgeReadsField UpdateFields -> Manager.state")
+	}
+	if !hasEdge(updateSym, model.EdgeWritesField, mod+"Header.Extra", spi.TierCompilerVerified, "") {
+		t.Fatalf("missing EdgeWritesField UpdateFields -> Header.Extra")
+	}
+
+	// 4. Channel field sends/receives, aliasing, and EdgeTriggers(chan_field).
+	emitSym := mod + "EmitNotify"
+	consumeSym := mod + "ConsumeEvents"
+	directSym := mod + "DirectRecv"
+	if !hasEdge(emitSym, model.EdgeSendsTo, mod+"Bus.notifyCh", spi.TierCompilerVerified, "") {
+		t.Fatalf("missing EdgeSendsTo EmitNotify -> Bus.notifyCh")
+	}
+	if !hasEdge(emitSym, model.EdgeSendsTo, mod+"Bus.events", spi.TierCompilerVerified, "") {
+		t.Fatalf("missing EdgeSendsTo EmitNotify -> Bus.events")
+	}
+	if !hasEdge(consumeSym, model.EdgeRecvsFrom, mod+"Bus.events", spi.TierCompilerVerified, "") {
+		t.Fatalf("missing EdgeRecvsFrom ConsumeEvents -> Bus.events (aliased)")
+	}
+	if !hasEdge(directSym, model.EdgeRecvsFrom, mod+"Bus.notifyCh", spi.TierCompilerVerified, "") {
+		t.Fatalf("missing EdgeRecvsFrom DirectRecv -> Bus.notifyCh")
+	}
+	if !hasEdge(directSym, model.EdgeRecvsFrom, mod+"Bus.events", spi.TierCompilerVerified, "") {
+		t.Fatalf("missing EdgeRecvsFrom DirectRecv -> Bus.events (select)")
+	}
+	if !hasEdge(emitSym, model.EdgeTriggers, consumeSym, spi.TierStaticFlow, "chan_field") {
+		t.Fatalf("missing EdgeTriggers(chan_field) EmitNotify -> ConsumeEvents")
+	}
+	if !hasEdge(emitSym, model.EdgeTriggers, directSym, spi.TierStaticFlow, "chan_field") {
+		t.Fatalf("missing EdgeTriggers(chan_field) EmitNotify -> DirectRecv")
+	}
+}
