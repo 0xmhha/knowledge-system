@@ -1052,3 +1052,227 @@ func TestComposer_DIDecoyExclusion_PromotedMethod_CoWriter_Flow_Impact(t *testin
 		t.Fatalf("expected exports impact relation in TS barrel chain, got %+v", impTS.Card.Relations)
 	}
 }
+
+func TestLocate_ExactShortCircuit_CompactAndDisambiguation(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p0a0test", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	src := `package pkg
+
+func Foo() string {
+	return "foo"
+}
+
+func Bar() string {
+	return "pkg.Foo helper"
+}
+
+func Baz() string {
+	// chain reorganization helper
+	return "baz"
+}
+
+func Sign(msg []byte) []byte {
+	return msg
+}
+
+func sign(msg []byte) []byte {
+	return msg
+}
+`
+	testSrc := `package pkg_test
+
+import "testing"
+
+func TestPkgFoo(t *testing.T) {}
+`
+	fProd := identity.FileID(vg, "pkg/foo.go")
+	fTest := identity.FileID(vg, "pkg/foo_test.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fProd, ViewGen: vg, FilePath: "pkg/foo.go", Language: "go", Layer: model.LayerProduction, Content: []byte(src)},
+		{FileID: fTest, ViewGen: vg, FilePath: "pkg/foo_test.go", Language: "go", Layer: model.LayerTest, Content: []byte(testSrc)},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idFoo := "go:example.com/app/pkg:Foo"
+	idFooOutside := "go:external/pkg:Foo"
+	idBar := "go:example.com/app/pkg:Bar"
+	idBaz := "go:example.com/app/pkg:Baz"
+	idSignUpper := "go:example.com/app/pkg:Sign"
+	idSignLower := "go:example.com/app/pkg:sign"
+	idSignOutside := "go:external/crypto:Sign"
+	idTestFoo := "go:example.com/app/pkg_test:TestPkgFoo"
+
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idFoo), ViewGen: vg, SymbolID: idFoo, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Foo", SimpleName: "Foo", QualifiedName: "pkg.Foo", FileID: fProd,
+			StartLine: 3, EndLine: 5, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func Foo() string",
+		},
+		{
+			SymPK: identity.SymPK(idFooOutside), ViewGen: vg, SymbolID: idFooOutside, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Foo", SimpleName: "Foo", QualifiedName: "pkg.Foo",
+			Layer: model.LayerOutside, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idBar), ViewGen: vg, SymbolID: idBar, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Bar", SimpleName: "Bar", QualifiedName: "pkg.Bar", FileID: fProd,
+			StartLine: 7, EndLine: 9, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func Bar() string", DocSummary: "pkg Foo wrapper",
+		},
+		{
+			SymPK: identity.SymPK(idBaz), ViewGen: vg, SymbolID: idBaz, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Baz", SimpleName: "Baz", QualifiedName: "pkg.Baz", FileID: fProd,
+			StartLine: 11, EndLine: 14, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func Baz() string", DocSummary: "handles chain reorganization cleanup",
+		},
+		{
+			SymPK: identity.SymPK(idSignUpper), ViewGen: vg, SymbolID: idSignUpper, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Sign", SimpleName: "Sign", QualifiedName: "pkg.Sign", FileID: fProd,
+			StartLine: 16, EndLine: 18, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func Sign(msg []byte) []byte",
+		},
+		{
+			SymPK: identity.SymPK(idSignLower), ViewGen: vg, SymbolID: idSignLower, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "sign", SimpleName: "sign", QualifiedName: "pkg.sign", FileID: fProd,
+			StartLine: 20, EndLine: 22, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func sign(msg []byte) []byte",
+		},
+		{
+			SymPK: identity.SymPK(idSignOutside), ViewGen: vg, SymbolID: idSignOutside, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Sign", SimpleName: "Sign", QualifiedName: "crypto.Sign",
+			Layer: model.LayerOutside, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idTestFoo), ViewGen: vg, SymbolID: idTestFoo, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "TestPkgFoo", SimpleName: "TestPkgFoo", QualifiedName: "pkg_test.TestPkgFoo", FileID: fTest,
+			StartLine: 5, EndLine: 5, Layer: model.LayerTest, Provenance: model.TierCompilerVerified,
+		},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges([]model.Edge{
+		{ViewGen: vg, SrcPK: identity.SymPK(idTestFoo), DstPK: identity.SymPK(idFoo), KindID: model.EdgeTests, Line: 5, Provenance: model.TierCompilerVerified, IsCrossLayer: true},
+	}); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	bridge := vector.NewBridge(st, vector.NewLocalHashEmbedder(256))
+	// Index a vector chunk on pkg.Bar mentioning "pkg.Foo" to verify Channel E is skipped on exact short-circuit.
+	if err := bridge.IndexChunk(ctx, model.VectorChunk{
+		ChunkID:    "doc:pkg-bar",
+		SourceKind: "doc",
+		Language:   "go",
+		Title:      "pkg.Foo helper",
+		BodyText:   "pkg.Foo helper implemented by pkg.Bar",
+		Verified:   true,
+	}, []model.ChunkSymbolLink{
+		{ChunkID: "doc:pkg-bar", SymbolID: idBar, Role: "describes", Weight: 1.0, Provenance: "auto"},
+	}); err != nil {
+		t.Fatalf("IndexChunk: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, bridge, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// (a) Exact short-circuit skips FTS/Vector pollution and defaults to compact output (0 Bodies, 0 RelatedTests).
+	res, err := eng.Locate(ctx, composer.LocateRequest{Query: "pkg.Foo", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(pkg.Foo, exact): %v", err)
+	}
+	if res.Abstained {
+		t.Fatalf("unexpected abstention for pkg.Foo: %s", res.AbstainReason)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Symbol.SymbolID != idFoo || res.Matches[0].MatchSrc != "exact" {
+		t.Fatalf("expected ONLY production pkg.Foo via exact short-circuit, got %+v", res.Matches)
+	}
+	if len(res.Card.Bodies) != 0 {
+		t.Fatalf("expected 0 Bodies by default on Locate, got %d", len(res.Card.Bodies))
+	}
+	if len(res.Card.RelatedTests) != 0 || len(res.RelatedTests) != 0 {
+		t.Fatalf("expected 0 RelatedTests by default on Locate, got card=%+v res=%+v", res.Card.RelatedTests, res.RelatedTests)
+	}
+	doc, err := wire.Decode(res.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode compact Locate: %v", err)
+	}
+	if len(doc.Bodies) != 0 {
+		t.Fatalf("expected 0 Bodies in decoded CKX1 when IncludeBody=false, got %d", len(doc.Bodies))
+	}
+
+	// (b) IncludeBody=true emits anchored Bodies; IncludeTests=true emits RelatedTests.
+	resBody, err := eng.Locate(ctx, composer.LocateRequest{Query: "pkg.Foo", Kind: "exact", IncludeBody: true})
+	if err != nil {
+		t.Fatalf("Locate(IncludeBody=true): %v", err)
+	}
+	if len(resBody.Card.Bodies) != 1 || len(resBody.Card.Bodies[0].Lines) == 0 {
+		t.Fatalf("expected 1 anchored Body when IncludeBody=true, got %+v", resBody.Card.Bodies)
+	}
+	if len(resBody.RelatedTests) != 0 {
+		t.Fatalf("expected 0 RelatedTests when IncludeTests=false, got %+v", resBody.RelatedTests)
+	}
+	resTests, err := eng.Locate(ctx, composer.LocateRequest{Query: "pkg.Foo", Kind: "exact", IncludeTests: true})
+	if err != nil {
+		t.Fatalf("Locate(IncludeTests=true): %v", err)
+	}
+	if len(resTests.RelatedTests) != 1 || !strings.Contains(resTests.RelatedTests[0].QName, "TestPkgFoo") {
+		t.Fatalf("expected TestPkgFoo in RelatedTests when IncludeTests=true, got %+v", resTests.RelatedTests)
+	}
+
+	// (c) Case-sensitive preference (Sign vs sign) and LayerProduction preference over LayerOutside.
+	resSignUpper, err := eng.Locate(ctx, composer.LocateRequest{Query: "Sign", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(Sign): %v", err)
+	}
+	if len(resSignUpper.Matches) != 1 || resSignUpper.Matches[0].Symbol.SymbolID != idSignUpper {
+		t.Fatalf("expected ONLY production Sign (no sign, no outside stub), got %+v", resSignUpper.Matches)
+	}
+	resSignLower, err := eng.Locate(ctx, composer.LocateRequest{Query: "sign", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(sign): %v", err)
+	}
+	if len(resSignLower.Matches) != 1 || resSignLower.Matches[0].Symbol.SymbolID != idSignLower {
+		t.Fatalf("expected ONLY production sign (no Sign, no outside stub), got %+v", resSignLower.Matches)
+	}
+
+	// (d) Fallback to FTS when exact symbol does not exist, while preserving honest abstention on unknown exported symbols.
+	resFTSFallback, err := eng.Locate(ctx, composer.LocateRequest{Query: "reorganization", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(reorganization, exact): %v", err)
+	}
+	if resFTSFallback.Abstained || len(resFTSFallback.Matches) == 0 {
+		t.Fatalf("expected FTS fallback match for reorganization, got %+v", resFTSFallback)
+	}
+	if resFTSFallback.Matches[0].Symbol.SymbolID != idBaz {
+		t.Fatalf("expected pkg.Baz from FTS fallback, got %+v", resFTSFallback.Matches)
+	}
+	resMiss, err := eng.Locate(ctx, composer.LocateRequest{Query: "NoSuchExportedSymbolV2", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(NoSuchExportedSymbolV2, exact): %v", err)
+	}
+	if !resMiss.Abstained {
+		t.Fatalf("expected honest abstention for missing exported symbol, got %+v", resMiss)
+	}
+}

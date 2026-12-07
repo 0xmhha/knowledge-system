@@ -181,6 +181,7 @@ type LocateRequest struct {
 	Layer        string `json:"layer,omitempty"`
 	Limit        int    `json:"limit,omitempty"`
 	IncludeTests bool   `json:"include_tests,omitempty"`
+	IncludeBody  bool   `json:"include_body,omitempty"`
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
 }
 
@@ -470,6 +471,7 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 	if req.Kind != "" && req.Kind != "auto" {
 		modeOpts = applyModeOverride(&cls, req.Kind)
 	}
+	modeOpts.ExactShortCircuit = (cls.Kind == router.KindExact || strings.EqualFold(strings.TrimSpace(req.Kind), "exact"))
 
 	recall, err := e.recallSeeds(ctx, vc, req.Query, cls, layer, modeOpts)
 	if err != nil {
@@ -580,7 +582,7 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 				Authority:  vc.hitsEffectiveScore(sym),
 				Provenance: sym.Provenance.String(),
 			})
-			if len(bodies) < 3 {
+			if req.IncludeBody && len(bodies) < 3 {
 				maxLines := anchoredBodyLineCap(len(bodies), budget, 60, 60)
 				if bb, ok := buildAnchoredBody(vc, e.store, sym, maxLines); ok {
 					bodies = append(bodies, bb)
@@ -590,7 +592,7 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 	}
 
 	var relTests []wire.RelatedTest
-	if req.IncludeTests || len(matches) > 0 {
+	if req.IncludeTests && len(matches) > 0 {
 		relTests = collectRelatedTests(vc, matchedPKs)
 	}
 
@@ -1310,8 +1312,9 @@ type recallBundle struct {
 }
 
 type recallModeOpts struct {
-	SkipExact bool
-	VectorMin float64
+	SkipExact         bool
+	ExactShortCircuit bool
+	VectorMin         float64
 }
 
 func applyModeOverride(cls *router.Classification, mode string) recallModeOpts {
@@ -1426,7 +1429,7 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 			searchIdents = append(searchIdents, trimmedQ)
 		}
 		for _, ident := range searchIdents {
-			matches, suppressed := lookupSymbolCandidates(vc, ident, layer, cls.Kind == router.KindExact)
+			matches, suppressed := lookupSymbolCandidates(vc, ident, layer, cls.Kind == router.KindExact || opts.ExactShortCircuit)
 			for _, pk := range suppressed {
 				out.suppressedPKs[pk] = true
 			}
@@ -1436,21 +1439,25 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 		}
 	}
 
+	shortCircuitExact := opts.ExactShortCircuit && len(out.exactPKs) > 0
+
 	// Channel C: Declaration-Only FTS5 + In-Memory Token & Source-Body Lexical Scoring.
-	if ftsHits, err := e.store.SearchSymbolFTS(vc.viewGen, query, layer, 30); err == nil {
-		for _, h := range ftsHits {
-			addCandidate(h.Symbol, 0.45+0.40*h.Score, 0, false)
+	if !shortCircuitExact {
+		if ftsHits, err := e.store.SearchSymbolFTS(vc.viewGen, query, layer, 30); err == nil {
+			for _, h := range ftsHits {
+				addCandidate(h.Symbol, 0.45+0.40*h.Score, 0, false)
+			}
 		}
+		scoreTokenOverlap(vc, e.store, query, cls, layer, addCandidate)
 	}
-	scoreTokenOverlap(vc, e.store, query, cls, layer, addCandidate)
 
 	// Channel D: Safety-Findings-Aware Boost when NeedsSafetyCheck is active.
-	if cls.NeedsSafetyCheck {
+	if !shortCircuitExact && cls.NeedsSafetyCheck {
 		scoreSafetyFindingsChannel(vc, query, layer, addCandidate)
 	}
 
 	// Channel E: Vector KNN via Bridge + N:M Linked Symbols.
-	if e.bridge != nil {
+	if !shortCircuitExact && e.bridge != nil {
 		vecMin := opts.VectorMin
 		if vecMin <= 0 {
 			vecMin = 0.22
@@ -1555,6 +1562,46 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 
 	if len(dedup) == 0 {
 		return nil, nil
+	}
+
+	// Prefer production symbols over external stubs on exact production lookups.
+	if isExactKind && layer == model.LayerProduction {
+		hasProd := false
+		for _, s := range dedup {
+			if s.Layer == model.LayerProduction {
+				hasProd = true
+				break
+			}
+		}
+		if hasProd {
+			filtered := make([]model.Symbol, 0, len(dedup))
+			for _, s := range dedup {
+				if s.Layer != model.LayerOutside {
+					filtered = append(filtered, s)
+				}
+			}
+			dedup = filtered
+		}
+	}
+
+	// Prefer exact-case SimpleName matches over case-only mismatches when available.
+	if isExactKind && simple != "" {
+		hasExactCase := false
+		for _, s := range dedup {
+			if !promotedBaseTypePKs[s.SymPK] && s.SimpleName == simple {
+				hasExactCase = true
+				break
+			}
+		}
+		if hasExactCase {
+			filtered := make([]model.Symbol, 0, len(dedup))
+			for _, s := range dedup {
+				if promotedBaseTypePKs[s.SymPK] || s.SimpleName == simple {
+					filtered = append(filtered, s)
+				}
+			}
+			dedup = filtered
+		}
 	}
 
 	// Ambiguous exact-symbol disambiguation (e.g. google:PairingCheck vs cloudflare:PairingCheck):

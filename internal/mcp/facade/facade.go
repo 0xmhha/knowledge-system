@@ -79,6 +79,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 		mcp.WithString("kind", mcp.Description("auto|exact|regex|fts|semantic")),
 		mcp.WithString("layer", mcp.Description("production|test|generated")),
 		mcp.WithNumber("limit"),
+		mcp.WithBoolean("include_body"),
 		mcp.WithString("format", mcp.Description("ckx1|json")),
 	}, roOpts...)...)
 
@@ -140,6 +141,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 					Kind:         req.GetString("kind", ""),
 					Layer:        req.GetString("layer", ""),
 					Limit:        int(req.GetFloat("limit", 20)),
+					IncludeBody:  req.GetBool("include_body", false),
 					BudgetTokens: defBudget,
 				})
 				if err != nil {

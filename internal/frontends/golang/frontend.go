@@ -814,6 +814,13 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 		emitBody   bool
 	}
 	var bodies []bodyItem
+	type semanticUseTask struct {
+		pkg                   *packages.Package
+		node                  ast.Node
+		ownerSymID            string
+		includeCallsAndFields bool
+	}
+	var declUseTasks []semanticUseTask
 	type interfaceCandidate struct {
 		ifaceID string
 		iface   *types.Interface
@@ -980,6 +987,20 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 									Provenance:    spi.TierCompilerVerified,
 									IsReachable:   true,
 								}
+								if s.TypeParams != nil {
+									declUseTasks = append(declUseTasks, semanticUseTask{
+										pkg:        p,
+										node:       s.TypeParams,
+										ownerSymID: symID,
+									})
+								}
+								if s.Type != nil {
+									declUseTasks = append(declUseTasks, semanticUseTask{
+										pkg:        p,
+										node:       s.Type,
+										ownerSymID: symID,
+									})
+								}
 							}
 
 							// Fields and interface methods.
@@ -1130,6 +1151,28 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 										Provenance:    spi.TierCompilerVerified,
 										IsReachable:   true,
 									}
+									if s.Type != nil {
+										declUseTasks = append(declUseTasks, semanticUseTask{
+											pkg:                   p,
+											node:                  s.Type,
+											ownerSymID:            symID,
+											includeCallsAndFields: true,
+										})
+									}
+									var valExpr ast.Expr
+									if idx < len(s.Values) {
+										valExpr = s.Values[idx]
+									} else if len(s.Values) == 1 {
+										valExpr = s.Values[0]
+									}
+									if valExpr != nil {
+										declUseTasks = append(declUseTasks, semanticUseTask{
+											pkg:                   p,
+											node:                  valExpr,
+											ownerSymID:            symID,
+											includeCallsAndFields: true,
+										})
+									}
 								}
 							}
 						}
@@ -1194,6 +1237,20 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 							SearchTokens:  splitSearchTokens(d.Name.Name, symPath),
 							Provenance:    spi.TierCompilerVerified,
 							IsReachable:   true,
+						}
+						if d.Recv != nil {
+							declUseTasks = append(declUseTasks, semanticUseTask{
+								pkg:        p,
+								node:       d.Recv,
+								ownerSymID: symID,
+							})
+						}
+						if d.Type != nil {
+							declUseTasks = append(declUseTasks, semanticUseTask{
+								pkg:        p,
+								node:       d.Type,
+								ownerSymID: symID,
+							})
 						}
 						if d.Body != nil {
 							extractLocalTypesAST(p.Fset, d.Body, pkgMod, symPath, relPath, layer, func(sym model.Symbol) {
@@ -1345,6 +1402,7 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 			for _, e := range res.edges {
 				addEdge(e)
 			}
+			collectSemanticUseEdges(b.pkg, b.decl.Body, b.ownerSymID, inScopeSymIDs, false, ensureExternal, addEdge)
 			unit.UnresolvedRefs = append(unit.UnresolvedRefs, res.unres...)
 			for id := range res.invoked {
 				invokedIfaces[id] = true
@@ -1375,6 +1433,9 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 				line:    cr.line,
 			})
 		}
+	}
+	for _, task := range declUseTasks {
+		collectSemanticUseEdges(task.pkg, task.node, task.ownerSymID, inScopeSymIDs, task.includeCallsAndFields, ensureExternal, addEdge)
 	}
 
 	// Emit EdgeRegisters (func_value) from variable/initializer symbols to registered callees.
@@ -1683,25 +1744,7 @@ func analyzeBodySemantic(
 	}
 
 	resolveSelectorField := func(sel *ast.SelectorExpr) (fieldID string, fieldName string) {
-		if sel == nil || pkg.TypesInfo == nil {
-			return "", ""
-		}
-		s := pkg.TypesInfo.Selections[sel]
-		if s == nil {
-			return "", ""
-		}
-		v, ok := s.Obj().(*types.Var)
-		if !ok || !v.IsField() {
-			return "", ""
-		}
-		ownerType := findFieldOwnerTypeName(s.Recv(), v)
-		fID := formatTypeVarSymbolID(v, ownerType)
-		pkgPath := "builtin"
-		if v.Pkg() != nil {
-			pkgPath = v.Pkg().Path()
-		}
-		ensureExt(fID, v.Name(), "field", "Go External Field", pkgPath)
-		return fID, v.Name()
+		return resolveSelectorFieldID(pkg, sel, ensureExt)
 	}
 
 	type chanTarget struct {
@@ -1742,22 +1785,7 @@ func analyzeBodySemantic(
 	}
 
 	// Track LHS expressions of assignments/incdec to distinguish writes from reads.
-	writePos := make(map[token.Pos]bool)
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.AssignStmt:
-			for _, lhs := range x.Lhs {
-				if sel, ok := unwrapParensExpr(lhs).(*ast.SelectorExpr); ok {
-					writePos[sel.Sel.Pos()] = true
-				}
-			}
-		case *ast.IncDecStmt:
-			if sel, ok := unwrapParensExpr(x.X).(*ast.SelectorExpr); ok {
-				writePos[sel.Sel.Pos()] = true
-			}
-		}
-		return true
-	})
+	writePos, _ := collectWriteAndCalleePositions(body)
 
 	recordFuncReg := func(varKey string, fn *types.Func, _ string, _ string, line int) {
 		if varKey == "" || fn == nil {
@@ -2604,23 +2632,368 @@ func resolveGenericCallee(pkg *packages.Package, target ast.Expr) (*types.Func, 
 	return nil, false
 }
 
-func findFieldOwnerTypeName(recv types.Type, field *types.Var) string {
-	if recv == nil || field == nil {
+func originObj(obj types.Object) types.Object {
+	switch o := obj.(type) {
+	case *types.Func:
+		if o != nil {
+			return o.Origin()
+		}
+	case *types.Var:
+		if o != nil {
+			return o.Origin()
+		}
+	}
+	return obj
+}
+
+func resolveInScopeTarget(obj types.Object, inScopeSymIDs map[string]model.Layer) (string, model.EdgeKindID, bool) {
+	if obj == nil || obj.Pkg() == nil || obj.Name() == "" || obj.Name() == "_" {
+		return "", 0, false
+	}
+	obj = originObj(obj)
+	pkgPath := obj.Pkg().Path()
+	if pkgPath == "" {
+		return "", 0, false
+	}
+	switch o := obj.(type) {
+	case *types.Const:
+		if o.Parent() != o.Pkg().Scope() {
+			return "", 0, false
+		}
+		symID := identity.Format(identity.Parts{
+			Lang:       identity.LangGo,
+			ModuleID:   pkgPath,
+			SymbolPath: o.Name(),
+		})
+		if _, inScope := inScopeSymIDs[symID]; inScope {
+			return symID, model.EdgeReferences, true
+		}
+	case *types.Var:
+		if o.IsField() || !isPackageLevelVar(o) {
+			return "", 0, false
+		}
+		symID := formatTypeVarSymbolID(o, "")
+		if _, inScope := inScopeSymIDs[symID]; inScope {
+			return symID, model.EdgeReferences, true
+		}
+	case *types.TypeName:
+		if o.Parent() != o.Pkg().Scope() {
+			return "", 0, false
+		}
+		symID := identity.Format(identity.Parts{
+			Lang:       identity.LangGo,
+			ModuleID:   pkgPath,
+			SymbolPath: o.Name(),
+		})
+		if _, inScope := inScopeSymIDs[symID]; inScope {
+			return symID, model.EdgeUsesType, true
+		}
+	case *types.Func:
+		symID := formatTypeFuncSymbolID(o)
+		if _, inScope := inScopeSymIDs[symID]; inScope {
+			return symID, model.EdgeReferences, true
+		}
+	}
+	return "", 0, false
+}
+
+func resolveNamedTypeSymID(t types.Type, inScopeSymIDs map[string]model.Layer) string {
+	if t == nil {
 		return ""
 	}
-	t := types.Unalias(recv)
+	t = types.Unalias(t)
 	if ptr, ok := t.(*types.Pointer); ok {
 		t = types.Unalias(ptr.Elem())
 	}
 	named, ok := t.(*types.Named)
-	if !ok {
+	if !ok || named.Obj() == nil {
 		return ""
 	}
-	st, ok := named.Underlying().(*types.Struct)
-	if ok {
+	named = named.Origin()
+	obj := named.Obj()
+	if obj.Pkg() == nil || obj.Parent() != obj.Pkg().Scope() {
+		return ""
+	}
+	symID := identity.Format(identity.Parts{
+		Lang:       identity.LangGo,
+		ModuleID:   obj.Pkg().Path(),
+		SymbolPath: obj.Name(),
+	})
+	if _, ok := inScopeSymIDs[symID]; !ok {
+		return ""
+	}
+	return symID
+}
+
+func calleeIdentPos(fun ast.Expr) token.Pos {
+	u := unwrapParensExpr(fun)
+	if idx, ok := u.(*ast.IndexExpr); ok {
+		u = unwrapParensExpr(idx.X)
+	} else if idxList, ok := u.(*ast.IndexListExpr); ok {
+		u = unwrapParensExpr(idxList.X)
+	}
+	switch v := u.(type) {
+	case *ast.Ident:
+		return v.Pos()
+	case *ast.SelectorExpr:
+		if v.Sel != nil {
+			return v.Sel.Pos()
+		}
+	}
+	return token.NoPos
+}
+
+func collectWriteAndCalleePositions(node ast.Node) (writePos, callCalleePos map[token.Pos]bool) {
+	writePos = make(map[token.Pos]bool)
+	callCalleePos = make(map[token.Pos]bool)
+	if node == nil {
+		return writePos, callCalleePos
+	}
+	markWriteLHS := func(lhs ast.Expr) {
+		switch u := unwrapParensExpr(lhs).(type) {
+		case *ast.Ident:
+			writePos[u.Pos()] = true
+		case *ast.SelectorExpr:
+			if u.Sel != nil {
+				writePos[u.Sel.Pos()] = true
+			}
+		}
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				markWriteLHS(lhs)
+			}
+		case *ast.IncDecStmt:
+			markWriteLHS(x.X)
+		case *ast.RangeStmt:
+			if x.Tok == token.ASSIGN {
+				markWriteLHS(x.Key)
+				markWriteLHS(x.Value)
+			}
+		case *ast.CallExpr:
+			if pos := calleeIdentPos(x.Fun); pos.IsValid() {
+				callCalleePos[pos] = true
+			}
+		}
+		return true
+	})
+	return writePos, callCalleePos
+}
+
+func resolveSelectorFieldID(
+	pkg *packages.Package,
+	sel *ast.SelectorExpr,
+	ensureExternal func(symID, name, kind, langKind, pkgPath string),
+) (string, string) {
+	if sel == nil || pkg == nil || pkg.TypesInfo == nil {
+		return "", ""
+	}
+	s := pkg.TypesInfo.Selections[sel]
+	if s == nil {
+		return "", ""
+	}
+	v, ok := s.Obj().(*types.Var)
+	if !ok || !v.IsField() {
+		return "", ""
+	}
+	vOrig := v.Origin()
+	ownerType := findFieldOwnerTypeName(s.Recv(), vOrig)
+	fID := formatTypeVarSymbolID(vOrig, ownerType)
+	if ensureExternal != nil {
+		pkgPath := "builtin"
+		if vOrig.Pkg() != nil {
+			pkgPath = vOrig.Pkg().Path()
+		}
+		ensureExternal(fID, vOrig.Name(), "field", "Go External Field", pkgPath)
+	}
+	return fID, vOrig.Name()
+}
+
+// collectSemanticUseEdges emits compiler-verified reference, type-use,
+// instantiation, keyed-field write, and function-value edges across AST
+// subtrees (function bodies, signatures, var/const initializers, and type specs).
+func collectSemanticUseEdges(
+	pkg *packages.Package,
+	node ast.Node,
+	ownerSymID string,
+	inScopeSymIDs map[string]model.Layer,
+	includeCallsAndFields bool,
+	ensureExternal func(symID, name, kind, langKind, pkgPath string),
+	addEdge func(spi.EdgeSpec),
+) {
+	if pkg == nil || pkg.TypesInfo == nil || node == nil || ownerSymID == "" {
+		return
+	}
+	fset := pkg.Fset
+	writePos, callCalleePos := collectWriteAndCalleePositions(node)
+
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CompositeLit:
+			clType := pkg.TypesInfo.TypeOf(x)
+			if x.Type != nil && clType != nil {
+				if typeID := resolveNamedTypeSymID(clType, inScopeSymIDs); typeID != "" {
+					addEdge(spi.EdgeSpec{
+						SrcSymbolID: ownerSymID,
+						DstSymbolID: typeID,
+						KindID:      model.EdgeInstantiates,
+						Line:        posLine(fset, x.Type.Pos()),
+						Provenance:  spi.TierCompilerVerified,
+					})
+				}
+			}
+			if clType != nil {
+				for _, elt := range x.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					keyIdent, ok := unwrapParensExpr(kv.Key).(*ast.Ident)
+					if !ok {
+						continue
+					}
+					if fv, ok := pkg.TypesInfo.Uses[keyIdent].(*types.Var); ok && fv != nil && fv.IsField() {
+						fvOrig := fv.Origin()
+						ownerType := findFieldOwnerTypeName(clType, fvOrig)
+						if ownerType == "" {
+							continue
+						}
+						fieldID := formatTypeVarSymbolID(fvOrig, ownerType)
+						if _, inScope := inScopeSymIDs[fieldID]; inScope {
+							addEdge(spi.EdgeSpec{
+								SrcSymbolID:  ownerSymID,
+								DstSymbolID:  fieldID,
+								KindID:       model.EdgeWritesField,
+								Line:         posLine(fset, keyIdent.Pos()),
+								Provenance:   spi.TierCompilerVerified,
+								DispatchKind: "lit",
+							})
+						}
+					}
+				}
+			}
+
+		case *ast.CallExpr:
+			if includeCallsAndFields {
+				if fn, isIface := resolveCalledFuncInfo(pkg, x); fn != nil {
+					targetID := formatTypeFuncSymbolID(fn)
+					if _, inScope := inScopeSymIDs[targetID]; !inScope && ensureExternal != nil {
+						pkgPath := "builtin"
+						if fn.Pkg() != nil {
+							pkgPath = fn.Pkg().Path()
+						}
+						ensureExternal(targetID, fn.Name(), "callable", "Go External Callable", pkgPath)
+					}
+					edgeKind := model.EdgeCalls
+					if isIface {
+						edgeKind = model.EdgeInvokes
+					}
+					addEdge(spi.EdgeSpec{
+						SrcSymbolID: ownerSymID,
+						DstSymbolID: targetID,
+						KindID:      edgeKind,
+						Line:        posLine(fset, x.Pos()),
+						Provenance:  spi.TierCompilerVerified,
+					})
+				}
+			}
+
+		case *ast.SelectorExpr:
+			if includeCallsAndFields {
+				if fid, _ := resolveSelectorFieldID(pkg, x, ensureExternal); fid != "" {
+					kind := model.EdgeReadsField
+					if x.Sel != nil && writePos[x.Sel.Pos()] {
+						kind = model.EdgeWritesField
+					}
+					addEdge(spi.EdgeSpec{
+						SrcSymbolID: ownerSymID,
+						DstSymbolID: fid,
+						KindID:      kind,
+						Line:        posLine(fset, x.Sel.Pos()),
+						Provenance:  spi.TierCompilerVerified,
+					})
+				}
+			}
+
+		case *ast.Ident:
+			obj := pkg.TypesInfo.Uses[x]
+			if obj == nil {
+				// Embedded struct fields (e.g. `type Derived struct { Base }`) are
+				// recorded in Defs as embedded *types.Var rather than in Uses.
+				if dv, ok := pkg.TypesInfo.Defs[x].(*types.Var); ok && dv != nil && dv.IsField() && dv.Embedded() {
+					if typeID := resolveNamedTypeSymID(dv.Type(), inScopeSymIDs); typeID != "" {
+						addEdge(spi.EdgeSpec{
+							SrcSymbolID: ownerSymID,
+							DstSymbolID: typeID,
+							KindID:      model.EdgeUsesType,
+							Line:        posLine(fset, x.Pos()),
+							Provenance:  spi.TierCompilerVerified,
+						})
+					}
+				}
+				return true
+			}
+			dstID, kind, ok := resolveInScopeTarget(obj, inScopeSymIDs)
+			if !ok {
+				return true
+			}
+			var dispatch string
+			switch originObj(obj).(type) {
+			case *types.Func:
+				if callCalleePos[x.Pos()] {
+					return true
+				}
+				dispatch = "func_value"
+			case *types.Var:
+				if writePos[x.Pos()] {
+					dispatch = "write"
+				} else {
+					dispatch = "read"
+				}
+			}
+			addEdge(spi.EdgeSpec{
+				SrcSymbolID:  ownerSymID,
+				DstSymbolID:  dstID,
+				KindID:       kind,
+				Line:         posLine(fset, x.Pos()),
+				Provenance:   spi.TierCompilerVerified,
+				DispatchKind: dispatch,
+			})
+		}
+		return true
+	})
+}
+
+func findFieldOwnerTypeName(recv types.Type, field *types.Var) string {
+	if recv == nil || field == nil {
+		return ""
+	}
+	field = field.Origin()
+	t := types.Unalias(recv)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	var st *types.Struct
+	var ownerName string
+	switch u := t.(type) {
+	case *types.Named:
+		u = u.Origin()
+		if u.Obj() == nil {
+			return ""
+		}
+		ownerName = u.Obj().Name()
+		st, _ = u.Underlying().(*types.Struct)
+	case *types.Struct:
+		st = u
+	default:
+		return ""
+	}
+	if st != nil {
 		for i := 0; i < st.NumFields(); i++ {
-			if st.Field(i) == field {
-				return named.Obj().Name()
+			if st.Field(i).Origin() == field {
+				return ownerName
 			}
 		}
 		// Check embedded structs recursively.
@@ -2632,8 +3005,9 @@ func findFieldOwnerTypeName(recv types.Type, field *types.Var) string {
 				}
 			}
 		}
+		return ""
 	}
-	return named.Obj().Name()
+	return ownerName
 }
 
 func isSyncMutexMethod(fn *types.Func) bool {

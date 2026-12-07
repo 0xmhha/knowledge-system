@@ -239,6 +239,24 @@ func TestFacade_All7ToolsContentTextAndRoundTrip(t *testing.T) {
 		}
 	}
 
+	// Verify code_locate defaults to compact output (no BODY) and supports include_body=true.
+	locCompact := callFacadeTool(t, srv, facade.ToolLocate, map[string]any{"query": "ReorgReset", "kind": "exact"})
+	locCompactDoc, err := wire.Decode(locCompact.Content[0].(mcp.TextContent).Text)
+	if err != nil {
+		t.Fatalf("wire.Decode compact code_locate: %v", err)
+	}
+	if len(locCompactDoc.Bodies) != 0 {
+		t.Fatalf("expected 0 Bodies on default compact code_locate, got %d", len(locCompactDoc.Bodies))
+	}
+	locBody := callFacadeTool(t, srv, facade.ToolLocate, map[string]any{"query": "ReorgReset", "kind": "exact", "include_body": true})
+	locBodyDoc, err := wire.Decode(locBody.Content[0].(mcp.TextContent).Text)
+	if err != nil {
+		t.Fatalf("wire.Decode include_body code_locate: %v", err)
+	}
+	if len(locBodyDoc.Bodies) == 0 {
+		t.Fatalf("expected Bodies on code_locate with include_body=true")
+	}
+
 	// Verify format="json" opt-in returns valid JSON inside single-copy TextContent.
 	jsonRes := callFacadeTool(t, srv, facade.ToolContext, map[string]any{
 		"query":  "(*TxPool).ReorgReset",

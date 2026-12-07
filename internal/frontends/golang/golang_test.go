@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -521,5 +522,393 @@ func DirectRecv(b *Bus) (string, int) {
 	}
 	if !hasEdge(emitSym, model.EdgeTriggers, directSym, spi.TierStaticFlow, "chan_field") {
 		t.Fatalf("missing EdgeTriggers(chan_field) EmitNotify -> DirectRecv")
+	}
+}
+
+func TestFrontend_SemanticReferencesTypeUsesAndInstantiations(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+
+	writeGoTestFile := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	writeGoTestFile("go.mod", "module example.com/semcomplete\n\ngo 1.24\n")
+
+	writeGoTestFile("pkg/shared/shared.go", `package shared
+
+const (
+	BaseLimit   = 8
+	DoubleLimit = BaseLimit * 2
+)
+
+var SharedCounter int
+
+type Constraint interface {
+	~int | ~string
+}
+
+type Tag struct {
+	Label string
+}
+
+type Box[T any] struct {
+	Value T
+}
+`)
+
+	writeGoTestFile("pkg/use/use.go", `package use
+
+import "example.com/semcomplete/pkg/shared"
+
+const (
+	MaxItems  = shared.BaseLimit + 4
+	ModeAlpha = 1
+	ModeBeta  = 2
+)
+
+type FixedBuf [MaxItems]byte
+
+type ItemID string
+
+type ItemAlias = ItemID
+
+type BaseInfo struct {
+	Code int
+}
+
+type ExtraInfo struct {
+	Note string
+}
+
+type Item struct {
+	BaseInfo
+	*ExtraInfo
+	ID      ItemID
+	Tags    [MaxItems]shared.Tag
+	Payload shared.Box[ItemID]
+}
+
+type Reader interface {
+	Read(id ItemID) error
+}
+
+type Service interface {
+	Reader
+	Fetch(buf FixedBuf) (Item, error)
+}
+
+type Handler[T shared.Constraint] func(v T) ItemID
+
+var GlobalVar = 10
+
+var DefaultItem = &Item{
+	ID:      ItemID("default"),
+	Payload: shared.Box[ItemID]{Value: ItemID("box")},
+}
+
+var (
+	InitConfig  = BuildItem(MaxItems)
+	InitField   = DefaultItem.ID
+	ActionTable = map[int]func() int{
+		ModeAlpha: HelperFunc,
+	}
+	InitA, InitB = pairValues()
+)
+
+func BuildItem(limit int) Item {
+	return Item{}
+}
+
+func pairValues() (int, string) {
+	return GlobalVar, ""
+}
+
+func HelperFunc() int {
+	return ModeBeta
+}
+
+func GenIdentity[T any](v T) T {
+	return v
+}
+
+type Worker struct {
+	name string
+}
+
+func (w Worker) ValueRun() string {
+	return w.name
+}
+
+func (w *Worker) PtrRun() string {
+	return w.name
+}
+
+func (w *Worker) GenericMethod(buf [MaxItems]byte) ItemAlias {
+	return ItemAlias("")
+}
+
+func RunAll(arg ItemID, raw any, ch chan Item, w *Worker) (Item, error) {
+	var localItem Item
+	ptr := new(shared.Tag)
+	slice := make([]shared.Tag, 0, MaxItems)
+	_ = ptr
+	_ = slice
+	_ = ch
+	_ = len(slice)
+
+	GlobalVar = GlobalVar + 1
+	GlobalVar++
+	shared.SharedCounter++
+	_ = shared.SharedCounter
+
+	switch arg {
+	case ItemID("a"):
+		localItem = Item{ID: arg}
+	default:
+		if v, ok := raw.(ExtraInfo); ok {
+			_ = v
+		}
+	}
+
+	switch x := raw.(type) {
+	case *Item:
+		_ = x
+	}
+
+	switch GlobalVar {
+	case ModeAlpha:
+		localItem.ID = GenIdentity[ItemID](arg)
+	case ModeBeta:
+		_ = HelperFunc()
+		_ = w.PtrRun()
+		_ = w.ValueRun()
+	}
+
+	box := shared.Box[ItemID]{Value: arg}
+	_ = box
+
+	fnVal := HelperFunc
+	genVal := GenIdentity[ItemID]
+	valMeth := w.ValueRun
+	ptrMeth := w.PtrRun
+	exprMeth := (*Worker).PtrRun
+	valExprMeth := Worker.ValueRun
+	_, _, _, _, _, _ = fnVal, genVal, valMeth, ptrMeth, exprMeth, valExprMeth
+
+	select {
+	case <-ch:
+	default:
+	}
+
+	_ = true
+	_ = false
+	var err error
+	_ = err
+
+	return localItem, nil
+}
+`)
+
+	scope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	fe := NewFrontend()
+	unit, err := fe.EnrichSemantic(ctx, scope, nil)
+	if err != nil {
+		t.Fatalf("EnrichSemantic: %v", err)
+	}
+
+	symIDs := make(map[string]bool, len(unit.Symbols))
+	for _, s := range unit.Symbols {
+		symIDs[s.SymbolID] = true
+	}
+
+	// Verify every emitted edge references known symbols in unit.Symbols and zero edges target Go builtins.
+	builtinNames := map[string]bool{
+		"int": true, "string": true, "error": true, "nil": true, "len": true,
+		"true": true, "false": true, "iota": true, "any": true, "comparable": true,
+	}
+	for _, e := range unit.Edges {
+		if !symIDs[e.SrcSymbolID] {
+			t.Fatalf("edge source %q missing from unit.Symbols: %+v", e.SrcSymbolID, e)
+		}
+		if !symIDs[e.DstSymbolID] {
+			t.Fatalf("edge target %q missing from unit.Symbols: %+v", e.DstSymbolID, e)
+		}
+		if strings.HasPrefix(e.DstSymbolID, "go:builtin:") {
+			t.Fatalf("unexpected edge to Go builtin: %+v", e)
+		}
+		if idx := strings.LastIndexByte(e.DstSymbolID, ':'); idx >= 0 && builtinNames[e.DstSymbolID[idx+1:]] {
+			t.Fatalf("unexpected edge to Go builtin name %q: %+v", e.DstSymbolID[idx+1:], e)
+		}
+	}
+
+	hasEdge := func(src string, kind model.EdgeKindID, dst, dispatch string) (spi.EdgeSpec, bool) {
+		for _, e := range unit.Edges {
+			if e.SrcSymbolID == src && e.KindID == kind && e.DstSymbolID == dst {
+				if dispatch == "" || e.DispatchKind == dispatch {
+					return e, true
+				}
+			}
+		}
+		return spi.EdgeSpec{}, false
+	}
+
+	sh := "go:example.com/semcomplete/pkg/shared:"
+	us := "go:example.com/semcomplete/pkg/use:"
+
+	// (a) Const references: another const, array size in type/func, body, switch case, var initializer.
+	for _, tc := range []struct {
+		src, dst string
+	}{
+		{sh + "DoubleLimit", sh + "BaseLimit"},
+		{us + "MaxItems", sh + "BaseLimit"},
+		{us + "FixedBuf", us + "MaxItems"},
+		{us + "Item", us + "MaxItems"},
+		{us + "(*Worker).GenericMethod", us + "MaxItems"},
+		{us + "HelperFunc", us + "ModeBeta"},
+		{us + "InitConfig", us + "MaxItems"},
+		{us + "ActionTable", us + "ModeAlpha"},
+		{us + "RunAll", us + "MaxItems"},
+		{us + "RunAll", us + "ModeAlpha"},
+		{us + "RunAll", us + "ModeBeta"},
+	} {
+		if _, ok := hasEdge(tc.src, model.EdgeReferences, tc.dst, ""); !ok {
+			t.Fatalf("missing const EdgeReferences %s -> %s", tc.src, tc.dst)
+		}
+	}
+
+	// (b) Package-level var read/write + package-level var initializers.
+	runAll := us + "RunAll"
+	if e, ok := hasEdge(runAll, model.EdgeReferences, us+"GlobalVar", "write"); !ok || e.Line == 0 {
+		t.Fatalf("missing write EdgeReferences RunAll -> GlobalVar")
+	}
+	if e, ok := hasEdge(runAll, model.EdgeReferences, us+"GlobalVar", "read"); !ok || e.Line == 0 {
+		t.Fatalf("missing read EdgeReferences RunAll -> GlobalVar")
+	}
+	if e, ok := hasEdge(runAll, model.EdgeReferences, sh+"SharedCounter", "write"); !ok || e.Line == 0 {
+		t.Fatalf("missing write EdgeReferences RunAll -> SharedCounter")
+	}
+	if e, ok := hasEdge(runAll, model.EdgeReferences, sh+"SharedCounter", "read"); !ok || e.Line == 0 {
+		t.Fatalf("missing read EdgeReferences RunAll -> SharedCounter")
+	}
+	if _, ok := hasEdge(us+"InitConfig", model.EdgeCalls, us+"BuildItem", ""); !ok {
+		t.Fatalf("missing EdgeCalls InitConfig -> BuildItem")
+	}
+	if _, ok := hasEdge(us+"InitField", model.EdgeReferences, us+"DefaultItem", "read"); !ok {
+		t.Fatalf("missing read EdgeReferences InitField -> DefaultItem")
+	}
+	if _, ok := hasEdge(us+"InitField", model.EdgeReadsField, us+"Item.ID", ""); !ok {
+		t.Fatalf("missing EdgeReadsField InitField -> Item.ID")
+	}
+	if _, ok := hasEdge(us+"ActionTable", model.EdgeReferences, us+"HelperFunc", "func_value"); !ok {
+		t.Fatalf("missing func_value EdgeReferences ActionTable -> HelperFunc")
+	}
+	if _, ok := hasEdge(us+"InitA", model.EdgeCalls, us+"pairValues", ""); !ok {
+		t.Fatalf("missing EdgeCalls InitA -> pairValues")
+	}
+	if _, ok := hasEdge(us+"InitB", model.EdgeCalls, us+"pairValues", ""); !ok {
+		t.Fatalf("missing EdgeCalls InitB -> pairValues")
+	}
+	if e, ok := hasEdge(us+"DefaultItem", model.EdgeInstantiates, us+"Item", ""); !ok || e.Line == 0 {
+		t.Fatalf("missing non-zero-line EdgeInstantiates DefaultItem -> Item: %+v", e)
+	}
+	if e, ok := hasEdge(us+"DefaultItem", model.EdgeWritesField, us+"Item.ID", "lit"); !ok || e.Line == 0 {
+		t.Fatalf("missing lit EdgeWritesField DefaultItem -> Item.ID")
+	}
+	if e, ok := hasEdge(us+"DefaultItem", model.EdgeWritesField, us+"Item.Payload", "lit"); !ok || e.Line == 0 {
+		t.Fatalf("missing lit EdgeWritesField DefaultItem -> Item.Payload")
+	}
+	if e, ok := hasEdge(us+"DefaultItem", model.EdgeInstantiates, sh+"Box", ""); !ok || e.Line == 0 {
+		t.Fatalf("missing EdgeInstantiates DefaultItem -> shared.Box")
+	}
+	if e, ok := hasEdge(us+"DefaultItem", model.EdgeWritesField, sh+"Box.Value", "lit"); !ok || e.Line == 0 {
+		t.Fatalf("missing lit EdgeWritesField DefaultItem -> shared.Box.Value")
+	}
+
+	// (c) EdgeUsesType across type decls, func signatures, bodies, and EdgeInstantiates in bodies.
+	for _, tc := range []struct {
+		src, dst string
+	}{
+		{us + "ItemAlias", us + "ItemID"},
+		{us + "Item", us + "BaseInfo"},
+		{us + "Item", us + "ExtraInfo"},
+		{us + "Item", us + "ItemID"},
+		{us + "Item", sh + "Tag"},
+		{us + "Item", sh + "Box"},
+		{us + "Reader", us + "ItemID"},
+		{us + "Service", us + "Reader"},
+		{us + "Service", us + "FixedBuf"},
+		{us + "Service", us + "Item"},
+		{us + "Handler", sh + "Constraint"},
+		{us + "Handler", us + "ItemID"},
+		{us + "(*Worker).GenericMethod", us + "Worker"},
+		{us + "(*Worker).GenericMethod", us + "ItemAlias"},
+		{runAll, us + "ItemID"},
+		{runAll, us + "Item"},
+		{runAll, us + "Worker"},
+		{runAll, sh + "Tag"},
+		{runAll, us + "ExtraInfo"},
+	} {
+		if e, ok := hasEdge(tc.src, model.EdgeUsesType, tc.dst, ""); !ok || e.Line == 0 {
+			t.Fatalf("missing EdgeUsesType %s -> %s", tc.src, tc.dst)
+		}
+	}
+	if e, ok := hasEdge(runAll, model.EdgeInstantiates, us+"Item", ""); !ok || e.Line == 0 {
+		t.Fatalf("missing non-zero-line EdgeInstantiates RunAll -> Item")
+	}
+	if e, ok := hasEdge(runAll, model.EdgeWritesField, us+"Item.ID", "lit"); !ok || e.Line == 0 {
+		t.Fatalf("missing lit EdgeWritesField RunAll -> Item.ID")
+	}
+	if e, ok := hasEdge(runAll, model.EdgeInstantiates, sh+"Box", ""); !ok || e.Line == 0 {
+		t.Fatalf("missing non-zero-line EdgeInstantiates RunAll -> shared.Box")
+	}
+	if e, ok := hasEdge(runAll, model.EdgeWritesField, sh+"Box.Value", "lit"); !ok || e.Line == 0 {
+		t.Fatalf("missing lit EdgeWritesField RunAll -> shared.Box.Value")
+	}
+
+	// (d) Func values / method values emit EdgeReferences(func_value) WITHOUT duplicating direct EdgeCalls.
+	for _, dst := range []string{
+		us + "HelperFunc",
+		us + "GenIdentity",
+		us + "Worker.ValueRun",
+		us + "(*Worker).PtrRun",
+	} {
+		if _, ok := hasEdge(runAll, model.EdgeCalls, dst, ""); !ok {
+			t.Fatalf("missing direct EdgeCalls RunAll -> %s", dst)
+		}
+		if _, ok := hasEdge(runAll, model.EdgeReferences, dst, "func_value"); !ok {
+			t.Fatalf("missing func_value EdgeReferences RunAll -> %s", dst)
+		}
+	}
+
+	// Ensure direct call lines do NOT also emit func_value EdgeReferences on the same line.
+	callLines := make(map[string]map[int]bool)
+	for _, e := range unit.Edges {
+		if e.SrcSymbolID == runAll && e.KindID == model.EdgeCalls {
+			if callLines[e.DstSymbolID] == nil {
+				callLines[e.DstSymbolID] = make(map[int]bool)
+			}
+			callLines[e.DstSymbolID][e.Line] = true
+		}
+	}
+	for _, e := range unit.Edges {
+		if e.SrcSymbolID == runAll && e.KindID == model.EdgeReferences && e.DispatchKind == "func_value" {
+			if callLines[e.DstSymbolID][e.Line] {
+				t.Fatalf("duplicate func_value EdgeReferences on direct call line %d for %s", e.Line, e.DstSymbolID)
+			}
+		}
 	}
 }
