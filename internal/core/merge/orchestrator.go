@@ -88,7 +88,6 @@ type Orchestrator struct {
 	commitSHA      string
 	asyncHeavyPass func(ctx context.Context, viewGen int64, scope spi.BuildScope)
 
-	asyncMu sync.Mutex
 	asyncWG sync.WaitGroup
 }
 
@@ -493,13 +492,13 @@ type prevFileMeta struct {
 }
 
 type cleanGraphSlice struct {
-	dirtyFiles   map[string]bool
-	symbols      []model.Symbol
-	outsideByID  map[string]model.Symbol
-	edges        []spi.EdgeSpec
-	stmtFacts    []spi.StmtFactSpec
-	unresolved   []spi.UnresolvedRefSpec
-	findings     []spi.DiagnosticFinding
+	dirtyFiles  map[string]bool
+	symbols     []model.Symbol
+	outsideByID map[string]model.Symbol
+	edges       []spi.EdgeSpec
+	stmtFacts   []spi.StmtFactSpec
+	unresolved  []spi.UnresolvedRefSpec
+	findings    []spi.DiagnosticFinding
 }
 
 type assembledGraph struct {
@@ -1263,7 +1262,10 @@ func assembleGenerationGraph(
 	for _, es := range allEdgeSpecs {
 		srcSym, okS := ensureSym(es.SrcSymbolID)
 		dstSym, okD := ensureSym(es.DstSymbolID)
-		if !okS || !okD || srcSym.SymPK == dstSym.SymPK {
+		if !okS || !okD {
+			continue
+		}
+		if srcSym.SymPK == dstSym.SymPK && (es.Line <= 0 || es.Line == srcSym.StartLine) {
 			continue
 		}
 		cnt := es.Count
@@ -1278,7 +1280,7 @@ func assembleGenerationGraph(
 		if prov == 0 {
 			prov = model.TierCompilerVerified
 		}
-		cross := srcSym.Layer != model.LayerProduction || dstSym.Layer != model.LayerProduction
+		cross := !isProdScope(srcSym.Layer) || !isProdScope(dstSym.Layer)
 		key := fmt.Sprintf("%d|%d|%d|%d|%s", srcSym.SymPK, es.KindID, dstSym.SymPK, es.Line, es.DispatchKind)
 		if prev, dup := edgeMap[key]; dup {
 			if prov > prev.Provenance {
@@ -1614,9 +1616,9 @@ func buildFileTrigrams(viewGen int64, blobs []model.FileBlob) []sqlite.FileTrigr
 		}
 		for tri, ids := range postings {
 			rows = append(rows, sqlite.FileTrigram{
-				ViewGen: viewGen,
-				Layer:   layerInt,
-				Trigram: [3]byte{byte(tri >> 16), byte(tri >> 8), byte(tri)},
+				ViewGen:        viewGen,
+				Layer:          layerInt,
+				Trigram:        [3]byte{byte(tri >> 16), byte(tri >> 8), byte(tri)},
 				PostingRoaring: trigram.EncodePostings(ids),
 			})
 		}
@@ -1656,4 +1658,8 @@ func isASCIIWhitespace(b byte) bool {
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func isProdScope(l model.Layer) bool {
+	return l == model.LayerProduction || l == model.LayerGenerated
 }

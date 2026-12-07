@@ -720,7 +720,7 @@ func parsePythonFile(sf spi.ScopedFile, content []byte, stripSrc bool) *parsedPy
 
 		// Inside a function body: record statements, calls, field writes, StmtFacts.
 		var curFn *parsedPyFunc
-		var fnFrameIdx int = -1
+		var fnFrameIdx = -1
 		for i := len(stack) - 1; i >= 0; i-- {
 			if stack[i].fn != nil {
 				curFn = stack[i].fn
@@ -1437,12 +1437,13 @@ func scanPyLine(line string, inTriple byte) (stripped string, nextTriple byte, d
 func countPyIndent(s string) int {
 	n := 0
 	for i := 0; i < len(s); i++ {
-		if s[i] == ' ' {
+		switch s[i] {
+		case ' ':
 			n++
-		} else if s[i] == '\t' {
+		case '\t':
 			n += 4
-		} else {
-			break
+		default:
+			return n
 		}
 	}
 	return n

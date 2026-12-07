@@ -755,9 +755,10 @@ func stripTOMLComment(line string) string {
 			continue
 		}
 		if inDouble {
-			if c == '\\' {
+			switch c {
+			case '\\':
 				escaped = true
-			} else if c == '"' {
+			case '"':
 				inDouble = false
 			}
 			continue

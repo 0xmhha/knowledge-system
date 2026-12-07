@@ -1237,12 +1237,13 @@ func stripPythonComment(s string) string {
 func indentWidth(s string) int {
 	w := 0
 	for _, r := range s {
-		if r == ' ' {
+		switch r {
+		case ' ':
 			w++
-		} else if r == '\t' {
+		case '\t':
 			w += 4
-		} else {
-			break
+		default:
+			return w
 		}
 	}
 	return w

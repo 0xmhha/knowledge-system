@@ -551,9 +551,9 @@ func canonicalLang(docLang, scopeLang, relPath string) string {
 }
 
 type scipSeg struct {
-	name      string
-	kind      byte // '/', '#', '.', '!', ':'
-	disambig  string
+	name     string
+	kind     byte // '/', '#', '.', '!', ':'
+	disambig string
 }
 
 func parseSCIPDescriptors(desc string) (nsSegs []string, pathSegs []scipSeg, overload string) {

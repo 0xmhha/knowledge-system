@@ -376,10 +376,7 @@ func hasInlineTempLockInCurrentStmt(toks []rsToken, dotAwaitIdx int, asyncMutexV
 			return false
 		}
 	}
-	if hasSyncLockCall(stmt) {
-		return true
-	}
-	return false
+	return hasSyncLockCall(stmt)
 }
 
 // --- Rule 2: UNSAFE_RAW_POINTER_OR_UNCHECKED_BOUNDS ---

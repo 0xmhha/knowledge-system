@@ -25,10 +25,10 @@ import (
 
 // TSConfig represents relevant fields parsed from tsconfig.json / jsconfig.json.
 type TSConfig struct {
-	Extends string   `json:"extends"`
-	Include []string `json:"include"`
-	Exclude []string `json:"exclude"`
-	Files   []string `json:"files"`
+	Extends         string   `json:"extends"`
+	Include         []string `json:"include"`
+	Exclude         []string `json:"exclude"`
+	Files           []string `json:"files"`
 	CompilerOptions struct {
 		BaseURL string              `json:"baseUrl"`
 		Paths   map[string][]string `json:"paths"`

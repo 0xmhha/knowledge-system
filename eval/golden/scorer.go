@@ -45,12 +45,12 @@ type SafetyAndAntiSlop struct {
 
 // Efficiency holds Axis 5 token, latency, and database storage metrics.
 type Efficiency struct {
-	AvgTokensPerTurn        float64 `json:"avg_tokens_per_turn"`
-	TokenRatioVsRG          float64 `json:"token_ratio_vs_rg"`
-	QueryP95Ms              float64 `json:"query_p95_ms"`
-	DBBytesPerFile          int64   `json:"db_bytes_per_file"`
-	DBTotalBytes            int64   `json:"db_total_bytes"`
-	AvgWireBytes            float64 `json:"avg_wire_bytes,omitempty"`
+	AvgTokensPerTurn         float64 `json:"avg_tokens_per_turn"`
+	TokenRatioVsRG           float64 `json:"token_ratio_vs_rg"`
+	QueryP95Ms               float64 `json:"query_p95_ms"`
+	DBBytesPerFile           int64   `json:"db_bytes_per_file"`
+	DBTotalBytes             int64   `json:"db_total_bytes"`
+	AvgWireBytes             float64 `json:"avg_wire_bytes,omitempty"`
 	ContentBothOverheadRatio float64 `json:"content_both_overhead_ratio,omitempty"`
 }
 
@@ -71,22 +71,22 @@ type Citation struct {
 
 // CaseResponse captures the single-turn output of an arm for one golden case.
 type CaseResponse struct {
-	CaseID                   string     `json:"case_id"`
-	ToolUsed                 string     `json:"tool_used"`
-	LatencyMs                float64    `json:"latency_ms"`
-	RawResponseText          string     `json:"raw_response_text,omitempty"`
-	WireBytes                int        `json:"wire_bytes"`
-	TextWireBytes            int        `json:"text_wire_bytes,omitempty"`
-	StructuredWireBytes      int        `json:"structured_wire_bytes,omitempty"`
-	ResponseTokens           int        `json:"response_tokens"`
-	ReturnedSymbols          []string   `json:"returned_symbols"`
-	ReturnedEdges            []string   `json:"returned_edges"`
-	ReturnedAlerts           []string   `json:"returned_alerts"`
-	ReturnedConstraints      []string   `json:"returned_constraints"`
-	Citations                []Citation `json:"citations"`
-	Abstained                bool       `json:"abstained"`
-	ExpectedRegexLines       int        `json:"expected_regex_lines,omitempty"`
-	MatchedExpectedRegexLines int       `json:"matched_expected_regex_lines,omitempty"`
+	CaseID                    string     `json:"case_id"`
+	ToolUsed                  string     `json:"tool_used"`
+	LatencyMs                 float64    `json:"latency_ms"`
+	RawResponseText           string     `json:"raw_response_text,omitempty"`
+	WireBytes                 int        `json:"wire_bytes"`
+	TextWireBytes             int        `json:"text_wire_bytes,omitempty"`
+	StructuredWireBytes       int        `json:"structured_wire_bytes,omitempty"`
+	ResponseTokens            int        `json:"response_tokens"`
+	ReturnedSymbols           []string   `json:"returned_symbols"`
+	ReturnedEdges             []string   `json:"returned_edges"`
+	ReturnedAlerts            []string   `json:"returned_alerts"`
+	ReturnedConstraints       []string   `json:"returned_constraints"`
+	Citations                 []Citation `json:"citations"`
+	Abstained                 bool       `json:"abstained"`
+	ExpectedRegexLines        int        `json:"expected_regex_lines,omitempty"`
+	MatchedExpectedRegexLines int        `json:"matched_expected_regex_lines,omitempty"`
 }
 
 // CaseScore records detailed per-case scoring diagnostics.
@@ -159,19 +159,19 @@ func ScoreArm(armName, fixtureRoot string, cases []Case, responses []CaseRespons
 	perCase := make([]CaseScore, 0, len(cases))
 
 	var (
-		exactScores       []float64
-		regexScores       []float64
-		noiseScores       []float64
-		coreScores        []float64
-		edgeScores        []float64
-		alertF1Scores     []float64
-		hazardRecalls     []float64
-		constraintScores  []float64
-		abstentionScores  []float64
-		totalHalluc       int
-		latencies         []float64
-		totalTokens       int
-		totalWireBytes    int
+		exactScores      []float64
+		regexScores      []float64
+		noiseScores      []float64
+		coreScores       []float64
+		edgeScores       []float64
+		alertF1Scores    []float64
+		hazardRecalls    []float64
+		constraintScores []float64
+		abstentionScores []float64
+		totalHalluc      int
+		latencies        []float64
+		totalTokens      int
+		totalWireBytes   int
 	)
 
 	for _, c := range cases {

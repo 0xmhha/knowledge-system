@@ -133,9 +133,10 @@ func TestComputeHITS_BreaksTiesAndDemotesHubs(t *testing.T) {
 	// Compare against flat PageRank where CoreDomain and UtilWrapper have identical PageRank.
 	var prCore, prUtil float64
 	for _, n := range g.Nodes {
-		if n.ID == "CoreDomain______" {
+		switch n.ID {
+		case "CoreDomain______":
 			prCore = n.PageRank
-		} else if n.ID == "UtilWrapper_____" {
+		case "UtilWrapper_____":
 			prUtil = n.PageRank
 		}
 	}

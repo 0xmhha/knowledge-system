@@ -86,6 +86,7 @@ type Relation struct {
 	Edge          string
 	Provenance    string
 	FromLine      int
+	FromLines     []int
 	SrcQName      string
 	TargetQName   string
 	File          string
@@ -127,6 +128,7 @@ type Card struct {
 	Constraints  []Constraint
 	RelatedTests []RelatedTest
 	Unknowns     []string
+	Compact      bool
 }
 
 // AnchorBody constructs a BodyBlock from raw source text starting at startLine.
@@ -152,6 +154,24 @@ func AnchorBody(file string, startLine int, src string) BodyBlock {
 	}
 }
 
+func sectionComment(compact bool, comment string) string {
+	if compact {
+		return ""
+	}
+	return comment
+}
+
+func formatCoreSpan(c CoreSymbol) string {
+	if c.Span != "" || c.StartLine <= 0 {
+		return c.Span
+	}
+	end := c.EndLine
+	if end < c.StartLine {
+		end = c.StartLine
+	}
+	return fmt.Sprintf("%d-%d", c.StartLine, end)
+}
+
 // BuildCardDocument converts a Card into a CKX1 Document following the canonical
 // section layout (core + bodies at top, relations in middle, alerts/constraints/tests at bottom).
 func BuildCardDocument(card Card) Document {
@@ -162,74 +182,86 @@ func BuildCardDocument(card Card) Document {
 	}
 	if len(card.Core) > 0 {
 		rows := make([][]string, len(card.Core))
-		for i, c := range card.Core {
-			span := c.Span
-			if span == "" && c.StartLine > 0 {
-				end := c.EndLine
-				if end < c.StartLine {
-					end = c.StartLine
-				}
-				span = fmt.Sprintf("%d-%d", c.StartLine, end)
+		var fields []string
+		switch {
+		case card.Compact && card.Header.Mode == "ambiguous":
+			fields = []string{"id", "kind", "file", "span"}
+			for i, c := range card.Core {
+				rows[i] = []string{c.ID, c.Kind, c.File, formatCoreSpan(c)}
 			}
-			rows[i] = []string{
-				c.ID,
-				c.Kind,
-				c.QName,
-				c.File,
-				span,
-				fmt.Sprintf("%.2f", c.Authority),
-				c.Provenance,
+		case card.Compact:
+			fields = []string{"id", "kind", "qname", "file", "span"}
+			for i, c := range card.Core {
+				rows[i] = []string{c.ID, c.Kind, c.QName, c.File, formatCoreSpan(c)}
+			}
+		default:
+			fields = []string{"id", "kind", "qname", "file", "span", "authority", "provenance"}
+			for i, c := range card.Core {
+				rows[i] = []string{
+					c.ID,
+					c.Kind,
+					c.QName,
+					c.File,
+					formatCoreSpan(c),
+					fmt.Sprintf("%.2f", c.Authority),
+					c.Provenance,
+				}
 			}
 		}
 		doc.Sections = append(doc.Sections, Section{
 			Name:    "core",
-			Comment: "CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)",
-			Fields:  []string{"id", "kind", "qname", "file", "span", "authority", "provenance"},
+			Comment: sectionComment(card.Compact, "CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)"),
+			Fields:  fields,
 			Rows:    rows,
 		})
 	}
 	if len(card.Relations) > 0 {
 		hasSrcQName := false
+		hasElidedSummary := false
+		hasMultiLines := false
 		for _, r := range card.Relations {
 			if r.SrcQName != "" {
 				hasSrcQName = true
-				break
+			}
+			if r.ElidedSummary != "" {
+				hasElidedSummary = true
+			}
+			if len(r.FromLines) > 1 {
+				hasMultiLines = true
 			}
 		}
-		fields := []string{"dir", "edge", "provenance", "from_line", "target_qname", "file", "span", "elided_summary"}
+		fields := make([]string, 0, 10)
+		fields = append(fields, "dir", "edge", "provenance", "from_line")
 		if hasSrcQName {
-			fields = []string{"dir", "edge", "provenance", "from_line", "src_qname", "target_qname", "file", "span", "elided_summary"}
+			fields = append(fields, "src_qname")
 		}
+		fields = append(fields, "target_qname", "file", "span")
+		if hasElidedSummary {
+			fields = append(fields, "elided_summary")
+		}
+		if hasMultiLines {
+			fields = append(fields, "lines")
+		}
+
 		rows := make([][]string, len(card.Relations))
 		for i, r := range card.Relations {
+			row := make([]string, 0, len(fields))
+			row = append(row, r.Dir, r.Edge, r.Provenance, strconv.Itoa(r.FromLine))
 			if hasSrcQName {
-				rows[i] = []string{
-					r.Dir,
-					r.Edge,
-					r.Provenance,
-					strconv.Itoa(r.FromLine),
-					r.SrcQName,
-					r.TargetQName,
-					r.File,
-					r.Span,
-					r.ElidedSummary,
-				}
-			} else {
-				rows[i] = []string{
-					r.Dir,
-					r.Edge,
-					r.Provenance,
-					strconv.Itoa(r.FromLine),
-					r.TargetQName,
-					r.File,
-					r.Span,
-					r.ElidedSummary,
-				}
+				row = append(row, r.SrcQName)
 			}
+			row = append(row, r.TargetQName, r.File, r.Span)
+			if hasElidedSummary {
+				row = append(row, r.ElidedSummary)
+			}
+			if hasMultiLines {
+				row = append(row, formatFromLines(r.FromLines))
+			}
+			rows[i] = row
 		}
 		doc.Sections = append(doc.Sections, Section{
 			Name:    "relations",
-			Comment: "SURROUNDING_GRAPH (AST-Elided Neighbors — signatures & relevant control/lock/write lines only)",
+			Comment: sectionComment(card.Compact, "SURROUNDING_GRAPH (AST-Elided Neighbors — signatures & relevant control/lock/write lines only)"),
 			Fields:  fields,
 			Rows:    rows,
 		})
@@ -241,7 +273,7 @@ func BuildCardDocument(card Card) Document {
 		}
 		doc.Sections = append(doc.Sections, Section{
 			Name:    "alerts",
-			Comment: "SAFETY_LIVENESS_LOGIC_ALERTS (Deterministic Static Findings)",
+			Comment: sectionComment(card.Compact, "SAFETY_LIVENESS_LOGIC_ALERTS (Deterministic Static Findings)"),
 			Fields:  []string{"severity", "category", "rule_id", "file_line", "evidence"},
 			Rows:    rows,
 		})
@@ -253,7 +285,7 @@ func BuildCardDocument(card Card) Document {
 		}
 		doc.Sections = append(doc.Sections, Section{
 			Name:    "constraints",
-			Comment: "DESIGN_CONSTRAINTS_AND_RATIONALE (Bidirectional Graph->Vector N:M Join — DO NOT VIOLATE)",
+			Comment: sectionComment(card.Compact, "DESIGN_CONSTRAINTS_AND_RATIONALE (Bidirectional Graph->Vector N:M Join — DO NOT VIOLATE)"),
 			Fields:  []string{"source_id", "role", "verified", "summary"},
 			Rows:    rows,
 		})
@@ -265,12 +297,26 @@ func BuildCardDocument(card Card) Document {
 		}
 		doc.Sections = append(doc.Sections, Section{
 			Name:    "related_tests",
-			Comment: "RELATED_TESTS (Isolated Test Layer — excluded from primary ranking)",
+			Comment: sectionComment(card.Compact, "RELATED_TESTS (Isolated Test Layer — excluded from primary ranking)"),
 			Fields:  []string{"qname", "file", "line"},
 			Rows:    rows,
 		})
 	}
 	return doc
+}
+
+func formatFromLines(lines []int) string {
+	if len(lines) <= 1 {
+		return ""
+	}
+	var b strings.Builder
+	for i, l := range lines {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(l))
+	}
+	return b.String()
 }
 
 // FormatCard encodes a Single-Turn Senior Engineer Card directly to CKX1 wire text.
@@ -280,26 +326,28 @@ func FormatCard(card Card) string {
 
 // Encode serializes a CKX1 Document to its compact, lossless wire representation.
 func Encode(doc Document) string {
+	secs, secOpts, modPrefix := compressSections(doc)
+
 	var b strings.Builder
-	encodeHeader(&b, doc.Header)
+	encodeHeader(&b, doc.Header, modPrefix)
 
 	bodiesEmitted := false
 	hasCore := false
-	for _, s := range doc.Sections {
+	for _, s := range secs {
 		if s.Name == "core" {
 			hasCore = true
 			break
 		}
 	}
 
-	for i, sec := range doc.Sections {
+	for i, sec := range secs {
 		if i > 0 || sec.Comment != "" {
 			// Visual blank line before subsequent sections keeps cards readable.
 			if i > 0 {
 				b.WriteByte('\n')
 			}
 		}
-		encodeSection(&b, sec)
+		encodeSection(&b, sec, secOpts[i])
 		if sec.Name == "core" && !bodiesEmitted && len(doc.Bodies) > 0 {
 			for _, body := range doc.Bodies {
 				encodeBody(&b, body)
@@ -341,7 +389,7 @@ func Decode(raw string) (Document, error) {
 	if idx >= len(lines) || !strings.HasPrefix(lines[idx], ckx1Prefix) {
 		return Document{}, errors.New("ckx1: missing CKX1 header line")
 	}
-	hdr, err := parseHeader(lines[idx])
+	hdr, modPrefix, err := parseHeader(lines[idx])
 	if err != nil {
 		return Document{}, err
 	}
@@ -349,6 +397,7 @@ func Decode(raw string) (Document, error) {
 	idx++
 
 	var pendingComment string
+	var secOpts []sectionWireOpts
 	inSection := false
 	inBody := false
 
@@ -389,12 +438,13 @@ func Decode(raw string) (Document, error) {
 		}
 
 		if strings.HasPrefix(line, ckx1Prefix) {
-			sec, err := parseSectionHeader(line, pendingComment)
+			sec, opt, err := parseSectionHeader(line, pendingComment)
 			if err != nil {
 				return Document{}, err
 			}
 			pendingComment = ""
 			doc.Sections = append(doc.Sections, sec)
+			secOpts = append(secOpts, opt)
 			inSection = true
 			continue
 		}
@@ -422,10 +472,11 @@ func Decode(raw string) (Document, error) {
 		cur.Rows = append(cur.Rows, row)
 	}
 
+	decompressSections(&doc, secOpts, modPrefix)
 	return doc, nil
 }
 
-func encodeHeader(b *strings.Builder, h Header) {
+func encodeHeader(b *strings.Builder, h Header, modPrefix string) {
 	b.WriteString("CKX1")
 	writeKV := func(k, v string) {
 		b.WriteByte(' ')
@@ -454,6 +505,15 @@ func encodeHeader(b *strings.Builder, h Header) {
 	if h.Hash != "" {
 		writeKV("hash", h.Hash)
 	}
+	_, hasExtraMod := h.Extra["mod"]
+	if modPrefix != "" && !hasExtraMod {
+		writeKV("mod", modPrefix)
+	}
+	if hasExtraMod {
+		if _, collision := h.Extra["ckx1_raw_mod"]; !collision {
+			writeKV("ckx1_raw_mod", "1")
+		}
+	}
 	if len(h.Extra) > 0 {
 		keys := make([]string, 0, len(h.Extra))
 		for k := range h.Extra {
@@ -467,18 +527,21 @@ func encodeHeader(b *strings.Builder, h Header) {
 	b.WriteByte('\n')
 }
 
-func parseHeader(line string) (Header, error) {
+func parseHeader(line string) (Header, string, error) {
 	rest := strings.TrimPrefix(line, "CKX1")
 	rest = strings.TrimSpace(rest)
 	var h Header
 	if rest == "" {
-		return h, nil
+		return h, "", nil
 	}
+	var modVal string
+	hasModAttr := false
+	rawMod := false
 	parts := strings.Fields(rest)
 	for _, p := range parts {
 		eq := strings.IndexByte(p, '=')
 		if eq <= 0 {
-			return Header{}, fmt.Errorf("ckx1: malformed header attribute %q", p)
+			return Header{}, "", fmt.Errorf("ckx1: malformed header attribute %q", p)
 		}
 		k := p[:eq]
 		v := unescapeHeaderVal(p[eq+1:])
@@ -494,17 +557,29 @@ func parseHeader(line string) (Header, error) {
 		case "budget_tokens":
 			n, err := strconv.Atoi(v)
 			if err != nil {
-				return Header{}, fmt.Errorf("ckx1: invalid budget_tokens %q: %w", v, err)
+				return Header{}, "", fmt.Errorf("ckx1: invalid budget_tokens %q: %w", v, err)
 			}
 			h.BudgetTokens = n
 		case "used_tokens":
 			n, err := strconv.Atoi(v)
 			if err != nil {
-				return Header{}, fmt.Errorf("ckx1: invalid used_tokens %q: %w", v, err)
+				return Header{}, "", fmt.Errorf("ckx1: invalid used_tokens %q: %w", v, err)
 			}
 			h.UsedTokens = n
 		case "hash":
 			h.Hash = v
+		case "mod":
+			modVal = v
+			hasModAttr = true
+		case "ckx1_raw_mod":
+			if v == "1" {
+				rawMod = true
+			} else {
+				if h.Extra == nil {
+					h.Extra = make(map[string]string)
+				}
+				h.Extra[k] = v
+			}
 		default:
 			if h.Extra == nil {
 				h.Extra = make(map[string]string)
@@ -512,25 +587,58 @@ func parseHeader(line string) (Header, error) {
 			h.Extra[k] = v
 		}
 	}
-	return h, nil
+	if hasModAttr {
+		if rawMod {
+			if h.Extra == nil {
+				h.Extra = make(map[string]string)
+			}
+			h.Extra["mod"] = modVal
+			return h, "", nil
+		}
+		return h, modVal, nil
+	}
+	return h, "", nil
 }
 
-func encodeSection(b *strings.Builder, sec Section) {
+func encodeSection(b *strings.Builder, sec Section, opt sectionWireOpts) {
 	if sec.Comment != "" {
 		b.WriteString("# ")
 		b.WriteString(escapeCell(sec.Comment))
 		b.WriteByte('\n')
 	}
-	b.WriteString("CKX1 section=")
-	b.WriteString(escapeHeaderVal(sec.Name))
-	b.WriteString(" fields=")
-	for i, f := range sec.Fields {
-		if i > 0 {
-			b.WriteByte(',')
+	wroteCompact := false
+	if sec.Comment == "" && !opt.hasDisableFlags() {
+		if tag, ok := canonicalCompactTag(sec.Name, sec.Fields); ok {
+			b.WriteString("CKX1 ")
+			b.WriteString(tag)
+			b.WriteByte('\n')
+			wroteCompact = true
 		}
-		b.WriteString(escapeHeaderVal(f))
 	}
-	b.WriteByte('\n')
+	if !wroteCompact {
+		b.WriteString("CKX1 section=")
+		b.WriteString(escapeHeaderVal(sec.Name))
+		b.WriteString(" fields=")
+		for i, f := range sec.Fields {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(escapeHeaderVal(f))
+		}
+		if opt.disableQRef {
+			b.WriteString(" qref=0")
+		}
+		if opt.disableTRef {
+			b.WriteString(" tref=0")
+		}
+		if opt.disableProv {
+			b.WriteString(" prov=0")
+		}
+		if opt.disableFRef {
+			b.WriteString(" fref=0")
+		}
+		b.WriteByte('\n')
+	}
 
 	for _, row := range sec.Rows {
 		if len(row) == 1 && row[0] == "" {
@@ -557,17 +665,32 @@ func encodeSection(b *strings.Builder, sec Section) {
 	}
 }
 
-func parseSectionHeader(line, comment string) (Section, error) {
+func parseSectionHeader(line, comment string) (Section, sectionWireOpts, error) {
 	rest := strings.TrimSpace(strings.TrimPrefix(line, ckx1Prefix))
+	if strings.HasPrefix(rest, "@") {
+		for _, spec := range canonicalCompactSections {
+			if rest == spec.tag {
+				fields := make([]string, len(spec.fields))
+				copy(fields, spec.fields)
+				return Section{
+					Name:    spec.name,
+					Comment: comment,
+					Fields:  fields,
+				}, sectionWireOpts{}, nil
+			}
+		}
+		return Section{}, sectionWireOpts{}, fmt.Errorf("ckx1: unknown compact section directive %q", line)
+	}
 	parts := strings.Fields(rest)
 	var name string
 	var fields []string
+	var opt sectionWireOpts
 	seenSection := false
 	seenFields := false
 	for _, p := range parts {
 		eq := strings.IndexByte(p, '=')
 		if eq <= 0 {
-			return Section{}, fmt.Errorf("ckx1: malformed section attribute %q", p)
+			return Section{}, sectionWireOpts{}, fmt.Errorf("ckx1: malformed section attribute %q", p)
 		}
 		k, v := p[:eq], p[eq+1:]
 		switch k {
@@ -583,16 +706,32 @@ func parseSectionHeader(line, comment string) (Section, error) {
 					fields[i] = unescapeHeaderVal(rf)
 				}
 			}
+		case "qref":
+			if v == "0" {
+				opt.disableQRef = true
+			}
+		case "tref":
+			if v == "0" {
+				opt.disableTRef = true
+			}
+		case "prov":
+			if v == "0" {
+				opt.disableProv = true
+			}
+		case "fref":
+			if v == "0" {
+				opt.disableFRef = true
+			}
 		}
 	}
 	if !seenSection || !seenFields {
-		return Section{}, fmt.Errorf("ckx1: section directive missing section or fields: %q", line)
+		return Section{}, sectionWireOpts{}, fmt.Errorf("ckx1: section directive missing section or fields: %q", line)
 	}
 	return Section{
 		Name:    name,
 		Comment: comment,
 		Fields:  fields,
-	}, nil
+	}, opt, nil
 }
 
 func decodeRow(line string, expectedCols int) ([]string, error) {
@@ -772,4 +911,644 @@ func unescapeHeaderVal(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+type sectionWireOpts struct {
+	disableQRef bool
+	disableTRef bool
+	disableProv bool
+	disableFRef bool
+}
+
+func (o sectionWireOpts) hasDisableFlags() bool {
+	return o.disableQRef || o.disableTRef || o.disableProv || o.disableFRef
+}
+
+type canonicalSectionSpec struct {
+	tag    string
+	name   string
+	fields []string
+}
+
+var canonicalCompactSections = []canonicalSectionSpec{
+	{tag: "@core", name: "core", fields: []string{"id", "kind", "qname", "file", "span"}},
+	{tag: "@core4", name: "core", fields: []string{"id", "kind", "file", "span"}},
+	{tag: "@rel", name: "relations", fields: []string{"dir", "edge", "provenance", "from_line", "src_qname", "target_qname", "file", "span"}},
+	{tag: "@rel+l", name: "relations", fields: []string{"dir", "edge", "provenance", "from_line", "src_qname", "target_qname", "file", "span", "lines"}},
+	{tag: "@rel7", name: "relations", fields: []string{"dir", "edge", "provenance", "from_line", "target_qname", "file", "span"}},
+}
+
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalCompactTag(name string, fields []string) (string, bool) {
+	for _, spec := range canonicalCompactSections {
+		if spec.name == name && slicesEqual(spec.fields, fields) {
+			return spec.tag, true
+		}
+	}
+	return "", false
+}
+
+var provenanceTierPairs = []struct {
+	long  string
+	short string
+}{
+	{"compiler_verified", "T5"},
+	{"static_flow", "T4"},
+	{"runtime_observed", "T3"},
+	{"ast_structural", "T2"},
+	{"type_hierarchy", "T1"},
+}
+
+func findFieldIndex(fields []string, target string) int {
+	for i, f := range fields {
+		if f == target {
+			return i
+		}
+	}
+	return -1
+}
+
+func findPrimaryQName(sections []Section) string {
+	return findFirstNonEmptyField(sections, "core", "qname")
+}
+
+func findPrimaryFile(sections []Section) string {
+	return findFirstNonEmptyField(sections, "core", "file")
+}
+
+func findFirstNonEmptyField(sections []Section, sectionName, fieldName string) string {
+	for _, sec := range sections {
+		if sec.Name != sectionName {
+			continue
+		}
+		col := findFieldIndex(sec.Fields, fieldName)
+		if col < 0 {
+			continue
+		}
+		for _, row := range sec.Rows {
+			if col < len(row) && row[col] != "" {
+				return row[col]
+			}
+		}
+	}
+	return ""
+}
+
+func isShortProvenance(s string) bool {
+	for _, p := range provenanceTierPairs {
+		if s == p.short || strings.HasPrefix(s, p.short+":") {
+			return true
+		}
+	}
+	return false
+}
+
+func encodeProvenance(s string) string {
+	for _, p := range provenanceTierPairs {
+		if s == p.long {
+			return p.short
+		}
+		if strings.HasPrefix(s, p.long+":") {
+			return p.short + s[len(p.long):]
+		}
+	}
+	return s
+}
+
+func decodeProvenance(s string) string {
+	for _, p := range provenanceTierPairs {
+		if s == p.short {
+			return p.long
+		}
+		if strings.HasPrefix(s, p.short+":") {
+			return p.long + s[len(p.short):]
+		}
+	}
+	return s
+}
+
+func cloneSections(in []Section) []Section {
+	out := make([]Section, len(in))
+	for i, sec := range in {
+		out[i] = sec
+		if sec.Rows != nil {
+			rows := make([][]string, len(sec.Rows))
+			for r, row := range sec.Rows {
+				if row != nil {
+					cp := make([]string, len(row))
+					copy(cp, row)
+					rows[r] = cp
+				}
+			}
+			out[i].Rows = rows
+		}
+	}
+	return out
+}
+
+func compressSections(doc Document) ([]Section, []sectionWireOpts, string) {
+	secs := cloneSections(doc.Sections)
+	opts := make([]sectionWireOpts, len(secs))
+	primaryQName := findPrimaryQName(doc.Sections)
+
+	for si := range secs {
+		sec := &secs[si]
+		switch sec.Name {
+		case "core":
+			idCol := findFieldIndex(sec.Fields, "id")
+			qCol := findFieldIndex(sec.Fields, "qname")
+			if idCol >= 0 && qCol >= 0 {
+				hasLiteralQRef := false
+				for _, row := range sec.Rows {
+					if qCol < len(row) && (row[qCol] == "=" || row[qCol] == "=.") {
+						hasLiteralQRef = true
+						break
+					}
+				}
+				if hasLiteralQRef {
+					opts[si].disableQRef = true
+				} else {
+					for _, row := range sec.Rows {
+						if idCol < len(row) && qCol < len(row) && row[qCol] != "" {
+							if colon := strings.IndexByte(row[idCol], ':'); colon > 0 {
+								afterLang := row[idCol][colon+1:]
+								if afterLang == row[qCol] {
+									row[qCol] = "="
+								} else if c := strings.IndexByte(afterLang, ':'); c > 0 && afterLang[:c]+"."+afterLang[c+1:] == row[qCol] {
+									row[qCol] = "=."
+								}
+							}
+						}
+					}
+				}
+			}
+			compressSectionProvenance(sec, &opts[si])
+
+		case "relations":
+			targetCol := findFieldIndex(sec.Fields, "target_qname")
+			if targetCol >= 0 {
+				hasLiteralCaret := false
+				for _, row := range sec.Rows {
+					if targetCol < len(row) && row[targetCol] == "^" {
+						hasLiteralCaret = true
+						break
+					}
+				}
+				if hasLiteralCaret {
+					opts[si].disableTRef = true
+				} else if primaryQName != "" && primaryQName != "^" {
+					for _, row := range sec.Rows {
+						if targetCol < len(row) && row[targetCol] == primaryQName {
+							row[targetCol] = "^"
+						}
+					}
+				}
+			}
+			compressSectionProvenance(sec, &opts[si])
+		}
+	}
+
+	modPrefix := applyModPrefixHoisting(doc.Header, doc.Sections, secs, opts)
+	applyFileRefCompression(doc.Sections, secs, opts)
+	return secs, opts, modPrefix
+}
+
+func compressSectionProvenance(sec *Section, opt *sectionWireOpts) {
+	provCol := findFieldIndex(sec.Fields, "provenance")
+	if provCol < 0 {
+		return
+	}
+	for _, row := range sec.Rows {
+		if provCol < len(row) && isShortProvenance(row[provCol]) {
+			opt.disableProv = true
+			return
+		}
+	}
+	for _, row := range sec.Rows {
+		if provCol < len(row) {
+			row[provCol] = encodeProvenance(row[provCol])
+		}
+	}
+}
+
+type modTargetCell struct {
+	secIdx int
+	rowIdx int
+	colIdx int
+	lang   string
+	rest   string
+	mod    string
+}
+
+func splitIDLangPrefix(v string) (lang, rest string) {
+	colon := strings.IndexByte(v, ':')
+	if colon > 0 && !strings.ContainsRune(v[:colon], '/') {
+		return v[:colon+1], v[colon+1:]
+	}
+	return "", v
+}
+
+func modulePart(rest string) string {
+	if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+		return rest[:colon]
+	}
+	return rest
+}
+
+func hasTildeSlashInTargets(sections []Section) bool {
+	for _, sec := range sections {
+		var cols []int
+		switch sec.Name {
+		case "core":
+			cols = []int{findFieldIndex(sec.Fields, "id"), findFieldIndex(sec.Fields, "qname")}
+		case "relations":
+			cols = []int{findFieldIndex(sec.Fields, "src_qname"), findFieldIndex(sec.Fields, "target_qname")}
+		default:
+			continue
+		}
+		for _, row := range sec.Rows {
+			for _, col := range cols {
+				if col >= 0 && col < len(row) && strings.Contains(row[col], "~/") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func applyModPrefixHoisting(hdr Header, origSections, secs []Section, opts []sectionWireOpts) string {
+	if _, exists := hdr.Extra["mod"]; exists {
+		return ""
+	}
+	if hasTildeSlashInTargets(origSections) {
+		return ""
+	}
+
+	var emitted []modTargetCell
+	addCell := func(si, ri, col int, isID bool) {
+		val := secs[si].Rows[ri][col]
+		var lang, rest string
+		if isID {
+			lang, rest = splitIDLangPrefix(val)
+		} else {
+			rest = val
+		}
+		emitted = append(emitted, modTargetCell{
+			secIdx: si,
+			rowIdx: ri,
+			colIdx: col,
+			lang:   lang,
+			rest:   rest,
+			mod:    modulePart(rest),
+		})
+	}
+
+	for si, sec := range secs {
+		switch sec.Name {
+		case "core":
+			idCol := findFieldIndex(sec.Fields, "id")
+			qCol := findFieldIndex(sec.Fields, "qname")
+			for ri, row := range sec.Rows {
+				if idCol >= 0 && idCol < len(row) {
+					addCell(si, ri, idCol, true)
+				}
+				if qCol >= 0 && qCol < len(row) {
+					if !opts[si].disableQRef && (row[qCol] == "=" || row[qCol] == "=.") {
+						continue
+					}
+					addCell(si, ri, qCol, false)
+				}
+			}
+		case "relations":
+			srcCol := findFieldIndex(sec.Fields, "src_qname")
+			targetCol := findFieldIndex(sec.Fields, "target_qname")
+			for ri, row := range sec.Rows {
+				if srcCol >= 0 && srcCol < len(row) {
+					addCell(si, ri, srcCol, false)
+				}
+				if targetCol >= 0 && targetCol < len(row) {
+					if !opts[si].disableTRef && row[targetCol] == "^" {
+						continue
+					}
+					addCell(si, ri, targetCol, false)
+				}
+			}
+		}
+	}
+
+	if len(emitted) < 2 {
+		return ""
+	}
+
+	candCounts := make(map[string]int)
+	for _, c := range emitted {
+		for pos := 0; pos < len(c.mod); pos++ {
+			if c.mod[pos] != '/' {
+				continue
+			}
+			cand := c.mod[:pos+1]
+			if len(cand) < 12 || strings.Count(cand, "/") < 2 || strings.ContainsAny(cand, " \t\n\r") {
+				continue
+			}
+			candCounts[cand]++
+		}
+	}
+
+	bestPrefix := ""
+	bestSaving := 0
+	for cand, count := range candCounts {
+		netSaving := count*(len(cand)-2) - (len(" mod=") + len(escapeHeaderVal(cand)))
+		if netSaving <= 0 {
+			continue
+		}
+		if netSaving > bestSaving ||
+			(netSaving == bestSaving && (len(cand) > len(bestPrefix) || (len(cand) == len(bestPrefix) && cand < bestPrefix))) {
+			bestSaving = netSaving
+			bestPrefix = cand
+		}
+	}
+
+	if bestPrefix == "" {
+		return ""
+	}
+
+	for _, c := range emitted {
+		if strings.HasPrefix(c.mod, bestPrefix) {
+			secs[c.secIdx].Rows[c.rowIdx][c.colIdx] = c.lang + "~/" + c.rest[len(bestPrefix):]
+		}
+	}
+	return bestPrefix
+}
+
+func hasReservedFileRef(sections []Section) bool {
+	for _, sec := range sections {
+		if sec.Name != "core" && sec.Name != "relations" {
+			continue
+		}
+		fileCol := findFieldIndex(sec.Fields, "file")
+		if fileCol < 0 {
+			continue
+		}
+		for _, row := range sec.Rows {
+			if fileCol < len(row) && (row[fileCol] == "^" || strings.HasPrefix(row[fileCol], "./")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractRowPkgDir(wireSymRef string, isID bool) string {
+	s := wireSymRef
+	if isID {
+		i := strings.IndexByte(s, ':')
+		if i <= 0 {
+			return ""
+		}
+		s = s[i+1:]
+	}
+	s = strings.TrimPrefix(s, "~/")
+	if at := strings.IndexByte(s, '@'); at >= 0 {
+		s = s[:at]
+	}
+	var pkgDir string
+	if c := strings.IndexByte(s, ':'); c > 0 {
+		pkgDir = s[:c]
+	} else {
+		slash := strings.LastIndexByte(s, '/')
+		if dot := strings.IndexByte(s[slash+1:], '.'); dot > 0 {
+			pkgDir = s[:slash+1+dot]
+		}
+	}
+	if len(pkgDir) < 2 ||
+		strings.HasPrefix(pkgDir, "/") ||
+		strings.HasSuffix(pkgDir, "/") ||
+		strings.Contains(pkgDir, "..") ||
+		strings.ContainsAny(pkgDir, " \t\r\n") {
+		return ""
+	}
+	return pkgDir
+}
+
+func applyFileRefCompression(origSections, secs []Section, opts []sectionWireOpts) {
+	if hasReservedFileRef(origSections) {
+		for si := range secs {
+			if (secs[si].Name == "core" || secs[si].Name == "relations") && findFieldIndex(secs[si].Fields, "file") >= 0 {
+				opts[si].disableFRef = true
+			}
+		}
+		return
+	}
+
+	primaryFile := findPrimaryFile(origSections)
+	for si := range secs {
+		sec := &secs[si]
+		if sec.Name != "core" && sec.Name != "relations" {
+			continue
+		}
+		fileCol := findFieldIndex(sec.Fields, "file")
+		if fileCol < 0 {
+			continue
+		}
+		switch sec.Name {
+		case "core":
+			idCol := findFieldIndex(sec.Fields, "id")
+			if idCol < 0 {
+				continue
+			}
+			for _, row := range sec.Rows {
+				if fileCol >= len(row) || idCol >= len(row) {
+					continue
+				}
+				if pkgDir := extractRowPkgDir(row[idCol], true); pkgDir != "" && strings.HasPrefix(row[fileCol], pkgDir+"/") {
+					row[fileCol] = "./" + row[fileCol][len(pkgDir)+1:]
+				}
+			}
+		case "relations":
+			srcCol := findFieldIndex(sec.Fields, "src_qname")
+			for _, row := range sec.Rows {
+				if fileCol >= len(row) {
+					continue
+				}
+				if primaryFile != "" && primaryFile != "^" && row[fileCol] == primaryFile {
+					row[fileCol] = "^"
+					continue
+				}
+				if srcCol >= 0 && srcCol < len(row) {
+					if pkgDir := extractRowPkgDir(row[srcCol], false); pkgDir != "" && strings.HasPrefix(row[fileCol], pkgDir+"/") {
+						row[fileCol] = "./" + row[fileCol][len(pkgDir)+1:]
+					}
+				}
+			}
+		}
+	}
+}
+
+func decompressSections(doc *Document, opts []sectionWireOpts, modPrefix string) {
+	for si := range doc.Sections {
+		sec := &doc.Sections[si]
+		if sec.Name != "core" {
+			continue
+		}
+		var opt sectionWireOpts
+		if si < len(opts) {
+			opt = opts[si]
+		}
+		if opt.disableFRef {
+			continue
+		}
+		fileCol := findFieldIndex(sec.Fields, "file")
+		idCol := findFieldIndex(sec.Fields, "id")
+		if fileCol < 0 || idCol < 0 {
+			continue
+		}
+		for _, row := range sec.Rows {
+			if fileCol < len(row) && idCol < len(row) && strings.HasPrefix(row[fileCol], "./") {
+				if pkgDir := extractRowPkgDir(row[idCol], true); pkgDir != "" {
+					row[fileCol] = pkgDir + "/" + strings.TrimPrefix(row[fileCol], "./")
+				}
+			}
+		}
+	}
+
+	primaryFile := findPrimaryFile(doc.Sections)
+
+	for si := range doc.Sections {
+		sec := &doc.Sections[si]
+		if sec.Name != "relations" {
+			continue
+		}
+		var opt sectionWireOpts
+		if si < len(opts) {
+			opt = opts[si]
+		}
+		if opt.disableFRef {
+			continue
+		}
+		fileCol := findFieldIndex(sec.Fields, "file")
+		if fileCol < 0 {
+			continue
+		}
+		srcCol := findFieldIndex(sec.Fields, "src_qname")
+		for _, row := range sec.Rows {
+			if fileCol >= len(row) {
+				continue
+			}
+			if row[fileCol] == "^" && primaryFile != "" {
+				row[fileCol] = primaryFile
+			} else if strings.HasPrefix(row[fileCol], "./") && srcCol >= 0 && srcCol < len(row) {
+				if pkgDir := extractRowPkgDir(row[srcCol], false); pkgDir != "" {
+					row[fileCol] = pkgDir + "/" + strings.TrimPrefix(row[fileCol], "./")
+				}
+			}
+		}
+	}
+
+	if modPrefix != "" {
+		for si := range doc.Sections {
+			sec := &doc.Sections[si]
+			var cols []int
+			switch sec.Name {
+			case "core":
+				cols = []int{findFieldIndex(sec.Fields, "id"), findFieldIndex(sec.Fields, "qname")}
+			case "relations":
+				cols = []int{findFieldIndex(sec.Fields, "src_qname"), findFieldIndex(sec.Fields, "target_qname")}
+			default:
+				continue
+			}
+			for _, row := range sec.Rows {
+				for _, col := range cols {
+					if col >= 0 && col < len(row) && strings.Contains(row[col], "~/") {
+						row[col] = strings.ReplaceAll(row[col], "~/", modPrefix)
+					}
+				}
+			}
+		}
+	}
+
+	for si := range doc.Sections {
+		sec := &doc.Sections[si]
+		if sec.Name != "core" {
+			continue
+		}
+		var opt sectionWireOpts
+		if si < len(opts) {
+			opt = opts[si]
+		}
+		if !opt.disableQRef {
+			idCol := findFieldIndex(sec.Fields, "id")
+			qCol := findFieldIndex(sec.Fields, "qname")
+			if idCol >= 0 && qCol >= 0 {
+				for _, row := range sec.Rows {
+					if qCol < len(row) && idCol < len(row) {
+						switch row[qCol] {
+						case "=":
+							if colon := strings.IndexByte(row[idCol], ':'); colon > 0 {
+								row[qCol] = row[idCol][colon+1:]
+							}
+						case "=.":
+							if colon := strings.IndexByte(row[idCol], ':'); colon > 0 {
+								afterLang := row[idCol][colon+1:]
+								if c := strings.IndexByte(afterLang, ':'); c > 0 {
+									row[qCol] = afterLang[:c] + "." + afterLang[c+1:]
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if !opt.disableProv {
+			if provCol := findFieldIndex(sec.Fields, "provenance"); provCol >= 0 {
+				for _, row := range sec.Rows {
+					if provCol < len(row) {
+						row[provCol] = decodeProvenance(row[provCol])
+					}
+				}
+			}
+		}
+	}
+
+	primaryQName := findPrimaryQName(doc.Sections)
+
+	for si := range doc.Sections {
+		sec := &doc.Sections[si]
+		if sec.Name != "relations" {
+			continue
+		}
+		var opt sectionWireOpts
+		if si < len(opts) {
+			opt = opts[si]
+		}
+		if !opt.disableTRef && primaryQName != "" {
+			if targetCol := findFieldIndex(sec.Fields, "target_qname"); targetCol >= 0 {
+				for _, row := range sec.Rows {
+					if targetCol < len(row) && row[targetCol] == "^" {
+						row[targetCol] = primaryQName
+					}
+				}
+			}
+		}
+		if !opt.disableProv {
+			if provCol := findFieldIndex(sec.Fields, "provenance"); provCol >= 0 {
+				for _, row := range sec.Rows {
+					if provCol < len(row) {
+						row[provCol] = decodeProvenance(row[provCol])
+					}
+				}
+			}
+		}
+	}
 }

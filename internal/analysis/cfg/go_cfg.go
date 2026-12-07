@@ -556,12 +556,12 @@ func BuildStructuralCFG(lang string, src []byte, startLine int) (*CFG, error) {
 }
 
 type structNode struct {
-	kind string // "stmt", "if", "for", "try", "switch"
-	line int
-	text string
-	body []*structNode
-	orelse []*structNode
-	catch  []*structNode
+	kind    string // "stmt", "if", "for", "try", "switch"
+	line    int
+	text    string
+	body    []*structNode
+	orelse  []*structNode
+	catch   []*structNode
 	finally []*structNode
 }
 
@@ -901,8 +901,8 @@ func parseBraceOneIf(lines []braceLine, idx *int) []*structNode {
 }
 
 type structBuilder struct {
-	cfg      *CFG
-	exitID   int
+	cfg       *CFG
+	exitID    int
 	loopStack []loopCtx
 }
 
@@ -1276,12 +1276,13 @@ func startsWithKeyword(s, kw string) bool {
 func countLeadingIndent(s string) int {
 	n := 0
 	for _, r := range s {
-		if r == ' ' {
+		switch r {
+		case ' ':
 			n++
-		} else if r == '\t' {
+		case '\t':
 			n += 4
-		} else {
-			break
+		default:
+			return n
 		}
 	}
 	return n

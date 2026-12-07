@@ -593,3 +593,47 @@ func TestComputeReachIndex_ExtendedCrossLangAndBarrelEdges(t *testing.T) {
 		t.Fatalf("Registry D1PKs = %v, want [41] (EdgeRegisters)", byPK[40].D1PKs)
 	}
 }
+
+func TestComputeReachIndex_GeneratedLayerParityAndSelfLoopSkip(t *testing.T) {
+	prodTarget := mkProdSym(1, "ProdTarget")
+	genCaller := mkProdSym(2, "GenCaller")
+	genCaller.Layer = model.LayerGenerated
+	genTarget := mkProdSym(3, "GenTarget")
+	genTarget.Layer = model.LayerGenerated
+	prodCaller := mkProdSym(4, "ProdCaller")
+	testCaller := mkProdSym(5, "TestCaller")
+	testCaller.Layer = model.LayerTest
+	outsideSym := mkProdSym(6, "OutsideSym")
+	outsideSym.Layer = model.LayerOutside
+
+	symbols := []model.Symbol{prodTarget, genCaller, genTarget, prodCaller, testCaller, outsideSym}
+	edges := []model.Edge{
+		// production <-> generated are production-scope (IsCrossLayer=false).
+		{ViewGen: 1, SrcPK: 2, DstPK: 1, KindID: model.EdgeCalls, Line: 10, Provenance: model.TierCompilerVerified},
+		{ViewGen: 1, SrcPK: 4, DstPK: 3, KindID: model.EdgeCalls, Line: 20, Provenance: model.TierCompilerVerified},
+		// Self-loop on prodTarget must be ignored in reach_index so BFS/ALT stays cycle-free.
+		{ViewGen: 1, SrcPK: 1, DstPK: 1, KindID: model.EdgeCalls, Line: 30, Provenance: model.TierCompilerVerified},
+		// Test and outside remain excluded.
+		{ViewGen: 1, SrcPK: 5, DstPK: 1, KindID: model.EdgeTests, Line: 40, Provenance: model.TierCompilerVerified, IsCrossLayer: true},
+		{ViewGen: 1, SrcPK: 6, DstPK: 1, KindID: model.EdgeCalls, Line: 50, Provenance: model.TierCompilerVerified, IsCrossLayer: true},
+	}
+
+	entries := score.ComputeReachIndex(1, symbols, edges, score.DefaultReachOptions())
+	byPK := make(map[int64]model.ReachEntry, len(entries))
+	for _, e := range entries {
+		byPK[e.TargetPK] = e
+	}
+
+	if _, ok := byPK[5]; ok {
+		t.Fatalf("LayerTest symbol must be excluded from production reach_index")
+	}
+	if _, ok := byPK[6]; ok {
+		t.Fatalf("LayerOutside symbol must be excluded from production reach_index")
+	}
+	if !reflect.DeepEqual(byPK[1].D1PKs, []int64{2}) {
+		t.Fatalf("ProdTarget D1PKs = %v, want [2] (LayerGenerated caller included, self-loop/test/outside excluded)", byPK[1].D1PKs)
+	}
+	if !reflect.DeepEqual(byPK[3].D1PKs, []int64{4}) {
+		t.Fatalf("GenTarget D1PKs = %v, want [4] (LayerGenerated target included)", byPK[3].D1PKs)
+	}
+}

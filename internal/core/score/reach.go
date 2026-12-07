@@ -138,7 +138,7 @@ func ComputeReachIndex(viewGen int64, symbols []model.Symbol, edges []model.Edge
 	}
 
 	productionOnly := !opts.IncludeCrossLayer
-	pks, pkToIdx := indexParticipantSymbols(symbols, productionOnly)
+	pks, pkToIdx := indexReachParticipantSymbols(symbols, productionOnly)
 	n := len(pks)
 	if n == 0 {
 		return nil
@@ -572,4 +572,40 @@ func bfsDistances(n int, adj [][]int, start int) []uint16 {
 		}
 	}
 	return dists
+}
+
+func isProdScope(l model.Layer) bool {
+	return l == model.LayerProduction || l == model.LayerGenerated
+}
+
+func indexReachParticipantSymbols(symbols []model.Symbol, productionOnly bool) ([]int64, map[int64]int) {
+	pks := make([]int64, 0, len(symbols))
+	pkToIdx := make(map[int64]int, len(symbols))
+	for _, sym := range symbols {
+		if sym.SymPK == 0 {
+			continue
+		}
+		if !isReachParticipantSymbol(sym, productionOnly) {
+			continue
+		}
+		if _, dup := pkToIdx[sym.SymPK]; dup {
+			continue
+		}
+		pkToIdx[sym.SymPK] = len(pks)
+		pks = append(pks, sym.SymPK)
+	}
+	return pks, pkToIdx
+}
+
+func isReachParticipantSymbol(sym model.Symbol, productionOnly bool) bool {
+	if productionOnly {
+		if sym.Layer != "" && !isProdScope(sym.Layer) {
+			return false
+		}
+	}
+	switch sym.Kind {
+	case "external", "policy", "rationale":
+		return false
+	}
+	return true
 }

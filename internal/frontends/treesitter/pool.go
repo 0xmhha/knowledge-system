@@ -269,9 +269,9 @@ func (p *Pool) parseInternal(
 		if micros == 0 {
 			micros = 1
 		}
-		parser.SetTimeoutMicros(micros)
+		parser.SetTimeoutMicros(micros) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
 	} else {
-		parser.SetTimeoutMicros(0)
+		parser.SetTimeoutMicros(0) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
 	}
 
 	defer func() {
@@ -286,7 +286,7 @@ func (p *Pool) parseInternal(
 	}
 
 	var cancelFlag uintptr
-	parser.SetCancellationFlag(&cancelFlag)
+	parser.SetCancellationFlag(&cancelFlag) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
 	finish := make(chan struct{})
 	watcherDone := make(chan struct{})
 	go func() {
@@ -300,7 +300,7 @@ func (p *Pool) parseInternal(
 	tree := parser.Parse(src, nil)
 	close(finish)
 	<-watcherDone
-	parser.SetCancellationFlag(nil)
+	parser.SetCancellationFlag(nil) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
 
 	if tree == nil {
 		if err := parseCtx.Err(); err != nil {
@@ -352,7 +352,7 @@ func (p *Pool) releaseParser(b *langBucket, parser *sitter.Parser) {
 	}
 
 	parser.Reset()
-	parser.SetTimeoutMicros(0)
+	parser.SetTimeoutMicros(0) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
 
 	b.mu.Lock()
 	if len(b.idle) >= p.opts.MaxParsersPerLang {

@@ -239,9 +239,7 @@ func analyzeRegexp(re *syntax.Regexp) regexInfo {
 		for i := 0; i+1 < len(re.Rune); i += 2 {
 			for r := re.Rune[i]; r <= re.Rune[i+1]; r++ {
 				if re.Flags&syntax.FoldCase != 0 {
-					for _, f := range runeLowerFoldForms(r) {
-						exact = append(exact, f)
-					}
+					exact = append(exact, runeLowerFoldForms(r)...)
 				} else {
 					exact = append(exact, string(r))
 				}
@@ -376,7 +374,7 @@ func analyzeConcat(subs []*syntax.Regexp) regexInfo {
 	}
 
 	info := regexInfo{q: makeAndQuery(qs...)}
-	if len(buf) > 0 && prefixDone == false {
+	if len(buf) > 0 && !prefixDone {
 		info.exact = buf
 		if len(buf) == 1 {
 			info.prefix = buf[0]

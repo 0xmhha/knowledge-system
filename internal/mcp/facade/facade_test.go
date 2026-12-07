@@ -239,6 +239,24 @@ func TestFacade_All7ToolsContentTextAndRoundTrip(t *testing.T) {
 		}
 	}
 
+	// Verify code_locate defaults to compact output (no BODY) and supports include_body=true.
+	locCompact := callFacadeTool(t, srv, facade.ToolLocate, map[string]any{"query": "ReorgReset", "kind": "exact"})
+	locCompactDoc, err := wire.Decode(locCompact.Content[0].(mcp.TextContent).Text)
+	if err != nil {
+		t.Fatalf("wire.Decode compact code_locate: %v", err)
+	}
+	if len(locCompactDoc.Bodies) != 0 {
+		t.Fatalf("expected 0 Bodies on default compact code_locate, got %d", len(locCompactDoc.Bodies))
+	}
+	locBody := callFacadeTool(t, srv, facade.ToolLocate, map[string]any{"query": "ReorgReset", "kind": "exact", "include_body": true})
+	locBodyDoc, err := wire.Decode(locBody.Content[0].(mcp.TextContent).Text)
+	if err != nil {
+		t.Fatalf("wire.Decode include_body code_locate: %v", err)
+	}
+	if len(locBodyDoc.Bodies) == 0 {
+		t.Fatalf("expected Bodies on code_locate with include_body=true")
+	}
+
 	// Verify format="json" opt-in returns valid JSON inside single-copy TextContent.
 	jsonRes := callFacadeTool(t, srv, facade.ToolContext, map[string]any{
 		"query":  "(*TxPool).ReorgReset",
@@ -269,6 +287,130 @@ func TestFacade_All7ToolsContentTextAndRoundTrip(t *testing.T) {
 			if s.Name == "core" && len(s.Rows) > 0 {
 				t.Fatalf("expected 0 core rows on abstained response")
 			}
+		}
+	}
+}
+
+func TestFacade_ImpactCompactDepth1AndAmbiguousDisambiguation(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p1facade", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fA := identity.FileID(vg, "pkg/a/svc.go")
+	fB := identity.FileID(vg, "pkg/b/svc.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fA, ViewGen: vg, FilePath: "pkg/a/svc.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package svc\nfunc Process() {}\n")},
+		{FileID: fB, ViewGen: vg, FilePath: "pkg/b/svc.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package svc\nfunc Process() {}\n")},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idProcA := "go:example.com/pkg/a:Process"
+	idProcB := "go:example.com/pkg/b:Process"
+	idCaller := "go:example.com/pkg/a:RunBatch"
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idProcA), ViewGen: vg, SymbolID: idProcA, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Process", SimpleName: "Process", QualifiedName: "svc.Process", FileID: fA,
+			StartLine: 10, EndLine: 15, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idProcB), ViewGen: vg, SymbolID: idProcB, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Process", SimpleName: "Process", QualifiedName: "svc.Process", FileID: fB,
+			StartLine: 20, EndLine: 25, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idCaller), ViewGen: vg, SymbolID: idCaller, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "RunBatch", SimpleName: "RunBatch", QualifiedName: "svc.RunBatch", FileID: fA,
+			StartLine: 30, EndLine: 55, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func RunBatch(items []Item) error",
+		},
+	}
+	edges := []model.Edge{
+		{ViewGen: vg, SrcPK: identity.SymPK(idCaller), DstPK: identity.SymPK(idProcA), KindID: model.EdgeCalls, Line: 48, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idCaller), DstPK: identity.SymPK(idProcA), KindID: model.EdgeCalls, Line: 34, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idCaller), DstPK: identity.SymPK(idProcB), KindID: model.EdgeCalls, Line: 50, Provenance: model.TierCompilerVerified},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	_ = ctx
+	srv := server.NewMCPServer("cks-v2-p1-facade-test", "2.0.0")
+	facade.Register(srv, eng, facade.Options{})
+
+	// 1. code_locate(kind="exact") sets ambiguous=true & candidates=2.
+	locRes := callFacadeTool(t, srv, facade.ToolLocate, map[string]any{"query": "Process", "kind": "exact"})
+	locDoc, err := wire.Decode(locRes.Content[0].(mcp.TextContent).Text)
+	if err != nil {
+		t.Fatalf("wire.Decode(code_locate): %v", err)
+	}
+	if locDoc.Header.Extra["ambiguous"] != "true" || locDoc.Header.Extra["candidates"] != "2" {
+		t.Fatalf("code_locate Header.Extra = %+v, want ambiguous=true candidates=2", locDoc.Header.Extra)
+	}
+
+	// 2. code_impact with ambiguous bare name returns compact candidate card.
+	ambRes := callFacadeTool(t, srv, facade.ToolImpact, map[string]any{"target": "Process", "depth": 1})
+	ambDoc, err := wire.Decode(ambRes.Content[0].(mcp.TextContent).Text)
+	if err != nil {
+		t.Fatalf("wire.Decode(ambiguous code_impact): %v", err)
+	}
+	if ambDoc.Header.Mode != "ambiguous" || ambDoc.Header.Extra["ambiguous"] != "true" || ambDoc.Header.Extra["candidates"] != "2" {
+		t.Fatalf("ambiguous code_impact header = %+v", ambDoc.Header)
+	}
+
+	// 3. Follow-up code_impact with qname@file:line and depth=1 preserves multi-line calls and omits elided_summary.
+	impRes := callFacadeTool(t, srv, facade.ToolImpact, map[string]any{"target": "svc.Process@pkg/a/svc.go:10", "depth": 1})
+	impDoc, err := wire.Decode(impRes.Content[0].(mcp.TextContent).Text)
+	if err != nil {
+		t.Fatalf("wire.Decode(site code_impact): %v", err)
+	}
+	if impDoc.Header.Mode != "d1" {
+		t.Fatalf("code_impact mode = %q, want d1", impDoc.Header.Mode)
+	}
+	for _, sec := range impDoc.Sections {
+		if sec.Name != "relations" {
+			continue
+		}
+		fidx := make(map[string]int, len(sec.Fields))
+		for i, f := range sec.Fields {
+			fidx[f] = i
+		}
+		if _, hasElided := fidx["elided_summary"]; hasElided {
+			t.Fatalf("expected elided_summary omitted at depth=1, got %v", sec.Fields)
+		}
+		linesIdx, hasLines := fidx["lines"]
+		if !hasLines {
+			t.Fatalf("expected lines column for multi-line caller, got %v", sec.Fields)
+		}
+		if len(sec.Rows) != 1 || sec.Rows[0][fidx["from_line"]] != "34" || sec.Rows[0][linesIdx] != "34,48" {
+			t.Fatalf("unexpected relation row: %+v", sec.Rows)
 		}
 	}
 }
@@ -909,4 +1051,116 @@ func fmtOptFloat(p *float64) string {
 		return "-"
 	}
 	return fmt.Sprintf("%.2f", *p)
+}
+
+func TestFacade_CodeImpactPaginationAndBudgetParams(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3facade", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fTarget := identity.FileID(vg, "pkg/svc.go")
+	blobs := []model.FileBlob{
+		{FileID: fTarget, ViewGen: vg, FilePath: "pkg/svc.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package svc\nfunc Core() {}\n")},
+	}
+	const numCallers = 12
+	callerFiles := make([]int64, numCallers)
+	for i := 0; i < numCallers; i++ {
+		p := fmt.Sprintf("pkg/h%02d.go", i)
+		callerFiles[i] = identity.FileID(vg, p)
+		blobs = append(blobs, model.FileBlob{
+			FileID: callerFiles[i], ViewGen: vg, FilePath: p, Language: "go", Layer: model.LayerProduction,
+			Content: []byte(fmt.Sprintf("package svc\nfunc Handle%02d() {}\n", i)),
+		})
+	}
+	if err := st.InsertFileBlobs(blobs); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idTarget := "go:example.com/svc:Core"
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idTarget), ViewGen: vg, SymbolID: idTarget, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Core", SimpleName: "Core", QualifiedName: "svc.Core", FileID: fTarget,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+	}
+	var edges []model.Edge
+	for i := 0; i < numCallers; i++ {
+		cid := fmt.Sprintf("go:example.com/svc:Handle%02d", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(cid), ViewGen: vg, SymbolID: cid, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: fmt.Sprintf("Handle%02d", i), SimpleName: fmt.Sprintf("Handle%02d", i),
+			QualifiedName: fmt.Sprintf("svc.Handle%02d", i), FileID: callerFiles[i],
+			StartLine: 2, EndLine: 4, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		})
+		edges = append(edges, model.Edge{
+			ViewGen: vg, SrcPK: identity.SymPK(cid), DstPK: identity.SymPK(idTarget),
+			KindID: model.EdgeCalls, Line: 3, Provenance: model.TierCompilerVerified,
+		})
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	srv := server.NewMCPServer("cks-v2-p3-facade-test", "2.0.0")
+	facade.Register(srv, eng, facade.Options{})
+
+	// Page 2 with offset=4, limit=4.
+	resPage := callFacadeTool(t, srv, facade.ToolImpact, map[string]any{
+		"target": "svc.Core",
+		"depth":  1,
+		"offset": 4,
+		"limit":  4,
+	})
+	docPage, err := wire.Decode(resPage.Content[0].(mcp.TextContent).Text)
+	if err != nil {
+		t.Fatalf("wire.Decode(page): %v", err)
+	}
+	if docPage.Header.Extra["d1"] != "12" || docPage.Header.Extra["offset"] != "4" || docPage.Header.Extra["more"] != "true" || docPage.Header.Extra["next_offset"] != "8" {
+		t.Fatalf("unexpected paginated header extra: %+v", docPage.Header.Extra)
+	}
+
+	// Tight budget enforces EstimateTokens <= budget with truncated=true and more=true.
+	const tightBudget = 200
+	resBudget := callFacadeTool(t, srv, facade.ToolImpact, map[string]any{
+		"target": "svc.Core",
+		"depth":  1,
+		"budget": tightBudget,
+	})
+	textBudget := resBudget.Content[0].(mcp.TextContent).Text
+	if composer.EstimateTokens(textBudget) > tightBudget {
+		t.Fatalf("facade budget exceeded: %d > %d\n%s", composer.EstimateTokens(textBudget), tightBudget, textBudget)
+	}
+	docBudget, err := wire.Decode(textBudget)
+	if err != nil {
+		t.Fatalf("wire.Decode(budget): %v", err)
+	}
+	if docBudget.Header.Extra["truncated"] != "true" || docBudget.Header.Extra["more"] != "true" {
+		t.Fatalf("expected truncated=true and more=true on tight budget facade call, got %+v", docBudget.Header.Extra)
+	}
 }

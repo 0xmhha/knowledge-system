@@ -39,9 +39,9 @@ func (stubVerifier) ComputeTruth(context.Context, BuildScope) (iter.Seq[TruthFac
 
 type stubAnalyzer struct{}
 
-func (stubAnalyzer) Language() string                          { return "go" }
-func (stubAnalyzer) BuildCFG([]byte, int) (*CFG, error)        { return &CFG{}, nil }
-func (stubAnalyzer) ReachingDefs(*CFG) (*DefUseResult, error)  { return &DefUseResult{}, nil }
+func (stubAnalyzer) Language() string                         { return "go" }
+func (stubAnalyzer) BuildCFG([]byte, int) (*CFG, error)       { return &CFG{}, nil }
+func (stubAnalyzer) ReachingDefs(*CFG) (*DefUseResult, error) { return &DefUseResult{}, nil }
 func (stubAnalyzer) AnalyzeSafetyLiveness(context.Context, SymbolRef, []byte, []StmtFact) ([]DiagnosticFinding, error) {
 	return nil, nil
 }

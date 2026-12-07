@@ -32,11 +32,11 @@
 ### 3.1 트랙별 구성 (`dev: 11` / `tune: 18` / `holdout: 21`)
 
 - **Track A — Go 1단계 핵심 (25건, 5개 컴파일 가능 마이크로 픽스처)**:
-  - `A1` (`pkg/disambig`, 5건): 동명 패키지 충돌(`bn256/google` vs `cloudflare`), 지역 타입 섀도잉(`core.Genesis`), Promoted Method, Build Tag, 다중 `init()`.
-  - `A2` (`pkg/dispatch`, 5건): **VTA 도달 구현(`LiveBFT`) vs CHA 미끼(`UnusedMockEngine`)**, 등록 맵 콜백, 제네릭 리시버, External 경계, 3-hop.
-  - `A3` (`pkg/concur`, 5건): AB-BA 락 역전, 비보호 필드 Race, 언버퍼드 채널 고루틴 누수, 루프 내 `defer Unlock`, 필드 채널 별칭.
-  - `A4` (`pkg/logic`, 5건): `:=` `err` 섀도잉, 캐시 포인터 별칭 변조, 가드 누락, 조기 return 누수, 불변식 위반.
-  - `A5` (`pkg/secrat`, 5건): SQL/Cmd Taint, 시크릿 로그 누출, 정수 오버플로, 테스트/생성 코드 배제, **의도된 `tipCache` 삭제 금지(Anti-Slop, `GT-GO-25`)**.
+  - `A1` (`eval/golden/fixtures/go/pkg/disambig`, 5건): 동명 패키지 충돌(`bn256/google` vs `cloudflare`), 지역 타입 섀도잉(`core.Genesis`), Promoted Method, Build Tag, 다중 `init()`.
+  - `A2` (`eval/golden/fixtures/go/pkg/dispatch`, 5건): **VTA 도달 구현(`LiveBFT`) vs CHA 미끼(`UnusedMockEngine`)**, 등록 맵 콜백, 제네릭 리시버, External 경계, 3-hop.
+  - `A3` (`eval/golden/fixtures/go/pkg/concur`, 5건): AB-BA 락 역전, 비보호 필드 Race, 언버퍼드 채널 고루틴 누수, 루프 내 `defer Unlock`, 필드 채널 별칭.
+  - `A4` (`eval/golden/fixtures/go/pkg/logic`, 5건): `:=` `err` 섀도잉, 캐시 포인터 별칭 변조, 가드 누락, 조기 return 누수, 불변식 위반.
+  - `A5` (`eval/golden/fixtures/go/pkg/secrat`, 5건): SQL/Cmd Taint, 시크릿 로그 누출, 정수 오버플로, 테스트/생성 코드 배제, **의도된 `tipCache` 삭제 금지(Anti-Slop, `GT-GO-25`)**.
 - **Track B — 6대 언어 확장 (18건, 언어별 3건)**:
   - **Python** (MRO/데코레이터, `asyncio` 블로킹, SQLi/Pickle) · **TypeScript** (Barrel/alias, unawaited Promise, Prototype Pollution) · **Rust** (Trait/매크로, `.await` 경계 `std::sync::Mutex` 데드락, `unsafe`) · **C** (`#ifdef`/`static`, `goto cleanup` 누수, UAF) · **C++** (오버로드/`virtual`, RAII AB-BA 데드락, Dangling `string_view`) · **Java** (`@Override`/DI, `synchronized`+I/O, 역직렬화/SQLi).
 - **Track C — Cross-Language + Vector + Honesty (7건)**:
@@ -104,21 +104,19 @@ LLM 시스템에는 공짜 점심이 없습니다. 무조건 컨텍스트를 3�
 ## 7. 지속적 회귀 실행 명령어 (표준 연구 워크플로우)
 
 ```sh
-# 1. 컴파일러 진실성 게이트 (LLM 비용 0원, 매 PR CI 필수)
-cks verify --golden eval/golden/golden-dataset-v1.json --track A --gate-d11
+# 1. 컴파일러 진실성 및 증분==콜드 게이트 (LLM 비용 0원, 매 PR CI 필수)
+go test -count=1 ./internal/core/verify/...
 
 # 2. dev + tune 분할 4-Arm 자동 채점 (<30초, 알고리즘/와이어 튜닝 루프)
 cks eval golden \
   --dataset eval/golden/golden-dataset-v1.json \
-  --splits dev,tune \
-  --arms rg,vector,graph,hybrid \
-  --wire ckx1
+  --fixtures eval/golden/fixtures \
+  --splits dev,tune
 
 # 3. 봉인 holdout 21건 최종 검증 (마일스톤 릴리스 시 3회 반복)
 cks eval golden \
   --dataset eval/golden/golden-dataset-v1.json \
+  --fixtures eval/golden/fixtures \
   --splits holdout \
-  --repeats 3 \
-  --anti-leakage-cutoff strict \
-  --gate-release
+  --repeats 3
 ```

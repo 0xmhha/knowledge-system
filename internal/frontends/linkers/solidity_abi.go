@@ -452,10 +452,11 @@ func ParseSolidity(sf spi.ScopedFile, content []byte) spi.FastUnit {
 			kw, cname := m[1], m[2]
 			kind := "type"
 			langKind := "SolContract"
-			if kw == "interface" {
+			switch kw {
+			case "interface":
 				kind = "interface"
 				langKind = "SolInterface"
-			} else if kw == "library" {
+			case "library":
 				langKind = "SolLibrary"
 			}
 			cid := identity.Format(identity.Parts{Lang: identity.LangSol, ModuleID: rel, SymbolPath: cname})

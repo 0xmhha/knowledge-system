@@ -649,32 +649,30 @@ type ccCallSite struct {
 }
 
 type ccParsedFunc struct {
-	sym          model.Symbol
-	rawBody      string
-	sanitized    string
-	bodyStart    int
-	bodyEnd      int
-	bodyLine     int
-	name         string
-	qualName     string
-	nsPrefix     string
-	ownerClass   string
-	overloadSig  string
-	returnType   string
-	params       []ccParam
-	paramTypes   map[string]string
-	varTypes     map[string]string
-	isStatic     bool
-	isVirtual    bool
-	isOverride   bool
-	isDeclOnly   bool
-	isTemplate   bool
-	calls        []ccCallSite
-	lockAcqs     []ccLockOp
-	lockRels     []ccLockOp
-	fnPtrRegs    []ccFnPtrReg
-	fieldWrites  []ccFieldOp
-	fieldReads   []ccFieldOp
+	sym         model.Symbol
+	rawBody     string
+	sanitized   string
+	bodyStart   int
+	bodyEnd     int
+	bodyLine    int
+	name        string
+	qualName    string
+	nsPrefix    string
+	ownerClass  string
+	overloadSig string
+	returnType  string
+	params      []ccParam
+	paramTypes  map[string]string
+	varTypes    map[string]string
+	isStatic    bool
+	isVirtual   bool
+	isOverride  bool
+	isDeclOnly  bool
+	isTemplate  bool
+	calls       []ccCallSite
+	lockAcqs    []ccLockOp
+	lockRels    []ccLockOp
+	fnPtrRegs   []ccFnPtrReg
 }
 
 type ccParam struct {
@@ -691,12 +689,6 @@ type ccLockOp struct {
 
 type ccFnPtrReg struct {
 	targetFn string
-	line     int
-}
-
-type ccFieldOp struct {
-	baseExpr string
-	field    string
 	line     int
 }
 
@@ -1752,10 +1744,10 @@ func (pf *parsedCCFile) addFieldSymbol(fname, sig string, startOff, endOff int, 
 }
 
 var (
-	ccCallSiteRe       = regexp.MustCompile(`([A-Za-z_~][A-Za-z0-9_]*(?:(?:::|\.|->)[A-Za-z_~][A-Za-z0-9_]*)*)\s*\(`)
-	ccLocalVarDeclRe   = regexp.MustCompile(`^(?:const\s+|volatile\s+|struct\s+|class\s+|enum\s+)?([A-Za-z_][A-Za-z0-9_:]*(?:\s*<[^;{}]+>)?)\s*[*&\s]*([A-Za-z_][A-Za-z0-9_]*)\s*(?:[=({;\[])`)
-	ccFnPtrAssignRe    = regexp.MustCompile(`(?:\.[A-Za-z_][A-Za-z0-9_]*|->[A-Za-z_][A-Za-z0-9_]*)\s*=\s*&?([A-Za-z_][A-Za-z0-9_]*)`)
-	ccLockGuardDeclRe  = regexp.MustCompile(`std::(?:lock_guard|unique_lock|shared_lock|scoped_lock)\s*(?:<[^>]+>)?\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]+)\)`)
+	ccCallSiteRe      = regexp.MustCompile(`([A-Za-z_~][A-Za-z0-9_]*(?:(?:::|\.|->)[A-Za-z_~][A-Za-z0-9_]*)*)\s*\(`)
+	ccLocalVarDeclRe  = regexp.MustCompile(`^(?:const\s+|volatile\s+|struct\s+|class\s+|enum\s+)?([A-Za-z_][A-Za-z0-9_:]*(?:\s*<[^;{}]+>)?)\s*[*&\s]*([A-Za-z_][A-Za-z0-9_]*)\s*(?:[=({;\[])`)
+	ccFnPtrAssignRe   = regexp.MustCompile(`(?:\.[A-Za-z_][A-Za-z0-9_]*|->[A-Za-z_][A-Za-z0-9_]*)\s*=\s*&?([A-Za-z_][A-Za-z0-9_]*)`)
+	ccLockGuardDeclRe = regexp.MustCompile(`std::(?:lock_guard|unique_lock|shared_lock|scoped_lock)\s*(?:<[^>]+>)?\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]+)\)`)
 )
 
 func (pf *parsedCCFile) scanFunctionBody(fn *ccParsedFunc) {
@@ -2632,9 +2624,10 @@ func splitTopLevelCommasStr(s string) []string {
 func findMatchingBrace(buf []byte, openIdx, end int) int {
 	depth := 0
 	for i := openIdx; i < end; i++ {
-		if buf[i] == '{' {
+		switch buf[i] {
+		case '{':
 			depth++
-		} else if buf[i] == '}' {
+		case '}':
 			depth--
 			if depth == 0 {
 				return i
@@ -2647,9 +2640,10 @@ func findMatchingBrace(buf []byte, openIdx, end int) int {
 func findMatchingParen(buf []byte, openIdx, end int) int {
 	depth := 0
 	for i := openIdx; i < end; i++ {
-		if buf[i] == '(' {
+		switch buf[i] {
+		case '(':
 			depth++
-		} else if buf[i] == ')' {
+		case ')':
 			depth--
 			if depth == 0 {
 				return i
@@ -2662,9 +2656,10 @@ func findMatchingParen(buf []byte, openIdx, end int) int {
 func findMatchingAngle(buf []byte, openIdx, end int) int {
 	depth := 0
 	for i := openIdx; i < end; i++ {
-		if buf[i] == '<' {
+		switch buf[i] {
+		case '<':
 			depth++
-		} else if buf[i] == '>' {
+		case '>':
 			depth--
 			if depth == 0 {
 				return i
@@ -2677,9 +2672,10 @@ func findMatchingAngle(buf []byte, openIdx, end int) int {
 func findMatchingParenString(s string, openIdx int) int {
 	depth := 0
 	for i := openIdx; i < len(s); i++ {
-		if s[i] == '(' {
+		switch s[i] {
+		case '(':
 			depth++
-		} else if s[i] == ')' {
+		case ')':
 			depth--
 			if depth == 0 {
 				return i
@@ -2692,9 +2688,10 @@ func findMatchingParenString(s string, openIdx int) int {
 func findMatchingAngleString(s string, openIdx int) int {
 	depth := 0
 	for i := openIdx; i < len(s); i++ {
-		if s[i] == '<' {
+		switch s[i] {
+		case '<':
 			depth++
-		} else if s[i] == '>' {
+		case '>':
 			depth--
 			if depth == 0 {
 				return i

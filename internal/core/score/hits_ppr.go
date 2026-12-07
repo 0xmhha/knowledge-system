@@ -399,7 +399,7 @@ func indexParticipantSymbols(symbols []model.Symbol, productionOnly bool) ([]int
 
 func isParticipantSymbol(sym model.Symbol, productionOnly bool) bool {
 	if productionOnly {
-		if sym.Layer != "" && sym.Layer != model.LayerProduction {
+		if sym.Layer != "" && !isProdScope(sym.Layer) {
 			return false
 		}
 	}

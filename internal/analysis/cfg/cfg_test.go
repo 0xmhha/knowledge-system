@@ -209,7 +209,7 @@ func TestPostdominatorsAndHasPathWithout_EarlyReturnLeak(t *testing.T) {
 	}
 	pdom := Postdominators(c)
 
-	var acqBlock, deferBlock int = -1, -1
+	var acqBlock, deferBlock = -1, -1
 	for _, b := range c.Blocks {
 		for _, st := range b.Stmts {
 			for _, call := range st.Calls {
@@ -249,7 +249,7 @@ func TestPostdominatorsAndHasPathWithout_EarlyReturnLeak(t *testing.T) {
 		t.Fatalf("BuildGoCFGFromSource clean: %v", err)
 	}
 	pdom2 := Postdominators(c2)
-	var acq2, defer2 int = -1, -1
+	var acq2, defer2 = -1, -1
 	for _, b := range c2.Blocks {
 		for _, st := range b.Stmts {
 			for _, call := range st.Calls {

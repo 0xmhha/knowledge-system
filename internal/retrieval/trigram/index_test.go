@@ -34,9 +34,9 @@ func TestZeroFalseNegativesAcrossPatterns(t *testing.T) {
 	}
 
 	patterns := []struct {
-		name           string
-		pattern        string
-		expectPrefilt  bool
+		name          string
+		pattern       string
+		expectPrefilt bool
 	}{
 		{"exact literal", `PromoteTx`, true},
 		{"lowercase literal miss", `NoSuchIdentifierAnywhere`, true},

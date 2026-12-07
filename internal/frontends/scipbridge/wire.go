@@ -23,26 +23,26 @@ const (
 
 // SCIP SymbolInformation.Kind constants (subset matching scip.proto).
 const (
-	SymbolKindUnspecified  int32 = 0
-	SymbolKindClass        int32 = 7
-	SymbolKindConstant     int32 = 8
-	SymbolKindConstructor  int32 = 9
-	SymbolKindEnum         int32 = 11
-	SymbolKindEnumMember   int32 = 12
-	SymbolKindField        int32 = 15
-	SymbolKindFunction     int32 = 17
-	SymbolKindInterface    int32 = 21
-	SymbolKindMacro        int32 = 25
-	SymbolKindMethod       int32 = 26
-	SymbolKindModule       int32 = 29
-	SymbolKindNamespace    int32 = 30
-	SymbolKindPackage      int32 = 35
-	SymbolKindProperty     int32 = 41
-	SymbolKindStruct       int32 = 49
-	SymbolKindTrait        int32 = 53
-	SymbolKindType         int32 = 54
-	SymbolKindTypeAlias    int32 = 55
-	SymbolKindVariable     int32 = 61
+	SymbolKindUnspecified int32 = 0
+	SymbolKindClass       int32 = 7
+	SymbolKindConstant    int32 = 8
+	SymbolKindConstructor int32 = 9
+	SymbolKindEnum        int32 = 11
+	SymbolKindEnumMember  int32 = 12
+	SymbolKindField       int32 = 15
+	SymbolKindFunction    int32 = 17
+	SymbolKindInterface   int32 = 21
+	SymbolKindMacro       int32 = 25
+	SymbolKindMethod      int32 = 26
+	SymbolKindModule      int32 = 29
+	SymbolKindNamespace   int32 = 30
+	SymbolKindPackage     int32 = 35
+	SymbolKindProperty    int32 = 41
+	SymbolKindStruct      int32 = 49
+	SymbolKindTrait       int32 = 53
+	SymbolKindType        int32 = 54
+	SymbolKindTypeAlias   int32 = 55
+	SymbolKindVariable    int32 = 61
 )
 
 // Index represents a decoded SCIP Index message.
@@ -111,9 +111,9 @@ var (
 )
 
 const (
-	wireVarint = 0
+	wireVarint  = 0
 	wireFixed64 = 1
-	wireBytes  = 2
+	wireBytes   = 2
 	wireFixed32 = 5
 )
 
@@ -146,7 +146,7 @@ func DecodeIndex(data []byte) (Index, error) {
 		switch fieldNum {
 		case 1:
 			if wt != wireBytes {
-				return idx, fmt.Errorf("Index.metadata expected bytes wire type, got %d", wt)
+				return idx, fmt.Errorf("index.metadata expected bytes wire type, got %d", wt)
 			}
 			val, m, err := consumeBytes(data[pos:])
 			if err != nil {
@@ -160,7 +160,7 @@ func DecodeIndex(data []byte) (Index, error) {
 			idx.Metadata = meta
 		case 2:
 			if wt != wireBytes {
-				return idx, fmt.Errorf("Index.documents expected bytes wire type, got %d", wt)
+				return idx, fmt.Errorf("index.documents expected bytes wire type, got %d", wt)
 			}
 			val, m, err := consumeBytes(data[pos:])
 			if err != nil {
@@ -174,7 +174,7 @@ func DecodeIndex(data []byte) (Index, error) {
 			idx.Documents = append(idx.Documents, doc)
 		case 3:
 			if wt != wireBytes {
-				return idx, fmt.Errorf("Index.external_symbols expected bytes wire type, got %d", wt)
+				return idx, fmt.Errorf("index.external_symbols expected bytes wire type, got %d", wt)
 			}
 			val, m, err := consumeBytes(data[pos:])
 			if err != nil {

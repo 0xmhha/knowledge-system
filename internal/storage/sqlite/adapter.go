@@ -1637,22 +1637,22 @@ func legacyNodeTypeToV2Kind(nt types.NodeType) string {
 
 type legacyAttrsPayload struct {
 	Annotation                    *types.AnnotationPayload `json:"annotation,omitempty"`
-	SlotIndex                     *int                   `json:"slot_index,omitempty"`
-	HasAssembly                   bool                   `json:"has_assembly,omitempty"`
-	HasLowLevelCall               bool                   `json:"has_low_level_call,omitempty"`
-	HasValueTransfer              bool                   `json:"has_value_transfer,omitempty"`
-	YulBuiltins                   []string               `json:"yul_builtins,omitempty"`
-	IsFunctionTyped               bool                   `json:"is_function_typed,omitempty"`
-	HasFunctionTypedVar           bool                   `json:"has_function_typed_var,omitempty"`
-	HasFunctionPointerCall        bool                   `json:"has_function_pointer_call,omitempty"`
-	HasExternalCall               bool                   `json:"has_external_call,omitempty"`
-	HasInheritanceMROFallback     bool                   `json:"has_inheritance_mro_fallback,omitempty"`
-	HasFunctionPointerPropagation bool                   `json:"has_function_pointer_propagation,omitempty"`
-	HasSelfReentrantCall          bool                   `json:"has_self_reentrant_call,omitempty"`
-	HasSelfDelegatecallDead       bool                   `json:"has_self_delegatecall_dead,omitempty"`
-	External                      *types.ExternalPackage `json:"external,omitempty"`
-	Commit                        *types.CommitMeta      `json:"commit,omitempty"`
-	SyncUnknown                   []types.SyncUnknown    `json:"sync_unknown,omitempty"`
+	SlotIndex                     *int                     `json:"slot_index,omitempty"`
+	HasAssembly                   bool                     `json:"has_assembly,omitempty"`
+	HasLowLevelCall               bool                     `json:"has_low_level_call,omitempty"`
+	HasValueTransfer              bool                     `json:"has_value_transfer,omitempty"`
+	YulBuiltins                   []string                 `json:"yul_builtins,omitempty"`
+	IsFunctionTyped               bool                     `json:"is_function_typed,omitempty"`
+	HasFunctionTypedVar           bool                     `json:"has_function_typed_var,omitempty"`
+	HasFunctionPointerCall        bool                     `json:"has_function_pointer_call,omitempty"`
+	HasExternalCall               bool                     `json:"has_external_call,omitempty"`
+	HasInheritanceMROFallback     bool                     `json:"has_inheritance_mro_fallback,omitempty"`
+	HasFunctionPointerPropagation bool                     `json:"has_function_pointer_propagation,omitempty"`
+	HasSelfReentrantCall          bool                     `json:"has_self_reentrant_call,omitempty"`
+	HasSelfDelegatecallDead       bool                     `json:"has_self_delegatecall_dead,omitempty"`
+	External                      *types.ExternalPackage   `json:"external,omitempty"`
+	Commit                        *types.CommitMeta        `json:"commit,omitempty"`
+	SyncUnknown                   []types.SyncUnknown      `json:"sync_unknown,omitempty"`
 }
 
 func unmarshalLegacyAttrs(raw string, n *types.Node) {

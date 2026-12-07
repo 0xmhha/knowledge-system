@@ -122,8 +122,7 @@ func detectShadowedErr(fn funcInfo) []Finding {
 			name  string
 		}
 		var hits []shadowHit
-		var inspectNested func(n ast.Node)
-		inspectNested = func(n ast.Node) {
+		inspectNested := func(n ast.Node) {
 			if n == nil {
 				return
 			}
@@ -298,13 +297,13 @@ func subsequentReturnUsesOuter(pkg *packages.Package, tail []ast.Stmt, outerObj 
 // ---------------------------------------------------------------------------
 
 type resourceAcq struct {
-	resObj      types.Object
-	resName     string
-	errObj      types.Object
-	errName     string
-	isHTTPResp  bool
-	callName    string
-	line        int
+	resObj     types.Object
+	resName    string
+	errObj     types.Object
+	errName    string
+	isHTTPResp bool
+	callName   string
+	line       int
 }
 
 func detectResourceLeakEarlyReturn(fn funcInfo) []Finding {
@@ -357,7 +356,7 @@ func detectResourceLeakEarlyReturn(fn funcInfo) []Finding {
 		}
 
 		var leakedAtLine int
-		var deferBlkID int = -1
+		var deferBlkID = -1
 		for _, b := range c.Blocks {
 			if hasCleanup(b) {
 				deferBlkID = b.ID
@@ -724,9 +723,6 @@ func detectUnguardedStateMutations(funcs []funcInfo) []Finding {
 }
 
 func detectMissingGuardStateWrites(funcs []funcInfo) []Finding {
-	type siteKey struct {
-		fnObj *types.Func
-	}
 	guardedCallers := make(map[*types.Func]bool)
 	unguardedCallers := make(map[*types.Func]bool)
 

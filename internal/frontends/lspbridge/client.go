@@ -111,9 +111,6 @@ type Client struct {
 // StartProcessClient spawns binary with args in workDir and attaches a JSON-RPC
 // 2.0 LSP Client to its stdin/stdout pipes.
 func StartProcessClient(ctx context.Context, binary string, args []string, workDir string, env []string) (*Client, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	cmd := exec.Command(binary, args...)
 	if workDir != "" {
 		cmd.Dir = workDir

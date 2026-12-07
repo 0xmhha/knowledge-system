@@ -2,6 +2,8 @@ package composer_test
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -248,9 +250,9 @@ func TestTxPoolReorgReset(t *testing.T) {
 	if err := st.InsertChangeRequests([]model.ChangeRequest{
 		{
 			CRID: "pr:app#74", Repo: "app", PRNumber: &prNum,
-			Title: "Preserve deterministic nonce ordering under reorg",
+			Title:         "Preserve deterministic nonce ordering under reorg",
 			IntentSummary: "Retain per-tx tips across normal re-injections.",
-			IntentSource: "pr", CommittedAt: 1700000000,
+			IntentSource:  "pr", CommittedAt: 1700000000,
 		},
 	}); err != nil {
 		t.Fatalf("InsertChangeRequests: %v", err)
@@ -1050,5 +1052,1655 @@ func TestComposer_DIDecoyExclusion_PromotedMethod_CoWriter_Flow_Impact(t *testin
 	}
 	if !hasExportsChain {
 		t.Fatalf("expected exports impact relation in TS barrel chain, got %+v", impTS.Card.Relations)
+	}
+}
+
+func TestLocate_ExactShortCircuit_CompactAndDisambiguation(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p0a0test", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	src := `package pkg
+
+func Foo() string {
+	return "foo"
+}
+
+func Bar() string {
+	return "pkg.Foo helper"
+}
+
+func Baz() string {
+	// chain reorganization helper
+	return "baz"
+}
+
+func Sign(msg []byte) []byte {
+	return msg
+}
+
+func sign(msg []byte) []byte {
+	return msg
+}
+`
+	testSrc := `package pkg_test
+
+import "testing"
+
+func TestPkgFoo(t *testing.T) {}
+`
+	fProd := identity.FileID(vg, "pkg/foo.go")
+	fTest := identity.FileID(vg, "pkg/foo_test.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fProd, ViewGen: vg, FilePath: "pkg/foo.go", Language: "go", Layer: model.LayerProduction, Content: []byte(src)},
+		{FileID: fTest, ViewGen: vg, FilePath: "pkg/foo_test.go", Language: "go", Layer: model.LayerTest, Content: []byte(testSrc)},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idFoo := "go:example.com/app/pkg:Foo"
+	idFooOutside := "go:external/pkg:Foo"
+	idBar := "go:example.com/app/pkg:Bar"
+	idBaz := "go:example.com/app/pkg:Baz"
+	idSignUpper := "go:example.com/app/pkg:Sign"
+	idSignLower := "go:example.com/app/pkg:sign"
+	idSignOutside := "go:external/crypto:Sign"
+	idTestFoo := "go:example.com/app/pkg_test:TestPkgFoo"
+
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idFoo), ViewGen: vg, SymbolID: idFoo, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Foo", SimpleName: "Foo", QualifiedName: "pkg.Foo", FileID: fProd,
+			StartLine: 3, EndLine: 5, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func Foo() string",
+		},
+		{
+			SymPK: identity.SymPK(idFooOutside), ViewGen: vg, SymbolID: idFooOutside, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Foo", SimpleName: "Foo", QualifiedName: "pkg.Foo",
+			Layer: model.LayerOutside, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idBar), ViewGen: vg, SymbolID: idBar, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Bar", SimpleName: "Bar", QualifiedName: "pkg.Bar", FileID: fProd,
+			StartLine: 7, EndLine: 9, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func Bar() string", DocSummary: "pkg Foo wrapper",
+		},
+		{
+			SymPK: identity.SymPK(idBaz), ViewGen: vg, SymbolID: idBaz, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Baz", SimpleName: "Baz", QualifiedName: "pkg.Baz", FileID: fProd,
+			StartLine: 11, EndLine: 14, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func Baz() string", DocSummary: "handles chain reorganization cleanup",
+		},
+		{
+			SymPK: identity.SymPK(idSignUpper), ViewGen: vg, SymbolID: idSignUpper, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Sign", SimpleName: "Sign", QualifiedName: "pkg.Sign", FileID: fProd,
+			StartLine: 16, EndLine: 18, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func Sign(msg []byte) []byte",
+		},
+		{
+			SymPK: identity.SymPK(idSignLower), ViewGen: vg, SymbolID: idSignLower, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "sign", SimpleName: "sign", QualifiedName: "pkg.sign", FileID: fProd,
+			StartLine: 20, EndLine: 22, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func sign(msg []byte) []byte",
+		},
+		{
+			SymPK: identity.SymPK(idSignOutside), ViewGen: vg, SymbolID: idSignOutside, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Sign", SimpleName: "Sign", QualifiedName: "crypto.Sign",
+			Layer: model.LayerOutside, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idTestFoo), ViewGen: vg, SymbolID: idTestFoo, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "TestPkgFoo", SimpleName: "TestPkgFoo", QualifiedName: "pkg_test.TestPkgFoo", FileID: fTest,
+			StartLine: 5, EndLine: 5, Layer: model.LayerTest, Provenance: model.TierCompilerVerified,
+		},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges([]model.Edge{
+		{ViewGen: vg, SrcPK: identity.SymPK(idTestFoo), DstPK: identity.SymPK(idFoo), KindID: model.EdgeTests, Line: 5, Provenance: model.TierCompilerVerified, IsCrossLayer: true},
+	}); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	bridge := vector.NewBridge(st, vector.NewLocalHashEmbedder(256))
+	// Index a vector chunk on pkg.Bar mentioning "pkg.Foo" to verify Channel E is skipped on exact short-circuit.
+	if err := bridge.IndexChunk(ctx, model.VectorChunk{
+		ChunkID:    "doc:pkg-bar",
+		SourceKind: "doc",
+		Language:   "go",
+		Title:      "pkg.Foo helper",
+		BodyText:   "pkg.Foo helper implemented by pkg.Bar",
+		Verified:   true,
+	}, []model.ChunkSymbolLink{
+		{ChunkID: "doc:pkg-bar", SymbolID: idBar, Role: "describes", Weight: 1.0, Provenance: "auto"},
+	}); err != nil {
+		t.Fatalf("IndexChunk: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, bridge, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// (a) Exact short-circuit skips FTS/Vector pollution and defaults to compact output (0 Bodies, 0 RelatedTests).
+	res, err := eng.Locate(ctx, composer.LocateRequest{Query: "pkg.Foo", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(pkg.Foo, exact): %v", err)
+	}
+	if res.Abstained {
+		t.Fatalf("unexpected abstention for pkg.Foo: %s", res.AbstainReason)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Symbol.SymbolID != idFoo || res.Matches[0].MatchSrc != "exact" {
+		t.Fatalf("expected ONLY production pkg.Foo via exact short-circuit, got %+v", res.Matches)
+	}
+	if len(res.Card.Bodies) != 0 {
+		t.Fatalf("expected 0 Bodies by default on Locate, got %d", len(res.Card.Bodies))
+	}
+	if len(res.Card.RelatedTests) != 0 || len(res.RelatedTests) != 0 {
+		t.Fatalf("expected 0 RelatedTests by default on Locate, got card=%+v res=%+v", res.Card.RelatedTests, res.RelatedTests)
+	}
+	doc, err := wire.Decode(res.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode compact Locate: %v", err)
+	}
+	if len(doc.Bodies) != 0 {
+		t.Fatalf("expected 0 Bodies in decoded CKX1 when IncludeBody=false, got %d", len(doc.Bodies))
+	}
+
+	// (b) IncludeBody=true emits anchored Bodies; IncludeTests=true emits RelatedTests.
+	resBody, err := eng.Locate(ctx, composer.LocateRequest{Query: "pkg.Foo", Kind: "exact", IncludeBody: true})
+	if err != nil {
+		t.Fatalf("Locate(IncludeBody=true): %v", err)
+	}
+	if len(resBody.Card.Bodies) != 1 || len(resBody.Card.Bodies[0].Lines) == 0 {
+		t.Fatalf("expected 1 anchored Body when IncludeBody=true, got %+v", resBody.Card.Bodies)
+	}
+	if len(resBody.RelatedTests) != 0 {
+		t.Fatalf("expected 0 RelatedTests when IncludeTests=false, got %+v", resBody.RelatedTests)
+	}
+	resTests, err := eng.Locate(ctx, composer.LocateRequest{Query: "pkg.Foo", Kind: "exact", IncludeTests: true})
+	if err != nil {
+		t.Fatalf("Locate(IncludeTests=true): %v", err)
+	}
+	if len(resTests.RelatedTests) != 1 || !strings.Contains(resTests.RelatedTests[0].QName, "TestPkgFoo") {
+		t.Fatalf("expected TestPkgFoo in RelatedTests when IncludeTests=true, got %+v", resTests.RelatedTests)
+	}
+
+	// (c) Case-sensitive preference (Sign vs sign) and LayerProduction preference over LayerOutside.
+	resSignUpper, err := eng.Locate(ctx, composer.LocateRequest{Query: "Sign", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(Sign): %v", err)
+	}
+	if len(resSignUpper.Matches) != 1 || resSignUpper.Matches[0].Symbol.SymbolID != idSignUpper {
+		t.Fatalf("expected ONLY production Sign (no sign, no outside stub), got %+v", resSignUpper.Matches)
+	}
+	resSignLower, err := eng.Locate(ctx, composer.LocateRequest{Query: "sign", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(sign): %v", err)
+	}
+	if len(resSignLower.Matches) != 1 || resSignLower.Matches[0].Symbol.SymbolID != idSignLower {
+		t.Fatalf("expected ONLY production sign (no Sign, no outside stub), got %+v", resSignLower.Matches)
+	}
+
+	// (d) Fallback to FTS when exact symbol does not exist, while preserving honest abstention on unknown exported symbols.
+	resFTSFallback, err := eng.Locate(ctx, composer.LocateRequest{Query: "reorganization", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(reorganization, exact): %v", err)
+	}
+	if resFTSFallback.Abstained || len(resFTSFallback.Matches) == 0 {
+		t.Fatalf("expected FTS fallback match for reorganization, got %+v", resFTSFallback)
+	}
+	if resFTSFallback.Matches[0].Symbol.SymbolID != idBaz {
+		t.Fatalf("expected pkg.Baz from FTS fallback, got %+v", resFTSFallback.Matches)
+	}
+	resMiss, err := eng.Locate(ctx, composer.LocateRequest{Query: "NoSuchExportedSymbolV2", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(NoSuchExportedSymbolV2, exact): %v", err)
+	}
+	if !resMiss.Abstained {
+		t.Fatalf("expected honest abstention for missing exported symbol, got %+v", resMiss)
+	}
+}
+
+func TestComputeImpact_MultiLinePreservationAndCompactDepth1(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p1impact", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fTarget := identity.FileID(vg, "pkg/target.go")
+	fMulti := identity.FileID(vg, "pkg/multi.go")
+	blobs := []model.FileBlob{
+		{FileID: fTarget, ViewGen: vg, FilePath: "pkg/target.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc TargetFn() {}\n")},
+		{FileID: fMulti, ViewGen: vg, FilePath: "pkg/multi.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc MultiCaller() {}\n")},
+	}
+	const extraCallers = 60
+	extraFileIDs := make([]int64, extraCallers)
+	for i := 0; i < extraCallers; i++ {
+		p := fmt.Sprintf("pkg/c%02d.go", i)
+		extraFileIDs[i] = identity.FileID(vg, p)
+		blobs = append(blobs, model.FileBlob{
+			FileID:   extraFileIDs[i],
+			ViewGen:  vg,
+			FilePath: p,
+			Language: "go",
+			Layer:    model.LayerProduction,
+			Content:  []byte(fmt.Sprintf("package pkg\nfunc Caller%02d() {}\n", i)),
+		})
+	}
+	if err := st.InsertFileBlobs(blobs); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idTarget := "go:pkg:TargetFn"
+	idMulti := "go:pkg:MultiCaller"
+	longSig := "func Caller(ctx context.Context, cfg *Config, state *State, optA string, optB string, optC int64) (Result, error)"
+
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idTarget), ViewGen: vg, SymbolID: idTarget, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "TargetFn", SimpleName: "TargetFn", QualifiedName: "pkg.TargetFn", FileID: fTarget,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func TargetFn()",
+		},
+		{
+			SymPK: identity.SymPK(idMulti), ViewGen: vg, SymbolID: idMulti, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "MultiCaller", SimpleName: "MultiCaller", QualifiedName: "pkg.MultiCaller", FileID: fMulti,
+			StartLine: 10, EndLine: 50, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: longSig,
+		},
+	}
+	edges := []model.Edge{
+		// Inserted out of order + duplicate + zero line + test edge to verify sorting, dedup, and filtering.
+		{ViewGen: vg, SrcPK: identity.SymPK(idMulti), DstPK: identity.SymPK(idTarget), KindID: model.EdgeCalls, Line: 42, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idMulti), DstPK: identity.SymPK(idTarget), KindID: model.EdgeCalls, Line: 15, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idMulti), DstPK: identity.SymPK(idTarget), KindID: model.EdgeCalls, Line: 27, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idMulti), DstPK: identity.SymPK(idTarget), KindID: model.EdgeCalls, Line: 27, Provenance: model.TierASTStructural},
+		{ViewGen: vg, SrcPK: identity.SymPK(idMulti), DstPK: identity.SymPK(idTarget), KindID: model.EdgeCalls, Line: 0, Provenance: model.TierASTStructural},
+		{ViewGen: vg, SrcPK: identity.SymPK(idMulti), DstPK: identity.SymPK(idTarget), KindID: model.EdgeTests, Line: 99, Provenance: model.TierASTStructural, IsCrossLayer: true},
+	}
+	for i := 0; i < extraCallers; i++ {
+		cid := fmt.Sprintf("go:pkg:Caller%02d", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(cid), ViewGen: vg, SymbolID: cid, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: fmt.Sprintf("Caller%02d", i), SimpleName: fmt.Sprintf("Caller%02d", i),
+			QualifiedName: fmt.Sprintf("pkg.Caller%02d", i), FileID: extraFileIDs[i],
+			StartLine: 2, EndLine: 4, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: longSig,
+		})
+		edges = append(edges, model.Edge{
+			ViewGen: vg, SrcPK: identity.SymPK(cid), DstPK: identity.SymPK(idTarget),
+			KindID: model.EdgeCalls, Line: 3, Provenance: model.TierCompilerVerified,
+		})
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	res1, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "pkg.TargetFn", Depth: 1, BudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("ComputeImpact(depth=1): %v", err)
+	}
+	if res1.Abstained {
+		t.Fatalf("unexpected abstention: %+v", res1)
+	}
+	if res1.UsedTokens > 2800 {
+		t.Fatalf("UsedTokens = %d > 2800", res1.UsedTokens)
+	}
+	if len(res1.Card.Relations) != extraCallers+1 {
+		t.Fatalf("expected all %d direct callers preserved at depth=1, got %d", extraCallers+1, len(res1.Card.Relations))
+	}
+
+	var multiRel *wire.Relation
+	for i := range res1.Card.Relations {
+		r := &res1.Card.Relations[i]
+		if r.ElidedSummary != "" {
+			t.Fatalf("expected empty ElidedSummary at depth=1, got %q on %+v", r.ElidedSummary, *r)
+		}
+		if strings.Contains(r.SrcQName, "MultiCaller") {
+			multiRel = r
+		}
+	}
+	if multiRel == nil {
+		t.Fatalf("MultiCaller relation missing in depth=1 card")
+	}
+	if multiRel.FromLine != 15 {
+		t.Fatalf("MultiCaller.FromLine = %d, want 15", multiRel.FromLine)
+	}
+	wantLines := []int{15, 27, 42}
+	if len(multiRel.FromLines) != len(wantLines) {
+		t.Fatalf("MultiCaller.FromLines = %v, want %v", multiRel.FromLines, wantLines)
+	}
+	for i, w := range wantLines {
+		if multiRel.FromLines[i] != w {
+			t.Fatalf("MultiCaller.FromLines = %v, want %v", multiRel.FromLines, wantLines)
+		}
+	}
+
+	doc1, err := wire.Decode(res1.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(depth=1): %v", err)
+	}
+	var relSec *wire.Section
+	for i := range doc1.Sections {
+		if doc1.Sections[i].Name == "relations" {
+			relSec = &doc1.Sections[i]
+			break
+		}
+	}
+	if relSec == nil {
+		t.Fatalf("missing relations section in CKX1")
+	}
+	fieldIdx := make(map[string]int, len(relSec.Fields))
+	for i, f := range relSec.Fields {
+		fieldIdx[f] = i
+	}
+	if _, hasElided := fieldIdx["elided_summary"]; hasElided {
+		t.Fatalf("depth=1 relations must omit elided_summary column, got fields %v", relSec.Fields)
+	}
+	linesCol, hasLines := fieldIdx["lines"]
+	if !hasLines || linesCol != len(relSec.Fields)-1 {
+		t.Fatalf("expected trailing 'lines' column, got fields %v", relSec.Fields)
+	}
+	fromLineCol := fieldIdx["from_line"]
+	srcQCol := fieldIdx["src_qname"]
+	foundMultiRow := false
+	for _, row := range relSec.Rows {
+		if strings.Contains(row[srcQCol], "MultiCaller") {
+			foundMultiRow = true
+			if row[fromLineCol] != "15" {
+				t.Fatalf("CKX1 from_line = %q, want integer \"15\"", row[fromLineCol])
+			}
+			if row[linesCol] != "15,27,42" {
+				t.Fatalf("CKX1 lines = %q, want \"15,27,42\"", row[linesCol])
+			}
+		}
+	}
+	if !foundMultiRow {
+		t.Fatalf("MultiCaller row not found in decoded CKX1 relations")
+	}
+
+	// Depth >= 2 keeps ElidedSummary populated (emitting the elided_summary column in CKX1).
+	res2, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "pkg.TargetFn", Depth: 2, BudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("ComputeImpact(depth=2): %v", err)
+	}
+	hasNonEmptyElided := false
+	for _, r := range res2.Card.Relations {
+		if r.ElidedSummary != "" {
+			hasNonEmptyElided = true
+			break
+		}
+	}
+	if !hasNonEmptyElided {
+		t.Fatalf("expected non-empty ElidedSummary at depth=2")
+	}
+	doc2, err := wire.Decode(res2.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(depth=2): %v", err)
+	}
+	foundElidedCol := false
+	for _, sec := range doc2.Sections {
+		if sec.Name == "relations" {
+			for _, f := range sec.Fields {
+				if f == "elided_summary" {
+					foundElidedCol = true
+				}
+			}
+		}
+	}
+	if !foundElidedCol {
+		t.Fatalf("expected elided_summary column at depth=2")
+	}
+}
+
+func TestLookupAndImpact_SiteForm_AmbiguityAndLocateMetadata(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p1ambig", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fA := identity.FileID(vg, "a/pkg/handler.go")
+	fB := identity.FileID(vg, "b/pkg/handler.go")
+	fInit := identity.FileID(vg, "a/pkg/init.go")
+	fWork := identity.FileID(vg, "a/pkg/worker.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fA, ViewGen: vg, FilePath: "a/pkg/handler.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc Handle() {}\n")},
+		{FileID: fB, ViewGen: vg, FilePath: "b/pkg/handler.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc Handle() {}\n")},
+		{FileID: fInit, ViewGen: vg, FilePath: "a/pkg/init.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc init() {}\n")},
+		{FileID: fWork, ViewGen: vg, FilePath: "a/pkg/worker.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc UniqueWorker() {}\n")},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idA := "go:example.com/a/pkg:Handle"
+	idA2 := "go:example.com/a/pkg:Handle@a/pkg/handler.go:45"
+	idB := "go:example.com/b/pkg:Handle"
+	idAt := "go:example.com/a/pkg:init@a/pkg/init.go:1"
+	idUnique := "go:example.com/a/pkg:UniqueWorker"
+	idCallerA := "go:example.com/a/pkg:CallerA"
+	idCallerB := "go:example.com/b/pkg:CallerB"
+
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idA), ViewGen: vg, SymbolID: idA, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Handle", SimpleName: "Handle", QualifiedName: "pkg.Handle", FileID: fA,
+			StartLine: 12, EndLine: 20, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			InDegree: 10, Authority: 0.90,
+		},
+		{
+			SymPK: identity.SymPK(idA2), ViewGen: vg, SymbolID: idA2, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Handle", SimpleName: "Handle", QualifiedName: "pkg.Handle", FileID: fA,
+			StartLine: 45, EndLine: 50, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			InDegree: 1, Authority: 0.20,
+		},
+		{
+			SymPK: identity.SymPK(idB), ViewGen: vg, SymbolID: idB, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Handle", SimpleName: "Handle", QualifiedName: "pkg.Handle", FileID: fB,
+			StartLine: 30, EndLine: 40, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			InDegree: 2, Authority: 0.40,
+		},
+		{
+			SymPK: identity.SymPK(idAt), ViewGen: vg, SymbolID: idAt, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "init", SimpleName: "init", QualifiedName: "pkg.init", FileID: fInit,
+			StartLine: 1, EndLine: 5, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idUnique), ViewGen: vg, SymbolID: idUnique, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "UniqueWorker", SimpleName: "UniqueWorker", QualifiedName: "pkg.UniqueWorker", FileID: fWork,
+			StartLine: 5, EndLine: 10, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idCallerA), ViewGen: vg, SymbolID: idCallerA, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "CallerA", SimpleName: "CallerA", QualifiedName: "pkg.CallerA", FileID: fA,
+			StartLine: 60, EndLine: 70, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idCallerB), ViewGen: vg, SymbolID: idCallerB, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "CallerB", SimpleName: "CallerB", QualifiedName: "pkg.CallerB", FileID: fB,
+			StartLine: 50, EndLine: 60, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+	}
+	edges := []model.Edge{
+		{ViewGen: vg, SrcPK: identity.SymPK(idCallerA), DstPK: identity.SymPK(idA), KindID: model.EdgeCalls, Line: 62, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idCallerA), DstPK: identity.SymPK(idA2), KindID: model.EdgeCalls, Line: 64, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idCallerB), DstPK: identity.SymPK(idB), KindID: model.EdgeCalls, Line: 52, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idCallerA), DstPK: identity.SymPK(idAt), KindID: model.EdgeCalls, Line: 66, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idCallerA), DstPK: identity.SymPK(idUnique), KindID: model.EdgeCalls, Line: 68, Provenance: model.TierCompilerVerified},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// (d) Locate(kind="exact") sets ambiguous=true & candidates=N when len(cardCore) > 1.
+	locAmbig, err := eng.Locate(ctx, composer.LocateRequest{Query: "Handle", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(Handle, exact): %v", err)
+	}
+	if locAmbig.Abstained || len(locAmbig.Card.Core) != 3 {
+		t.Fatalf("expected 3 Handle candidates in Locate, got abstained=%v core=%d", locAmbig.Abstained, len(locAmbig.Card.Core))
+	}
+	if locAmbig.Card.Header.Extra["ambiguous"] != "true" || locAmbig.Card.Header.Extra["candidates"] != "3" {
+		t.Fatalf("expected ambiguous=true candidates=3 in Locate header extra, got %+v", locAmbig.Card.Header.Extra)
+	}
+	locDoc, err := wire.Decode(locAmbig.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(Locate): %v", err)
+	}
+	if locDoc.Header.Extra["ambiguous"] != "true" || locDoc.Header.Extra["candidates"] != "3" {
+		t.Fatalf("decoded CKX1 header extra = %+v, want ambiguous=true candidates=3", locDoc.Header.Extra)
+	}
+
+	// Locate with site-form resolves uniquely without ambiguous metadata.
+	locSite, err := eng.Locate(ctx, composer.LocateRequest{Query: "pkg.Handle@b/pkg/handler.go:30", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(site-form): %v", err)
+	}
+	if locSite.Abstained || len(locSite.Matches) != 1 || locSite.Matches[0].Symbol.SymbolID != idB {
+		t.Fatalf("expected unique site-form Locate match idB, got %+v", locSite.Matches)
+	}
+	if locSite.Card.Header.Extra["ambiguous"] != "" {
+		t.Fatalf("did not expect ambiguous header on unique site-form Locate, got %+v", locSite.Card.Header.Extra)
+	}
+
+	// (c) ComputeImpact on ambiguous bare name returns compact disambiguation card.
+	impAmbig, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "Handle"})
+	if err != nil {
+		t.Fatalf("ComputeImpact(Handle): %v", err)
+	}
+	if impAmbig.Abstained {
+		t.Fatalf("expected non-abstained disambiguation card for ambiguous bare name")
+	}
+	if impAmbig.Card.Header.Mode != "ambiguous" || impAmbig.Card.Header.Extra["ambiguous"] != "true" || impAmbig.Card.Header.Extra["candidates"] != "3" {
+		t.Fatalf("unexpected ambiguous impact header: %+v", impAmbig.Card.Header)
+	}
+	if len(impAmbig.Card.Core) != 3 || len(impAmbig.Card.Relations) != 0 {
+		t.Fatalf("expected 3 core rows and 0 relations in ambiguous impact card, got core=%d rel=%d", len(impAmbig.Card.Core), len(impAmbig.Card.Relations))
+	}
+	if impAmbig.Card.Core[0].ID != idA {
+		t.Fatalf("expected highest authority/in_degree candidate idA first, got %s", impAmbig.Card.Core[0].ID)
+	}
+	if len(impAmbig.Card.Unknowns) == 0 || !strings.Contains(impAmbig.Card.Unknowns[0], "qname@file:line") {
+		t.Fatalf("expected disambiguation guidance in Unknowns, got %v", impAmbig.Card.Unknowns)
+	}
+	if _, err := wire.Decode(impAmbig.CKX1); err != nil {
+		t.Fatalf("wire.Decode(ambiguous impact): %v", err)
+	}
+
+	// Ambiguous qualified name shared by two packages also returns disambiguation card.
+	impQualAmbig, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "pkg.Handle"})
+	if err != nil {
+		t.Fatalf("ComputeImpact(pkg.Handle): %v", err)
+	}
+	if impQualAmbig.Card.Header.Mode != "ambiguous" || len(impQualAmbig.Card.Core) != 3 {
+		t.Fatalf("expected ambiguous card for pkg.Handle across 2 packages, got mode=%s core=%d", impQualAmbig.Card.Header.Mode, len(impQualAmbig.Card.Core))
+	}
+
+	// Site-form `<qname>@<file>:<line>` disambiguates directly (exact line & closest line).
+	impSiteB, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "pkg.Handle@b/pkg/handler.go:30", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(site exact): %v", err)
+	}
+	if impSiteB.Abstained || impSiteB.TargetSymbol.SymbolID != idB || len(impSiteB.Card.Relations) != 1 {
+		t.Fatalf("expected idB with 1 caller, got abstained=%v id=%s rel=%d", impSiteB.Abstained, impSiteB.TargetSymbol.SymbolID, len(impSiteB.Card.Relations))
+	}
+
+	impSiteClosest, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "Handle@a/pkg/handler.go:14", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(site closest): %v", err)
+	}
+	if impSiteClosest.Abstained || impSiteClosest.TargetSymbol.SymbolID != idA {
+		t.Fatalf("expected closest line match idA (line 12 vs 45 for @14), got abstained=%v id=%s", impSiteClosest.Abstained, impSiteClosest.TargetSymbol.SymbolID)
+	}
+
+	impSiteExact45, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "Handle@a/pkg/handler.go:45", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(site exact 45): %v", err)
+	}
+	if impSiteExact45.Abstained || impSiteExact45.TargetSymbol.SymbolID != idA2 {
+		t.Fatalf("expected exact line 45 match idA2, got abstained=%v id=%s", impSiteExact45.Abstained, impSiteExact45.TargetSymbol.SymbolID)
+	}
+
+	// Canonical SymbolID containing `@` matches directly in Step 1.
+	impCanonicalAt, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: idAt, Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(canonical ID with @): %v", err)
+	}
+	if impCanonicalAt.Abstained || impCanonicalAt.TargetSymbol.SymbolID != idAt {
+		t.Fatalf("expected canonical ID with @ to match idAt directly, got abstained=%v id=%s", impCanonicalAt.Abstained, impCanonicalAt.TargetSymbol.SymbolID)
+	}
+
+	// Unique bare name resolves directly without ambiguity.
+	impUnique, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "UniqueWorker", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(UniqueWorker): %v", err)
+	}
+	if impUnique.Abstained || impUnique.Card.Header.Mode != "d1" || impUnique.TargetSymbol.SymbolID != idUnique {
+		t.Fatalf("expected unique bare name resolution for UniqueWorker, got mode=%s id=%s", impUnique.Card.Header.Mode, impUnique.TargetSymbol.SymbolID)
+	}
+}
+
+func TestComposer_GeneratedLayerParityAndSelfRecursiveImpact(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p2gen", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fProd := identity.FileID(vg, "pkg/core.go")
+	fGen := identity.FileID(vg, "pkg/gen_header_json.go")
+	fTest := identity.FileID(vg, "pkg/core_test.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fProd, ViewGen: vg, FilePath: "pkg/core.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc SelfRecurse(n int) int { return SelfRecurse(n-1) }\nfunc ProdCaller() {}\n")},
+		{FileID: fGen, ViewGen: vg, FilePath: "pkg/gen_header_json.go", Language: "go", Layer: model.LayerGenerated, Content: []byte("package pkg\nfunc MarshalHeaderJSON() {}\nfunc GenCaller() {}\n")},
+		{FileID: fTest, ViewGen: vg, FilePath: "pkg/core_test.go", Language: "go", Layer: model.LayerTest, Content: []byte("package pkg\nfunc TestGenOnly() {}\n")},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idSelf := "go:example.com/pkg:SelfRecurse"
+	idProdCaller := "go:example.com/pkg:ProdCaller"
+	idGenTarget := "go:example.com/pkg:MarshalHeaderJSON"
+	idGenCaller := "go:example.com/pkg:GenCaller"
+	idGenStub := "go:outside:MarshalHeaderJSON"
+	idTestCaller := "go:example.com/pkg:TestGenOnly"
+
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idSelf), ViewGen: vg, SymbolID: idSelf, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "SelfRecurse", SimpleName: "SelfRecurse", QualifiedName: "pkg.SelfRecurse", FileID: fProd,
+			StartLine: 2, EndLine: 6, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idProdCaller), ViewGen: vg, SymbolID: idProdCaller, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "ProdCaller", SimpleName: "ProdCaller", QualifiedName: "pkg.ProdCaller", FileID: fProd,
+			StartLine: 8, EndLine: 10, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idGenTarget), ViewGen: vg, SymbolID: idGenTarget, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "MarshalHeaderJSON", SimpleName: "MarshalHeaderJSON", QualifiedName: "pkg.MarshalHeaderJSON", FileID: fGen,
+			StartLine: 2, EndLine: 4, Layer: model.LayerGenerated, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idGenCaller), ViewGen: vg, SymbolID: idGenCaller, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "GenCaller", SimpleName: "GenCaller", QualifiedName: "pkg.GenCaller", FileID: fGen,
+			StartLine: 5, EndLine: 7, Layer: model.LayerGenerated, Provenance: model.TierCompilerVerified,
+		},
+		{
+			SymPK: identity.SymPK(idGenStub), ViewGen: vg, SymbolID: idGenStub, Language: "go", Kind: "external", LangKind: "Function",
+			Name: "MarshalHeaderJSON", SimpleName: "MarshalHeaderJSON", QualifiedName: "outside.MarshalHeaderJSON", FileID: 0,
+			Layer: model.LayerOutside, Provenance: model.TierASTStructural,
+		},
+		{
+			SymPK: identity.SymPK(idTestCaller), ViewGen: vg, SymbolID: idTestCaller, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "TestGenOnly", SimpleName: "TestGenOnly", QualifiedName: "pkg.TestGenOnly", FileID: fTest,
+			StartLine: 2, EndLine: 2, Layer: model.LayerTest, Provenance: model.TierCompilerVerified,
+		},
+	}
+
+	edges := []model.Edge{
+		// Self-recursive call (Line=4 != StartLine=2) + degenerate self-edge on StartLine=2 (must be skipped).
+		{ViewGen: vg, SrcPK: identity.SymPK(idSelf), DstPK: identity.SymPK(idSelf), KindID: model.EdgeCalls, Line: 4, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idSelf), DstPK: identity.SymPK(idSelf), KindID: model.EdgeCalls, Line: 2, Provenance: model.TierCompilerVerified},
+		// ProdCaller -> SelfRecurse, GenCaller -> SelfRecurse.
+		{ViewGen: vg, SrcPK: identity.SymPK(idProdCaller), DstPK: identity.SymPK(idSelf), KindID: model.EdgeCalls, Line: 9, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idGenCaller), DstPK: identity.SymPK(idSelf), KindID: model.EdgeCalls, Line: 6, Provenance: model.TierCompilerVerified},
+		// ProdCaller -> MarshalHeaderJSON (LayerGenerated).
+		{ViewGen: vg, SrcPK: identity.SymPK(idProdCaller), DstPK: identity.SymPK(idGenTarget), KindID: model.EdgeCalls, Line: 9, Provenance: model.TierCompilerVerified},
+		// Test edge remains cross-layer and excluded from D1.
+		{ViewGen: vg, SrcPK: identity.SymPK(idTestCaller), DstPK: identity.SymPK(idGenTarget), KindID: model.EdgeTests, Line: 2, Provenance: model.TierCompilerVerified, IsCrossLayer: true},
+	}
+
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// 1. Locate (default layer=production) finds LayerGenerated symbol and prefers it over LayerOutside stub.
+	locGen, err := eng.Locate(ctx, composer.LocateRequest{Query: "MarshalHeaderJSON", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(MarshalHeaderJSON): %v", err)
+	}
+	if locGen.Abstained || len(locGen.Matches) != 1 || locGen.Matches[0].Symbol.SymbolID != idGenTarget {
+		t.Fatalf("expected unique LayerGenerated match over LayerOutside stub, got abstained=%v matches=%+v", locGen.Abstained, locGen.Matches)
+	}
+
+	// Test-layer symbol remains excluded under default production layer.
+	locTest, err := eng.Locate(ctx, composer.LocateRequest{Query: "TestGenOnly", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(TestGenOnly): %v", err)
+	}
+	if !locTest.Abstained {
+		t.Fatalf("expected TestGenOnly to be excluded under production layer, got %+v", locTest.Matches)
+	}
+
+	// 2. ComputeImpact on LayerGenerated target resolves and lists production D1 caller (excluding LayerTest).
+	impGen, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "MarshalHeaderJSON", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(MarshalHeaderJSON): %v", err)
+	}
+	if impGen.Abstained || impGen.TargetSymbol.SymbolID != idGenTarget {
+		t.Fatalf("expected MarshalHeaderJSON impact resolution, got abstained=%v sym=%s", impGen.Abstained, impGen.TargetSymbol.SymbolID)
+	}
+	if len(impGen.D1Callers) != 1 || impGen.D1Callers[0].SymbolID != idProdCaller {
+		t.Fatalf("expected D1Callers=[ProdCaller], got %+v", impGen.D1Callers)
+	}
+
+	// 3. ComputeImpact on SelfRecurse has reach_index entry (ProdCaller + GenCaller) AND unions self-recursive call (Line=4).
+	impSelf, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "SelfRecurse", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(SelfRecurse): %v", err)
+	}
+	if impSelf.Abstained {
+		t.Fatalf("unexpected abstention for SelfRecurse")
+	}
+	d1IDs := make(map[string]bool)
+	for _, c := range impSelf.D1Callers {
+		d1IDs[c.SymbolID] = true
+	}
+	if !d1IDs[idSelf] || !d1IDs[idProdCaller] || !d1IDs[idGenCaller] {
+		t.Fatalf("expected D1Callers to union SelfRecurse, ProdCaller, and GenCaller; got %+v", d1IDs)
+	}
+	foundSelfRel := false
+	for _, rel := range impSelf.Card.Relations {
+		if rel.SrcQName == "example.com/pkg.SelfRecurse" && rel.TargetQName == "example.com/pkg.SelfRecurse" {
+			foundSelfRel = true
+			if len(rel.FromLines) != 1 || rel.FromLines[0] != 4 {
+				t.Fatalf("expected self-edge FromLines=[4] (skipping StartLine=2), got %v", rel.FromLines)
+			}
+		}
+	}
+	if !foundSelfRel {
+		t.Fatalf("expected self-recursive relation in ComputeImpact card, got %+v", impSelf.Card.Relations)
+	}
+}
+
+func TestComposer_DeclaredPkgAttrsJSONQualifierMatching(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p2pkg", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fMain := identity.FileID(vg, "cmd/gstable/traverse.go")
+	fEngine := identity.FileID(vg, "consensus/wbft/engine/finalize.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fMain, ViewGen: vg, FilePath: "cmd/gstable/traverse.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package main\nfunc traverseRawState() {}\n")},
+		{FileID: fEngine, ViewGen: vg, FilePath: "consensus/wbft/engine/finalize.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package wbftengine\ntype Engine struct{}\nfunc (e *Engine) processFinalize() {}\nfunc runFinalize(e *Engine) { e.processFinalize() }\n")},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idMainFn := "go:cmd/gstable:traverseRawState"
+	idEngType := "go:consensus/wbft/engine:Engine"
+	idEngMethod := "go:consensus/wbft/engine:(*Engine).processFinalize"
+	idEngHelper := "go:consensus/wbft/engine:runFinalize"
+
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idMainFn), ViewGen: vg, SymbolID: idMainFn, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "traverseRawState", SimpleName: "traverseRawState", QualifiedName: "cmd/gstable:traverseRawState", FileID: fMain,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			AttrsJSON: `{"pkg":"main"}`,
+		},
+		{
+			SymPK: identity.SymPK(idEngType), ViewGen: vg, SymbolID: idEngType, Language: "go", Kind: "type", LangKind: "Struct",
+			Name: "Engine", SimpleName: "Engine", QualifiedName: "consensus/wbft/engine:Engine", FileID: fEngine,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			AttrsJSON: `{"pkg":"wbftengine"}`,
+		},
+		{
+			SymPK: identity.SymPK(idEngMethod), ViewGen: vg, SymbolID: idEngMethod, Language: "go", Kind: "callable", LangKind: "Method",
+			Name: "processFinalize", SimpleName: "processFinalize", QualifiedName: "consensus/wbft/engine:(*Engine).processFinalize", FileID: fEngine,
+			StartLine: 3, EndLine: 3, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			AttrsJSON: `{"pkg":"wbftengine"}`,
+		},
+		{
+			SymPK: identity.SymPK(idEngHelper), ViewGen: vg, SymbolID: idEngHelper, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "runFinalize", SimpleName: "runFinalize", QualifiedName: "consensus/wbft/engine:runFinalize", FileID: fEngine,
+			StartLine: 4, EndLine: 4, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			AttrsJSON: `{"pkg":"wbftengine"}`,
+		},
+	}
+	edges := []model.Edge{
+		{ViewGen: vg, SrcPK: identity.SymPK(idEngHelper), DstPK: identity.SymPK(idEngMethod), KindID: model.EdgeCalls, Line: 4, Provenance: model.TierCompilerVerified},
+		{ViewGen: vg, SrcPK: identity.SymPK(idEngHelper), DstPK: identity.SymPK(idMainFn), KindID: model.EdgeCalls, Line: 4, Provenance: model.TierCompilerVerified},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Single-segment declared pkg qualifier: main.traverseRawState & wbftengine.processFinalize.
+	for _, tc := range []struct {
+		query  string
+		wantID string
+	}{
+		{"main.traverseRawState", idMainFn},
+		{"wbftengine.processFinalize", idEngMethod},
+		{"wbftengine.Engine.processFinalize", idEngMethod},
+		{"wbftengine.(*Engine).processFinalize", idEngMethod},
+	} {
+		loc, err := eng.Locate(ctx, composer.LocateRequest{Query: tc.query, Kind: "exact"})
+		if err != nil {
+			t.Fatalf("Locate(%q): %v", tc.query, err)
+		}
+		if loc.Abstained || len(loc.Matches) != 1 || loc.Matches[0].Symbol.SymbolID != tc.wantID {
+			t.Fatalf("Locate(%q): got abstained=%v matches=%+v, want %s", tc.query, loc.Abstained, loc.Matches, tc.wantID)
+		}
+		imp, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: tc.query, Depth: 1})
+		if err != nil {
+			t.Fatalf("ComputeImpact(%q): %v", tc.query, err)
+		}
+		if imp.Abstained || imp.TargetSymbol.SymbolID != tc.wantID {
+			t.Fatalf("ComputeImpact(%q): got abstained=%v target=%s, want %s", tc.query, imp.Abstained, imp.TargetSymbol.SymbolID, tc.wantID)
+		}
+		if len(imp.D1Callers) != 1 || imp.D1Callers[0].SymbolID != idEngHelper {
+			t.Fatalf("ComputeImpact(%q): D1Callers=%+v, want [runFinalize]", tc.query, imp.D1Callers)
+		}
+	}
+
+	// Negative checks: wrong receiver type or nonexistent pkg-type combo must abstain.
+	for _, bad := range []string{"wbftengine.WrongType.processFinalize", "wbftengine.Engine.runFinalize"} {
+		loc, err := eng.Locate(ctx, composer.LocateRequest{Query: bad, Kind: "exact"})
+		if err != nil {
+			t.Fatalf("Locate(%q): %v", bad, err)
+		}
+		if !loc.Abstained {
+			t.Fatalf("expected Locate(%q) to abstain, got %+v", bad, loc.Matches)
+		}
+	}
+}
+
+func TestComputeImpact_BudgetTrimClearsElidedSummaryBeforeDroppingRelations(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p2trim", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fTarget := identity.FileID(vg, "pkg/target.go")
+	blobs := []model.FileBlob{
+		{FileID: fTarget, ViewGen: vg, FilePath: "pkg/target.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc CoreOp() {}\n")},
+	}
+	const numCallers = 12
+	callerFileIDs := make([]int64, numCallers)
+	for i := 0; i < numCallers; i++ {
+		p := fmt.Sprintf("pkg/c%02d.go", i)
+		callerFileIDs[i] = identity.FileID(vg, p)
+		blobs = append(blobs, model.FileBlob{
+			FileID:   callerFileIDs[i],
+			ViewGen:  vg,
+			FilePath: p,
+			Language: "go",
+			Layer:    model.LayerProduction,
+			Content:  []byte(fmt.Sprintf("package pkg\nfunc Caller%02d() {}\n", i)),
+		})
+	}
+	if err := st.InsertFileBlobs(blobs); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idTarget := "go:pkg:CoreOp"
+	longSig := "func CallerWithVerboseSignature(ctx context.Context, cfg *ServiceConfig, ledger *StateLedger, optAlpha string, optBeta string, optGamma uint64) (ExecutionReceipt, error)"
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idTarget), ViewGen: vg, SymbolID: idTarget, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "CoreOp", SimpleName: "CoreOp", QualifiedName: "pkg.CoreOp", FileID: fTarget,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: "func CoreOp()",
+		},
+	}
+	var edges []model.Edge
+	for i := 0; i < numCallers; i++ {
+		cid := fmt.Sprintf("go:pkg:Caller%02d", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(cid), ViewGen: vg, SymbolID: cid, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: fmt.Sprintf("Caller%02d", i), SimpleName: fmt.Sprintf("Caller%02d", i),
+			QualifiedName: fmt.Sprintf("pkg.Caller%02d", i), FileID: callerFileIDs[i],
+			StartLine: 2, EndLine: 4, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Signature: longSig,
+		})
+		edges = append(edges, model.Edge{
+			ViewGen: vg, SrcPK: identity.SymPK(cid), DstPK: identity.SymPK(idTarget),
+			KindID: model.EdgeCalls, Line: 3, Provenance: model.TierCompilerVerified,
+		})
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Unconstrained baseline at Depth=2 has 12 relations with long ElidedSummary.
+	fullRes, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "pkg.CoreOp", Depth: 2, BudgetTokens: 20000})
+	if err != nil {
+		t.Fatalf("ComputeImpact(full): %v", err)
+	}
+	if len(fullRes.Card.Relations) != numCallers {
+		t.Fatalf("expected %d relations, got %d", numCallers, len(fullRes.Card.Relations))
+	}
+	for _, r := range fullRes.Card.Relations {
+		if len(r.ElidedSummary) <= 64 {
+			t.Fatalf("expected long ElidedSummary > 64 chars in unconstrained baseline, got %q", r.ElidedSummary)
+		}
+	}
+
+	// Measure exact token size when all ElidedSummary fields are cleared, and verify
+	// that a budget right above that clears ElidedSummary without dropping any of the 12 relations.
+	clearedCard := fullRes.Card
+	clearedCard.Relations = append([]wire.Relation(nil), fullRes.Card.Relations...)
+	for i := range clearedCard.Relations {
+		clearedCard.Relations[i].ElidedSummary = ""
+	}
+	clearedTokens := composer.EstimateTokens(wire.FormatCard(clearedCard))
+	if clearedTokens >= fullRes.UsedTokens {
+		t.Fatalf("expected clearedTokens (%d) < fullTokens (%d)", clearedTokens, fullRes.UsedTokens)
+	}
+
+	clearBudget := clearedTokens + 4
+	clearRes, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "pkg.CoreOp", Depth: 2, BudgetTokens: clearBudget})
+	if err != nil {
+		t.Fatalf("ComputeImpact(clearBudget=%d): %v", clearBudget, err)
+	}
+	if clearRes.UsedTokens > clearBudget {
+		t.Fatalf("UsedTokens = %d > budget %d after header finalization", clearRes.UsedTokens, clearBudget)
+	}
+	if len(clearRes.Card.Relations) != numCallers {
+		t.Fatalf("expected all %d (>6) relations retained when clearing ElidedSummary fits budget, got %d", numCallers, len(clearRes.Card.Relations))
+	}
+	trimmedCount := 0
+	for _, r := range clearRes.Card.Relations {
+		if len(r.ElidedSummary) < len(longSig) {
+			trimmedCount++
+		}
+	}
+	if trimmedCount == 0 {
+		t.Fatalf("expected ElidedSummary trimming before dropping relations")
+	}
+
+	// Tighter budget below clearedTokens forces dropping rows down from 12, and MUST have
+	// cleared ALL ElidedSummary fields before dropping a single relation row.
+	dropBudget := clearedTokens - 40
+	dropRes, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "pkg.CoreOp", Depth: 2, BudgetTokens: dropBudget})
+	if err != nil {
+		t.Fatalf("ComputeImpact(dropBudget=%d): %v", dropBudget, err)
+	}
+	if dropRes.UsedTokens > dropBudget {
+		t.Fatalf("UsedTokens = %d > dropBudget %d after header finalization", dropRes.UsedTokens, dropBudget)
+	}
+	if len(dropRes.Card.Relations) >= numCallers || len(dropRes.Card.Relations) == 0 {
+		t.Fatalf("expected partial relation drop (0 < len < %d), got %d", numCallers, len(dropRes.Card.Relations))
+	}
+	for i, r := range dropRes.Card.Relations {
+		if r.ElidedSummary != "" {
+			t.Fatalf("relation[%d] still has ElidedSummary=%q after relation rows were dropped", i, r.ElidedSummary)
+		}
+	}
+	if _, err := wire.Decode(dropRes.CKX1); err != nil {
+		t.Fatalf("wire.Decode(dropRes): %v", err)
+	}
+}
+
+func TestLocate_ExactCompact_DeterministicOrderAndTotalCandidates(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3locate", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fSame := identity.FileID(vg, "pkg/multi_ops.go")
+	fOther := identity.FileID(vg, "pkg/alpha.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fSame, ViewGen: vg, FilePath: "pkg/multi_ops.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\n// 10 Process methods\n")},
+		{FileID: fOther, ViewGen: vg, FilePath: "pkg/alpha.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\n// 2 Process methods\n")},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	var syms []model.Symbol
+	// 10 exact SimpleName="Process" methods inside the SAME file (exceeds MaxPerFile=6).
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("go:example.com/pkg:(T%02d).Process", i)
+		auth := 0.10
+		inDeg := 1
+		switch i {
+		case 7:
+			auth = 0.90
+			inDeg = 2
+		case 3:
+			auth = 0.50
+			inDeg = 12
+		case 5:
+			auth = 0.50
+			inDeg = 4
+		}
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(id), ViewGen: vg, SymbolID: id, Language: "go", Kind: "callable", LangKind: "Method",
+			Name: "Process", SimpleName: "Process", QualifiedName: fmt.Sprintf("pkg.(T%02d).Process", i), FileID: fSame,
+			StartLine: 10 + i*5, EndLine: 13 + i*5, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Authority: auth, InDegree: inDeg,
+		})
+	}
+	// 2 more exact matches in pkg/alpha.go (tie on auth/inDeg -> FilePath ASC puts alpha.go before multi_ops.go!).
+	for i := 0; i < 2; i++ {
+		id := fmt.Sprintf("go:example.com/pkg:(A%02d).Process", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(id), ViewGen: vg, SymbolID: id, Language: "go", Kind: "callable", LangKind: "Method",
+			Name: "Process", SimpleName: "Process", QualifiedName: fmt.Sprintf("pkg.(A%02d).Process", i), FileID: fOther,
+			StartLine: 5 + i*5, EndLine: 8 + i*5, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Authority: 0.10, InDegree: 1,
+		})
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// 1. Limit=20 must bypass MaxPerFile=6 and return all 12 candidates deterministically.
+	allRes, err := eng.Locate(ctx, composer.LocateRequest{Query: "Process", Kind: "exact", Limit: 20})
+	if err != nil {
+		t.Fatalf("Locate(Limit=20): %v", err)
+	}
+	if allRes.Abstained || len(allRes.Matches) != 12 {
+		t.Fatalf("expected all 12 matches (MaxPerFile bypassed), got abstained=%v len=%d", allRes.Abstained, len(allRes.Matches))
+	}
+	if !allRes.Card.Compact {
+		t.Fatalf("expected Compact=true on default Locate without body")
+	}
+	if strings.Contains(allRes.CKX1, "# CORE_SYMBOLS") || strings.Contains(allRes.CKX1, "# UNKNOWNS:") {
+		t.Fatalf("expected no prose comments or empty UNKNOWNS footer in compact Locate:\n%s", allRes.CKX1)
+	}
+	docAll, err := wire.Decode(allRes.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(allRes): %v", err)
+	}
+	if docAll.Header.Layer != "" || docAll.Header.Config != "" || docAll.Header.BudgetTokens != 0 || docAll.Header.UsedTokens != 0 || docAll.Header.Hash != "" {
+		t.Fatalf("expected default/budget header fields omitted on untrimmed compact Locate, got %+v", docAll.Header)
+	}
+	if allRes.UsedTokens <= 0 || allRes.Card.Header.BudgetTokens != 2800 || allRes.Card.Header.Layer != "production" {
+		t.Fatalf("expected populated Go Header fields on LocateResult, got used=%d header=%+v", allRes.UsedTokens, allRes.Card.Header)
+	}
+	if _, hasTotal := docAll.Header.Extra["total_candidates"]; hasTotal {
+		t.Fatalf("did not expect total_candidates when Limit=20 >= 12, got %+v", docAll.Header.Extra)
+	}
+	var coreSec *wire.Section
+	for i := range docAll.Sections {
+		if docAll.Sections[i].Name == "core" {
+			coreSec = &docAll.Sections[i]
+			break
+		}
+	}
+	if coreSec == nil || len(coreSec.Fields) != 5 {
+		t.Fatalf("expected 5-column compact core section, got %+v", coreSec)
+	}
+
+	// Verify deterministic ordering: T07 (auth=0.90) -> T03 (auth=0.50, inDeg=12) -> T05 (auth=0.50, inDeg=4) -> A00, A01 (alpha.go) -> T00..
+	wantPrefix := []string{
+		"go:example.com/pkg:(T07).Process",
+		"go:example.com/pkg:(T03).Process",
+		"go:example.com/pkg:(T05).Process",
+		"go:example.com/pkg:(A00).Process",
+		"go:example.com/pkg:(A01).Process",
+		"go:example.com/pkg:(T00).Process",
+	}
+	for i, wantID := range wantPrefix {
+		if allRes.Matches[i].Symbol.SymbolID != wantID {
+			t.Fatalf("match[%d] = %s, want %s", i, allRes.Matches[i].Symbol.SymbolID, wantID)
+		}
+	}
+
+	// 2. Limit=5 caps results and emits total_candidates=12.
+	limRes, err := eng.Locate(ctx, composer.LocateRequest{Query: "Process", Kind: "exact", Limit: 5})
+	if err != nil {
+		t.Fatalf("Locate(Limit=5): %v", err)
+	}
+	if len(limRes.Matches) != 5 {
+		t.Fatalf("expected 5 matches for Limit=5, got %d", len(limRes.Matches))
+	}
+	docLim, err := wire.Decode(limRes.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(limRes): %v", err)
+	}
+	if docLim.Header.Extra["total_candidates"] != "12" || docLim.Header.Extra["candidates"] != "5" || docLim.Header.Extra["ambiguous"] != "true" {
+		t.Fatalf("unexpected header extra for Limit=5: %+v", docLim.Header.Extra)
+	}
+
+	// 3. Limit=1 still emits total_candidates=12 even when len(core)==1.
+	lim1Res, err := eng.Locate(ctx, composer.LocateRequest{Query: "Process", Kind: "exact", Limit: 1})
+	if err != nil {
+		t.Fatalf("Locate(Limit=1): %v", err)
+	}
+	docLim1, err := wire.Decode(lim1Res.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(lim1Res): %v", err)
+	}
+	if docLim1.Header.Extra["total_candidates"] != "12" {
+		t.Fatalf("expected total_candidates=12 on Limit=1, got %+v", docLim1.Header.Extra)
+	}
+}
+
+func TestComputeImpact_CompactDepth1_PaginationAndBudget(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3impact", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fTarget := identity.FileID(vg, "pkg/target.go")
+	blobs := []model.FileBlob{
+		{FileID: fTarget, ViewGen: vg, FilePath: "pkg/target.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc TargetOp() {}\n")},
+	}
+	const numCallers = 18
+	callerFileIDs := make([]int64, numCallers)
+	for i := 0; i < numCallers; i++ {
+		p := fmt.Sprintf("pkg/c%02d.go", i)
+		callerFileIDs[i] = identity.FileID(vg, p)
+		blobs = append(blobs, model.FileBlob{
+			FileID:   callerFileIDs[i],
+			ViewGen:  vg,
+			FilePath: p,
+			Language: "go",
+			Layer:    model.LayerProduction,
+			Content:  []byte(fmt.Sprintf("package pkg\nfunc Caller%02d() {}\n", i)),
+		})
+	}
+	if err := st.InsertFileBlobs(blobs); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idTarget := "go:pkg:TargetOp"
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idTarget), ViewGen: vg, SymbolID: idTarget, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "TargetOp", SimpleName: "TargetOp", QualifiedName: "pkg.TargetOp", FileID: fTarget,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+	}
+	var edges []model.Edge
+	for i := 0; i < numCallers; i++ {
+		cid := fmt.Sprintf("go:pkg:Caller%02d", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(cid), ViewGen: vg, SymbolID: cid, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: fmt.Sprintf("Caller%02d", i), SimpleName: fmt.Sprintf("Caller%02d", i),
+			QualifiedName: fmt.Sprintf("pkg.Caller%02d", i), FileID: callerFileIDs[i],
+			StartLine: 2, EndLine: 4, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		})
+		edges = append(edges, model.Edge{
+			ViewGen: vg, SrcPK: identity.SymPK(cid), DstPK: identity.SymPK(idTarget),
+			KindID: model.EdgeCalls, Line: 3, Provenance: model.TierCompilerVerified,
+		})
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// 1. Untrimmed depth=1 card uses Compact=true, omits d2/d3/comments/empty UNKNOWNS/default header fields.
+	resFull, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "pkg.TargetOp", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(depth=1): %v", err)
+	}
+	if !resFull.Card.Compact {
+		t.Fatalf("expected Compact=true for ComputeImpact(depth=1)")
+	}
+	if strings.Contains(resFull.CKX1, "# CORE_SYMBOLS") || strings.Contains(resFull.CKX1, "# SURROUNDING_GRAPH") || strings.Contains(resFull.CKX1, "# UNKNOWNS:") {
+		t.Fatalf("unexpected prose comment or empty UNKNOWNS in depth=1 card:\n%s", resFull.CKX1)
+	}
+	docFull, err := wire.Decode(resFull.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(resFull): %v", err)
+	}
+	if docFull.Header.Extra["d1"] != strconv.Itoa(numCallers) {
+		t.Fatalf("expected d1=%d, got %+v", numCallers, docFull.Header.Extra)
+	}
+	if _, hasD2 := docFull.Header.Extra["d2"]; hasD2 {
+		t.Fatalf("expected d2 omitted at depth=1, got %+v", docFull.Header.Extra)
+	}
+	if _, hasD3 := docFull.Header.Extra["d3"]; hasD3 {
+		t.Fatalf("expected d3 omitted at depth=1, got %+v", docFull.Header.Extra)
+	}
+	if docFull.Header.BudgetTokens != 0 || docFull.Header.UsedTokens != 0 || docFull.Header.Hash != "" {
+		t.Fatalf("expected budget/used/hash omitted on untrimmed compact depth=1 card, got %+v", docFull.Header)
+	}
+
+	// 2. Explicit Offset/Limit pagination covers 100% of callers without gaps or duplicates.
+	seenLimit := make(map[string]bool)
+	offset := 0
+	for pages := 0; pages < 10; pages++ {
+		pageRes, err := eng.ComputeImpact(ctx, composer.ImpactRequest{
+			Target: "pkg.TargetOp",
+			Depth:  1,
+			Offset: offset,
+			Limit:  5,
+		})
+		if err != nil {
+			t.Fatalf("ComputeImpact(offset=%d, limit=5): %v", offset, err)
+		}
+		doc, err := wire.Decode(pageRes.CKX1)
+		if err != nil {
+			t.Fatalf("wire.Decode(page): %v", err)
+		}
+		if doc.Header.Extra["d1"] != strconv.Itoa(numCallers) {
+			t.Fatalf("page d1 = %q, want %d", doc.Header.Extra["d1"], numCallers)
+		}
+		if offset > 0 && doc.Header.Extra["offset"] != strconv.Itoa(offset) {
+			t.Fatalf("expected offset=%d in header, got %+v", offset, doc.Header.Extra)
+		}
+		for _, r := range pageRes.Card.Relations {
+			if seenLimit[r.SrcQName] {
+				t.Fatalf("duplicate relation %s across limit pages", r.SrcQName)
+			}
+			seenLimit[r.SrcQName] = true
+		}
+		if doc.Header.Extra["more"] != "true" {
+			break
+		}
+		nextOff, err := strconv.Atoi(doc.Header.Extra["next_offset"])
+		if err != nil || nextOff <= offset {
+			t.Fatalf("invalid next_offset %q at offset=%d", doc.Header.Extra["next_offset"], offset)
+		}
+		offset = nextOff
+	}
+	if len(seenLimit) != numCallers {
+		t.Fatalf("limit pagination covered %d callers, want %d", len(seenLimit), numCallers)
+	}
+
+	// 3. Budget-constrained pagination (small BudgetTokens=220) triggers truncated=true + more=true + next_offset,
+	//    never exceeds budget, and covers 100% of callers across pages.
+	const tightBudget = 220
+	seenBudget := make(map[string]bool)
+	offset = 0
+	sawTruncated := false
+	for pages := 0; pages < 20; pages++ {
+		pageRes, err := eng.ComputeImpact(ctx, composer.ImpactRequest{
+			Target:       "pkg.TargetOp",
+			Depth:        1,
+			Offset:       offset,
+			BudgetTokens: tightBudget,
+		})
+		if err != nil {
+			t.Fatalf("ComputeImpact(offset=%d, budget=%d): %v", offset, tightBudget, err)
+		}
+		if pageRes.UsedTokens > tightBudget || composer.EstimateTokens(pageRes.CKX1) > tightBudget {
+			t.Fatalf("budget exceeded at offset=%d: used=%d est=%d > %d\n%s", offset, pageRes.UsedTokens, composer.EstimateTokens(pageRes.CKX1), tightBudget, pageRes.CKX1)
+		}
+		doc, err := wire.Decode(pageRes.CKX1)
+		if err != nil {
+			t.Fatalf("wire.Decode(budget page): %v", err)
+		}
+		if doc.Header.Extra["truncated"] == "true" {
+			sawTruncated = true
+			if doc.Header.BudgetTokens != tightBudget || doc.Header.UsedTokens == 0 || doc.Header.Hash == "" {
+				t.Fatalf("expected budget/used/hash on truncated compact card, got %+v", doc.Header)
+			}
+		}
+		for _, r := range pageRes.Card.Relations {
+			if seenBudget[r.SrcQName] {
+				t.Fatalf("duplicate relation %s across budget pages", r.SrcQName)
+			}
+			seenBudget[r.SrcQName] = true
+		}
+		if doc.Header.Extra["more"] != "true" {
+			break
+		}
+		nextOff, err := strconv.Atoi(doc.Header.Extra["next_offset"])
+		if err != nil || nextOff <= offset {
+			t.Fatalf("invalid budget next_offset %q at offset=%d", doc.Header.Extra["next_offset"], offset)
+		}
+		offset = nextOff
+	}
+	if !sawTruncated {
+		t.Fatalf("expected at least one truncated=true page under tight budget %d", tightBudget)
+	}
+	if len(seenBudget) != numCallers {
+		t.Fatalf("budget pagination covered %d callers, want %d", len(seenBudget), numCallers)
+	}
+}
+
+func TestComputeImpact_AmbiguousUltraCompact(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3ambig", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	const totalAmbig = 25
+	var blobs []model.FileBlob
+	var syms []model.Symbol
+	for i := 0; i < totalAmbig; i++ {
+		p := fmt.Sprintf("pkg%02d/op.go", i)
+		fid := identity.FileID(vg, p)
+		blobs = append(blobs, model.FileBlob{
+			FileID: fid, ViewGen: vg, FilePath: p, Language: "go", Layer: model.LayerProduction,
+			Content: []byte(fmt.Sprintf("package pkg%02d\nfunc AmbigOp() {}\n", i)),
+		})
+		id := fmt.Sprintf("go:example.com/pkg%02d:AmbigOp", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(id), ViewGen: vg, SymbolID: id, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "AmbigOp", SimpleName: "AmbigOp", QualifiedName: fmt.Sprintf("pkg%02d.AmbigOp", i), FileID: fid,
+			StartLine: 2, EndLine: 4, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Authority: float64(totalAmbig-i) * 0.01,
+		})
+	}
+	if err := st.InsertFileBlobs(blobs); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	res, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "AmbigOp", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(AmbigOp): %v", err)
+	}
+	if !res.Card.Compact || res.Card.Header.Mode != "ambiguous" {
+		t.Fatalf("expected Compact=true and Mode=ambiguous, got compact=%v mode=%s", res.Card.Compact, res.Card.Header.Mode)
+	}
+	if len(res.Card.Core) != 20 {
+		t.Fatalf("expected ambiguous candidates capped at 20, got %d", len(res.Card.Core))
+	}
+	if strings.Contains(res.CKX1, "# CORE_SYMBOLS") {
+		t.Fatalf("expected no prose comment on ultra-compact ambiguous card:\n%s", res.CKX1)
+	}
+	doc, err := wire.Decode(res.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(ambiguous): %v", err)
+	}
+	if doc.Header.Extra["candidates"] != "25" || doc.Header.Extra["shown"] != "20" {
+		t.Fatalf("unexpected ambiguous header extra: %+v", doc.Header.Extra)
+	}
+	if len(doc.Unknowns) != 1 || doc.Unknowns[0] != "ambiguous: use id or qname@file:line" {
+		t.Fatalf("unexpected ambiguous Unknowns: %v", doc.Unknowns)
+	}
+	var coreSec *wire.Section
+	for i := range doc.Sections {
+		if doc.Sections[i].Name == "core" {
+			coreSec = &doc.Sections[i]
+			break
+		}
+	}
+	if coreSec == nil || len(coreSec.Fields) != 4 {
+		t.Fatalf("expected 4-column core section on ambiguous card, got %+v", coreSec)
+	}
+}
+
+func TestLocate_ExactQualifierPrefersExactPackageOverSubpackage(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3bqual", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fCore := identity.FileID(vg, "core/gen.go")
+	fTypes := identity.FileID(vg, "core/types/header.go")
+	fApiTypes := identity.FileID(vg, "signer/core/apitypes/tx.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fCore, ViewGen: vg, FilePath: "core/gen.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package core\nvar Nonce uint64\n")},
+		{FileID: fTypes, ViewGen: vg, FilePath: "core/types/header.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package types\ntype Header struct { Nonce uint64 }\n")},
+		{FileID: fApiTypes, ViewGen: vg, FilePath: "signer/core/apitypes/tx.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package apitypes\ntype Tx struct { Nonce uint64 }\n")},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idCoreNonce := "go:example.com/app/core:Nonce@core/gen.go:23"
+	idTypesHeaderNonce := "go:example.com/app/core/types:Header.Nonce"
+	idApiTypesTxNonce := "go:example.com/app/signer/core/apitypes:Tx.Nonce"
+
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idCoreNonce), ViewGen: vg, SymbolID: idCoreNonce, Language: "go", Kind: "variable", LangKind: "Var",
+			Name: "Nonce", SimpleName: "Nonce", QualifiedName: "core:Nonce@core/gen.go:23", FileID: fCore,
+			StartLine: 23, EndLine: 23, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			InDegree: 1, Authority: 0.05, AttrsJSON: `{"pkg":"core"}`,
+		},
+		{
+			SymPK: identity.SymPK(idTypesHeaderNonce), ViewGen: vg, SymbolID: idTypesHeaderNonce, Language: "go", Kind: "field", LangKind: "Field",
+			Name: "Nonce", SimpleName: "Nonce", QualifiedName: "core/types:Header.Nonce", FileID: fTypes,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			InDegree: 50, Authority: 0.95, AttrsJSON: `{"pkg":"types"}`,
+		},
+		{
+			SymPK: identity.SymPK(idApiTypesTxNonce), ViewGen: vg, SymbolID: idApiTypesTxNonce, Language: "go", Kind: "field", LangKind: "Field",
+			Name: "Nonce", SimpleName: "Nonce", QualifiedName: "signer/core/apitypes:Tx.Nonce", FileID: fApiTypes,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			InDegree: 20, Authority: 0.70, AttrsJSON: `{"pkg":"apitypes"}`,
+		},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// 1. Limit=1 and Limit=5 with "core.Nonce" must rank exact package "core" #1 despite lower authority/in_degree.
+	for _, lim := range []int{1, 5} {
+		res, err := eng.Locate(ctx, composer.LocateRequest{Query: "core.Nonce", Kind: "exact", Limit: lim})
+		if err != nil {
+			t.Fatalf("Locate(Limit=%d): %v", lim, err)
+		}
+		if res.Abstained || len(res.Matches) == 0 {
+			t.Fatalf("Locate(Limit=%d): expected non-empty matches, got abstained=%v len=%d", lim, res.Abstained, len(res.Matches))
+		}
+		if res.Matches[0].Symbol.SymbolID != idCoreNonce {
+			t.Fatalf("Locate(Limit=%d): expected %s ranked #1, got %s", lim, idCoreNonce, res.Matches[0].Symbol.SymbolID)
+		}
+		if lim == 5 {
+			if len(res.Matches) != 3 {
+				t.Fatalf("Locate(Limit=5): expected 3 matches, got %d", len(res.Matches))
+			}
+			if res.Matches[1].Symbol.SymbolID != idTypesHeaderNonce || res.Matches[2].Symbol.SymbolID != idApiTypesTxNonce {
+				t.Fatalf("Locate(Limit=5): unexpected subpackage order: [1]=%s [2]=%s",
+					res.Matches[1].Symbol.SymbolID, res.Matches[2].Symbol.SymbolID)
+			}
+		}
+	}
+
+	// 2. Multi-segment & subpackage path qualifiers target exact package/receiver directly.
+	for _, q := range []string{"core/types.Nonce", "core/types.Header.Nonce", "types.Header.Nonce", "(*Header).Nonce"} {
+		res, err := eng.Locate(ctx, composer.LocateRequest{Query: q, Kind: "exact", Limit: 5})
+		if err != nil {
+			t.Fatalf("Locate(%q): %v", q, err)
+		}
+		if res.Abstained || len(res.Matches) == 0 || res.Matches[0].Symbol.SymbolID != idTypesHeaderNonce {
+			t.Fatalf("Locate(%q): expected %s #1, got abstained=%v matches=%+v", q, idTypesHeaderNonce, res.Abstained, res.Matches)
+		}
+	}
+
+	// 3. Bare query ("Nonce") preserves authority/in_degree ordering (Header.Nonce #1).
+	bareRes, err := eng.Locate(ctx, composer.LocateRequest{Query: "Nonce", Kind: "exact", Limit: 5})
+	if err != nil {
+		t.Fatalf("Locate(bare): %v", err)
+	}
+	if bareRes.Abstained || len(bareRes.Matches) != 3 || bareRes.Matches[0].Symbol.SymbolID != idTypesHeaderNonce {
+		t.Fatalf("Locate(bare): expected %s #1 by authority, got matches=%+v", idTypesHeaderNonce, bareRes.Matches)
+	}
+
+	// 4. ComputeImpact("core.Nonce") also prefers exact package match unambiguously.
+	imp, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "core.Nonce", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(core.Nonce): %v", err)
+	}
+	if imp.Abstained || imp.TargetSymbol.SymbolID != idCoreNonce {
+		t.Fatalf("ComputeImpact(core.Nonce): expected %s, got abstained=%v mode=%s target=%s",
+			idCoreNonce, imp.Abstained, imp.Card.Header.Mode, imp.TargetSymbol.SymbolID)
 	}
 }
