@@ -86,6 +86,7 @@ type Relation struct {
 	Edge          string
 	Provenance    string
 	FromLine      int
+	FromLines     []int
 	SrcQName      string
 	TargetQName   string
 	File          string
@@ -190,42 +191,47 @@ func BuildCardDocument(card Card) Document {
 	}
 	if len(card.Relations) > 0 {
 		hasSrcQName := false
+		hasElidedSummary := false
+		hasMultiLines := false
 		for _, r := range card.Relations {
 			if r.SrcQName != "" {
 				hasSrcQName = true
-				break
+			}
+			if r.ElidedSummary != "" {
+				hasElidedSummary = true
+			}
+			if len(r.FromLines) > 1 {
+				hasMultiLines = true
 			}
 		}
-		fields := []string{"dir", "edge", "provenance", "from_line", "target_qname", "file", "span", "elided_summary"}
+		fields := make([]string, 0, 10)
+		fields = append(fields, "dir", "edge", "provenance", "from_line")
 		if hasSrcQName {
-			fields = []string{"dir", "edge", "provenance", "from_line", "src_qname", "target_qname", "file", "span", "elided_summary"}
+			fields = append(fields, "src_qname")
 		}
+		fields = append(fields, "target_qname", "file", "span")
+		if hasElidedSummary {
+			fields = append(fields, "elided_summary")
+		}
+		if hasMultiLines {
+			fields = append(fields, "lines")
+		}
+
 		rows := make([][]string, len(card.Relations))
 		for i, r := range card.Relations {
+			row := make([]string, 0, len(fields))
+			row = append(row, r.Dir, r.Edge, r.Provenance, strconv.Itoa(r.FromLine))
 			if hasSrcQName {
-				rows[i] = []string{
-					r.Dir,
-					r.Edge,
-					r.Provenance,
-					strconv.Itoa(r.FromLine),
-					r.SrcQName,
-					r.TargetQName,
-					r.File,
-					r.Span,
-					r.ElidedSummary,
-				}
-			} else {
-				rows[i] = []string{
-					r.Dir,
-					r.Edge,
-					r.Provenance,
-					strconv.Itoa(r.FromLine),
-					r.TargetQName,
-					r.File,
-					r.Span,
-					r.ElidedSummary,
-				}
+				row = append(row, r.SrcQName)
 			}
+			row = append(row, r.TargetQName, r.File, r.Span)
+			if hasElidedSummary {
+				row = append(row, r.ElidedSummary)
+			}
+			if hasMultiLines {
+				row = append(row, formatFromLines(r.FromLines))
+			}
+			rows[i] = row
 		}
 		doc.Sections = append(doc.Sections, Section{
 			Name:    "relations",
@@ -271,6 +277,20 @@ func BuildCardDocument(card Card) Document {
 		})
 	}
 	return doc
+}
+
+func formatFromLines(lines []int) string {
+	if len(lines) <= 1 {
+		return ""
+	}
+	var b strings.Builder
+	for i, l := range lines {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(l))
+	}
+	return b.String()
 }
 
 // FormatCard encodes a Single-Turn Senior Engineer Card directly to CKX1 wire text.

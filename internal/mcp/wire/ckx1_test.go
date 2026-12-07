@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode"
@@ -441,4 +442,197 @@ func TestFormatCard_NineFieldRelationsRoundTripAndSavings(t *testing.T) {
 	if tokenReduction < 0.25 {
 		t.Fatalf("9-field CKX1 token reduction = %.1f%%, want >= 25.0%%", tokenReduction*100)
 	}
+}
+
+func TestBuildCardDocument_RelationsConditionalColumns(t *testing.T) {
+	t.Run("multi_lines_trailing_column_and_pure_from_line_roundtrip", func(t *testing.T) {
+		card := Card{
+			Header: Header{Tool: "code_context", Mode: "summary"},
+			Relations: []Relation{
+				{
+					Dir:           "OUT",
+					Edge:          "calls",
+					Provenance:    "compiler_verified",
+					FromLine:      12,
+					FromLines:     []int{12, 45, 78},
+					SrcQName:      "pkg.Caller",
+					TargetQName:   "pkg.Callee",
+					File:          "pkg/a.go",
+					Span:          "10-80",
+					ElidedSummary: "func Callee()",
+				},
+				{
+					Dir:           "IN",
+					Edge:          "calls",
+					Provenance:    "compiler_verified",
+					FromLine:      99,
+					FromLines:     []int{99},
+					SrcQName:      "pkg.Other",
+					TargetQName:   "pkg.Caller",
+					File:          "pkg/b.go",
+					Span:          "90-105",
+					ElidedSummary: "",
+				},
+			},
+		}
+
+		doc := BuildCardDocument(card)
+		if len(doc.Sections) != 1 {
+			t.Fatalf("got %d sections, want 1", len(doc.Sections))
+		}
+		sec := doc.Sections[0]
+		wantFields := []string{"dir", "edge", "provenance", "from_line", "src_qname", "target_qname", "file", "span", "elided_summary", "lines"}
+		if !reflect.DeepEqual(sec.Fields, wantFields) {
+			t.Fatalf("Fields = %v, want %v", sec.Fields, wantFields)
+		}
+		if sec.Fields[3] != "from_line" {
+			t.Fatalf("Fields[3] = %q, want %q", sec.Fields[3], "from_line")
+		}
+		for i, row := range sec.Rows {
+			if _, err := strconv.Atoi(row[3]); err != nil {
+				t.Fatalf("row %d from_line %q is not a pure integer: %v", i, row[3], err)
+			}
+		}
+		if got, want := sec.Rows[0][9], "12,45,78"; got != want {
+			t.Fatalf("row 0 lines = %q, want %q", got, want)
+		}
+		if got := sec.Rows[1][9]; got != "" {
+			t.Fatalf("row 1 lines = %q, want empty", got)
+		}
+
+		wireText := FormatCard(card)
+		decoded, err := Decode(wireText)
+		if err != nil {
+			t.Fatalf("Decode failed: %v\nwire:\n%s", err, wireText)
+		}
+		if !reflect.DeepEqual(decoded, doc) {
+			t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", decoded, doc)
+		}
+	})
+
+	t.Run("omit_elided_summary_when_all_empty", func(t *testing.T) {
+		card := Card{
+			Header: Header{Tool: "code_context", Mode: "summary"},
+			Relations: []Relation{
+				{
+					Dir:         "OUT",
+					Edge:        "calls",
+					Provenance:  "compiler_verified",
+					FromLine:    15,
+					TargetQName: "pkg.TargetA",
+					File:        "pkg/a.go",
+					Span:        "10-20",
+				},
+				{
+					Dir:         "IN",
+					Edge:        "reads_field",
+					Provenance:  "compiler_verified",
+					FromLine:    25,
+					TargetQName: "pkg.TargetB",
+					File:        "pkg/b.go",
+					Span:        "20-30",
+				},
+			},
+		}
+
+		doc := BuildCardDocument(card)
+		sec := doc.Sections[0]
+		wantFields := []string{"dir", "edge", "provenance", "from_line", "target_qname", "file", "span"}
+		if !reflect.DeepEqual(sec.Fields, wantFields) {
+			t.Fatalf("Fields = %v, want %v", sec.Fields, wantFields)
+		}
+
+		wireText := FormatCard(card)
+		if strings.Contains(wireText, "elided_summary") {
+			t.Fatalf("unexpected elided_summary column in wire output:\n%s", wireText)
+		}
+		decoded, err := Decode(wireText)
+		if err != nil {
+			t.Fatalf("Decode failed: %v\nwire:\n%s", err, wireText)
+		}
+		if !reflect.DeepEqual(decoded, doc) {
+			t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", decoded, doc)
+		}
+	})
+
+	t.Run("omit_elided_summary_keep_lines_when_multi_line_without_summaries", func(t *testing.T) {
+		card := Card{
+			Header: Header{Tool: "code_flow", Mode: "both"},
+			Relations: []Relation{
+				{
+					Dir:         "OUT",
+					Edge:        "calls",
+					Provenance:  "compiler_verified",
+					FromLine:    12,
+					FromLines:   []int{12, 34},
+					SrcQName:    "pkg.Src",
+					TargetQName: "pkg.Dst",
+					File:        "pkg/flow.go",
+					Span:        "10-40",
+				},
+			},
+		}
+
+		doc := BuildCardDocument(card)
+		sec := doc.Sections[0]
+		wantFields := []string{"dir", "edge", "provenance", "from_line", "src_qname", "target_qname", "file", "span", "lines"}
+		if !reflect.DeepEqual(sec.Fields, wantFields) {
+			t.Fatalf("Fields = %v, want %v", sec.Fields, wantFields)
+		}
+		wireText := FormatCard(card)
+		decoded, err := Decode(wireText)
+		if err != nil {
+			t.Fatalf("Decode failed: %v\nwire:\n%s", err, wireText)
+		}
+		if !reflect.DeepEqual(decoded, doc) {
+			t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", decoded, doc)
+		}
+	})
+
+	t.Run("keep_elided_summary_when_any_row_has_summary_and_omit_lines_when_single_or_empty", func(t *testing.T) {
+		card := Card{
+			Header: Header{Tool: "code_context", Mode: "summary"},
+			Relations: []Relation{
+				{
+					Dir:           "OUT",
+					Edge:          "calls",
+					Provenance:    "compiler_verified",
+					FromLine:      42,
+					FromLines:     []int{42},
+					TargetQName:   "pkg.A",
+					File:          "pkg/a.go",
+					Span:          "40-50",
+					ElidedSummary: "",
+				},
+				{
+					Dir:           "OUT",
+					Edge:          "calls",
+					Provenance:    "compiler_verified",
+					FromLine:      55,
+					TargetQName:   "pkg.B",
+					File:          "pkg/b.go",
+					Span:          "50-60",
+					ElidedSummary: "func B()",
+				},
+			},
+		}
+
+		doc := BuildCardDocument(card)
+		sec := doc.Sections[0]
+		wantFields := []string{"dir", "edge", "provenance", "from_line", "target_qname", "file", "span", "elided_summary"}
+		if !reflect.DeepEqual(sec.Fields, wantFields) {
+			t.Fatalf("Fields = %v, want %v", sec.Fields, wantFields)
+		}
+		wireText := FormatCard(card)
+		if strings.Contains(wireText, ",lines") {
+			t.Fatalf("unexpected lines column when hasMultiLines=false:\n%s", wireText)
+		}
+		decoded, err := Decode(wireText)
+		if err != nil {
+			t.Fatalf("Decode failed: %v\nwire:\n%s", err, wireText)
+		}
+		if !reflect.DeepEqual(decoded, doc) {
+			t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", decoded, doc)
+		}
+	})
 }

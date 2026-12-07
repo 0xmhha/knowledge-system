@@ -608,6 +608,12 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 		RelatedTests: relTests,
 		Unknowns:     []string{"0 unresolved locate gaps"},
 	}
+	if (cls.Kind == router.KindExact || strings.EqualFold(strings.TrimSpace(req.Kind), "exact")) && len(cardCore) > 1 {
+		card.Header.Extra = map[string]string{
+			"ambiguous":  "true",
+			"candidates": strconv.Itoa(len(cardCore)),
+		}
+	}
 	ckx1, finalCard, used := renderBudgetedCard(card, budget)
 	return &LocateResult{
 		CKX1:         ckx1,
@@ -801,7 +807,10 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 		depth = 3
 	}
 
-	targetSym, ok := resolveSingleTargetFast(vc, req.Target)
+	targetSym, ambiguousSyms, ok := resolveTargetForImpact(vc, req.Target)
+	if !ok && len(ambiguousSyms) > 0 {
+		return e.buildAmbiguousImpactResult(vc, ambiguousSyms, budget), nil
+	}
 	if !ok {
 		reason := "ABSTAINED: impact target symbol not found in indexed workspace"
 		card := wire.Card{
@@ -857,13 +866,34 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 		}
 	}
 
-	edgeByCaller := make(map[int64]model.Edge)
+	type impactCallerAgg struct {
+		bestEdge model.Edge
+		hasEdge  bool
+		lines    []int
+		lineSeen map[int]bool
+	}
+	aggByCaller := make(map[int64]*impactCallerAgg)
 	for _, edge := range vc.edgesByDst[targetSym.SymPK] {
 		if edge.IsCrossLayer || edge.KindID == model.EdgeTests {
 			continue
 		}
-		if prev, exists := edgeByCaller[edge.SrcPK]; !exists || edgeImpactPriority(edge) > edgeImpactPriority(prev) {
-			edgeByCaller[edge.SrcPK] = edge
+		agg := aggByCaller[edge.SrcPK]
+		if agg == nil {
+			agg = &impactCallerAgg{lineSeen: make(map[int]bool)}
+			aggByCaller[edge.SrcPK] = agg
+		}
+		if !agg.hasEdge || edgeBetterForImpact(edge, agg.bestEdge) {
+			agg.bestEdge = edge
+			agg.hasEdge = true
+		}
+		if edge.Line > 0 && !agg.lineSeen[edge.Line] {
+			agg.lineSeen[edge.Line] = true
+			agg.lines = append(agg.lines, edge.Line)
+		}
+	}
+	for _, agg := range aggByCaller {
+		if len(agg.lines) > 1 {
+			sort.Ints(agg.lines)
 		}
 	}
 
@@ -872,33 +902,46 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 	targetQName := canonicalDisplayQName(targetSym)
 
 	for _, caller := range d1Callers {
-		edge, hasEdge := edgeByCaller[caller.SymPK]
+		agg := aggByCaller[caller.SymPK]
 		edgeName := "calls"
 		prov := caller.Provenance.String()
-		line := caller.StartLine
-		if hasEdge {
-			edgeName = edge.KindID.String()
-			prov = formatProvenance(edge)
-			line = edge.Line
+		bestLine := caller.StartLine
+		var lines []int
+		if agg != nil {
+			lines = agg.lines
+			if agg.hasEdge {
+				edgeName = agg.bestEdge.KindID.String()
+				prov = formatProvenance(agg.bestEdge)
+			}
+			if len(lines) > 0 {
+				bestLine = lines[0]
+			} else if agg.hasEdge && agg.bestEdge.Line > 0 {
+				bestLine = agg.bestEdge.Line
+			}
+		}
+		elidedSummary := caller.Signature
+		if depth == 1 {
+			elidedSummary = ""
 		}
 		callerQName := canonicalDisplayQName(caller)
 		edgeSummaries = append(edgeSummaries, EdgeSummary{
 			Kind:       edgeName,
 			SrcQName:   callerQName,
 			DstQName:   targetQName,
-			Line:       line,
+			Line:       bestLine,
 			Provenance: prov,
 		})
 		relations = append(relations, wire.Relation{
 			Dir:           "IN",
 			Edge:          edgeName,
 			Provenance:    prov,
-			FromLine:      line,
+			FromLine:      bestLine,
+			FromLines:     lines,
 			SrcQName:      callerQName,
 			TargetQName:   targetQName,
 			File:          caller.FilePath,
 			Span:          formatSpan(caller),
-			ElidedSummary: caller.Signature,
+			ElidedSummary: elidedSummary,
 		})
 	}
 	for _, caller := range d2Callers {
@@ -1000,6 +1043,49 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 		RelatedTests: finalCard.RelatedTests,
 		UsedTokens:   used,
 	}, nil
+}
+
+func (e *Engine) buildAmbiguousImpactResult(vc *viewCache, ambiguous []model.Symbol, budget int) *ImpactResult {
+	const maxCandidates = 30
+	n := len(ambiguous)
+	if n > maxCandidates {
+		n = maxCandidates
+	}
+	core := make([]wire.CoreSymbol, 0, n)
+	for _, sym := range ambiguous[:n] {
+		core = append(core, wire.CoreSymbol{
+			ID:         sym.SymbolID,
+			Kind:       sym.Kind,
+			QName:      canonicalDisplayQName(sym),
+			File:       sym.FilePath,
+			Span:       formatSpan(sym),
+			StartLine:  sym.StartLine,
+			EndLine:    sym.EndLine,
+			Authority:  vc.hitsEffectiveScore(sym),
+			Provenance: sym.Provenance.String(),
+		})
+	}
+	card := wire.Card{
+		Header: wire.Header{
+			Tool:   "code_impact",
+			Mode:   "ambiguous",
+			Layer:  string(model.LayerProduction),
+			Config: vc.configName,
+			Extra: map[string]string{
+				"ambiguous":  "true",
+				"candidates": strconv.Itoa(len(ambiguous)),
+			},
+		},
+		Core:     core,
+		Unknowns: []string{"ambiguous target: pass canonical id or qname@file:line"},
+	}
+	ckx1, finalCard, used := renderBudgetedCard(card, budget)
+	return &ImpactResult{
+		CKX1:       ckx1,
+		Card:       finalCard,
+		Abstained:  false,
+		UsedTokens: used,
+	}
 }
 
 // --- 5. VerifyLogic (code_verify_logic) ---
@@ -1425,8 +1511,12 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 	if !opts.SkipExact {
 		searchIdents := append([]string(nil), cls.ExtractedSymbols...)
 		trimmedQ := strings.TrimSpace(query)
-		if len(searchIdents) == 0 && trimmedQ != "" && !strings.ContainsAny(trimmedQ, " \t\n") {
-			searchIdents = append(searchIdents, trimmedQ)
+		if trimmedQ != "" && !strings.ContainsAny(trimmedQ, " \t\n") {
+			if _, _, _, isSite := parseSiteQualifiedIdent(stripGenericParams(trimmedQ)); isSite {
+				searchIdents = []string{trimmedQ}
+			} else if len(searchIdents) == 0 {
+				searchIdents = append(searchIdents, trimmedQ)
+			}
 		}
 		for _, ident := range searchIdents {
 			matches, suppressed := lookupSymbolCandidates(vc, ident, layer, cls.Kind == router.KindExact || opts.ExactShortCircuit)
@@ -1505,13 +1595,24 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 		}
 	}
 
+	// Optional site-form `<qname>@<file>:<line>` disambiguation when Step 1 did not match.
+	baseIdent, siteFile, siteLine, hasSite := parseSiteQualifiedIdent(norm)
+	lookupBase := norm
+	if hasSite {
+		lookupBase = baseIdent
+	}
+
 	// Strip trailing parameter signature (e.g. "Handle(int,long)" or "Handle#(int,long)")
 	// while keeping Go receiver prefixes "(*Type).Method" intact.
-	normLookup := stripOverloadSuffix(norm)
+	normLookup := stripOverloadSuffix(lookupBase)
 
 	// 2. QualifiedName exact match (including normalized receiver variants).
 	var qMatches []model.Symbol
-	for _, v := range qnameVariants(normLookup) {
+	qnameCandidates := qnameVariants(normLookup)
+	if hasSite {
+		qnameCandidates = append(qnameCandidates, qnameVariants(stripOverloadSuffix(norm))...)
+	}
+	for _, v := range qnameCandidates {
 		if syms, ok := vc.byQName[v]; ok {
 			for _, s := range syms {
 				if layer == "" || s.Layer == layer {
@@ -1558,6 +1659,17 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 			}
 			dedup = dedupSymbols(append(dedup, embeddingTypes...))
 		}
+	}
+
+	if hasSite {
+		siteFileNorm := filepath.ToSlash(siteFile)
+		fileMatched := make([]model.Symbol, 0, len(dedup))
+		for _, s := range dedup {
+			if filepath.ToSlash(s.FilePath) == siteFileNorm {
+				fileMatched = append(fileMatched, s)
+			}
+		}
+		dedup = filterBySiteLine(fileMatched, siteLine)
 	}
 
 	if len(dedup) == 0 {
@@ -2928,6 +3040,121 @@ func resolveSingleTargetFast(vc *viewCache, rawTarget string) (model.Symbol, boo
 	return allCands[0].sym, true
 }
 
+func resolveTargetForImpact(vc *viewCache, rawTarget string) (model.Symbol, []model.Symbol, bool) {
+	q := strings.TrimSpace(rawTarget)
+	if q == "" {
+		return model.Symbol{}, nil, false
+	}
+	if strings.ContainsAny(q, " \t\n") {
+		sym, ok := resolveSingleTargetFast(vc, q)
+		return sym, nil, ok
+	}
+	if sym, ok := vc.byID[q]; ok {
+		return sym, nil, true
+	}
+	cands, _ := lookupSymbolCandidates(vc, q, model.LayerProduction, true)
+	if len(cands) == 0 {
+		return model.Symbol{}, nil, false
+	}
+	if len(cands) == 1 {
+		return cands[0].sym, nil, true
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].score != cands[j].score {
+			return cands[i].score > cands[j].score
+		}
+		authI, authJ := vc.hitsEffectiveScore(cands[i].sym), vc.hitsEffectiveScore(cands[j].sym)
+		if authI != authJ {
+			return authI > authJ
+		}
+		if cands[i].sym.InDegree != cands[j].sym.InDegree {
+			return cands[i].sym.InDegree > cands[j].sym.InDegree
+		}
+		if cands[i].sym.FilePath != cands[j].sym.FilePath {
+			return cands[i].sym.FilePath < cands[j].sym.FilePath
+		}
+		if cands[i].sym.StartLine != cands[j].sym.StartLine {
+			return cands[i].sym.StartLine < cands[j].sym.StartLine
+		}
+		return cands[i].sym.SymPK < cands[j].sym.SymPK
+	})
+
+	norm := stripGenericParams(q)
+	baseIdent, _, _, hasSite := parseSiteQualifiedIdent(norm)
+	if !hasSite {
+		baseIdent = norm
+	}
+	qual, _ := splitQualAndSimple(stripOverloadSuffix(baseIdent))
+	if (qual != "" || hasSite) && cands[0].score > cands[1].score+1e-9 {
+		return cands[0].sym, nil, true
+	}
+
+	candSyms := make([]model.Symbol, len(cands))
+	for i, c := range cands {
+		candSyms[i] = c.sym
+	}
+	return model.Symbol{}, candSyms, false
+}
+
+func parseSiteQualifiedIdent(norm string) (baseIdent, siteFile string, siteLine int, ok bool) {
+	at := strings.LastIndexByte(norm, '@')
+	if at <= 0 || at >= len(norm)-1 {
+		return "", "", 0, false
+	}
+	base := strings.TrimSpace(norm[:at])
+	site := norm[at+1:]
+	colon := strings.LastIndexByte(site, ':')
+	if colon <= 0 || colon >= len(site)-1 {
+		return "", "", 0, false
+	}
+	filePart := site[:colon]
+	linePart := site[colon+1:]
+	if filePart == "" || (!strings.ContainsRune(filePart, '/') && !strings.ContainsRune(filePart, '.')) {
+		return "", "", 0, false
+	}
+	line, err := strconv.Atoi(linePart)
+	if err != nil || line <= 0 {
+		return "", "", 0, false
+	}
+	return base, filePart, line, true
+}
+
+func filterBySiteLine(syms []model.Symbol, siteLine int) []model.Symbol {
+	if len(syms) <= 1 {
+		return syms
+	}
+	var exact []model.Symbol
+	bestDist := -1
+	for _, s := range syms {
+		if s.StartLine == siteLine {
+			exact = append(exact, s)
+			continue
+		}
+		d := s.StartLine - siteLine
+		if d < 0 {
+			d = -d
+		}
+		if bestDist < 0 || d < bestDist {
+			bestDist = d
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	var closest []model.Symbol
+	for _, s := range syms {
+		d := s.StartLine - siteLine
+		if d < 0 {
+			d = -d
+		}
+		if d == bestDist {
+			closest = append(closest, s)
+		}
+	}
+	return closest
+}
+
 func tokenizeQueryTerms(q string) []string {
 	stop := map[string]bool{
 		"why": true, "does": true, "when": true, "which": true, "where": true,
@@ -3548,6 +3775,21 @@ func edgeImpactPriority(e model.Edge) float64 {
 		w += 0.20
 	}
 	return w
+}
+
+func edgeBetterForImpact(a, b model.Edge) bool {
+	pa := edgeImpactPriority(a)
+	pb := edgeImpactPriority(b)
+	if pa != pb {
+		return pa > pb
+	}
+	if (a.Line > 0) != (b.Line > 0) {
+		return a.Line > 0
+	}
+	if a.Line != b.Line {
+		return a.Line < b.Line
+	}
+	return a.KindID < b.KindID
 }
 
 func isSafetyConcurrencyEdge(kind model.EdgeKindID) bool {

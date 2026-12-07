@@ -24,58 +24,74 @@ func renderBudgetedCard(card wire.Card, budgetTokens int) (string, wire.Card, in
 		card.Header.Layer = string(model.LayerProduction)
 	}
 
+	// Account for hash and used_tokens header attributes during trimming so
+	// finalizing the header does not push the encoded card over budgetTokens.
+	card.Header.Hash = "sha256:a1b2c3"
+	card.Header.UsedTokens = budgetTokens
 	encoded := wire.FormatCard(card)
 	used := EstimateTokens(encoded)
 
 	for used > budgetTokens {
-		trimmed := false
-		switch {
-		case len(card.RelatedTests) > 2:
-			card.RelatedTests = card.RelatedTests[:len(card.RelatedTests)-1]
-			trimmed = true
-		case len(card.Bodies) > 1:
-			card.Bodies = card.Bodies[:len(card.Bodies)-1]
-			trimmed = true
-		case compactOneRelationSummary(&card, 64):
-			trimmed = true
-		case len(card.Relations) > 6:
-			card.Relations = card.Relations[:len(card.Relations)-1]
-			trimmed = true
-		case compactOneRelationSummary(&card, 0):
-			trimmed = true
-		case len(card.Relations) > 2:
-			card.Relations = card.Relations[:len(card.Relations)-1]
-			trimmed = true
-		case len(card.Relations) > 0:
-			card.Relations = card.Relations[:len(card.Relations)-1]
-			trimmed = true
-		case trimOneUnverifiedConstraint(&card):
-			trimmed = true
-		case trimOneLowAlert(&card):
-			trimmed = true
-		case len(card.RelatedTests) > 0:
-			card.RelatedTests = card.RelatedTests[:len(card.RelatedTests)-1]
-			trimmed = true
-		case trimTopBodyTail(&card, 20):
-			trimmed = true
-		}
-		if !trimmed {
+		if !trimCardStep(&card) {
 			break
 		}
 		encoded = wire.FormatCard(card)
 		used = EstimateTokens(encoded)
 	}
 
-	sum := sha256.Sum256([]byte(encoded))
-	card.Header.Hash = "sha256:" + hex.EncodeToString(sum[:3])
-	card.Header.UsedTokens = used
-	encoded = wire.FormatCard(card)
-	used = EstimateTokens(encoded)
-	if used != card.Header.UsedTokens {
+	for {
+		card.Header.Hash = ""
+		card.Header.UsedTokens = 0
+		baseEncoded := wire.FormatCard(card)
+		sum := sha256.Sum256([]byte(baseEncoded))
+		card.Header.Hash = "sha256:" + hex.EncodeToString(sum[:3])
 		card.Header.UsedTokens = used
 		encoded = wire.FormatCard(card)
+		used = EstimateTokens(encoded)
+		if used != card.Header.UsedTokens {
+			card.Header.UsedTokens = used
+			encoded = wire.FormatCard(card)
+			used = EstimateTokens(encoded)
+		}
+		if used <= budgetTokens || !trimCardStep(&card) {
+			break
+		}
 	}
 	return encoded, card, used
+}
+
+func trimCardStep(card *wire.Card) bool {
+	switch {
+	case len(card.RelatedTests) > 2:
+		card.RelatedTests = card.RelatedTests[:len(card.RelatedTests)-1]
+		return true
+	case len(card.Bodies) > 1:
+		card.Bodies = card.Bodies[:len(card.Bodies)-1]
+		return true
+	case compactOneRelationSummary(card, 64):
+		return true
+	case compactOneRelationSummary(card, 0):
+		return true
+	case len(card.Relations) > 6:
+		card.Relations = card.Relations[:len(card.Relations)-1]
+		return true
+	case len(card.Relations) > 2:
+		card.Relations = card.Relations[:len(card.Relations)-1]
+		return true
+	case len(card.Relations) > 0:
+		card.Relations = card.Relations[:len(card.Relations)-1]
+		return true
+	case trimOneUnverifiedConstraint(card):
+		return true
+	case trimOneLowAlert(card):
+		return true
+	case len(card.RelatedTests) > 0:
+		card.RelatedTests = card.RelatedTests[:len(card.RelatedTests)-1]
+		return true
+	case trimTopBodyTail(card, 20):
+		return true
+	}
+	return false
 }
 
 func compactOneRelationSummary(card *wire.Card, maxChars int) bool {
