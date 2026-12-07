@@ -449,23 +449,23 @@ type parsedFunc struct {
 }
 
 type parsedFile struct {
-	file         spi.ScopedFile
-	langPrefix   string // "ts" or "js"
-	src          []byte
-	tree         *sitter.Tree // closed immediately after parsing? No, rules walk bodyNode, so keep until EnrichSemantic finishes OR parse synchronously in Callback!
-	root         *sitter.Node
-	moduleSymID  string
-	symbols      []model.Symbol
-	declByName   map[string]model.Symbol
-	exports      map[string]string // exportedName -> localName
-	defaultExp   string
-	imports      []importSpec
-	rawImports   []string
-	reexports    []reexportSpec
-	functions    []*parsedFunc
+	file          spi.ScopedFile
+	langPrefix    string // "ts" or "js"
+	src           []byte
+	tree          *sitter.Tree // closed immediately after parsing? No, rules walk bodyNode, so keep until EnrichSemantic finishes OR parse synchronously in Callback!
+	root          *sitter.Node
+	moduleSymID   string
+	symbols       []model.Symbol
+	declByName    map[string]model.Symbol
+	exports       map[string]string // exportedName -> localName
+	defaultExp    string
+	imports       []importSpec
+	rawImports    []string
+	reexports     []reexportSpec
+	functions     []*parsedFunc
 	classHeritage map[string][]heritageRef // classSymID -> heritage
-	stmtFacts    []spi.StmtFactSpec
-	unresolved   []spi.UnresolvedRefSpec
+	stmtFacts     []spi.StmtFactSpec
+	unresolved    []spi.UnresolvedRefSpec
 }
 
 func (f *Frontend) parseOneFile(ctx context.Context, sf spi.ScopedFile, content []byte) (*parsedFile, error) {

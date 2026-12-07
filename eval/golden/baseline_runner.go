@@ -104,7 +104,7 @@ func RunEvalWithContentMode(datasetPath, fixtureRoot, outPath string, mode mcpha
 	if err != nil {
 		return nil, fmt.Errorf("create temp build dir: %w", err)
 	}
-	defer os.RemoveAll(buildDir)
+	defer func() { _ = os.RemoveAll(buildDir) }()
 
 	discardLog := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError + 4}))
 	buildStart := time.Now()
@@ -131,7 +131,7 @@ func RunEvalWithContentMode(datasetPath, fixtureRoot, outPath string, mode mcpha
 	if err != nil {
 		return nil, fmt.Errorf("open readonly graph.db: %w", err)
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 
 	vReport, err := verify.RunGo(fixtureRoot, reader, verify.Options{})
 	if err != nil {
@@ -212,7 +212,7 @@ func RunEvalWithContentMode(datasetPath, fixtureRoot, outPath string, mode mcpha
 			DispatchMatched:     vReport.Dispatch.Matched,
 		},
 		Arms: map[string]ArmReport{
-			"arm0_rg_read":   arm0Report,
+			"arm0_rg_read":    arm0Report,
 			"arm2_ckg_v0_mcp": arm2Report,
 		},
 	}
@@ -542,7 +542,6 @@ func loadNodeIndex(reader persist.StoreReader) map[string]types.Node {
 }
 
 var reProseStepCite = regexp.MustCompile(`([A-Za-z0-9_./-]+\.go):(\d+)`)
-var reProseSymRef = regexp.MustCompile(`(?:pkg|cmd)/[A-Za-z0-9_./-]+\.go:\d+.*`)
 
 func extractMCPFindings(res *mcp.CallToolResult, nodeByID map[string]types.Node, fixtureRoot string) ([]string, []string, []Citation) {
 	if res == nil {

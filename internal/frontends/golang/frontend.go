@@ -121,10 +121,11 @@ func (*Frontend) ExtractFast(ctx context.Context, file spi.ScopedFile, content [
 			} else {
 				symPath = d.Name.Name
 				langKind = "Go Function"
-				if d.Name.Name == "init" {
+				switch d.Name.Name {
+				case "init":
 					initOrd++
 					localDisamb = fmt.Sprintf("%s:%d", file.Path, initOrd)
-				} else if d.Name.Name == "_" {
+				case "_":
 					blankOrd++
 					localDisamb = fmt.Sprintf("%s:_fn:%d", file.Path, blankOrd)
 				}
@@ -429,9 +430,7 @@ func extractStmtFactsAST(fset *token.FileSet, body *ast.BlockStmt, ownerSymID, p
 	}
 
 	var walkStmt func(st ast.Stmt)
-	var walkExpr func(e ast.Expr)
-
-	walkExpr = func(e ast.Expr) {
+	walkExpr := func(e ast.Expr) {
 		if e == nil {
 			return
 		}
@@ -1291,10 +1290,11 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 					} else {
 						symPath = d.Name.Name
 						langKind = "Go Function"
-						if d.Name.Name == "init" {
+						switch d.Name.Name {
+						case "init":
 							initOrd++
 							localDisamb = fmt.Sprintf("%s:%d", relPath, initOrd)
-						} else if d.Name.Name == "_" {
+						case "_":
 							blankOrd++
 							localDisamb = fmt.Sprintf("%s:_fn:%d", relPath, blankOrd)
 						}

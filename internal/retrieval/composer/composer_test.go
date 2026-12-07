@@ -250,9 +250,9 @@ func TestTxPoolReorgReset(t *testing.T) {
 	if err := st.InsertChangeRequests([]model.ChangeRequest{
 		{
 			CRID: "pr:app#74", Repo: "app", PRNumber: &prNum,
-			Title: "Preserve deterministic nonce ordering under reorg",
+			Title:         "Preserve deterministic nonce ordering under reorg",
 			IntentSummary: "Retain per-tx tips across normal re-injections.",
-			IntentSource: "pr", CommittedAt: 1700000000,
+			IntentSource:  "pr", CommittedAt: 1700000000,
 		},
 	}); err != nil {
 		t.Fatalf("InsertChangeRequests: %v", err)

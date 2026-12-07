@@ -130,22 +130,22 @@ func TestElideBody_GoAST(t *testing.T) {
 	for i := range 16 {
 		fmt.Fprintf(&b, "\tmetricTmp%d := %d * 2\n", i, i) // 103..118 boilerplate
 	}
-	b.WriteString("\tfor _, addr := range accounts {\n")                                          // 119
-	b.WriteString("\t\tdebugTag := addr + \"_trace\"\n")                                          // 120
-	b.WriteString("\t\t_ = debugTag\n")                                                           // 121
-	b.WriteString("\t\tif !dryRun {\n")                                                           // 122
-	b.WriteString("\t\t\tpool.promoteTarget(addr) // salient call site\n")                        // 123 (SalientLines)
-	b.WriteString("\t\t}\n")                                                                      // 124
-	b.WriteString("\t}\n")                                                                        // 125
+	b.WriteString("\tfor _, addr := range accounts {\n")                   // 119
+	b.WriteString("\t\tdebugTag := addr + \"_trace\"\n")                   // 120
+	b.WriteString("\t\t_ = debugTag\n")                                    // 121
+	b.WriteString("\t\tif !dryRun {\n")                                    // 122
+	b.WriteString("\t\t\tpool.promoteTarget(addr) // salient call site\n") // 123 (SalientLines)
+	b.WriteString("\t\t}\n")                                               // 124
+	b.WriteString("\t}\n")                                                 // 125
 	for i := range 16 {
 		fmt.Fprintf(&b, "\tlogLine%d := \"step_%d\"\n", i, i) // 126..141 boilerplate
 	}
 	b.WriteString("\tif err := pool.flushJournal(); err != nil {\n") // 142
-	b.WriteString("\t\treturn 0, err\n")                              // 143
-	b.WriteString("\t}\n")                                            // 144
-	b.WriteString("\tpool.promotedCount++\n")                         // 145
-	b.WriteString("\treturn pool.promotedCount, nil\n")               // 146
-	b.WriteString("}")                                                // 147
+	b.WriteString("\t\treturn 0, err\n")                             // 143
+	b.WriteString("\t}\n")                                           // 144
+	b.WriteString("\tpool.promotedCount++\n")                        // 145
+	b.WriteString("\treturn pool.promotedCount, nil\n")              // 146
+	b.WriteString("}")                                               // 147
 
 	src := b.String()
 	opts := DefaultElideOptions()
@@ -197,8 +197,8 @@ func TestElideBody_GoAST_OptionFlags(t *testing.T) {
 	src := b.String()
 
 	opts := ElideOptions{
-		MaxLines:      8,
-		PreserveLocks: true,
+		MaxLines:       8,
+		PreserveLocks:  true,
 		PreserveWrites: false,
 	}
 	res := ElideBody("go", src, 10, opts)
@@ -214,18 +214,18 @@ func TestElideBody_GoAST_OptionFlags(t *testing.T) {
 func TestElideBody_TypeScriptTreeSitter(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("export async function syncLedger(client: Client, ids: string[]): Promise<number> {\n") // 200
-	b.WriteString("  const lock = await client.acquireLock();\n")                                        // 201
+	b.WriteString("  const lock = await client.acquireLock();\n")                                         // 201
 	for i := range 16 {
 		fmt.Fprintf(&b, "  const tmp%d = ids.length + %d;\n", i, i) // 202..217
 	}
-	b.WriteString("  try {\n")                                         // 218
-	b.WriteString("    const scratch = 'noop';\n")                     // 219
-	b.WriteString("    const scratch2 = 'noop2';\n")                   // 220
-	b.WriteString("    this.state.dirty = true;\n")                    // 221
+	b.WriteString("  try {\n")                                        // 218
+	b.WriteString("    const scratch = 'noop';\n")                    // 219
+	b.WriteString("    const scratch2 = 'noop2';\n")                  // 220
+	b.WriteString("    this.state.dirty = true;\n")                   // 221
 	b.WriteString("    client.dispatchBatch(ids); // salient line\n") // 222 (SalientLines)
-	b.WriteString("  } catch (err) {\n")                               // 223
-	b.WriteString("    throw new Error('sync failed');\n")             // 224
-	b.WriteString("  }\n")                                             // 225
+	b.WriteString("  } catch (err) {\n")                              // 223
+	b.WriteString("    throw new Error('sync failed');\n")            // 224
+	b.WriteString("  }\n")                                            // 225
 	for i := range 16 {
 		fmt.Fprintf(&b, "  const metric%d = %d * 3;\n", i, i) // 226..241
 	}
@@ -292,9 +292,9 @@ func TestElideBody_MultiLangStructural(t *testing.T) {
 		for i := range 18 {
 			fmt.Fprintf(&b, "        tmp_%d = len(batch) + %d\n", i, i) // 302..319
 		}
-		b.WriteString("        if batch is None:\n")                // 320
+		b.WriteString("        if batch is None:\n")                 // 320
 		b.WriteString("            raise ValueError('nil batch')\n") // 321
-		b.WriteString("        self.audit_hook(batch)\n")          // 322 (Salient)
+		b.WriteString("        self.audit_hook(batch)\n")            // 322 (Salient)
 		for i := range 18 {
 			fmt.Fprintf(&b, "        pad_%d = %d\n", i, i) // 323..340
 		}
@@ -325,12 +325,12 @@ func TestElideBody_MultiLangStructural(t *testing.T) {
 	t.Run("rust", func(t *testing.T) {
 		var b strings.Builder
 		b.WriteString("pub async fn commit_frame(&self, frame: Frame) -> Result<usize, Error> {\n") // 400
-		b.WriteString("    let mut guard = self.state.lock().unwrap();\n")                        // 401
+		b.WriteString("    let mut guard = self.state.lock().unwrap();\n")                          // 401
 		for i := range 18 {
 			fmt.Fprintf(&b, "    let tmp_%d = frame.len() + %d;\n", i, i)
 		}
-		b.WriteString("    self.transport.send(frame).await?;\n") // 420
-		b.WriteString("    guard.seq += 1;\n")                    // 421
+		b.WriteString("    self.transport.send(frame).await?;\n")  // 420
+		b.WriteString("    guard.seq += 1;\n")                     // 421
 		b.WriteString("    trace_commit(guard.seq); // salient\n") // 422
 		for i := range 18 {
 			fmt.Fprintf(&b, "    let pad_%d = %d;\n", i, i)

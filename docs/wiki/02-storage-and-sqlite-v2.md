@@ -157,7 +157,7 @@ stateDiagram-v2
 ```
 
 - **Reader 관점**: 모든 조회 쿼리는 현재 `state = 'active'`인 `view_gen` 번호(예: `view_gen = 7`)를 조건으로 읽으므로, 백그라운드에서 `view_gen = 8`을 `building` 상태로 쓰는 동안에도 일관된 스냅샷을 락 경합 없이 읽습니다.
-- **Atomic Swap**: 쓰기와 검증(`cks verify`)이 끝나면 단일 짧은 트랜잭션에서 `view_gen = 7`을 `retired`로, `view_gen = 8`을 `active`로 뒤집고, 이후 백그라운드 GC가 `retired` 세대 행을 정리합니다.
+- **Atomic Swap**: 쓰기와 검증(`internal/core/verify`)이 끝나면 단일 짧은 트랜잭션에서 `view_gen = 7`을 `retired`로, `view_gen = 8`을 `active`로 뒤집고, 이후 백그라운드 GC가 `retired` 세대 행을 정리합니다.
 
 ---
 

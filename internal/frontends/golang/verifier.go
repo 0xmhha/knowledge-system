@@ -207,10 +207,11 @@ func (*Verifier) ComputeTruth(ctx context.Context, scope spi.BuildScope) (iter.S
 						symPath = goFuncSymbolPath(formatRecvTypeAST(d.Recv.List[0].Type), d.Name.Name)
 					} else {
 						symPath = d.Name.Name
-						if d.Name.Name == "init" {
+						switch d.Name.Name {
+						case "init":
 							initOrd++
 							localDisamb = fmt.Sprintf("%s:%d", relPath, initOrd)
-						} else if d.Name.Name == "_" {
+						case "_":
 							blankOrd++
 							localDisamb = fmt.Sprintf("%s:_fn:%d", relPath, blankOrd)
 						}

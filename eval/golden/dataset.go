@@ -51,11 +51,11 @@ type Dataset struct {
 
 // GlobalGates holds dataset-wide release acceptance gates.
 type GlobalGates struct {
-	MaxFabricatedCitations        int     `json:"max_fabricated_citations"`
-	IncrementalVsColdDiff         int     `json:"incremental_vs_cold_diff"`
-	StaticCallRecallMinGo         float64 `json:"static_call_recall_min_go"`
+	MaxFabricatedCitations         int     `json:"max_fabricated_citations"`
+	IncrementalVsColdDiff          int     `json:"incremental_vs_cold_diff"`
+	StaticCallRecallMinGo          float64 `json:"static_call_recall_min_go"`
 	StaticCallRecallMinOtherStatic float64 `json:"static_call_recall_min_other_static"`
-	AbstentionAccuracyRequired    float64 `json:"abstention_accuracy_required"`
+	AbstentionAccuracyRequired     float64 `json:"abstention_accuracy_required"`
 }
 
 // Case represents a single golden evaluation case.

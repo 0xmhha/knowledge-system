@@ -296,13 +296,13 @@ type RationaleResult struct {
 
 // WorkspaceResult is the output of WorkspaceInfo (code_workspace).
 type WorkspaceResult struct {
-	CKX1       string              `json:"ckx1,omitempty"`
-	Card       wire.Card           `json:"card"`
-	ViewGen    int64               `json:"view_gen"`
+	CKX1       string               `json:"ckx1,omitempty"`
+	Card       wire.Card            `json:"card"`
+	ViewGen    int64                `json:"view_gen"`
 	Generation model.ViewGeneration `json:"generation"`
-	Stats      sqlite.StoreStats   `json:"stats"`
-	Manifest   map[string]string   `json:"manifest,omitempty"`
-	UsedTokens int                 `json:"used_tokens"`
+	Stats      sqlite.StoreStats    `json:"stats"`
+	Manifest   map[string]string    `json:"manifest,omitempty"`
+	UsedTokens int                  `json:"used_tokens"`
 }
 
 // --- 1. ComposeContext (code_context) ---
@@ -846,7 +846,6 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 	if !hasReach {
 		if r, okDB, dbErr := e.store.GetReach(vc.viewGen, targetSym.SymPK); dbErr == nil && okDB {
 			reach = r
-			hasReach = true
 		}
 	}
 
@@ -2237,14 +2236,10 @@ func parseQualifierQuery(query string) parsedQualifierQuery {
 	return pq
 }
 
-// exactQualifierPriority ranks how accurately sym matches query's qualifier:
+// exactQualifierPriorityForParsed ranks how accurately sym matches pq's qualifier:
 // 2 = exact declared package, exact module suffix, and/or exact receiver/owner match;
 // 1 = ancestor/substring qualifier match via qualifierMatches;
 // 0 = bare query (no qualifier) or non-matching qualifier.
-func exactQualifierPriority(vc *viewCache, sym model.Symbol, query string) int {
-	return exactQualifierPriorityForParsed(vc, sym, parseQualifierQuery(query))
-}
-
 func exactQualifierPriorityForParsed(vc *viewCache, sym model.Symbol, pq parsedQualifierQuery) int {
 	if pq.qualTrimmed == "" {
 		return 0
@@ -2570,17 +2565,17 @@ func scoreSafetyFindingsChannel(
 ) {
 	lowerQ := strings.ToLower(query)
 	ruleKeywords := map[string][]string{
-		"LOCK_ORDER_INVERSION":             {"deadlock", "lock order", "inversion", "mutex", "데드락", "교착"},
-		"UNPROTECTED_SHARED_WRITE":         {"unprotected", "data race", "concurrent write", "without holding", "레이스"},
+		"LOCK_ORDER_INVERSION":              {"deadlock", "lock order", "inversion", "mutex", "데드락", "교착"},
+		"UNPROTECTED_SHARED_WRITE":          {"unprotected", "data race", "concurrent write", "without holding", "레이스"},
 		"GOROUTINE_BLOCKING_SEND_NO_CANCEL": {"goroutine", "blocking", "accumulate", "shutdown", "unboundedly", "고루틴", "누수"},
-		"DEFER_UNLOCK_IN_LOOP":             {"defer", "unlock in loop", "self-deadlock"},
-		"SHADOWED_ERR":                     {"shadow", "shadowed", "return nil", "fails"},
-		"RESOURCE_LEAK_EARLY_RETURN":       {"resource leak", "fd leak", "close()", "early return"},
-		"DISCARDED_ERROR_RETURN":           {"discarded error", "ignored error", "unchecked error"},
-		"UNGUARDED_STATE_MUTATION":         {"unguarded", "quorum", "mutates", "mutation", "without checking", "override"},
-		"TAINT_SQL_INJECTION":              {"sql", "taint", "injection", "unsanitized", "query parameter", "인젝션"},
-		"SECRET_EXPOSURE_LOG":              {"secret", "private key", "plaintext", "structured log", "slog", "비밀키", "노출"},
-		"INTEGER_OVERFLOW_UNCHECKED_CAST":  {"overflow", "unchecked cast", "uint64", "int64", "오버플로우"},
+		"DEFER_UNLOCK_IN_LOOP":              {"defer", "unlock in loop", "self-deadlock"},
+		"SHADOWED_ERR":                      {"shadow", "shadowed", "return nil", "fails"},
+		"RESOURCE_LEAK_EARLY_RETURN":        {"resource leak", "fd leak", "close()", "early return"},
+		"DISCARDED_ERROR_RETURN":            {"discarded error", "ignored error", "unchecked error"},
+		"UNGUARDED_STATE_MUTATION":          {"unguarded", "quorum", "mutates", "mutation", "without checking", "override"},
+		"TAINT_SQL_INJECTION":               {"sql", "taint", "injection", "unsanitized", "query parameter", "인젝션"},
+		"SECRET_EXPOSURE_LOG":               {"secret", "private key", "plaintext", "structured log", "slog", "비밀키", "노출"},
+		"INTEGER_OVERFLOW_UNCHECKED_CAST":   {"overflow", "unchecked cast", "uint64", "int64", "오버플로우"},
 	}
 
 	for symPK, list := range vc.findings {
@@ -2660,11 +2655,6 @@ func identifierExistsInWorkspace(vc *viewCache, ident string, layer model.Layer)
 		}
 	}
 	return false
-}
-
-func selectCoreSymbols(vc *viewCache, cls router.Classification, recall recallBundle, pprScores map[int64]float64, maxCore int) []model.Symbol {
-	core, _ := selectCoreSymbolsWithDecoys(vc, cls, recall, pprScores, maxCore)
-	return core
 }
 
 func selectCoreSymbolsWithDecoys(vc *viewCache, cls router.Classification, recall recallBundle, pprScores map[int64]float64, maxCore int) ([]model.Symbol, map[int64]bool) {
@@ -3286,10 +3276,6 @@ func symbolNamedInQuery(sym model.Symbol, extracted []string) bool {
 	return false
 }
 
-func collectAlertsForSymbols(vc *viewCache, syms []model.Symbol) ([]AlertItem, []wire.Alert) {
-	return collectAlertsForSymbolsFiltered(vc, syms, "")
-}
-
 func collectAlertsForSymbolsFiltered(vc *viewCache, syms []model.Symbol, category string) ([]AlertItem, []wire.Alert) {
 	var items []AlertItem
 	seen := make(map[string]bool)
@@ -3716,7 +3702,7 @@ func tokenizeQueryTerms(q string) []string {
 		"material": true, "structured": true, "parameter": true,
 	}
 	fields := strings.FieldsFunc(strings.ToLower(q), func(r rune) bool {
-		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_')
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_'
 	})
 	seen := make(map[string]bool)
 	var out []string

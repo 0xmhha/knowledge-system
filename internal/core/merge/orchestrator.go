@@ -88,7 +88,6 @@ type Orchestrator struct {
 	commitSHA      string
 	asyncHeavyPass func(ctx context.Context, viewGen int64, scope spi.BuildScope)
 
-	asyncMu sync.Mutex
 	asyncWG sync.WaitGroup
 }
 
@@ -493,13 +492,13 @@ type prevFileMeta struct {
 }
 
 type cleanGraphSlice struct {
-	dirtyFiles   map[string]bool
-	symbols      []model.Symbol
-	outsideByID  map[string]model.Symbol
-	edges        []spi.EdgeSpec
-	stmtFacts    []spi.StmtFactSpec
-	unresolved   []spi.UnresolvedRefSpec
-	findings     []spi.DiagnosticFinding
+	dirtyFiles  map[string]bool
+	symbols     []model.Symbol
+	outsideByID map[string]model.Symbol
+	edges       []spi.EdgeSpec
+	stmtFacts   []spi.StmtFactSpec
+	unresolved  []spi.UnresolvedRefSpec
+	findings    []spi.DiagnosticFinding
 }
 
 type assembledGraph struct {
@@ -1617,9 +1616,9 @@ func buildFileTrigrams(viewGen int64, blobs []model.FileBlob) []sqlite.FileTrigr
 		}
 		for tri, ids := range postings {
 			rows = append(rows, sqlite.FileTrigram{
-				ViewGen: viewGen,
-				Layer:   layerInt,
-				Trigram: [3]byte{byte(tri >> 16), byte(tri >> 8), byte(tri)},
+				ViewGen:        viewGen,
+				Layer:          layerInt,
+				Trigram:        [3]byte{byte(tri >> 16), byte(tri >> 8), byte(tri)},
 				PostingRoaring: trigram.EncodePostings(ids),
 			})
 		}

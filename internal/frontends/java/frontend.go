@@ -1426,15 +1426,10 @@ func (p *javaParser) canonicalizeType(toks []jvToken) string {
 			base = fqn
 		} else if isJavaLangBuiltin(base) {
 			base = "java.lang." + base
-		} else if !isJavaPrimitive(base) && p.pf.pkgName != "" && p.pf.pkgName != "default" {
-			// Check if base is declared in this file or same package? Keep qualified if known import,
-			// otherwise check common java.lang or keep package-relative or simple name.
-			// Actually if it's a primitive it stays primitive; if it's in same file/pkg, prefix pkg?
-			// Wait: what if it's an unimported same-package class? Prefixing pkg only if not java.lang.
-			// Wait: let's keep simple name for unimported classes OR resolve in cross-file index?
-			// Keeping canonical resolution consistent across ExtractFast and EnrichSemantic is
-			// crucial for CompareCold! So base resolution must depend ONLY on file imports + java.lang + primitives.
 		}
+		// Keep simple name for unimported classes and primitives: keeping canonical
+		// resolution consistent across ExtractFast and EnrichSemantic is crucial for
+		// CompareCold, so base resolution must depend only on file imports, java.lang, and primitives.
 	}
 	return base + suffix.String()
 }
@@ -1600,10 +1595,8 @@ func scanJavaBodyTokens(ownerSymID string, toks []jvToken) ([]jvCallSite, []spi.
 		if t.text == "." && i+2 < n && toks[i+1].kind == jvTokIdent && toks[i+2].text == "(" {
 			recv := ""
 			if i > 0 && toks[i-1].kind == jvTokIdent {
+				// For `this.field.method(...)`, keep `field` as recv.
 				recv = toks[i-1].text
-				if i >= 3 && toks[i-2].text == "." && toks[i-3].text == "this" {
-					// `this.field.method(...)` -> keep `field` as recv!
-				}
 			}
 			closeP := findMatchingJavaBracket(toks, i+2, n, "(", ")")
 			argCnt := countTopLevelArgs(toks[i+3 : closeP])
@@ -2134,9 +2127,10 @@ func findMatchingJavaBracket(toks []jvToken, openIdx, end int, openStr, closeStr
 	}
 	depth := 0
 	for i := openIdx; i < end; i++ {
-		if toks[i].text == openStr {
+		switch toks[i].text {
+		case openStr:
 			depth++
-		} else if toks[i].text == closeStr {
+		case closeStr:
 			depth--
 			if depth == 0 {
 				return i

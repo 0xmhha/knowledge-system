@@ -1055,9 +1055,10 @@ func (p *rustParser) parseBlockItems(start, end int, modPath string, layer model
 						Provenance:    spi.TierASTStructural,
 						IsReachable:   true,
 					})
-					if kw == "struct" {
+					switch kw {
+					case "struct":
 						p.parseStructFields(j+1, closeBrace, name, modPath, itemLayer)
-					} else if kw == "trait" {
+					case "trait":
 						p.parseBlockItems(j+1, closeBrace, modPath, itemLayer, name, "")
 					}
 					i = closeBrace + 1
@@ -1145,9 +1146,10 @@ func (p *rustParser) parseBlockItems(start, end int, modPath string, layer model
 					endByte = p.toks[semi].endByte
 				}
 				kind := "constant"
-				if kw == "type" {
+				switch kw {
+				case "type":
 					kind = "type"
-				} else if kw == "static" {
+				case "static":
 					kind = "variable"
 				}
 				symID := identity.Format(identity.Parts{
@@ -1219,7 +1221,7 @@ func (p *rustParser) parseBlockItems(start, end int, modPath string, layer model
 				sigEnd := j
 				if j < end && p.toks[j].text == "(" {
 					closeParen := findMatchingBracket(p.toks, j, end, "(", ")")
-					paramTypes = parseRustParams(p.toks[j+1 : closeParen], asyncVars)
+					paramTypes = parseRustParams(p.toks[j+1:closeParen], asyncVars)
 					j = closeParen + 1
 					sigEnd = closeParen + 1
 				}
@@ -2679,9 +2681,10 @@ func findMatchingBracket(toks []rsToken, openIdx, end int, openStr, closeStr str
 	}
 	depth := 0
 	for i := openIdx; i < end; i++ {
-		if toks[i].text == openStr {
+		switch toks[i].text {
+		case openStr:
 			depth++
-		} else if toks[i].text == closeStr {
+		case closeStr:
 			depth--
 			if depth == 0 {
 				return i

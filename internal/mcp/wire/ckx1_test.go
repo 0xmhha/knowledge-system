@@ -364,9 +364,10 @@ func TestFormatCard_NineFieldRelationsRoundTripAndSavings(t *testing.T) {
 		}
 		// Include one row with empty ElidedSummary and one with special characters.
 		summary := fmt.Sprintf("func Execute%02d(ctx context.Context) error { /* 24 lines */ }", i)
-		if i == 0 {
+		switch i {
+		case 0:
 			summary = ""
-		} else if i == 3 {
+		case 3:
 			summary = "line1\twith_tab\nand\\slash"
 		}
 		file := fmt.Sprintf("core/router/handler_%02d.go", i%5)

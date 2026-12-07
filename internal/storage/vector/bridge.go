@@ -79,12 +79,12 @@ type CandidateMeta struct {
 
 // FusionOptions configures FuseHybridWithMeta.
 type FusionOptions struct {
-	MaxPerFile        int     // <= 0 disables cap when FilePath is empty; defaults to DefaultMaxPerFile when 0
-	GraphWeight       float64 // share allocated to graphScores in [0, 1]; default 0.20
-	VerifiedBoost     float64 // additive boost for verified constraints; default 0.05
-	ProvenanceBoost   float64 // max additive provenance boost; default 0.03
-	DisableFileCap    bool
-	OverrideAlpha     *float64
+	MaxPerFile      int     // <= 0 disables cap when FilePath is empty; defaults to DefaultMaxPerFile when 0
+	GraphWeight     float64 // share allocated to graphScores in [0, 1]; default 0.20
+	VerifiedBoost   float64 // additive boost for verified constraints; default 0.05
+	ProvenanceBoost float64 // max additive provenance boost; default 0.03
+	DisableFileCap  bool
+	OverrideAlpha   *float64
 }
 
 // FusedCandidate holds a ranked hybrid search candidate with normalized channel breakdown.

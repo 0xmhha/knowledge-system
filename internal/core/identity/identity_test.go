@@ -2,7 +2,6 @@ package identity
 
 import (
 	"fmt"
-	"math"
 	"testing"
 )
 
@@ -223,7 +222,7 @@ func TestSymPK_ZeroCollisionsAcross10000SyntheticIDs(t *testing.T) {
 			LocalDisamb: fmt.Sprintf("file_%d.src:%d", i%20, i+1),
 		})
 		pk := SymPK(id)
-		if pk <= 0 || pk > math.MaxInt64 {
+		if pk <= 0 {
 			t.Fatalf("SymPK(%q) = %d out of signed 63-bit positive range", id, pk)
 		}
 		if pk2 := SymPK(id); pk2 != pk {
@@ -283,7 +282,7 @@ func TestSymPKForGen_ScopedAndDeterministic(t *testing.T) {
 		for i := 0; i < n; i++ {
 			id := fmt.Sprintf("go:example.com/pkg%d:Type%d.Method%d", i/20, i%10, i)
 			pk := SymPKForGen(gen, id)
-			if pk <= 0 || pk > math.MaxInt64 {
+			if pk <= 0 {
 				t.Fatalf("SymPKForGen(%d, %q) = %d out of range", gen, id, pk)
 			}
 			key := fmt.Sprintf("gen%d:%s", gen, id)

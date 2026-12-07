@@ -9,8 +9,8 @@ import (
 
 // Deterministic Java static rule IDs.
 const (
-	RuleSynchronizedBlockingIO     = "SYNCHRONIZED_BLOCKING_IO"
-	RuleTaintSQLiOrUnsafeDeser     = "TAINT_SQLI_OR_UNSAFE_DESERIALIZATION"
+	RuleSynchronizedBlockingIO = "SYNCHRONIZED_BLOCKING_IO"
+	RuleTaintSQLiOrUnsafeDeser = "TAINT_SQLI_OR_UNSAFE_DESERIALIZATION"
 )
 
 func runJavaRules(files []*parsedJavaFile, changedSet map[string]bool) []spi.DiagnosticFinding {

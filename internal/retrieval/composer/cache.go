@@ -27,10 +27,10 @@ type viewCache struct {
 	viewGen    int64
 	configName string
 
-	allSymbols  []model.Symbol
-	prodSymbols []model.Symbol
-	byPK        map[int64]model.Symbol
-	byID        map[string]model.Symbol
+	allSymbols      []model.Symbol
+	prodSymbols     []model.Symbol
+	byPK            map[int64]model.Symbol
+	byID            map[string]model.Symbol
 	byQName         map[string][]model.Symbol
 	bySimpleLow     map[string][]model.Symbol
 	byFileSpan      map[int64][]model.Symbol
@@ -58,23 +58,23 @@ type viewCache struct {
 func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, configOverride string) (*viewCache, error) {
 	db := store.DB()
 	vc := &viewCache{
-		viewGen:     viewGen,
-		configName:  configOverride,
-		byPK:        make(map[int64]model.Symbol),
-		byID:        make(map[string]model.Symbol),
+		viewGen:         viewGen,
+		configName:      configOverride,
+		byPK:            make(map[int64]model.Symbol),
+		byID:            make(map[string]model.Symbol),
 		byQName:         make(map[string][]model.Symbol),
 		bySimpleLow:     make(map[string][]model.Symbol),
 		byFileSpan:      make(map[int64][]model.Symbol),
 		declaredPkgByPK: make(map[int64]string),
 		edgesBySrc:      make(map[int64][]model.Edge),
-		edgesByDst:  make(map[int64][]model.Edge),
-		prodOutAdj:  make(map[int64][]int64),
-		reachByPK:   make(map[int64]model.ReachEntry),
-		findings:    make(map[int64][]model.SafetyFinding),
-		unresolved:  make(map[int64][]model.UnresolvedRef),
-		filesByID:   make(map[int64]model.FileBlob),
-		filesByPath: make(map[string]model.FileBlob),
-		rawBlobs:    make(map[int64]model.FileBlob),
+		edgesByDst:      make(map[int64][]model.Edge),
+		prodOutAdj:      make(map[int64][]int64),
+		reachByPK:       make(map[int64]model.ReachEntry),
+		findings:        make(map[int64][]model.SafetyFinding),
+		unresolved:      make(map[int64][]model.UnresolvedRef),
+		filesByID:       make(map[int64]model.FileBlob),
+		filesByPath:     make(map[string]model.FileBlob),
+		rawBlobs:        make(map[int64]model.FileBlob),
 	}
 
 	if vc.configName == "" {

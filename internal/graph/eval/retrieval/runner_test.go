@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
@@ -49,5 +50,29 @@ func TestDispatchProbe_CallsTheTool(t *testing.T) {
 	}
 	if _, err := dispatchProbe(s, Probe{Tool: "nope"}); err == nil {
 		t.Error("an unknown tool should fail")
+	}
+}
+
+func TestDispatchProbe_TextContentFallback(t *testing.T) {
+	s := server.NewMCPServer("t", "0")
+	s.AddTool(mcp.NewTool(mcphandlers.ToolName("find_callers")), func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		payload, err := json.Marshal(map[string]any{
+			"nodes": []map[string]any{
+				{"qname": "p.Seed"},
+				{"qname": "p.CallerFromText"},
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		return mcp.NewToolResultText(string(payload)), nil
+	})
+
+	got, err := dispatchProbe(s, Probe{Tool: "find_callers", Args: map[string]any{"qname": "p.Seed"}})
+	if err != nil {
+		t.Fatalf("dispatchProbe with TextContent failed: %v", err)
+	}
+	if len(got) != 1 || got[0] != "p.CallerFromText" {
+		t.Fatalf("got %v, want [p.CallerFromText]", got)
 	}
 }

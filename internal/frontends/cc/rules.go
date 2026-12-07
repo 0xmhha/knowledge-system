@@ -12,9 +12,9 @@ import (
 
 // Deterministic C and C++ rule IDs.
 const (
-	RuleGotoCleanupResourceLeak      = "GOTO_CLEANUP_RESOURCE_LEAK"
-	RuleBufferOverflowOrUAF          = "BUFFER_OVERFLOW_OR_UAF"
-	RuleCPPRaiiLockScopeOrABBA       = "CPP_RAII_LOCK_SCOPE_OR_ABBA"
+	RuleGotoCleanupResourceLeak       = "GOTO_CLEANUP_RESOURCE_LEAK"
+	RuleBufferOverflowOrUAF           = "BUFFER_OVERFLOW_OR_UAF"
+	RuleCPPRaiiLockScopeOrABBA        = "CPP_RAII_LOCK_SCOPE_OR_ABBA"
 	RuleCPPDanglingViewOrUseAfterMove = "CPP_DANGLING_VIEW_OR_USE_AFTER_MOVE"
 )
 

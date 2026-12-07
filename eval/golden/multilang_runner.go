@@ -108,18 +108,18 @@ type RepeatSummary struct {
 
 // MultiLangEvalReport is the complete 50-case 4-arm 3-repeat release evaluation output.
 type MultiLangEvalReport struct {
-	SchemaVersion      string                              `json:"schema_version"`
-	DatasetID          string                              `json:"dataset_id"`
-	GeneratedAt        string                              `json:"generated_at"`
-	HoldoutSealed      bool                                `json:"holdout_sealed"`
-	HoldoutSHA256      string                              `json:"holdout_sha256"`
-	Repeats            int                                 `json:"repeats"`
-	SplitsEvaluated    []string                            `json:"splits_evaluated"`
-	TotalFiles         int                                 `json:"total_files"`
-	TotalDBBytes       int64                               `json:"total_db_bytes"`
-	LanguageVerifiers  map[string]LanguageVerifyMetrics    `json:"language_verifiers"`
-	IncrementalParity  IncrementalParityMetrics            `json:"incremental_parity"`
-	Splits             map[string]map[string]RepeatSummary `json:"splits"` // splitKey ("all_50", "dev_11", "tune_18", "holdout_21") -> armName -> RepeatSummary
+	SchemaVersion     string                              `json:"schema_version"`
+	DatasetID         string                              `json:"dataset_id"`
+	GeneratedAt       string                              `json:"generated_at"`
+	HoldoutSealed     bool                                `json:"holdout_sealed"`
+	HoldoutSHA256     string                              `json:"holdout_sha256"`
+	Repeats           int                                 `json:"repeats"`
+	SplitsEvaluated   []string                            `json:"splits_evaluated"`
+	TotalFiles        int                                 `json:"total_files"`
+	TotalDBBytes      int64                               `json:"total_db_bytes"`
+	LanguageVerifiers map[string]LanguageVerifyMetrics    `json:"language_verifiers"`
+	IncrementalParity IncrementalParityMetrics            `json:"incremental_parity"`
+	Splits            map[string]map[string]RepeatSummary `json:"splits"` // splitKey ("all_50", "dev_11", "tune_18", "holdout_21") -> armName -> RepeatSummary
 }
 
 // NewFullRegistry creates an SPI Registry wiring all 7 primary languages
@@ -344,7 +344,7 @@ func RunMultiLangEval(ctx context.Context, opts MultiLangOptions) (*MultiLangEva
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	workspaces, incParity, err := buildAllWorkspaces(ctx, absFixtures, tmpDir)
 	if err != nil {
@@ -1919,12 +1919,13 @@ func decodeCKX1ForMultiLang(ws *fixtureWorkspace, c Case, toolUsed, raw, relPref
 					}
 				}
 				if coreRef != "" {
-					if dir == "OUT" {
+					switch dir {
+					case "OUT":
 						addEdge(fmt.Sprintf("%s:%s->%s", edgeKind, coreRef, targetID))
 						if edgeKind == "has_decorator" {
 							addEdge(fmt.Sprintf("annotated:%s->%s", coreRef, targetID))
 						}
-					} else if dir == "IN" {
+					case "IN":
 						addEdge(fmt.Sprintf("%s:%s->%s", edgeKind, targetID, coreRef))
 						if edgeKind == "exports" && strings.Contains(prov, "re_exports") {
 							srcMod := strings.TrimSuffix(targetID, ":<module>")

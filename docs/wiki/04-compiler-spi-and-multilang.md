@@ -154,4 +154,4 @@ C/C++ 코드에는 `#ifdef CONFIG_EVM ... #else ... #endif` 같은 전처리기 
    - 해당 파일과 역의존 범위만 Tier A + 패키지 스코프 Tier B로 다시 계산해 새 `view_gen`에 Shadow Write하고, Trigram/FTS/Delta-Reach를 갱신한 뒤 Atomic Swap으로 교체합니다.
    - 무거운 전역 패스(VTA, 전역 락 전파)는 비동기 백그라운드 세대(`analysis_generations`)로 분리해 로컬 편집 지연을 막습니다.
 3. **대규모 변경 (`≥ 40%` churn 또는 설정/스키마 변경)**: Bulk-Droppable Index를 끄고 전체 Cold 빌드를 실행합니다.
-4. **불변 검증 게이트**: CI에서 `cks verify --compare-cold`를 돌려 **임의 편집 후 증분 그래프와 새로 만든 Cold 그래프의 차이(diff)가 정확히 0건**인지 기계적으로 검증합니다([04 실행플랜 Wave 3](file:///Users/wm-it-25_0220/.gemini/antigravity-cli/brain/3a54f8ed-8668-4fb6-b24b-5b0f108c2330/04-execution-roadmap-plan.md#L120-L131)).
+4. **불변 검증 게이트**: CI에서 `go test ./internal/core/verify/...` (`TestCompareCold_IncrementalEqualsCold`)를 돌려 **임의 편집 후 증분 그래프와 새로 만든 Cold 그래프의 차이(diff)가 정확히 0건**인지 기계적으로 검증합니다([04 실행플랜 Wave 3](file:///Users/wm-it-25_0220/.gemini/antigravity-cli/brain/3a54f8ed-8668-4fb6-b24b-5b0f108c2330/04-execution-roadmap-plan.md#L120-L131)).

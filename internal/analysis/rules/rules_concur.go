@@ -144,7 +144,8 @@ func analyzeFuncConcurrency(fn funcInfo) *funcConcurrencySummary {
 			case *ast.CallExpr:
 				if key, label, op := resolveLockOp(fn.pkg, x); op != "" {
 					ln := posLine(fn.pkg.Fset, x.Pos())
-					if op == "acq" {
+					switch op {
+					case "acq":
 						sum.lockAcqs = append(sum.lockAcqs, lockAcqEvent{
 							lockKey:   key,
 							lockLabel: label,
@@ -152,7 +153,7 @@ func analyzeFuncConcurrency(fn funcInfo) *funcConcurrencySummary {
 							held:      st.heldSlice(),
 						})
 						st.held[key] = heldLock{key: key, label: label, line: ln}
-					} else if op == "rel" {
+					case "rel":
 						delete(st.held, key)
 					}
 				} else if callee := resolveCalledFunc(fn.pkg, x); callee != nil {
