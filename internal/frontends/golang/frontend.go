@@ -1397,11 +1397,12 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 							continue
 						}
 						line := posLine(p.Fset, fIdent.Pos())
+						disamb := fmt.Sprintf("%s:%d", relPath, line)
 						fID := identity.Format(identity.Parts{
 							Lang:        identity.LangGo,
 							ModuleID:    pkgMod,
 							SymbolPath:  fIdent.Name,
-							LocalDisamb: fmt.Sprintf("%s:%d", relPath, line),
+							LocalDisamb: disamb,
 						})
 						inScopeSymIDs[fID] = layer
 						fileLayerBySym[fID] = layer
@@ -1416,7 +1417,7 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 								LangKind:      "Go Anonymous Struct Field",
 								Name:          fIdent.Name,
 								SimpleName:    fIdent.Name,
-								QualifiedName: pkgMod + ":" + fIdent.Name,
+								QualifiedName: pkgMod + ":" + fIdent.Name + "@" + disamb,
 								FilePath:      relPath,
 								StartLine:     line,
 								EndLine:       posLine(p.Fset, field.End()),

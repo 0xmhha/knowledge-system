@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -22,6 +23,12 @@ func renderBudgetedCard(card wire.Card, budgetTokens int) (string, wire.Card, in
 	card.Header.BudgetTokens = budgetTokens
 	if card.Header.Layer == "" {
 		card.Header.Layer = string(model.LayerProduction)
+	}
+	if card.Header.Extra != nil {
+		card.Header.Extra = cloneHeaderExtra(card.Header.Extra)
+	}
+	if card.Compact {
+		return renderCompactBudgetedCard(card, budgetTokens, len(card.Relations), false)
 	}
 
 	// Account for hash and used_tokens header attributes during trimming so
@@ -54,6 +61,101 @@ func renderBudgetedCard(card wire.Card, budgetTokens int) (string, wire.Card, in
 			used = EstimateTokens(encoded)
 		}
 		if used <= budgetTokens || !trimCardStep(&card) {
+			break
+		}
+	}
+	return encoded, card, used
+}
+
+func cloneHeaderExtra(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func prepareCompactWireCard(card wire.Card, budgetTokens int, trimmed bool, used int, hash string, initialRelCount int) wire.Card {
+	wc := card
+	wc.Header.Extra = cloneHeaderExtra(card.Header.Extra)
+	if !trimmed {
+		if wc.Header.Layer == "" || wc.Header.Layer == string(model.LayerProduction) {
+			wc.Header.Layer = ""
+		}
+		if wc.Header.Config == "" || wc.Header.Config == "default" {
+			wc.Header.Config = ""
+		}
+		wc.Header.BudgetTokens = 0
+		wc.Header.UsedTokens = 0
+		wc.Header.Hash = ""
+		return wc
+	}
+	wc.Header.BudgetTokens = budgetTokens
+	wc.Header.UsedTokens = used
+	wc.Header.Hash = hash
+	if wc.Header.Extra == nil {
+		wc.Header.Extra = make(map[string]string)
+	}
+	wc.Header.Extra["truncated"] = "true"
+	if initialRelCount > 0 || len(wc.Relations) > 0 {
+		wc.Header.Extra["shown"] = strconv.Itoa(len(wc.Relations))
+	}
+	return wc
+}
+
+func renderCompactBudgetedCard(card wire.Card, budgetTokens, initialRelCount int, forceTrimmed bool) (string, wire.Card, int) {
+	if !forceTrimmed {
+		wc := prepareCompactWireCard(card, budgetTokens, false, 0, "", initialRelCount)
+		encoded := wire.FormatCard(wc)
+		used := EstimateTokens(encoded)
+		if used <= budgetTokens {
+			card.Header.UsedTokens = used
+			return encoded, card, used
+		}
+	}
+
+	trimmed := forceTrimmed
+	wc := prepareCompactWireCard(card, budgetTokens, true, budgetTokens, "sha256:a1b2c3", initialRelCount)
+	encoded := wire.FormatCard(wc)
+	used := EstimateTokens(encoded)
+	for used > budgetTokens {
+		if !trimCardStep(&card) {
+			break
+		}
+		trimmed = true
+		wc = prepareCompactWireCard(card, budgetTokens, true, budgetTokens, "sha256:a1b2c3", initialRelCount)
+		encoded = wire.FormatCard(wc)
+		used = EstimateTokens(encoded)
+	}
+	if !trimmed {
+		wc = prepareCompactWireCard(card, budgetTokens, false, 0, "", initialRelCount)
+		encoded = wire.FormatCard(wc)
+		used = EstimateTokens(encoded)
+		card.Header.UsedTokens = used
+		return encoded, card, used
+	}
+
+	for {
+		baseWC := prepareCompactWireCard(card, budgetTokens, true, 0, "", initialRelCount)
+		baseEncoded := wire.FormatCard(baseWC)
+		sum := sha256.Sum256([]byte(baseEncoded))
+		hash := "sha256:" + hex.EncodeToString(sum[:3])
+
+		wc = prepareCompactWireCard(card, budgetTokens, true, used, hash, initialRelCount)
+		encoded = wire.FormatCard(wc)
+		used = EstimateTokens(encoded)
+		if used != wc.Header.UsedTokens {
+			wc = prepareCompactWireCard(card, budgetTokens, true, used, hash, initialRelCount)
+			encoded = wire.FormatCard(wc)
+			used = EstimateTokens(encoded)
+		}
+		if used <= budgetTokens || !trimCardStep(&card) {
+			card.Header.Hash = hash
+			card.Header.UsedTokens = used
+			card.Header.Extra = wc.Header.Extra
 			break
 		}
 	}

@@ -1052,3 +1052,115 @@ func fmtOptFloat(p *float64) string {
 	}
 	return fmt.Sprintf("%.2f", *p)
 }
+
+func TestFacade_CodeImpactPaginationAndBudgetParams(t *testing.T) {
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3facade", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fTarget := identity.FileID(vg, "pkg/svc.go")
+	blobs := []model.FileBlob{
+		{FileID: fTarget, ViewGen: vg, FilePath: "pkg/svc.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package svc\nfunc Core() {}\n")},
+	}
+	const numCallers = 12
+	callerFiles := make([]int64, numCallers)
+	for i := 0; i < numCallers; i++ {
+		p := fmt.Sprintf("pkg/h%02d.go", i)
+		callerFiles[i] = identity.FileID(vg, p)
+		blobs = append(blobs, model.FileBlob{
+			FileID: callerFiles[i], ViewGen: vg, FilePath: p, Language: "go", Layer: model.LayerProduction,
+			Content: []byte(fmt.Sprintf("package svc\nfunc Handle%02d() {}\n", i)),
+		})
+	}
+	if err := st.InsertFileBlobs(blobs); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idTarget := "go:example.com/svc:Core"
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idTarget), ViewGen: vg, SymbolID: idTarget, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "Core", SimpleName: "Core", QualifiedName: "svc.Core", FileID: fTarget,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+	}
+	var edges []model.Edge
+	for i := 0; i < numCallers; i++ {
+		cid := fmt.Sprintf("go:example.com/svc:Handle%02d", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(cid), ViewGen: vg, SymbolID: cid, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: fmt.Sprintf("Handle%02d", i), SimpleName: fmt.Sprintf("Handle%02d", i),
+			QualifiedName: fmt.Sprintf("svc.Handle%02d", i), FileID: callerFiles[i],
+			StartLine: 2, EndLine: 4, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		})
+		edges = append(edges, model.Edge{
+			ViewGen: vg, SrcPK: identity.SymPK(cid), DstPK: identity.SymPK(idTarget),
+			KindID: model.EdgeCalls, Line: 3, Provenance: model.TierCompilerVerified,
+		})
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	srv := server.NewMCPServer("cks-v2-p3-facade-test", "2.0.0")
+	facade.Register(srv, eng, facade.Options{})
+
+	// Page 2 with offset=4, limit=4.
+	resPage := callFacadeTool(t, srv, facade.ToolImpact, map[string]any{
+		"target": "svc.Core",
+		"depth":  1,
+		"offset": 4,
+		"limit":  4,
+	})
+	docPage, err := wire.Decode(resPage.Content[0].(mcp.TextContent).Text)
+	if err != nil {
+		t.Fatalf("wire.Decode(page): %v", err)
+	}
+	if docPage.Header.Extra["d1"] != "12" || docPage.Header.Extra["offset"] != "4" || docPage.Header.Extra["more"] != "true" || docPage.Header.Extra["next_offset"] != "8" {
+		t.Fatalf("unexpected paginated header extra: %+v", docPage.Header.Extra)
+	}
+
+	// Tight budget enforces EstimateTokens <= budget with truncated=true and more=true.
+	const tightBudget = 200
+	resBudget := callFacadeTool(t, srv, facade.ToolImpact, map[string]any{
+		"target": "svc.Core",
+		"depth":  1,
+		"budget": tightBudget,
+	})
+	textBudget := resBudget.Content[0].(mcp.TextContent).Text
+	if composer.EstimateTokens(textBudget) > tightBudget {
+		t.Fatalf("facade budget exceeded: %d > %d\n%s", composer.EstimateTokens(textBudget), tightBudget, textBudget)
+	}
+	docBudget, err := wire.Decode(textBudget)
+	if err != nil {
+		t.Fatalf("wire.Decode(budget): %v", err)
+	}
+	if docBudget.Header.Extra["truncated"] != "true" || docBudget.Header.Extra["more"] != "true" {
+		t.Fatalf("expected truncated=true and more=true on tight budget facade call, got %+v", docBudget.Header.Extra)
+	}
+}

@@ -3,6 +3,7 @@ package composer_test
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2138,5 +2139,568 @@ func TestComputeImpact_BudgetTrimClearsElidedSummaryBeforeDroppingRelations(t *t
 	}
 	if _, err := wire.Decode(dropRes.CKX1); err != nil {
 		t.Fatalf("wire.Decode(dropRes): %v", err)
+	}
+}
+
+func TestLocate_ExactCompact_DeterministicOrderAndTotalCandidates(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3locate", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fSame := identity.FileID(vg, "pkg/multi_ops.go")
+	fOther := identity.FileID(vg, "pkg/alpha.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fSame, ViewGen: vg, FilePath: "pkg/multi_ops.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\n// 10 Process methods\n")},
+		{FileID: fOther, ViewGen: vg, FilePath: "pkg/alpha.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\n// 2 Process methods\n")},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	var syms []model.Symbol
+	// 10 exact SimpleName="Process" methods inside the SAME file (exceeds MaxPerFile=6).
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("go:example.com/pkg:(T%02d).Process", i)
+		auth := 0.10
+		inDeg := 1
+		switch i {
+		case 7:
+			auth = 0.90
+			inDeg = 2
+		case 3:
+			auth = 0.50
+			inDeg = 12
+		case 5:
+			auth = 0.50
+			inDeg = 4
+		}
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(id), ViewGen: vg, SymbolID: id, Language: "go", Kind: "callable", LangKind: "Method",
+			Name: "Process", SimpleName: "Process", QualifiedName: fmt.Sprintf("pkg.(T%02d).Process", i), FileID: fSame,
+			StartLine: 10 + i*5, EndLine: 13 + i*5, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Authority: auth, InDegree: inDeg,
+		})
+	}
+	// 2 more exact matches in pkg/alpha.go (tie on auth/inDeg -> FilePath ASC puts alpha.go before multi_ops.go!).
+	for i := 0; i < 2; i++ {
+		id := fmt.Sprintf("go:example.com/pkg:(A%02d).Process", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(id), ViewGen: vg, SymbolID: id, Language: "go", Kind: "callable", LangKind: "Method",
+			Name: "Process", SimpleName: "Process", QualifiedName: fmt.Sprintf("pkg.(A%02d).Process", i), FileID: fOther,
+			StartLine: 5 + i*5, EndLine: 8 + i*5, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Authority: 0.10, InDegree: 1,
+		})
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// 1. Limit=20 must bypass MaxPerFile=6 and return all 12 candidates deterministically.
+	allRes, err := eng.Locate(ctx, composer.LocateRequest{Query: "Process", Kind: "exact", Limit: 20})
+	if err != nil {
+		t.Fatalf("Locate(Limit=20): %v", err)
+	}
+	if allRes.Abstained || len(allRes.Matches) != 12 {
+		t.Fatalf("expected all 12 matches (MaxPerFile bypassed), got abstained=%v len=%d", allRes.Abstained, len(allRes.Matches))
+	}
+	if !allRes.Card.Compact {
+		t.Fatalf("expected Compact=true on default Locate without body")
+	}
+	if strings.Contains(allRes.CKX1, "# CORE_SYMBOLS") || strings.Contains(allRes.CKX1, "# UNKNOWNS:") {
+		t.Fatalf("expected no prose comments or empty UNKNOWNS footer in compact Locate:\n%s", allRes.CKX1)
+	}
+	docAll, err := wire.Decode(allRes.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(allRes): %v", err)
+	}
+	if docAll.Header.Layer != "" || docAll.Header.Config != "" || docAll.Header.BudgetTokens != 0 || docAll.Header.UsedTokens != 0 || docAll.Header.Hash != "" {
+		t.Fatalf("expected default/budget header fields omitted on untrimmed compact Locate, got %+v", docAll.Header)
+	}
+	if allRes.UsedTokens <= 0 || allRes.Card.Header.BudgetTokens != 2800 || allRes.Card.Header.Layer != "production" {
+		t.Fatalf("expected populated Go Header fields on LocateResult, got used=%d header=%+v", allRes.UsedTokens, allRes.Card.Header)
+	}
+	if _, hasTotal := docAll.Header.Extra["total_candidates"]; hasTotal {
+		t.Fatalf("did not expect total_candidates when Limit=20 >= 12, got %+v", docAll.Header.Extra)
+	}
+	var coreSec *wire.Section
+	for i := range docAll.Sections {
+		if docAll.Sections[i].Name == "core" {
+			coreSec = &docAll.Sections[i]
+			break
+		}
+	}
+	if coreSec == nil || len(coreSec.Fields) != 5 {
+		t.Fatalf("expected 5-column compact core section, got %+v", coreSec)
+	}
+
+	// Verify deterministic ordering: T07 (auth=0.90) -> T03 (auth=0.50, inDeg=12) -> T05 (auth=0.50, inDeg=4) -> A00, A01 (alpha.go) -> T00..
+	wantPrefix := []string{
+		"go:example.com/pkg:(T07).Process",
+		"go:example.com/pkg:(T03).Process",
+		"go:example.com/pkg:(T05).Process",
+		"go:example.com/pkg:(A00).Process",
+		"go:example.com/pkg:(A01).Process",
+		"go:example.com/pkg:(T00).Process",
+	}
+	for i, wantID := range wantPrefix {
+		if allRes.Matches[i].Symbol.SymbolID != wantID {
+			t.Fatalf("match[%d] = %s, want %s", i, allRes.Matches[i].Symbol.SymbolID, wantID)
+		}
+	}
+
+	// 2. Limit=5 caps results and emits total_candidates=12.
+	limRes, err := eng.Locate(ctx, composer.LocateRequest{Query: "Process", Kind: "exact", Limit: 5})
+	if err != nil {
+		t.Fatalf("Locate(Limit=5): %v", err)
+	}
+	if len(limRes.Matches) != 5 {
+		t.Fatalf("expected 5 matches for Limit=5, got %d", len(limRes.Matches))
+	}
+	docLim, err := wire.Decode(limRes.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(limRes): %v", err)
+	}
+	if docLim.Header.Extra["total_candidates"] != "12" || docLim.Header.Extra["candidates"] != "5" || docLim.Header.Extra["ambiguous"] != "true" {
+		t.Fatalf("unexpected header extra for Limit=5: %+v", docLim.Header.Extra)
+	}
+
+	// 3. Limit=1 still emits total_candidates=12 even when len(core)==1.
+	lim1Res, err := eng.Locate(ctx, composer.LocateRequest{Query: "Process", Kind: "exact", Limit: 1})
+	if err != nil {
+		t.Fatalf("Locate(Limit=1): %v", err)
+	}
+	docLim1, err := wire.Decode(lim1Res.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(lim1Res): %v", err)
+	}
+	if docLim1.Header.Extra["total_candidates"] != "12" {
+		t.Fatalf("expected total_candidates=12 on Limit=1, got %+v", docLim1.Header.Extra)
+	}
+}
+
+func TestComputeImpact_CompactDepth1_PaginationAndBudget(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3impact", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fTarget := identity.FileID(vg, "pkg/target.go")
+	blobs := []model.FileBlob{
+		{FileID: fTarget, ViewGen: vg, FilePath: "pkg/target.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package pkg\nfunc TargetOp() {}\n")},
+	}
+	const numCallers = 18
+	callerFileIDs := make([]int64, numCallers)
+	for i := 0; i < numCallers; i++ {
+		p := fmt.Sprintf("pkg/c%02d.go", i)
+		callerFileIDs[i] = identity.FileID(vg, p)
+		blobs = append(blobs, model.FileBlob{
+			FileID:   callerFileIDs[i],
+			ViewGen:  vg,
+			FilePath: p,
+			Language: "go",
+			Layer:    model.LayerProduction,
+			Content:  []byte(fmt.Sprintf("package pkg\nfunc Caller%02d() {}\n", i)),
+		})
+	}
+	if err := st.InsertFileBlobs(blobs); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idTarget := "go:pkg:TargetOp"
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idTarget), ViewGen: vg, SymbolID: idTarget, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "TargetOp", SimpleName: "TargetOp", QualifiedName: "pkg.TargetOp", FileID: fTarget,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		},
+	}
+	var edges []model.Edge
+	for i := 0; i < numCallers; i++ {
+		cid := fmt.Sprintf("go:pkg:Caller%02d", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(cid), ViewGen: vg, SymbolID: cid, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: fmt.Sprintf("Caller%02d", i), SimpleName: fmt.Sprintf("Caller%02d", i),
+			QualifiedName: fmt.Sprintf("pkg.Caller%02d", i), FileID: callerFileIDs[i],
+			StartLine: 2, EndLine: 4, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+		})
+		edges = append(edges, model.Edge{
+			ViewGen: vg, SrcPK: identity.SymPK(cid), DstPK: identity.SymPK(idTarget),
+			KindID: model.EdgeCalls, Line: 3, Provenance: model.TierCompilerVerified,
+		})
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// 1. Untrimmed depth=1 card uses Compact=true, omits d2/d3/comments/empty UNKNOWNS/default header fields.
+	resFull, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "pkg.TargetOp", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(depth=1): %v", err)
+	}
+	if !resFull.Card.Compact {
+		t.Fatalf("expected Compact=true for ComputeImpact(depth=1)")
+	}
+	if strings.Contains(resFull.CKX1, "# CORE_SYMBOLS") || strings.Contains(resFull.CKX1, "# SURROUNDING_GRAPH") || strings.Contains(resFull.CKX1, "# UNKNOWNS:") {
+		t.Fatalf("unexpected prose comment or empty UNKNOWNS in depth=1 card:\n%s", resFull.CKX1)
+	}
+	docFull, err := wire.Decode(resFull.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(resFull): %v", err)
+	}
+	if docFull.Header.Extra["d1"] != strconv.Itoa(numCallers) {
+		t.Fatalf("expected d1=%d, got %+v", numCallers, docFull.Header.Extra)
+	}
+	if _, hasD2 := docFull.Header.Extra["d2"]; hasD2 {
+		t.Fatalf("expected d2 omitted at depth=1, got %+v", docFull.Header.Extra)
+	}
+	if _, hasD3 := docFull.Header.Extra["d3"]; hasD3 {
+		t.Fatalf("expected d3 omitted at depth=1, got %+v", docFull.Header.Extra)
+	}
+	if docFull.Header.BudgetTokens != 0 || docFull.Header.UsedTokens != 0 || docFull.Header.Hash != "" {
+		t.Fatalf("expected budget/used/hash omitted on untrimmed compact depth=1 card, got %+v", docFull.Header)
+	}
+
+	// 2. Explicit Offset/Limit pagination covers 100% of callers without gaps or duplicates.
+	seenLimit := make(map[string]bool)
+	offset := 0
+	for pages := 0; pages < 10; pages++ {
+		pageRes, err := eng.ComputeImpact(ctx, composer.ImpactRequest{
+			Target: "pkg.TargetOp",
+			Depth:  1,
+			Offset: offset,
+			Limit:  5,
+		})
+		if err != nil {
+			t.Fatalf("ComputeImpact(offset=%d, limit=5): %v", offset, err)
+		}
+		doc, err := wire.Decode(pageRes.CKX1)
+		if err != nil {
+			t.Fatalf("wire.Decode(page): %v", err)
+		}
+		if doc.Header.Extra["d1"] != strconv.Itoa(numCallers) {
+			t.Fatalf("page d1 = %q, want %d", doc.Header.Extra["d1"], numCallers)
+		}
+		if offset > 0 && doc.Header.Extra["offset"] != strconv.Itoa(offset) {
+			t.Fatalf("expected offset=%d in header, got %+v", offset, doc.Header.Extra)
+		}
+		for _, r := range pageRes.Card.Relations {
+			if seenLimit[r.SrcQName] {
+				t.Fatalf("duplicate relation %s across limit pages", r.SrcQName)
+			}
+			seenLimit[r.SrcQName] = true
+		}
+		if doc.Header.Extra["more"] != "true" {
+			break
+		}
+		nextOff, err := strconv.Atoi(doc.Header.Extra["next_offset"])
+		if err != nil || nextOff <= offset {
+			t.Fatalf("invalid next_offset %q at offset=%d", doc.Header.Extra["next_offset"], offset)
+		}
+		offset = nextOff
+	}
+	if len(seenLimit) != numCallers {
+		t.Fatalf("limit pagination covered %d callers, want %d", len(seenLimit), numCallers)
+	}
+
+	// 3. Budget-constrained pagination (small BudgetTokens=220) triggers truncated=true + more=true + next_offset,
+	//    never exceeds budget, and covers 100% of callers across pages.
+	const tightBudget = 220
+	seenBudget := make(map[string]bool)
+	offset = 0
+	sawTruncated := false
+	for pages := 0; pages < 20; pages++ {
+		pageRes, err := eng.ComputeImpact(ctx, composer.ImpactRequest{
+			Target:       "pkg.TargetOp",
+			Depth:        1,
+			Offset:       offset,
+			BudgetTokens: tightBudget,
+		})
+		if err != nil {
+			t.Fatalf("ComputeImpact(offset=%d, budget=%d): %v", offset, tightBudget, err)
+		}
+		if pageRes.UsedTokens > tightBudget || composer.EstimateTokens(pageRes.CKX1) > tightBudget {
+			t.Fatalf("budget exceeded at offset=%d: used=%d est=%d > %d\n%s", offset, pageRes.UsedTokens, composer.EstimateTokens(pageRes.CKX1), tightBudget, pageRes.CKX1)
+		}
+		doc, err := wire.Decode(pageRes.CKX1)
+		if err != nil {
+			t.Fatalf("wire.Decode(budget page): %v", err)
+		}
+		if doc.Header.Extra["truncated"] == "true" {
+			sawTruncated = true
+			if doc.Header.BudgetTokens != tightBudget || doc.Header.UsedTokens == 0 || doc.Header.Hash == "" {
+				t.Fatalf("expected budget/used/hash on truncated compact card, got %+v", doc.Header)
+			}
+		}
+		for _, r := range pageRes.Card.Relations {
+			if seenBudget[r.SrcQName] {
+				t.Fatalf("duplicate relation %s across budget pages", r.SrcQName)
+			}
+			seenBudget[r.SrcQName] = true
+		}
+		if doc.Header.Extra["more"] != "true" {
+			break
+		}
+		nextOff, err := strconv.Atoi(doc.Header.Extra["next_offset"])
+		if err != nil || nextOff <= offset {
+			t.Fatalf("invalid budget next_offset %q at offset=%d", doc.Header.Extra["next_offset"], offset)
+		}
+		offset = nextOff
+	}
+	if !sawTruncated {
+		t.Fatalf("expected at least one truncated=true page under tight budget %d", tightBudget)
+	}
+	if len(seenBudget) != numCallers {
+		t.Fatalf("budget pagination covered %d callers, want %d", len(seenBudget), numCallers)
+	}
+}
+
+func TestComputeImpact_AmbiguousUltraCompact(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3ambig", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	const totalAmbig = 25
+	var blobs []model.FileBlob
+	var syms []model.Symbol
+	for i := 0; i < totalAmbig; i++ {
+		p := fmt.Sprintf("pkg%02d/op.go", i)
+		fid := identity.FileID(vg, p)
+		blobs = append(blobs, model.FileBlob{
+			FileID: fid, ViewGen: vg, FilePath: p, Language: "go", Layer: model.LayerProduction,
+			Content: []byte(fmt.Sprintf("package pkg%02d\nfunc AmbigOp() {}\n", i)),
+		})
+		id := fmt.Sprintf("go:example.com/pkg%02d:AmbigOp", i)
+		syms = append(syms, model.Symbol{
+			SymPK: identity.SymPK(id), ViewGen: vg, SymbolID: id, Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "AmbigOp", SimpleName: "AmbigOp", QualifiedName: fmt.Sprintf("pkg%02d.AmbigOp", i), FileID: fid,
+			StartLine: 2, EndLine: 4, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			Authority: float64(totalAmbig-i) * 0.01,
+		})
+	}
+	if err := st.InsertFileBlobs(blobs); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	res, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "AmbigOp", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(AmbigOp): %v", err)
+	}
+	if !res.Card.Compact || res.Card.Header.Mode != "ambiguous" {
+		t.Fatalf("expected Compact=true and Mode=ambiguous, got compact=%v mode=%s", res.Card.Compact, res.Card.Header.Mode)
+	}
+	if len(res.Card.Core) != 20 {
+		t.Fatalf("expected ambiguous candidates capped at 20, got %d", len(res.Card.Core))
+	}
+	if strings.Contains(res.CKX1, "# CORE_SYMBOLS") {
+		t.Fatalf("expected no prose comment on ultra-compact ambiguous card:\n%s", res.CKX1)
+	}
+	doc, err := wire.Decode(res.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(ambiguous): %v", err)
+	}
+	if doc.Header.Extra["candidates"] != "25" || doc.Header.Extra["shown"] != "20" {
+		t.Fatalf("unexpected ambiguous header extra: %+v", doc.Header.Extra)
+	}
+	if len(doc.Unknowns) != 1 || doc.Unknowns[0] != "ambiguous: use id or qname@file:line" {
+		t.Fatalf("unexpected ambiguous Unknowns: %v", doc.Unknowns)
+	}
+	var coreSec *wire.Section
+	for i := range doc.Sections {
+		if doc.Sections[i].Name == "core" {
+			coreSec = &doc.Sections[i]
+			break
+		}
+	}
+	if coreSec == nil || len(coreSec.Fields) != 4 {
+		t.Fatalf("expected 4-column core section on ambiguous card, got %+v", coreSec)
+	}
+}
+
+func TestLocate_ExactQualifierPrefersExactPackageOverSubpackage(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "p3bqual", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fCore := identity.FileID(vg, "core/gen.go")
+	fTypes := identity.FileID(vg, "core/types/header.go")
+	fApiTypes := identity.FileID(vg, "signer/core/apitypes/tx.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fCore, ViewGen: vg, FilePath: "core/gen.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package core\nvar Nonce uint64\n")},
+		{FileID: fTypes, ViewGen: vg, FilePath: "core/types/header.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package types\ntype Header struct { Nonce uint64 }\n")},
+		{FileID: fApiTypes, ViewGen: vg, FilePath: "signer/core/apitypes/tx.go", Language: "go", Layer: model.LayerProduction, Content: []byte("package apitypes\ntype Tx struct { Nonce uint64 }\n")},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	idCoreNonce := "go:example.com/app/core:Nonce@core/gen.go:23"
+	idTypesHeaderNonce := "go:example.com/app/core/types:Header.Nonce"
+	idApiTypesTxNonce := "go:example.com/app/signer/core/apitypes:Tx.Nonce"
+
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(idCoreNonce), ViewGen: vg, SymbolID: idCoreNonce, Language: "go", Kind: "variable", LangKind: "Var",
+			Name: "Nonce", SimpleName: "Nonce", QualifiedName: "core:Nonce@core/gen.go:23", FileID: fCore,
+			StartLine: 23, EndLine: 23, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			InDegree: 1, Authority: 0.05, AttrsJSON: `{"pkg":"core"}`,
+		},
+		{
+			SymPK: identity.SymPK(idTypesHeaderNonce), ViewGen: vg, SymbolID: idTypesHeaderNonce, Language: "go", Kind: "field", LangKind: "Field",
+			Name: "Nonce", SimpleName: "Nonce", QualifiedName: "core/types:Header.Nonce", FileID: fTypes,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			InDegree: 50, Authority: 0.95, AttrsJSON: `{"pkg":"types"}`,
+		},
+		{
+			SymPK: identity.SymPK(idApiTypesTxNonce), ViewGen: vg, SymbolID: idApiTypesTxNonce, Language: "go", Kind: "field", LangKind: "Field",
+			Name: "Nonce", SimpleName: "Nonce", QualifiedName: "signer/core/apitypes:Tx.Nonce", FileID: fApiTypes,
+			StartLine: 2, EndLine: 2, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			InDegree: 20, Authority: 0.70, AttrsJSON: `{"pkg":"apitypes"}`,
+		},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// 1. Limit=1 and Limit=5 with "core.Nonce" must rank exact package "core" #1 despite lower authority/in_degree.
+	for _, lim := range []int{1, 5} {
+		res, err := eng.Locate(ctx, composer.LocateRequest{Query: "core.Nonce", Kind: "exact", Limit: lim})
+		if err != nil {
+			t.Fatalf("Locate(Limit=%d): %v", lim, err)
+		}
+		if res.Abstained || len(res.Matches) == 0 {
+			t.Fatalf("Locate(Limit=%d): expected non-empty matches, got abstained=%v len=%d", lim, res.Abstained, len(res.Matches))
+		}
+		if res.Matches[0].Symbol.SymbolID != idCoreNonce {
+			t.Fatalf("Locate(Limit=%d): expected %s ranked #1, got %s", lim, idCoreNonce, res.Matches[0].Symbol.SymbolID)
+		}
+		if lim == 5 {
+			if len(res.Matches) != 3 {
+				t.Fatalf("Locate(Limit=5): expected 3 matches, got %d", len(res.Matches))
+			}
+			if res.Matches[1].Symbol.SymbolID != idTypesHeaderNonce || res.Matches[2].Symbol.SymbolID != idApiTypesTxNonce {
+				t.Fatalf("Locate(Limit=5): unexpected subpackage order: [1]=%s [2]=%s",
+					res.Matches[1].Symbol.SymbolID, res.Matches[2].Symbol.SymbolID)
+			}
+		}
+	}
+
+	// 2. Multi-segment & subpackage path qualifiers target exact package/receiver directly.
+	for _, q := range []string{"core/types.Nonce", "core/types.Header.Nonce", "types.Header.Nonce", "(*Header).Nonce"} {
+		res, err := eng.Locate(ctx, composer.LocateRequest{Query: q, Kind: "exact", Limit: 5})
+		if err != nil {
+			t.Fatalf("Locate(%q): %v", q, err)
+		}
+		if res.Abstained || len(res.Matches) == 0 || res.Matches[0].Symbol.SymbolID != idTypesHeaderNonce {
+			t.Fatalf("Locate(%q): expected %s #1, got abstained=%v matches=%+v", q, idTypesHeaderNonce, res.Abstained, res.Matches)
+		}
+	}
+
+	// 3. Bare query ("Nonce") preserves authority/in_degree ordering (Header.Nonce #1).
+	bareRes, err := eng.Locate(ctx, composer.LocateRequest{Query: "Nonce", Kind: "exact", Limit: 5})
+	if err != nil {
+		t.Fatalf("Locate(bare): %v", err)
+	}
+	if bareRes.Abstained || len(bareRes.Matches) != 3 || bareRes.Matches[0].Symbol.SymbolID != idTypesHeaderNonce {
+		t.Fatalf("Locate(bare): expected %s #1 by authority, got matches=%+v", idTypesHeaderNonce, bareRes.Matches)
+	}
+
+	// 4. ComputeImpact("core.Nonce") also prefers exact package match unambiguously.
+	imp, err := eng.ComputeImpact(ctx, composer.ImpactRequest{Target: "core.Nonce", Depth: 1})
+	if err != nil {
+		t.Fatalf("ComputeImpact(core.Nonce): %v", err)
+	}
+	if imp.Abstained || imp.TargetSymbol.SymbolID != idCoreNonce {
+		t.Fatalf("ComputeImpact(core.Nonce): expected %s, got abstained=%v mode=%s target=%s",
+			idCoreNonce, imp.Abstained, imp.Card.Header.Mode, imp.TargetSymbol.SymbolID)
 	}
 }

@@ -105,6 +105,9 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 		mcp.WithString("target", mcp.Required(), mcp.Description("Target symbol")),
 		mcp.WithNumber("depth"),
 		mcp.WithBoolean("include_tests"),
+		mcp.WithNumber("offset"),
+		mcp.WithNumber("limit"),
+		mcp.WithNumber("budget"),
 		mcp.WithString("format", mcp.Description("ckx1|json")),
 	}, roOpts...)...)
 
@@ -199,11 +202,17 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 				if target == "" {
 					return mcp.NewToolResultError("code_impact: target is required"), nil
 				}
+				budget := int(req.GetFloat("budget", float64(defBudget)))
+				if budget <= 0 {
+					budget = defBudget
+				}
 				res, err := engine.ComputeImpact(ctx, composer.ImpactRequest{
 					Target:       target,
 					Depth:        int(req.GetFloat("depth", 3)),
 					IncludeTests: req.GetBool("include_tests", true),
-					BudgetTokens: defBudget,
+					Offset:       int(req.GetFloat("offset", 0)),
+					Limit:        int(req.GetFloat("limit", 0)),
+					BudgetTokens: budget,
 				})
 				if err != nil {
 					return mcp.NewToolResultError(fmt.Sprintf("code_impact: %v", err)), nil
