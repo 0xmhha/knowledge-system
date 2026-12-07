@@ -2,6 +2,7 @@ package golang
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -910,5 +911,521 @@ func RunAll(arg ItemID, raw any, ch chan Item, w *Worker) (Item, error) {
 				t.Fatalf("duplicate func_value EdgeReferences on direct call line %d for %s", e.Line, e.DstSymbolID)
 			}
 		}
+	}
+}
+
+func TestWithPkgAttr(t *testing.T) {
+	if got := withPkgAttr("", ""); got != "" {
+		t.Fatalf("empty pkgName gave %q, want empty", got)
+	}
+	if got := withPkgAttr("", "main"); got != `{"pkg":"main"}` {
+		t.Fatalf("withPkgAttr(\"\", \"main\") = %q, want {\"pkg\":\"main\"}", got)
+	}
+	merged := withPkgAttr(`{"role":"entry"}`, "wbftengine")
+	var m map[string]any
+	if err := json.Unmarshal([]byte(merged), &m); err != nil {
+		t.Fatalf("unmarshal merged %q: %v", merged, err)
+	}
+	if m["role"] != "entry" || m["pkg"] != "wbftengine" {
+		t.Fatalf("merged attrs = %v, want role=entry and pkg=wbftengine", m)
+	}
+}
+
+func TestFrontend_P2B_PkgAttrAnonStructsBlankVarsSelfCallsAndChanSelect(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+
+	writeGoTestFile := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	writeGoTestFile("go.mod", "module example.com/p2b\n\ngo 1.24\n")
+	writeGoTestFile("pkg/foo/foo.go", `package foo
+
+type Iface interface {
+	Ping() int
+}
+
+type Impl struct {
+	Val int
+}
+
+func (i *Impl) Ping() int {
+	return i.Val
+}
+
+type Helper struct {
+	Code int
+}
+
+func newHelper() *Helper {
+	return &Helper{Code: 1}
+}
+
+var _ Iface = (*Impl)(nil)
+var _ Iface = &Impl{}
+var _ = (*Helper)(nil)
+var _ = newHelper()
+`)
+	writeGoTestFile("cmd/app/main.go", `package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("hi")
+}
+`)
+	writeGoTestFile("consensus/wbft/engine/engine.go", `package wbftengine
+
+var GlobalCfg = struct {
+	Timeout int
+}{
+	Timeout: 5,
+}
+
+type Outer struct {
+	Nested struct {
+		Count int
+	}
+}
+
+func RunBody(param struct {
+	Input string
+}) (ret struct {
+	Output string
+}) {
+	var args struct {
+		Index int
+	}
+	args.Index = 42
+	_ = args.Index
+	_ = GlobalCfg.Timeout
+	var o Outer
+	o.Nested.Count = 7
+	_ = o.Nested.Count
+	type localHelper struct {
+		Tag string
+	}
+	h := localHelper{Tag: "ok"}
+	_ = h.Tag
+	ret.Output = param.Input
+	return ret
+}
+
+func Recurse(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return Recurse(n - 1)
+}
+
+type Trie struct{}
+
+func (t *Trie) getNode(depth int) int {
+	if depth <= 0 {
+		return 0
+	}
+	return t.getNode(depth - 1)
+}
+
+type subInner struct {
+	headers chan int
+}
+
+type Sub struct {
+	f *subInner
+}
+
+func Watch(sub *Sub) int {
+loop:
+	select {
+	case <-sub.f.headers:
+		return 1
+	default:
+		return 0
+	}
+	_ = func() {
+		goto loop
+	}
+}
+`)
+
+	scope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	fe := NewFrontend()
+
+	// Verify ExtractFast also sets AttrsJSON consistently for mismatched package names.
+	for _, sf := range scope.Files {
+		src, err := os.ReadFile(sf.AbsPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", sf.AbsPath, err)
+		}
+		fu, err := fe.ExtractFast(ctx, sf, src)
+		if err != nil {
+			t.Fatalf("ExtractFast(%s): %v", sf.Path, err)
+		}
+		for _, sym := range fu.Symbols {
+			switch sf.Path {
+			case "cmd/app/main.go":
+				if sym.AttrsJSON != `{"pkg":"main"}` {
+					t.Fatalf("ExtractFast cmd/app symbol %s AttrsJSON = %q, want {\"pkg\":\"main\"}", sym.SymbolID, sym.AttrsJSON)
+				}
+			case "consensus/wbft/engine/engine.go":
+				if sym.AttrsJSON != `{"pkg":"wbftengine"}` {
+					t.Fatalf("ExtractFast engine symbol %s AttrsJSON = %q, want {\"pkg\":\"wbftengine\"}", sym.SymbolID, sym.AttrsJSON)
+				}
+			case "pkg/foo/foo.go":
+				if sym.AttrsJSON != "" {
+					t.Fatalf("ExtractFast pkg/foo symbol %s AttrsJSON = %q, want empty", sym.SymbolID, sym.AttrsJSON)
+				}
+			}
+		}
+	}
+
+	unit, err := fe.EnrichSemantic(ctx, scope, nil)
+	if err != nil {
+		t.Fatalf("EnrichSemantic: %v", err)
+	}
+
+	symByID := make(map[string]model.Symbol, len(unit.Symbols))
+	for _, s := range unit.Symbols {
+		symByID[s.SymbolID] = s
+	}
+
+	// (a) Declared package name AttrsJSON on in-scope symbols only.
+	if s := symByID["go:example.com/p2b/cmd/app:main"]; s.AttrsJSON != `{"pkg":"main"}` {
+		t.Fatalf("cmd/app main AttrsJSON = %q, want {\"pkg\":\"main\"}", s.AttrsJSON)
+	}
+	if s := symByID["go:example.com/p2b/consensus/wbft/engine:RunBody"]; s.AttrsJSON != `{"pkg":"wbftengine"}` {
+		t.Fatalf("engine RunBody AttrsJSON = %q, want {\"pkg\":\"wbftengine\"}", s.AttrsJSON)
+	}
+	if s := symByID["go:example.com/p2b/pkg/foo:Impl"]; s.AttrsJSON != "" {
+		t.Fatalf("pkg/foo Impl AttrsJSON = %q, want empty", s.AttrsJSON)
+	}
+	for _, s := range unit.Symbols {
+		if s.Layer == model.LayerOutside && s.AttrsJSON != "" {
+			t.Fatalf("external symbol %s unexpectedly has AttrsJSON=%q", s.SymbolID, s.AttrsJSON)
+		}
+	}
+
+	hasEdgeAt := func(src string, kind model.EdgeKindID, dst string, line int, dispatch string) bool {
+		for _, e := range unit.Edges {
+			if e.SrcSymbolID == src && e.KindID == kind && e.DstSymbolID == dst {
+				if (line == 0 || e.Line == line) && (dispatch == "" || e.DispatchKind == dispatch) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// (b) Anonymous struct fields indexed as Kind="field" with selector & literal edges.
+	engMod := "go:example.com/p2b/consensus/wbft/engine:"
+	engFile := "consensus/wbft/engine/engine.go"
+	runBody := engMod + "RunBody"
+	globalCfg := engMod + "GlobalCfg"
+
+	anonSpecs := []struct {
+		name string
+		line int
+	}{
+		{"Timeout", 4},
+		{"Count", 11},
+		{"Input", 16},
+		{"Output", 18},
+		{"Index", 21},
+		{"Tag", 30},
+	}
+	for _, af := range anonSpecs {
+		id := fmt.Sprintf("%s%s@%s:%d", engMod, af.name, engFile, af.line)
+		sym, ok := symByID[id]
+		if !ok {
+			t.Fatalf("missing anonymous struct field symbol %s", id)
+		}
+		if sym.Kind != "field" || sym.LangKind != "Go Anonymous Struct Field" {
+			t.Fatalf("anon field %s has kind=%q langKind=%q", id, sym.Kind, sym.LangKind)
+		}
+		if sym.AttrsJSON != `{"pkg":"wbftengine"}` {
+			t.Fatalf("anon field %s AttrsJSON=%q, want {\"pkg\":\"wbftengine\"}", id, sym.AttrsJSON)
+		}
+	}
+
+	timeoutID := fmt.Sprintf("%sTimeout@%s:4", engMod, engFile)
+	countID := fmt.Sprintf("%sCount@%s:11", engMod, engFile)
+	inputID := fmt.Sprintf("%sInput@%s:16", engMod, engFile)
+	outputID := fmt.Sprintf("%sOutput@%s:18", engMod, engFile)
+	indexID := fmt.Sprintf("%sIndex@%s:21", engMod, engFile)
+	tagID := fmt.Sprintf("%sTag@%s:30", engMod, engFile)
+
+	if !hasEdgeAt(globalCfg, model.EdgeWritesField, timeoutID, 6, "lit") {
+		t.Fatalf("missing lit EdgeWritesField GlobalCfg -> Timeout at line 6")
+	}
+	if !hasEdgeAt(runBody, model.EdgeReadsField, timeoutID, 25, "") {
+		t.Fatalf("missing EdgeReadsField RunBody -> Timeout at line 25")
+	}
+	if !hasEdgeAt(runBody, model.EdgeWritesField, indexID, 23, "") {
+		t.Fatalf("missing EdgeWritesField RunBody -> Index at line 23")
+	}
+	if !hasEdgeAt(runBody, model.EdgeReadsField, indexID, 24, "") {
+		t.Fatalf("missing EdgeReadsField RunBody -> Index at line 24")
+	}
+	if !hasEdgeAt(runBody, model.EdgeWritesField, countID, 27, "") {
+		t.Fatalf("missing EdgeWritesField RunBody -> Count at line 27")
+	}
+	if !hasEdgeAt(runBody, model.EdgeReadsField, countID, 28, "") {
+		t.Fatalf("missing EdgeReadsField RunBody -> Count at line 28")
+	}
+	if !hasEdgeAt(runBody, model.EdgeWritesField, tagID, 32, "lit") {
+		t.Fatalf("missing lit EdgeWritesField RunBody -> Tag at line 32")
+	}
+	if !hasEdgeAt(runBody, model.EdgeReadsField, tagID, 33, "") {
+		t.Fatalf("missing EdgeReadsField RunBody -> Tag at line 33")
+	}
+	if !hasEdgeAt(runBody, model.EdgeWritesField, outputID, 34, "") {
+		t.Fatalf("missing EdgeWritesField RunBody -> Output at line 34")
+	}
+	if !hasEdgeAt(runBody, model.EdgeReadsField, inputID, 34, "") {
+		t.Fatalf("missing EdgeReadsField RunBody -> Input at line 34")
+	}
+
+	// (c) Blank package-level var _ declarations emitting EdgeUsesType / EdgeInstantiates / EdgeCalls.
+	fooMod := "go:example.com/p2b/pkg/foo:"
+	blank1 := fooMod + "_@pkg/foo/foo.go:_var:1"
+	blank2 := fooMod + "_@pkg/foo/foo.go:_var:2"
+	blank3 := fooMod + "_@pkg/foo/foo.go:_var:3"
+	blank4 := fooMod + "_@pkg/foo/foo.go:_var:4"
+	for _, id := range []string{blank1, blank2, blank3, blank4} {
+		sym, ok := symByID[id]
+		if !ok {
+			t.Fatalf("missing blank var symbol %s", id)
+		}
+		if sym.Kind != "variable" || sym.LangKind != "Go Blank Variable" || sym.Name != "_" {
+			t.Fatalf("unexpected blank var symbol metadata: %+v", sym)
+		}
+	}
+	if !hasEdgeAt(blank1, model.EdgeUsesType, fooMod+"Iface", 23, "") {
+		t.Fatalf("missing EdgeUsesType blank1 -> Iface at line 23")
+	}
+	if !hasEdgeAt(blank1, model.EdgeUsesType, fooMod+"Impl", 23, "") {
+		t.Fatalf("missing EdgeUsesType blank1 -> Impl at line 23")
+	}
+	if !hasEdgeAt(blank2, model.EdgeUsesType, fooMod+"Iface", 24, "") {
+		t.Fatalf("missing EdgeUsesType blank2 -> Iface at line 24")
+	}
+	if !hasEdgeAt(blank2, model.EdgeInstantiates, fooMod+"Impl", 24, "") {
+		t.Fatalf("missing EdgeInstantiates blank2 -> Impl at line 24")
+	}
+	if !hasEdgeAt(blank3, model.EdgeUsesType, fooMod+"Helper", 25, "") {
+		t.Fatalf("missing EdgeUsesType blank3 -> Helper at line 25")
+	}
+	if !hasEdgeAt(blank4, model.EdgeCalls, fooMod+"newHelper", 26, "") {
+		t.Fatalf("missing EdgeCalls blank4 -> newHelper at line 26")
+	}
+
+	// (d) Self-recursive function and method calls emit EdgeCalls with exact call-site line.
+	recurseSym := engMod + "Recurse"
+	if !hasEdgeAt(recurseSym, model.EdgeCalls, recurseSym, 42, "") {
+		t.Fatalf("missing self-recursive EdgeCalls Recurse -> Recurse at line 42")
+	}
+	getNodeSym := engMod + "(*Trie).getNode"
+	if !hasEdgeAt(getNodeSym, model.EdgeCalls, getNodeSym, 51, "") {
+		t.Fatalf("missing self-recursive EdgeCalls (*Trie).getNode -> (*Trie).getNode at line 51")
+	}
+
+	// (e) Selector chain inside select { case <-sub.f.headers: } emits EdgeReadsField + EdgeRecvsFrom.
+	watchSym := engMod + "Watch"
+	if !hasEdgeAt(watchSym, model.EdgeReadsField, engMod+"Sub.f", 65, "") {
+		t.Fatalf("missing EdgeReadsField Watch -> Sub.f at line 65")
+	}
+	if !hasEdgeAt(watchSym, model.EdgeReadsField, engMod+"subInner.headers", 65, "") {
+		t.Fatalf("missing EdgeReadsField Watch -> subInner.headers at line 65")
+	}
+	if !hasEdgeAt(watchSym, model.EdgeRecvsFrom, engMod+"subInner.headers", 65, "") {
+		t.Fatalf("missing EdgeRecvsFrom Watch -> subInner.headers at line 65")
+	}
+}
+
+func TestFrontend_EnrichSemantic_IncrementalCrossPkgAndSelfTypeAndGeneratedLayer(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	writeFile("go.mod", "module example.com/incparity\n\ngo 1.24\n")
+	writeFile("pkg/clean/clean.go", `package clean
+
+const DefaultLimit = 42
+
+var GlobalHandler = Helper
+
+type Node struct {
+	Value int
+	Next  *Node
+}
+
+func Helper() int {
+	return DefaultLimit
+}
+`)
+	writeFile("pkg/gen/gen_types.go", `// Code generated by testgen; DO NOT EDIT.
+
+package gen
+
+type GeneratedItem struct {
+	ID int
+}
+`)
+	writeFile("cmd/app/main.go", `package main
+
+import (
+	"example.com/incparity/pkg/clean"
+	"example.com/incparity/pkg/gen"
+)
+
+func run() int {
+	type localBox struct {
+		X int
+	}
+	_ = localBox{X: 1}
+	n := clean.Node{Value: clean.DefaultLimit}
+	fn := clean.Helper
+	_ = clean.GlobalHandler
+	g := gen.GeneratedItem{ID: n.Value}
+	return fn() + g.ID
+}
+
+func main() {
+	_ = run()
+}
+`)
+
+	scope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract scope: %v", err)
+	}
+	fe := NewFrontend()
+
+	coldUnit, err := fe.EnrichSemantic(ctx, scope, nil)
+	if err != nil {
+		t.Fatalf("EnrichSemantic cold: %v", err)
+	}
+	incUnit, err := fe.EnrichSemantic(ctx, scope, []string{"cmd/app/main.go"})
+	if err != nil {
+		t.Fatalf("EnrichSemantic incremental: %v", err)
+	}
+
+	hasEdge := func(edges []spi.EdgeSpec, src string, kind model.EdgeKindID, dst string, dispatch string) (spi.EdgeSpec, bool) {
+		for _, e := range edges {
+			if e.SrcSymbolID == src && e.KindID == kind && e.DstSymbolID == dst && e.DispatchKind == dispatch {
+				return e, true
+			}
+		}
+		return spi.EdgeSpec{}, false
+	}
+
+	cleanMod := "go:example.com/incparity/pkg/clean:"
+	genMod := "go:example.com/incparity/pkg/gen:"
+	appMod := "go:example.com/incparity/cmd/app:"
+	runSym := appMod + "run"
+
+	// 1. Incremental build emits cross-package edges to unloaded clean packages.
+	checks := []struct {
+		kind     model.EdgeKindID
+		dst      string
+		dispatch string
+		desc     string
+	}{
+		{model.EdgeInstantiates, cleanMod + "Node", "", "instantiates clean.Node"},
+		{model.EdgeUsesType, cleanMod + "Node", "", "uses_type clean.Node"},
+		{model.EdgeWritesField, cleanMod + "Node.Value", "lit", "writes_field|lit clean.Node.Value"},
+		{model.EdgeReferences, cleanMod + "DefaultLimit", "", "references clean.DefaultLimit"},
+		{model.EdgeReferences, cleanMod + "Helper", "func_value", "references|func_value clean.Helper"},
+		{model.EdgeReferences, cleanMod + "GlobalHandler", "read", "references|read clean.GlobalHandler"},
+		{model.EdgeInstantiates, genMod + "GeneratedItem", "", "instantiates gen.GeneratedItem"},
+	}
+	for _, c := range checks {
+		if _, ok := hasEdge(incUnit.Edges, runSym, c.kind, c.dst, c.dispatch); !ok {
+			t.Fatalf("incremental missing %s", c.desc)
+		}
+		if _, ok := hasEdge(coldUnit.Edges, runSym, c.kind, c.dst, c.dispatch); !ok {
+			t.Fatalf("cold missing %s", c.desc)
+		}
+	}
+
+	// Local unindexed struct field must NOT produce a spurious writes_field edge in either cold or incremental.
+	if _, ok := hasEdge(incUnit.Edges, runSym, model.EdgeWritesField, appMod+"localBox.X", "lit"); ok {
+		t.Fatalf("incremental emitted spurious writes_field edge to localBox.X")
+	}
+	if _, ok := hasEdge(coldUnit.Edges, runSym, model.EdgeWritesField, appMod+"localBox.X", "lit"); ok {
+		t.Fatalf("cold emitted spurious writes_field edge to localBox.X")
+	}
+
+	// 2. Self-referential EdgeUsesType (type Node struct { Next *Node }).
+	nodeSym := cleanMod + "Node"
+	if _, ok := hasEdge(coldUnit.Edges, nodeSym, model.EdgeUsesType, nodeSym, ""); !ok {
+		t.Fatalf("missing self-referential EdgeUsesType Node -> Node")
+	}
+
+	// 3. LayerGenerated <-> LayerProduction has IsCrossLayer=false in ExtractFast and EnrichSemantic.
+	var genSrc []byte
+	var genSF spi.ScopedFile
+	for _, sf := range scope.Files {
+		if sf.Path == "pkg/gen/gen_types.go" {
+			genSF = sf
+			genSrc, err = os.ReadFile(sf.AbsPath)
+			if err != nil {
+				t.Fatalf("read gen_types.go: %v", err)
+			}
+			break
+		}
+	}
+	if genSF.Layer != model.LayerGenerated {
+		t.Fatalf("gen_types.go layer = %q, want %q", genSF.Layer, model.LayerGenerated)
+	}
+	fastUnit, err := fe.ExtractFast(ctx, spi.ScopedFile{
+		Path:     "pkg/gen/gen_helper.go",
+		Language: "go",
+		Package:  "example.com/incparity/pkg/gen",
+		Layer:    model.LayerGenerated,
+	}, []byte("package gen\nfunc f() { helper() }\nfunc helper() {}\n"))
+	if err != nil {
+		t.Fatalf("ExtractFast generated: %v", err)
+	}
+	if len(fastUnit.Edges) == 0 {
+		t.Fatalf("expected fastUnit edge for generated file")
+	}
+	for _, e := range fastUnit.Edges {
+		if e.IsCrossLayer {
+			t.Fatalf("ExtractFast generated edge has IsCrossLayer=true: %+v", e)
+		}
+	}
+	_ = genSrc
+
+	edgeGen, ok := hasEdge(coldUnit.Edges, runSym, model.EdgeInstantiates, genMod+"GeneratedItem", "")
+	if !ok {
+		t.Fatalf("missing edge to GeneratedItem")
+	}
+	if edgeGen.IsCrossLayer {
+		t.Fatalf("production -> generated edge has IsCrossLayer=true: %+v", edgeGen)
 	}
 }

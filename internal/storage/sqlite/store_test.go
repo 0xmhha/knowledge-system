@@ -480,6 +480,111 @@ func TestMigrateFromV1_EndToEndSizeReductionAndParity(t *testing.T) {
 	}
 }
 
+func TestMigrateFromV1_GeneratedLayerParity(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcRoot := filepath.Join(tmpDir, "repo")
+	pkgDir := filepath.Join(srcRoot, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRoot, "go.mod"), []byte("module example.com/v1gen\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "prod.go"), []byte(`package pkg
+
+func CallGen() int {
+	return GenEncode(7)
+}
+`), 0o644); err != nil {
+		t.Fatalf("write prod.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "gen_msg.go"), []byte(`package pkg
+
+func GenEncode(v int) int {
+	return v * 2
+}
+`), 0o644); err != nil {
+		t.Fatalf("write gen_msg.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "prod_test.go"), []byte(`package pkg
+
+import "testing"
+
+func TestCallGen(t *testing.T) {
+	_ = CallGen()
+}
+`), 0o644); err != nil {
+		t.Fatalf("write prod_test.go: %v", err)
+	}
+
+	v1OutDir := filepath.Join(tmpDir, "v1")
+	v1Path := filepath.Join(v1OutDir, "graph.db")
+	v2Path := filepath.Join(tmpDir, "graph_v2.db")
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if _, err := buildpipe.Run(buildpipe.Options{
+		SrcRoot:   srcRoot,
+		OutDir:    v1OutDir,
+		Languages: []string{"go"},
+		Logger:    logger,
+	}); err != nil {
+		t.Fatalf("buildpipe.Run: %v", err)
+	}
+	if _, err := ImportFromLegacyDB(v1Path, v2Path); err != nil {
+		t.Fatalf("ImportFromLegacyDB: %v", err)
+	}
+
+	v2Store, err := OpenReadOnly(v2Path)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(v2): %v", err)
+	}
+	defer func() { _ = v2Store.Close() }()
+
+	vg, err := v2Store.ActiveViewGen()
+	if err != nil {
+		t.Fatalf("ActiveViewGen: %v", err)
+	}
+
+	callSyms, err := v2Store.FindSymbolsBySimpleName(vg, "CallGen", "", false, 10)
+	if err != nil || len(callSyms) == 0 {
+		t.Fatalf("FindSymbolsBySimpleName(CallGen): len=%d err=%v", len(callSyms), err)
+	}
+	genSyms, err := v2Store.FindSymbolsBySimpleName(vg, "GenEncode", "", false, 10)
+	if err != nil || len(genSyms) == 0 {
+		t.Fatalf("FindSymbolsBySimpleName(GenEncode): len=%d err=%v", len(genSyms), err)
+	}
+	if genSyms[0].Layer != model.LayerGenerated {
+		t.Fatalf("GenEncode.Layer = %q, want generated", genSyms[0].Layer)
+	}
+	if callSyms[0].Layer != model.LayerProduction {
+		t.Fatalf("CallGen.Layer = %q, want production", callSyms[0].Layer)
+	}
+
+	// Non-cross-layer query must include CallGen -> GenEncode edge.
+	genIn, err := v2Store.GetEdgesByDst(vg, genSyms[0].SymPK, []model.EdgeKindID{model.EdgeCalls}, false)
+	if err != nil {
+		t.Fatalf("GetEdgesByDst(GenEncode): %v", err)
+	}
+	foundProdToGen := false
+	for _, e := range genIn {
+		if e.SrcPK == callSyms[0].SymPK && !e.IsCrossLayer {
+			foundProdToGen = true
+		}
+	}
+	if !foundProdToGen {
+		t.Fatalf("expected non-cross-layer CallGen -> GenEncode edge in migrated v2 DB, got %+v", genIn)
+	}
+
+	// Test -> Production edge must remain IsCrossLayer=true.
+	callInNonCross, err := v2Store.GetEdgesByDst(vg, callSyms[0].SymPK, []model.EdgeKindID{model.EdgeCalls, model.EdgeTests}, false)
+	if err != nil {
+		t.Fatalf("GetEdgesByDst(CallGen, non-cross): %v", err)
+	}
+	if len(callInNonCross) != 0 {
+		t.Fatalf("expected TestCallGen -> CallGen to be cross-layer (excluded when includeCrossLayer=false), got %+v", callInNonCross)
+	}
+}
+
 func setupSeededStore(t *testing.T) *Store {
 	t.Helper()
 	return setupSeededStoreAt(t, filepath.Join(t.TempDir(), "seeded.db"))

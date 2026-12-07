@@ -7,6 +7,7 @@ package composer
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -30,9 +31,10 @@ type viewCache struct {
 	prodSymbols []model.Symbol
 	byPK        map[int64]model.Symbol
 	byID        map[string]model.Symbol
-	byQName     map[string][]model.Symbol
-	bySimpleLow map[string][]model.Symbol
-	byFileSpan  map[int64][]model.Symbol
+	byQName         map[string][]model.Symbol
+	bySimpleLow     map[string][]model.Symbol
+	byFileSpan      map[int64][]model.Symbol
+	declaredPkgByPK map[int64]string
 
 	edges      []model.Edge
 	prodEdges  []model.Edge
@@ -60,10 +62,11 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 		configName:  configOverride,
 		byPK:        make(map[int64]model.Symbol),
 		byID:        make(map[string]model.Symbol),
-		byQName:     make(map[string][]model.Symbol),
-		bySimpleLow: make(map[string][]model.Symbol),
-		byFileSpan:  make(map[int64][]model.Symbol),
-		edgesBySrc:  make(map[int64][]model.Edge),
+		byQName:         make(map[string][]model.Symbol),
+		bySimpleLow:     make(map[string][]model.Symbol),
+		byFileSpan:      make(map[int64][]model.Symbol),
+		declaredPkgByPK: make(map[int64]string),
+		edgesBySrc:      make(map[int64][]model.Edge),
 		edgesByDst:  make(map[int64][]model.Edge),
 		prodOutAdj:  make(map[int64][]int64),
 		reachByPK:   make(map[int64]model.ReachEntry),
@@ -152,7 +155,15 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 		if sym.FileID != 0 {
 			vc.byFileSpan[sym.FileID] = append(vc.byFileSpan[sym.FileID], sym)
 		}
-		if sym.Layer == model.LayerProduction {
+		if sym.AttrsJSON != "" && strings.Contains(sym.AttrsJSON, `"pkg"`) {
+			var attrs struct {
+				Pkg string `json:"pkg"`
+			}
+			if json.Unmarshal([]byte(sym.AttrsJSON), &attrs) == nil && attrs.Pkg != "" {
+				vc.declaredPkgByPK[sym.SymPK] = attrs.Pkg
+			}
+		}
+		if isProdScope(sym.Layer) {
 			vc.prodSymbols = append(vc.prodSymbols, sym)
 		}
 	}
@@ -318,13 +329,27 @@ func (vc *viewCache) getFileBlob(store *sqlite.Store, fileID int64) (model.FileB
 	return fb, true, nil
 }
 
+func isProdScope(l model.Layer) bool {
+	return l == model.LayerProduction || l == model.LayerGenerated
+}
+
+func layerAllows(symLayer, reqLayer model.Layer) bool {
+	if reqLayer == "" {
+		return true
+	}
+	if reqLayer == model.LayerProduction {
+		return isProdScope(symLayer)
+	}
+	return symLayer == reqLayer
+}
+
 func (vc *viewCache) enclosingSymbol(fileID int64, line int, layer model.Layer) (model.Symbol, bool) {
 	syms := vc.byFileSpan[fileID]
 	var best model.Symbol
 	bestSpan := math.MaxInt
 	found := false
 	for _, s := range syms {
-		if layer != "" && s.Layer != layer {
+		if !layerAllows(s.Layer, layer) {
 			continue
 		}
 		if s.Kind == "file" || s.Kind == "module" {
@@ -348,7 +373,7 @@ func (vc *viewCache) enclosingSymbol(fileID int64, line int, layer model.Layer) 
 	}
 	// Fallback: nearest symbol at or before line.
 	for _, s := range syms {
-		if layer != "" && s.Layer != layer {
+		if !layerAllows(s.Layer, layer) {
 			continue
 		}
 		if s.Kind == "file" || s.Kind == "module" {

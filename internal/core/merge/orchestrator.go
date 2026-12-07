@@ -1263,7 +1263,10 @@ func assembleGenerationGraph(
 	for _, es := range allEdgeSpecs {
 		srcSym, okS := ensureSym(es.SrcSymbolID)
 		dstSym, okD := ensureSym(es.DstSymbolID)
-		if !okS || !okD || srcSym.SymPK == dstSym.SymPK {
+		if !okS || !okD {
+			continue
+		}
+		if srcSym.SymPK == dstSym.SymPK && (es.Line <= 0 || es.Line == srcSym.StartLine) {
 			continue
 		}
 		cnt := es.Count
@@ -1278,7 +1281,7 @@ func assembleGenerationGraph(
 		if prov == 0 {
 			prov = model.TierCompilerVerified
 		}
-		cross := srcSym.Layer != model.LayerProduction || dstSym.Layer != model.LayerProduction
+		cross := !isProdScope(srcSym.Layer) || !isProdScope(dstSym.Layer)
 		key := fmt.Sprintf("%d|%d|%d|%d|%s", srcSym.SymPK, es.KindID, dstSym.SymPK, es.Line, es.DispatchKind)
 		if prev, dup := edgeMap[key]; dup {
 			if prov > prev.Provenance {
@@ -1656,4 +1659,8 @@ func isASCIIWhitespace(b byte) bool {
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func isProdScope(l model.Layer) bool {
+	return l == model.LayerProduction || l == model.LayerGenerated
 }

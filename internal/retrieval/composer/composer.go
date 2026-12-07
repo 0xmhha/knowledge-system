@@ -341,7 +341,7 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 		if i >= 8 {
 			break
 		}
-		if sym, ok := vc.byID[cand.ID]; ok && sym.Layer == model.LayerProduction {
+		if sym, ok := vc.byID[cand.ID]; ok && isProdScope(sym.Layer) {
 			seedWeights[sym.SymPK] = cand.Score + 0.05
 		}
 	}
@@ -659,7 +659,7 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 
 	var coreSyms []model.Symbol
 	for _, c := range recall.ranked {
-		if sym, ok := vc.byID[c.ID]; ok && sym.Layer == model.LayerProduction && !recall.suppressedPKs[sym.SymPK] {
+		if sym, ok := vc.byID[c.ID]; ok && isProdScope(sym.Layer) && !recall.suppressedPKs[sym.SymPK] {
 			coreSyms = append(coreSyms, sym)
 			// When an exact qualified seed matched, trace from that exact seed
 			// rather than pulling unrelated same-name symbols from other packages.
@@ -837,25 +837,33 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 			d1Callers = append(d1Callers, s)
 		}
 	}
-	if !hasReach {
-		// Fallback to direct incoming edges when reach_index has not been computed.
-		for _, edge := range vc.edgesByDst[targetSym.SymPK] {
-			if edge.IsCrossLayer || edge.KindID == model.EdgeTests {
-				continue
-			}
-			s, ok := vc.byPK[edge.SrcPK]
-			if !ok {
-				continue
-			}
-			if edge.KindID == model.EdgeContains && (s.Kind == "file" || s.Kind == "module") {
-				continue
-			}
-			if !d1Set[edge.SrcPK] {
-				d1Set[edge.SrcPK] = true
-				d1Callers = append(d1Callers, s)
-			}
+	// Always scan direct incoming edges and union them with reach_index D1PKs so
+	// reach_index skips (e.g. self-recursive call loops or non-reach edge kinds)
+	// never cause D1 misses.
+	var extraD1 []model.Symbol
+	for _, edge := range vc.edgesByDst[targetSym.SymPK] {
+		if edge.IsCrossLayer || edge.KindID == model.EdgeTests {
+			continue
+		}
+		if edge.SrcPK == targetSym.SymPK && (edge.Line <= 0 || edge.Line == targetSym.StartLine) {
+			continue
+		}
+		s, ok := vc.byPK[edge.SrcPK]
+		if !ok {
+			continue
+		}
+		if (s.Kind == "file" || s.Kind == "module") && (edge.KindID == model.EdgeContains || edge.KindID == model.EdgeDefines || edge.KindID == model.EdgeImports) {
+			continue
+		}
+		if !d1Set[edge.SrcPK] {
+			d1Set[edge.SrcPK] = true
+			extraD1 = append(extraD1, s)
 		}
 	}
+	if len(extraD1) > 1 {
+		sort.Slice(extraD1, func(i, j int) bool { return extraD1[i].SymPK < extraD1[j].SymPK })
+	}
+	d1Callers = append(d1Callers, extraD1...)
 
 	var d2Callers []model.Symbol
 	if depth >= 2 {
@@ -875,6 +883,9 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 	aggByCaller := make(map[int64]*impactCallerAgg)
 	for _, edge := range vc.edgesByDst[targetSym.SymPK] {
 		if edge.IsCrossLayer || edge.KindID == model.EdgeTests {
+			continue
+		}
+		if edge.SrcPK == targetSym.SymPK && (edge.Line <= 0 || edge.Line == targetSym.StartLine) {
 			continue
 		}
 		agg := aggByCaller[edge.SrcPK]
@@ -1117,7 +1128,7 @@ func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*Veri
 		if i >= 6 {
 			break
 		}
-		if s, ok := vc.byID[c.ID]; ok && s.Layer == model.LayerProduction {
+		if s, ok := vc.byID[c.ID]; ok && isProdScope(s.Layer) {
 			seedWeights[s.SymPK] = c.Score + 0.05
 		}
 	}
@@ -1253,7 +1264,7 @@ func (e *Engine) GetRationale(ctx context.Context, req RationaleRequest) (*Ratio
 
 	var coreSyms []model.Symbol
 	for _, c := range recall.ranked {
-		if sym, ok := vc.byID[c.ID]; ok && sym.Layer == model.LayerProduction {
+		if sym, ok := vc.byID[c.ID]; ok && isProdScope(sym.Layer) {
 			coreSyms = append(coreSyms, sym)
 			if len(coreSyms) >= 3 {
 				break
@@ -1462,10 +1473,10 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 		if out.suppressedPKs[sym.SymPK] {
 			return
 		}
-		if layer == model.LayerProduction && sym.Layer != model.LayerProduction && sym.Layer != model.LayerOutside {
+		if layer == model.LayerProduction && !isProdScope(sym.Layer) && sym.Layer != model.LayerOutside {
 			return
 		}
-		if sym.Layer == model.LayerTest || sym.Layer == model.LayerGenerated {
+		if sym.Layer == model.LayerTest {
 			if layer == model.LayerProduction {
 				return
 			}
@@ -1590,7 +1601,7 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 
 	// 1. Canonical SymbolID match.
 	if sym, ok := vc.byID[norm]; ok {
-		if layer == "" || sym.Layer == layer {
+		if layerAllows(sym.Layer, layer) {
 			return []scoredSym{{sym: sym, score: 1.5}}, nil
 		}
 	}
@@ -1615,7 +1626,7 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 	for _, v := range qnameCandidates {
 		if syms, ok := vc.byQName[v]; ok {
 			for _, s := range syms {
-				if layer == "" || s.Layer == layer {
+				if layerAllows(s.Layer, layer) {
 					qMatches = append(qMatches, s)
 				}
 			}
@@ -1628,14 +1639,14 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 	if simple != "" {
 		cands := vc.bySimpleLow[strings.ToLower(simple)]
 		for _, s := range cands {
-			if layer != "" && s.Layer != layer && s.Layer != model.LayerOutside {
+			if !layerAllows(s.Layer, layer) && s.Layer != model.LayerOutside {
 				continue
 			}
 			if qual == "" {
 				qMatches = append(qMatches, s)
 				continue
 			}
-			if qualifierMatches(s, qual) {
+			if qualifierMatches(vc, s, qual) {
 				qMatches = append(qMatches, s)
 			}
 		}
@@ -1680,7 +1691,7 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 	if isExactKind && layer == model.LayerProduction {
 		hasProd := false
 		for _, s := range dedup {
-			if s.Layer == model.LayerProduction {
+			if isProdScope(s.Layer) {
 				hasProd = true
 				break
 			}
@@ -1740,7 +1751,7 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 	out := make([]scoredSym, 0, len(dedup))
 	for _, s := range dedup {
 		sc := 1.0
-		if qual != "" && qualifierMatches(s, qual) {
+		if qual != "" && qualifierMatches(vc, s, qual) {
 			sc += 0.35
 		}
 		if promotedBaseTypePKs[s.SymPK] {
@@ -1794,19 +1805,19 @@ func resolvePromotedTargets(vc *viewCache, qual, simple string, existing []model
 	hasPkgQual := qualSimple != strings.Trim(qual, "(*)")
 
 	for _, typeSym := range vc.bySimpleLow[strings.ToLower(qualSimple)] {
-		if layer != "" && typeSym.Layer != layer {
+		if !layerAllows(typeSym.Layer, layer) {
 			continue
 		}
-		if hasPkgQual && !qualifierMatches(typeSym, qual) {
+		if hasPkgQual && !qualifierMatches(vc, typeSym, qual) {
 			continue
 		}
 		baseTypes := collectEmbeddedBaseTypes(vc, typeSym.SymPK, 3)
 		for _, embType := range baseTypes {
 			for _, cand := range vc.bySimpleLow[strings.ToLower(simple)] {
-				if cand.Layer != model.LayerProduction && (layer == "" || cand.Layer != layer) {
+				if !isProdScope(cand.Layer) && !layerAllows(cand.Layer, layer) {
 					continue
 				}
-				if cand.FileID == embType.FileID || qualifierMatches(cand, embType.QualifiedName) || qualifierMatches(cand, embType.SimpleName) {
+				if cand.FileID == embType.FileID || qualifierMatches(vc, cand, embType.QualifiedName) || qualifierMatches(vc, cand, embType.SimpleName) {
 					methods = append(methods, cand)
 					embeddingTypes = append(embeddingTypes, typeSym)
 				}
@@ -1850,7 +1861,7 @@ func collectEmbeddedBaseTypes(vc *viewCache, startPK int64, maxDepth int) []mode
 	return bases
 }
 
-func qualifierMatches(sym model.Symbol, qual string) bool {
+func qualifierMatches(vc *viewCache, sym model.Symbol, qual string) bool {
 	qNorm := strings.ToLower(strings.Trim(qual, "(*)"))
 	if qNorm == "" {
 		return true
@@ -1870,7 +1881,15 @@ func qualifierMatches(sym model.Symbol, qual string) bool {
 	parts := strings.FieldsFunc(qNorm, func(r rune) bool {
 		return r == '.' || r == '/' || r == ':'
 	})
+	if vc != nil {
+		if declaredPkg := vc.declaredPkgByPK[sym.SymPK]; declaredPkg != "" && len(parts) > 0 {
+			if matchDeclaredPkgQualifier(sym, strings.ToLower(declaredPkg), parts) {
+				return true
+			}
+		}
+	}
 	for _, p := range parts {
+		p = strings.Trim(p, "(*)")
 		if p == "" {
 			continue
 		}
@@ -1879,6 +1898,81 @@ func qualifierMatches(sym model.Symbol, qual string) bool {
 		}
 	}
 	return true
+}
+
+func matchDeclaredPkgQualifier(sym model.Symbol, declaredLow string, rawParts []string) bool {
+	parts := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		p = strings.Trim(p, "(*)")
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 || parts[0] != declaredLow {
+		return false
+	}
+	if len(parts) == 1 {
+		return true
+	}
+	rem := parts[1:]
+	if typeSeg := symbolReceiverOrTypeSegment(sym); typeSeg != "" {
+		rawSegs := strings.Split(typeSeg, ".")
+		typeSegs := make([]string, 0, len(rawSegs))
+		for _, s := range rawSegs {
+			s = strings.Trim(stripGenericParams(s), "(*)")
+			if s != "" {
+				typeSegs = append(typeSegs, s)
+			}
+		}
+		if len(rem) <= len(typeSegs) {
+			offset := len(typeSegs) - len(rem)
+			matched := true
+			for i, r := range rem {
+				if typeSegs[offset+i] != r {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+	}
+	if len(rem) == 1 && strings.EqualFold(sym.SimpleName, rem[0]) {
+		switch sym.Kind {
+		case "type", "struct", "interface", "class":
+			return true
+		}
+	}
+	return false
+}
+
+func symbolReceiverOrTypeSegment(sym model.Symbol) string {
+	symPath := ""
+	if p, err := identity.Parse(sym.SymbolID); err == nil && p.SymbolPath != "" {
+		symPath = p.SymbolPath
+	} else if idx := strings.LastIndexByte(sym.QualifiedName, ':'); idx >= 0 {
+		symPath = sym.QualifiedName[idx+1:]
+		if at := strings.LastIndexByte(symPath, '@'); at >= 0 {
+			symPath = symPath[:at]
+		}
+	} else {
+		qname := sym.QualifiedName
+		if dot := strings.LastIndexByte(qname, '.'); dot > 0 {
+			prefix := qname[:dot]
+			if pDot := strings.IndexByte(prefix, '.'); pDot >= 0 {
+				return strings.ToLower(prefix[pDot+1:])
+			}
+			if strings.ContainsAny(prefix, "(*)") {
+				return strings.ToLower(prefix)
+			}
+		}
+		return ""
+	}
+	if dot := strings.LastIndexByte(symPath, '.'); dot > 0 {
+		return strings.ToLower(symPath[:dot])
+	}
+	return ""
 }
 
 func splitQualAndSimple(ident string) (qual, simple string) {
@@ -1938,7 +2032,7 @@ func scoreTokenOverlap(
 	}
 
 	for _, sym := range vc.allSymbols {
-		if layer == model.LayerProduction && sym.Layer != model.LayerProduction {
+		if layer == model.LayerProduction && !isProdScope(sym.Layer) {
 			continue
 		}
 		if sym.Kind == "file" || sym.Kind == "module" {
@@ -2036,7 +2130,7 @@ func scoreSafetyFindingsChannel(
 		if !ok {
 			continue
 		}
-		if layer == model.LayerProduction && sym.Layer != model.LayerProduction {
+		if layer == model.LayerProduction && !isProdScope(sym.Layer) {
 			continue
 		}
 		for _, f := range list {
@@ -2080,7 +2174,7 @@ func identifierExistsInWorkspace(vc *viewCache, ident string, layer model.Layer)
 		return false
 	}
 	layerAllowed := func(s model.Symbol) bool {
-		return layer == "" || s.Layer == layer || s.Layer == model.LayerOutside
+		return layerAllows(s.Layer, layer) || s.Layer == model.LayerOutside
 	}
 	if s, ok := vc.byID[norm]; ok && layerAllowed(s) {
 		return true
@@ -2097,7 +2191,7 @@ func identifierExistsInWorkspace(vc *viewCache, ident string, layer model.Layer)
 	if simple != "" {
 		cands := vc.bySimpleLow[strings.ToLower(simple)]
 		for _, s := range cands {
-			if layerAllowed(s) && (qual == "" || qualifierMatches(s, qual)) {
+			if layerAllowed(s) && (qual == "" || qualifierMatches(vc, s, qual)) {
 				return true
 			}
 		}
@@ -2126,7 +2220,7 @@ func selectCoreSymbolsWithDecoys(vc *viewCache, cls router.Classification, recal
 
 	for _, c := range recall.ranked {
 		sym, ok := vc.byID[c.ID]
-		if !ok || sym.Layer != model.LayerProduction {
+		if !ok || !isProdScope(sym.Layer) {
 			continue
 		}
 		if recall.suppressedPKs[sym.SymPK] || seen[sym.SymPK] {
@@ -2154,7 +2248,7 @@ func selectCoreSymbolsWithDecoys(vc *viewCache, cls router.Classification, recal
 				continue
 			}
 			sym, ok := vc.byPK[pk]
-			if !ok || sym.Layer != model.LayerProduction || sym.Kind == "file" || sym.Kind == "module" {
+			if !ok || !isProdScope(sym.Layer) || sym.Kind == "file" || sym.Kind == "module" {
 				continue
 			}
 			if recall.suppressedPKs[pk] {
@@ -2248,7 +2342,7 @@ func collectNeighborhood(
 			if !ok {
 				continue
 			}
-			if dst.Layer == model.LayerTest || dst.Layer == model.LayerGenerated {
+			if dst.Layer == model.LayerTest {
 				continue
 			}
 			if decoyPKs[dst.SymPK] {
@@ -2308,7 +2402,7 @@ func collectNeighborhood(
 						continue
 					}
 					writer, okW := vc.byPK[wEdge.SrcPK]
-					if !okW || writer.Layer != model.LayerProduction || writer.Kind == "file" || writer.Kind == "module" {
+					if !okW || !isProdScope(writer.Layer) || writer.Kind == "file" || writer.Kind == "module" {
 						continue
 					}
 					coWriterMap[writer.SymPK] = writer
@@ -2361,7 +2455,7 @@ func collectNeighborhood(
 				continue
 			}
 			src, ok := vc.byPK[edge.SrcPK]
-			if !ok || src.Layer != model.LayerProduction {
+			if !ok || !isProdScope(src.Layer) {
 				continue
 			}
 			if decoyPKs[src.SymPK] {
@@ -2490,7 +2584,7 @@ func walkFlowGraph(
 					continue
 				}
 				dst, ok := vc.byPK[e.DstPK]
-				if !ok || dst.Layer == model.LayerTest || dst.Layer == model.LayerGenerated || decoyPKs[dst.SymPK] {
+				if !ok || dst.Layer == model.LayerTest || decoyPKs[dst.SymPK] {
 					continue
 				}
 				key := fmt.Sprintf("OUT|%d|%d|%d|%d", cur.sym.SymPK, e.KindID, dst.SymPK, e.Line)
@@ -2516,7 +2610,7 @@ func walkFlowGraph(
 						Provenance: formatProvenance(e),
 					})
 				}
-				if !visited[dst.SymPK] && dst.Layer == model.LayerProduction {
+				if !visited[dst.SymPK] && isProdScope(dst.Layer) {
 					visited[dst.SymPK] = true
 					neighbors = append(neighbors, dst)
 					queue = append(queue, struct {
@@ -2537,7 +2631,7 @@ func walkFlowGraph(
 					continue
 				}
 				src, ok := vc.byPK[e.SrcPK]
-				if !ok || src.Layer != model.LayerProduction || decoyPKs[src.SymPK] {
+				if !ok || !isProdScope(src.Layer) || decoyPKs[src.SymPK] {
 					continue
 				}
 				key := fmt.Sprintf("IN|%d|%d|%d|%d", src.SymPK, e.KindID, cur.sym.SymPK, e.Line)
@@ -3597,7 +3691,7 @@ func buildExplicitNamePKSet(vc *viewCache, extracted []string) map[int64]bool {
 			continue
 		}
 		for _, s := range vc.bySimpleLow[strings.ToLower(simple)] {
-			if qualifierMatches(s, qual) {
+			if qualifierMatches(vc, s, qual) {
 				out[s.SymPK] = true
 			}
 		}
@@ -3695,7 +3789,7 @@ func hasNonDecoyProductionRefs(vc *viewCache, candPK, hubPK int64) bool {
 			continue
 		}
 		src, ok := vc.byPK[e.SrcPK]
-		if !ok || src.Layer != model.LayerProduction {
+		if !ok || !isProdScope(src.Layer) {
 			continue
 		}
 		switch e.KindID {

@@ -401,7 +401,7 @@ func ImportFromLegacyDB(v1Path, v2Path string) (ImportStats, error) {
 		if !ok {
 			continue
 		}
-		crossLayer := symLayerByPK[srcPK] != model.LayerProduction || symLayerByPK[dstPK] != model.LayerProduction
+		crossLayer := !isProdScope(symLayerByPK[srcPK]) || !isProdScope(symLayerByPK[dstPK])
 		v2Edges = append(v2Edges, model.Edge{
 			ViewGen:      viewGen,
 			SrcPK:        srcPK,
@@ -1050,6 +1050,10 @@ func classifyFileLayer(filePath string, isTest bool) model.Layer {
 		return model.LayerGenerated
 	}
 	return model.LayerProduction
+}
+
+func isProdScope(l model.Layer) bool {
+	return l == model.LayerProduction || l == model.LayerGenerated
 }
 
 func normalizeLang(lang string) string {
