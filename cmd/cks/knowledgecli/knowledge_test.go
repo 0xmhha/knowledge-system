@@ -319,3 +319,74 @@ func TestKnowledgeCLI_GovernanceWorkflow(t *testing.T) {
 		t.Fatalf("expected revoked decision chunk removed, found %d", len(chunks))
 	}
 }
+
+func TestKnowledgeCLI_ReadOnlyDBPendingAndAudit(t *testing.T) {
+	ctx := context.Background()
+	dbPath, symID := setupTempGovernanceDB(t)
+
+	// Stage and approve one decision so both pending_decisions and decision_audit_log are populated.
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	br := vector.NewBridge(st, vector.NewLocalHashEmbedder(256))
+	gov, err := knowledge.NewGovernanceEngine(st, br, knowledge.GovernanceOptions{})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewGovernanceEngine: %v", err)
+	}
+	staged, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
+		Title:     "Read-only snapshot inspection",
+		BodyText:  "Pending and audit subcommands must open SQLite read-only without Migrate.",
+		SymbolIDs: []string{symID},
+		Proposer:  "agent-ro",
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("StageDecision: %v", err)
+	}
+	if _, err := gov.ApproveDecision(ctx, staged.DecisionID, "lead-ro", "verified"); err != nil {
+		_ = st.Close()
+		t.Fatalf("ApproveDecision: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	// Lock the SQLite file to read-only (0444); restore writable mode on cleanup.
+	if err := os.Chmod(dbPath, 0o444); err != nil {
+		t.Fatalf("Chmod 0444: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dbPath, 0o600) })
+
+	// Use execute() (backed by unified NewCmd()) to verify both NewCmd() wiring and read-only open.
+	pendOut, err := execute(t, "pending", "--db", dbPath, "--status", "all")
+	if err != nil {
+		t.Fatalf("pending on 0444 db: %v\n%s", err, pendOut)
+	}
+	var pendPayload struct {
+		Count int                     `json:"count"`
+		Items []model.PendingDecision `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(pendOut), &pendPayload); err != nil {
+		t.Fatalf("unmarshal pending: %v\n%s", err, pendOut)
+	}
+	if pendPayload.Count != 1 || pendPayload.Items[0].DecisionID != staged.DecisionID {
+		t.Fatalf("unexpected pending payload on 0444 db: %+v", pendPayload)
+	}
+
+	auditOut, err := execute(t, "audit", "--db", dbPath, "--decision-id", staged.DecisionID)
+	if err != nil {
+		t.Fatalf("audit on 0444 db: %v\n%s", err, auditOut)
+	}
+	var auditPayload struct {
+		Count   int                        `json:"count"`
+		Entries []model.DecisionAuditEntry `json:"entries"`
+	}
+	if err := json.Unmarshal([]byte(auditOut), &auditPayload); err != nil {
+		t.Fatalf("unmarshal audit: %v\n%s", err, auditOut)
+	}
+	if auditPayload.Count != 2 {
+		t.Fatalf("expected 2 audit entries (staged+approved), got %d: %s", auditPayload.Count, auditOut)
+	}
+}

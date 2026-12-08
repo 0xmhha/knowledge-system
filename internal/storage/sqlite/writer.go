@@ -559,17 +559,37 @@ func (s *Store) InsertVectorChunks(chunks []model.VectorChunk) error {
 	}
 	defer func() { _ = stmt.Close() }()
 
-	delFTSStmt, err := tx.Prepare(`DELETE FROM vector_chunks_fts WHERE chunk_id = ?`)
-	if err != nil {
-		return err
+	var ftsNonEmpty int
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM vector_chunks_fts LIMIT 1)`).Scan(&ftsNonEmpty); err != nil {
+		return fmt.Errorf("check vector_chunks_fts non-empty: %w", err)
 	}
-	defer func() { _ = delFTSStmt.Close() }()
 
-	insFTSStmt, err := tx.Prepare(`INSERT INTO vector_chunks_fts (chunk_id, source_kind, title, context_prefix, search_tokens) VALUES (?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
+	existingIDs := make(map[string]struct{})
+	if ftsNonEmpty != 0 {
+		existingIDs, err = queryExistingVectorChunkIDs(tx, chunks)
+		if err != nil {
+			return err
+		}
 	}
-	defer func() { _ = insFTSStmt.Close() }()
+
+	const ftsBulkRebuildThreshold = 100
+	bulkRebuildFTS := len(existingIDs) > ftsBulkRebuildThreshold
+
+	var delFTSStmt *sql.Stmt
+	defer func() {
+		if delFTSStmt != nil {
+			_ = delFTSStmt.Close()
+		}
+	}()
+
+	var insFTSStmt *sql.Stmt
+	if !bulkRebuildFTS {
+		insFTSStmt, err = tx.Prepare(`INSERT INTO vector_chunks_fts (chunk_id, source_kind, title, context_prefix, search_tokens) VALUES (?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = insFTSStmt.Close() }()
+	}
 
 	nowUnix := time.Now().UTC().Unix()
 	for _, ch := range chunks {
@@ -604,10 +624,7 @@ func (s *Store) InsertVectorChunks(chunks []model.VectorChunk) error {
 				recordedAt = nowUnix
 			}
 		}
-		searchTokens := ch.SearchTokens
-		if searchTokens == "" {
-			searchTokens = dedupSearchTokens(bm25.Tokenize(ch.Title + " " + ch.ContextPrefix + " " + ch.BodyText))
-		}
+		ftsTokens := mergeVectorChunkFTSTokens(ch)
 
 		vecInt8 := ch.VecInt8
 		vecScale := ch.VecScale
@@ -635,17 +652,33 @@ func (s *Store) InsertVectorChunks(chunks []model.VectorChunk) error {
 		if _, err := stmt.Exec(
 			ch.ChunkID, ch.SourceKind, ch.Language, ch.Title, ch.BodyText,
 			verified, ch.CreatedAt, ch.EmbedModel, dims, packFloat32s(ch.VecF32),
-			ch.ContextPrefix, searchTokens, ch.SourcePath,
+			ch.ContextPrefix, ftsTokens, ch.SourcePath,
 			ch.CommitSHA, prNum, validFrom, validUntil, supersededBy, recordedAt,
 			authorType, ch.RationaleSlot, ch.LinkedCodeHash, driftStatus, vecInt8Blob, float64(vecScale),
 		); err != nil {
 			return fmt.Errorf("insert vector_chunk %q: %w", ch.ChunkID, err)
 		}
-		if _, err := delFTSStmt.Exec(ch.ChunkID); err != nil {
-			return fmt.Errorf("delete vector_chunks_fts %q: %w", ch.ChunkID, err)
+		if !bulkRebuildFTS {
+			if _, existed := existingIDs[ch.ChunkID]; existed {
+				if delFTSStmt == nil {
+					delFTSStmt, err = tx.Prepare(`DELETE FROM vector_chunks_fts WHERE chunk_id = ?`)
+					if err != nil {
+						return err
+					}
+				}
+				if _, err := delFTSStmt.Exec(ch.ChunkID); err != nil {
+					return fmt.Errorf("delete vector_chunks_fts %q: %w", ch.ChunkID, err)
+				}
+			}
+			existingIDs[ch.ChunkID] = struct{}{}
+			if _, err := insFTSStmt.Exec(ch.ChunkID, ch.SourceKind, ch.Title, ch.ContextPrefix, ftsTokens); err != nil {
+				return fmt.Errorf("insert vector_chunks_fts %q: %w", ch.ChunkID, err)
+			}
 		}
-		if _, err := insFTSStmt.Exec(ch.ChunkID, ch.SourceKind, ch.Title, ch.ContextPrefix, searchTokens); err != nil {
-			return fmt.Errorf("insert vector_chunks_fts %q: %w", ch.ChunkID, err)
+	}
+	if bulkRebuildFTS {
+		if err := rebuildVectorChunksFTSTx(tx); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()
@@ -897,6 +930,93 @@ func (s *Store) RebuildSymbolFTS(viewGen int64) error {
 		return fmt.Errorf("populate symbol_fts for view_gen %d: %w", viewGen, err)
 	}
 	return tx.Commit()
+}
+
+// RebuildVectorChunksFTS rebuilds the vector_chunks_fts index from vector_chunks in a single pass.
+func (s *Store) RebuildVectorChunksFTS() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := rebuildVectorChunksFTSTx(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func rebuildVectorChunksFTSTx(tx *sql.Tx) error {
+	if _, err := tx.Exec(`DELETE FROM vector_chunks_fts`); err != nil {
+		return fmt.Errorf("clear vector_chunks_fts: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO vector_chunks_fts (chunk_id, source_kind, title, context_prefix, search_tokens)
+		SELECT chunk_id, source_kind, title, context_prefix, search_tokens
+		FROM vector_chunks`); err != nil {
+		return fmt.Errorf("populate vector_chunks_fts: %w", err)
+	}
+	return nil
+}
+
+// mergeVectorChunkFTSTokens merges caller-supplied SearchTokens with tokenized
+// Title, ContextPrefix, and BodyText so FTS5 always indexes full chunk content.
+func mergeVectorChunkFTSTokens(ch model.VectorChunk) string {
+	tokens := bm25.Tokenize(ch.Title + " " + ch.ContextPrefix + " " + ch.BodyText)
+	if extra := strings.Fields(ch.SearchTokens); len(extra) > 0 {
+		merged := make([]string, 0, len(extra)+len(tokens))
+		merged = append(merged, extra...)
+		merged = append(merged, tokens...)
+		tokens = merged
+	}
+	return dedupSearchTokens(tokens)
+}
+
+func queryExistingVectorChunkIDs(tx *sql.Tx, chunks []model.VectorChunk) (map[string]struct{}, error) {
+	uniqueIDs := make([]string, 0, len(chunks))
+	seen := make(map[string]struct{}, len(chunks))
+	for _, ch := range chunks {
+		if ch.ChunkID == "" {
+			continue
+		}
+		if _, ok := seen[ch.ChunkID]; ok {
+			continue
+		}
+		seen[ch.ChunkID] = struct{}{}
+		uniqueIDs = append(uniqueIDs, ch.ChunkID)
+	}
+	existing := make(map[string]struct{})
+	const batchSize = 500
+	for start := 0; start < len(uniqueIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		batch := uniqueIDs[start:end]
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		rows, err := tx.Query(`SELECT chunk_id FROM vector_chunks WHERE chunk_id IN (`+placeholders(len(batch))+`)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("query existing vector_chunks: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan existing chunk_id: %w", err)
+			}
+			existing[id] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate existing chunk_ids: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("close existing chunk_ids rows: %w", err)
+		}
+	}
+	return existing, nil
 }
 
 // SetManifest replaces all manifest key/value pairs in a single transaction.

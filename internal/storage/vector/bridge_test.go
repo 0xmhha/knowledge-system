@@ -1602,3 +1602,247 @@ func CheckPerm() {}
 		t.Fatalf("expected 3 CJK constraint chunks & 3 links, got chunks=%d links=%d", len(chunks), len(links))
 	}
 }
+
+func TestCrossFeatureReranker_NegatedTermsAndHomonymSeparation(t *testing.T) {
+	ctx := context.Background()
+	rr := vector.NewCrossFeatureReranker()
+
+	// 1. Explicit NegatedTerms on candidates applies 0.45x penalty when positive domain terms are lacking.
+	negTerms := []string{"fencing", "cart", "재고", "물류"}
+	cands := []vector.RerankCandidate{
+		{
+			ID:           "homonym",
+			Title:        "Fencing cart inventory",
+			Body:         "Fencing foil cart and 재고 물류 stock handling.",
+			BaseScore:    0.90,
+			SourceKind:   "doc",
+			NegatedTerms: negTerms,
+		},
+		{
+			ID:           "positive",
+			Title:        "JWT authentication token signature",
+			Body:         "Validates JWT authentication token signature and expiration.",
+			BaseScore:    0.72,
+			SourceKind:   "doc",
+			NegatedTerms: negTerms,
+		},
+	}
+	out, err := rr.Rerank(ctx, "JWT authentication token signature", cands, 2)
+	if err != nil {
+		t.Fatalf("Rerank explicit NegatedTerms: %v", err)
+	}
+	if len(out) != 2 || out[0].ID != "positive" {
+		t.Fatalf("expected positive ranked #1 over negated homonym, got %+v", out)
+	}
+	// Verify crisp 0.45x penalty kept homonym score strictly below 0.45 * (0.72*0.90 + 0.28*1.0).
+	maxPenalized := 0.45 * (0.72*0.90 + 0.28*1.0)
+	if out[1].BaseScore > maxPenalized+1e-9 {
+		t.Fatalf("homonym score = %.4f, expected <= %.4f (0.45x penalty)", out[1].BaseScore, maxPenalized)
+	}
+
+	// 2. Fallback negated cue clause extraction when candidate NegatedTerms is empty (EN + KO).
+	enCueOut, err := rr.Rerank(ctx, "JWT authentication token, not fencing cart", []vector.RerankCandidate{
+		{
+			ID:         "homonym-en",
+			Title:      "Fencing cart dispatch",
+			Body:       "Handles fencing cart checkout.",
+			BaseScore:  0.90,
+			SourceKind: "code",
+		},
+		{
+			ID:         "positive-en",
+			Title:      "JWT authentication token",
+			Body:       "Verifies JWT authentication token claims.",
+			BaseScore:  0.70,
+			SourceKind: "code",
+		},
+	}, 2)
+	if err != nil {
+		t.Fatalf("Rerank EN cue: %v", err)
+	}
+	if len(enCueOut) != 2 || enCueOut[0].ID != "positive-en" {
+		t.Fatalf("expected positive-en #1 via EN negated cue extraction, got %+v", enCueOut)
+	}
+
+	koCueOut, err := rr.Rerank(ctx, "재고 물류 말고 결제 정산 트랜잭션", []vector.RerankCandidate{
+		{
+			ID:         "homonym-ko",
+			Title:      "재고 물류 창고",
+			Body:       "재고 수량과 물류 배차 관리.",
+			BaseScore:  0.88,
+			SourceKind: "doc",
+		},
+		{
+			ID:         "positive-ko",
+			Title:      "결제 정산 트랜잭션",
+			Body:       "결제 정산 트랜잭션 무결성 검증.",
+			BaseScore:  0.68,
+			SourceKind: "doc",
+		},
+	}, 2)
+	if err != nil {
+		t.Fatalf("Rerank KO cue: %v", err)
+	}
+	if len(koCueOut) != 2 || koCueOut[0].ID != "positive-ko" {
+		t.Fatalf("expected positive-ko #1 via KO negated cue extraction, got %+v", koCueOut)
+	}
+
+	// 3. Contrast doc carrying distinct positive domain terms beats partial-overlap homonym.
+	contrastOut, err := rr.Rerank(ctx, "JWT signature verification, not oauth", []vector.RerankCandidate{
+		{
+			ID:         "homonym-partial",
+			Title:      "OAuth verification helper",
+			Body:       "OAuth token verification flow.",
+			BaseScore:  0.82,
+			SourceKind: "doc",
+		},
+		{
+			ID:         "contrast-positive",
+			Title:      "JWT signature verification policy",
+			Body:       "Use JWT signature verification instead of oauth.",
+			BaseScore:  0.76,
+			SourceKind: "adr",
+		},
+	}, 2)
+	if err != nil {
+		t.Fatalf("Rerank contrast: %v", err)
+	}
+	if len(contrastOut) != 2 || contrastOut[0].ID != "contrast-positive" {
+		t.Fatalf("expected contrast-positive #1 over partial homonym, got %+v", contrastOut)
+	}
+
+	// 4. Bridge.SearchHybrid with EnableDefaultRerank=true (keeping NewBridge default reranker == nil).
+	_, br := openTestBridge(t)
+	if br.Reranker() != nil {
+		t.Fatalf("expected NewBridge default Reranker() == nil, got %v", br.Reranker())
+	}
+	if err := br.IndexChunks(ctx, []model.VectorChunk{
+		{
+			ChunkID:    "doc:fencing-homonym",
+			SourceKind: "doc",
+			Language:   "go",
+			Title:      "Fencing cart token service",
+			BodyText:   "Fencing cart token allocation helper.",
+			Verified:   true,
+		},
+		{
+			ChunkID:    "doc:jwt-auth",
+			SourceKind: "doc",
+			Language:   "go",
+			Title:      "JWT signature verification",
+			BodyText:   "JWT signature token verification and expiry validation.",
+			Verified:   true,
+		},
+	}, nil); err != nil {
+		t.Fatalf("IndexChunks: %v", err)
+	}
+	hRes, err := br.SearchHybrid(ctx, "JWT signature token verification", vector.HybridSearchOptions{
+		TopK:                2,
+		QueryKind:           "mixed",
+		NegatedTerms:        []string{"fencing", "cart"},
+		VecAbstainFloor:     0.15,
+		EnableDefaultRerank: true,
+	})
+	if err != nil {
+		t.Fatalf("SearchHybrid EnableDefaultRerank: %v", err)
+	}
+	if hRes.Abstained || len(hRes.Hits) == 0 || hRes.Hits[0].Chunk.ChunkID != "doc:jwt-auth" {
+		t.Fatalf("expected doc:jwt-auth #1 with EnableDefaultRerank=true, got %+v", hRes)
+	}
+}
+
+func TestSearchHybrid_ScaleInvariantFTS5Abstention(t *testing.T) {
+	ctx := context.Background()
+	_, br := openTestBridge(t)
+
+	const dims = 256
+	orthoVec := make([]float32, dims)
+	orthoVec[dims-1] = 1.0
+
+	// Build a 50-chunk corpus with orthogonal dense vectors so lexical FTS5
+	// abstention calibration is isolated cleanly.
+	chunks := make([]model.VectorChunk, 0, 51)
+	for i := 0; i < 49; i++ {
+		chunks = append(chunks, model.VectorChunk{
+			ChunkID:    fmt.Sprintf("bg:chunk-%02d", i),
+			SourceKind: "code",
+			Language:   "go",
+			Title:      fmt.Sprintf("ConsensusBatchWorker%02d", i),
+			BodyText:   fmt.Sprintf("Handles epoch checkpointing and state root persistence #%d.", i),
+			SourcePath: fmt.Sprintf("pkg/consensus/worker_%02d.go", i),
+			Verified:   true,
+			EmbedModel: "local-hash-256",
+			Dims:       dims,
+			VecF32:     orthoVec,
+		})
+	}
+	// Single stray keyword "stock" repeated to simulate high single-term BM25 in a larger corpus.
+	chunks = append(chunks, model.VectorChunk{
+		ChunkID:    "stray:stock",
+		SourceKind: "doc",
+		Language:   "go",
+		Title:      "Stock dividend schedule",
+		BodyText:   "stock stock stock inventory stock allocation stock ledger",
+		SourcePath: "docs/stock.md",
+		Verified:   true,
+		EmbedModel: "local-hash-256",
+		Dims:       dims,
+		VecF32:     orthoVec,
+	})
+	if err := br.IndexChunks(ctx, chunks, nil); err != nil {
+		t.Fatalf("IndexChunks 50-chunk corpus: %v", err)
+	}
+
+	const longOutOfDomainQuery = "Where is the GraphQL subscription resolver that streams real-time stock ticker candlesticks over WebSocket?"
+
+	// (a) Single stray token ("stock") out of >= 4 meaningful query tokens must be
+	// dampened by 0.25x and abstain cleanly under default LexAbstainFloor=9.0.
+	abstainRes, err := br.SearchHybrid(ctx, longOutOfDomainQuery, vector.HybridSearchOptions{
+		TopK:      5,
+		QueryKind: "nl",
+	})
+	if err != nil {
+		t.Fatalf("SearchHybrid stray token: %v", err)
+	}
+	if !abstainRes.Abstained || abstainRes.Confidence != "none" || len(abstainRes.Hits) != 0 {
+		t.Fatalf("expected Abstained=true for single stray token in 50-chunk corpus, got %+v", abstainRes)
+	}
+	if abstainRes.RawMaxLex >= 9.0 {
+		t.Fatalf("expected dampened RawMaxLex < 9.0, got %.4f", abstainRes.RawMaxLex)
+	}
+
+	// (b) A genuine 2+ token lexical match in the same 50-chunk corpus clears
+	// default abstention (LexAbstainFloor=9.0) cleanly.
+	if err := br.IndexChunk(ctx, model.VectorChunk{
+		ChunkID:    "real:graphql-sub",
+		SourceKind: "code",
+		Language:   "go",
+		Title:      "GraphQL subscription resolver",
+		BodyText:   "GraphQL subscription resolver streams real-time stock ticker candlesticks over WebSocket.",
+		SourcePath: "pkg/api/subscription.go",
+		Verified:   true,
+		EmbedModel: "local-hash-256",
+		Dims:       dims,
+		VecF32:     orthoVec,
+	}, nil); err != nil {
+		t.Fatalf("IndexChunk genuine match: %v", err)
+	}
+
+	hitRes, err := br.SearchHybrid(ctx, longOutOfDomainQuery, vector.HybridSearchOptions{
+		TopK:                  5,
+		QueryKind:             "nl",
+		RationaleReserveSlots: -1,
+	})
+	if err != nil {
+		t.Fatalf("SearchHybrid genuine match: %v", err)
+	}
+	if hitRes.Abstained || len(hitRes.Hits) == 0 {
+		t.Fatalf("expected non-abstained hits for genuine multi-token lexical match, got %+v", hitRes)
+	}
+	if hitRes.Hits[0].Chunk.ChunkID != "real:graphql-sub" {
+		t.Fatalf("top hit = %q, want real:graphql-sub", hitRes.Hits[0].Chunk.ChunkID)
+	}
+	if hitRes.RawMaxLex < 9.0 {
+		t.Fatalf("expected undampened RawMaxLex >= 9.0, got %.4f", hitRes.RawMaxLex)
+	}
+}

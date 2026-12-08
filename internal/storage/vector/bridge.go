@@ -160,6 +160,7 @@ type HybridSearchOptions struct {
 	FTSLimit              int      // default max(60, TopK*6)
 	DenseLimit            int      // default max(30, TopK*3)
 	Reranker              Reranker // optional per-query reranker overriding Bridge.Reranker()
+	EnableDefaultRerank   bool     // when true and no explicit reranker is configured, uses CrossFeatureReranker
 }
 
 // HybridHit pairs a matched VectorChunk with its calibrated hybrid score,
@@ -804,6 +805,11 @@ func (b *Bridge) SearchHybrid(ctx context.Context, query string, opts HybridSear
 		}
 	}
 
+	// Scale-invariant lexical coverage guard: dampen single-stray-token FTS5 hits
+	// on multi-token queries so a lone keyword coincidence in a large corpus
+	// cannot override dense abstention.
+	dampenStrayFTS5Scores(query, lexScores, chunkByID)
+
 	meta := make(map[string]CandidateMeta, len(chunkByID))
 	for id, ch := range chunkByID {
 		meta[id] = CandidateMeta{
@@ -832,6 +838,9 @@ func (b *Bridge) SearchHybrid(ctx context.Context, query string, opts HybridSear
 	activeReranker := opts.Reranker
 	if activeReranker == nil {
 		activeReranker = b.Reranker()
+	}
+	if activeReranker == nil && opts.EnableDefaultRerank {
+		activeReranker = NewCrossFeatureReranker()
 	}
 	fuseTopK := topK
 	if activeReranker != nil && fuseTopK < 30 {
@@ -883,11 +892,12 @@ func (b *Bridge) SearchHybrid(ctx context.Context, query string, opts HybridSear
 			candByID[cand.ID] = cand
 			ch := chunkByID[cand.ID]
 			rrInput = append(rrInput, RerankCandidate{
-				ID:         cand.ID,
-				Title:      ch.Title,
-				Body:       strings.TrimSpace(ch.ContextPrefix + "\n" + ch.BodyText),
-				BaseScore:  cand.Score,
-				SourceKind: ch.SourceKind,
+				ID:           cand.ID,
+				Title:        ch.Title,
+				Body:         strings.TrimSpace(ch.ContextPrefix + "\n" + ch.BodyText),
+				BaseScore:    cand.Score,
+				SourceKind:   ch.SourceKind,
+				NegatedTerms: opts.NegatedTerms,
 			})
 		}
 		rrOut, rrErr := activeReranker.Rerank(ctx, query, rrInput, rrLimit)
@@ -1087,6 +1097,76 @@ func derivePositiveTerms(query string, negatedTerms []string) []string {
 		out = append(out, tok)
 	}
 	return out
+}
+
+var lexCoverageStopwords = map[string]bool{
+	"a": true, "an": true, "the": true, "and": true, "or": true, "but": true,
+	"for": true, "with": true, "from": true, "that": true, "this": true,
+	"these": true, "those": true, "are": true, "is": true, "was": true,
+	"were": true, "be": true, "been": true, "being": true, "am": true,
+	"in": true, "on": true, "of": true, "to": true, "at": true, "by": true,
+	"as": true, "it": true, "its": true, "into": true, "over": true,
+	"under": true, "about": true, "than": true, "what": true, "why": true,
+	"how": true, "when": true, "where": true, "which": true, "who": true,
+	"whom": true, "whose": true, "does": true, "did": true, "do": true,
+	"can": true, "could": true, "should": true, "would": true, "will": true,
+	"shall": true, "may": true, "might": true, "must": true, "have": true,
+	"has": true, "had": true, "if": true, "so": true, "no": true, "not": true,
+	"without": true, "except": true, "excluding": true, "instead": true,
+	"rather": true, "use": true, "using": true,
+	"에서": true, "으로": true, "부터": true, "까지": true, "하는": true,
+	"되는": true, "하고": true, "입니다": true, "있습니다": true,
+	"말고": true, "아님": true, "제외": true, "제외하고": true, "제외한": true, "아니라": true,
+	"です": true, "ます": true, "する": true, "から": true, "まで": true,
+	"ではなく": true, "ではなくて": true, "ではない": true, "以外": true,
+	"不是": true, "而非": true, "除了": true,
+}
+
+// dampenStrayFTS5Scores dampens single-stray-token FTS5 hits on multi-token
+// ASCII queries (>= 4 meaningful tokens) by 0.25x so a lone keyword coincidence
+// in a large corpus cannot override dense abstention, without penalizing
+// cross-lingual CJK queries that match a single English code identifier.
+func dampenStrayFTS5Scores(query string, lexScores map[string]float64, chunkByID map[string]model.VectorChunk) {
+	if len(lexScores) == 0 || containsHangulOrCJK([]rune(query)) {
+		return
+	}
+	rawTokens := bm25.Tokenize(query)
+	meaningful := make([]string, 0, len(rawTokens))
+	seen := make(map[string]struct{}, len(rawTokens))
+	for _, tok := range rawTokens {
+		if tok == "" || lexCoverageStopwords[tok] {
+			continue
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		meaningful = append(meaningful, tok)
+	}
+	if len(meaningful) < 4 {
+		return
+	}
+
+	for id, score := range lexScores {
+		if score <= 0 {
+			continue
+		}
+		ch, ok := chunkByID[id]
+		if !ok {
+			continue
+		}
+		chunkText := strings.TrimSpace(ch.Title + " " + ch.ContextPrefix + " " + ch.BodyText + " " + ch.SearchTokens)
+		chunkTokSet := tokenSet(bm25.Tokenize(chunkText))
+		matched := 0
+		for _, qt := range meaningful {
+			if _, has := chunkTokSet[qt]; has {
+				matched++
+			}
+		}
+		if matched <= 1 {
+			lexScores[id] = score * 0.25
+		}
+	}
 }
 
 // AlphaForQueryKind returns the continuous lexical-vs-vector blending weight

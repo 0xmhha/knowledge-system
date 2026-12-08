@@ -437,3 +437,86 @@ ProcessOrder should not be linked from vendor.
 		t.Fatalf("expected incident link role='motivates', got %q", roleByChunk[inc.ChunkID])
 	}
 }
+
+func TestIngestGitHistoryWithExistingParents_CrossBatchPreservesParentEdges(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	ctx := context.Background()
+	repo := t.TempDir()
+	runGit(t, repo, "init")
+	runGit(t, repo, "config", "user.name", "Test Engineer")
+	runGit(t, repo, "config", "user.email", "test@example.com")
+
+	writeRepoFile(t, repo, "pkg/demo/demo.go", "package demo\n\nfunc Run() int { return 1 }\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "feat: commit 1")
+
+	writeRepoFile(t, repo, "pkg/demo/demo.go", "package demo\n\nfunc Run() int { return 2 }\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "feat: commit 2")
+
+	syms := []model.Symbol{
+		{SymbolID: "go:demo:Run", Language: "go", Kind: "callable", SimpleName: "Run", QualifiedName: "demo.Run", FilePath: "pkg/demo/demo.go", StartLine: 3, EndLine: 3},
+	}
+
+	store := openTestStore(t)
+	batch1, err := knowledge.IngestGitHistory(ctx, repo, syms, 10)
+	if err != nil {
+		t.Fatalf("IngestGitHistory(batch1): %v", err)
+	}
+	if len(batch1.ChangeRequests) != 2 {
+		t.Fatalf("expected 2 change requests in batch1, got %d", len(batch1.ChangeRequests))
+	}
+	if err := store.InsertChangeRequests(batch1.ChangeRequests); err != nil {
+		t.Fatalf("InsertChangeRequests(batch1): %v", err)
+	}
+
+	// Commit 2 is HEAD of batch1 (newest first in git log).
+	commit2CRID := batch1.ChangeRequests[0].CRID
+	existingCRIDs := make(map[string]struct{}, len(batch1.ChangeRequests))
+	for _, cr := range batch1.ChangeRequests {
+		existingCRIDs[cr.CRID] = struct{}{}
+	}
+
+	// Add a 3rd commit and ingest only maxCommits=1 incrementally.
+	writeRepoFile(t, repo, "pkg/demo/demo.go", "package demo\n\nfunc Run() int { return 3 }\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "feat: commit 3")
+
+	// Baseline without existingCRIDs drops parent edge when maxCommits=1.
+	noParents, err := knowledge.IngestGitHistory(ctx, repo, syms, 1)
+	if err != nil {
+		t.Fatalf("IngestGitHistory(noParents): %v", err)
+	}
+	if len(noParents.ChangeRequests) != 1 || len(noParents.ChangeRequests[0].ParentCRIDs) != 0 {
+		t.Fatalf("expected baseline maxCommits=1 without existingCRIDs to have 0 parents, got %+v", noParents.ChangeRequests)
+	}
+
+	// With existingCRIDs, commit 3 preserves its parent edge to commit 2.
+	batch2, err := knowledge.IngestGitHistoryWithExistingParents(ctx, repo, syms, 1, existingCRIDs)
+	if err != nil {
+		t.Fatalf("IngestGitHistoryWithExistingParents: %v", err)
+	}
+	if len(batch2.ChangeRequests) != 1 {
+		t.Fatalf("expected 1 change request in batch2, got %d", len(batch2.ChangeRequests))
+	}
+	if len(batch2.ChangeRequests[0].ParentCRIDs) != 1 || batch2.ChangeRequests[0].ParentCRIDs[0] != commit2CRID {
+		t.Fatalf("expected parent %q, got %+v", commit2CRID, batch2.ChangeRequests[0].ParentCRIDs)
+	}
+	if err := store.InsertChangeRequests(batch2.ChangeRequests); err != nil {
+		t.Fatalf("InsertChangeRequests(batch2): %v", err)
+	}
+
+	var parentCount int
+	if err := store.DB().QueryRow(
+		`SELECT COUNT(*) FROM change_request_parents WHERE child_cr_id = ? AND parent_cr_id = ?`,
+		batch2.ChangeRequests[0].CRID, commit2CRID,
+	).Scan(&parentCount); err != nil {
+		t.Fatalf("query change_request_parents: %v", err)
+	}
+	if parentCount != 1 {
+		t.Fatalf("expected 1 persisted cross-batch parent edge, got %d", parentCount)
+	}
+}

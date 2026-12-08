@@ -659,3 +659,35 @@ func TestClassify_MultilingualNegationExtraction(t *testing.T) {
 		})
 	}
 }
+
+func TestClassify_SafetyWordBoundaryAvoidsFalseTriggers(t *testing.T) {
+	// Substrings like "lock" inside "Unlock"/"clock" or "key" inside "monkey"
+	// must not falsely set NeedsSafetyCheck=true or misclassify as security/root_cause.
+	for _, q := range []string{
+		"Unlock",
+		"clock",
+		"clock drift check",
+		"monkey patch helper",
+	} {
+		cls := Classify(q)
+		if cls.NeedsSafetyCheck {
+			t.Fatalf("%q: falsely set NeedsSafetyCheck=true (cls=%+v)", q, cls)
+		}
+		if cls.Kind == KindSecurity || cls.Kind == KindRootCause {
+			t.Fatalf("%q: falsely classified as %q (cls=%+v)", q, cls.Kind, cls)
+		}
+	}
+
+	// Whole-word safety keywords and non-ASCII KO/JA/ZH terms still trigger NeedsSafetyCheck.
+	for _, q := range []string{
+		"lock order between Ledger and TxPool",
+		"deadlock in SyncWorker",
+		"데드락 발생 원인",
+		"뮤텍스 경합 확인",
+	} {
+		cls := Classify(q)
+		if !cls.NeedsSafetyCheck {
+			t.Fatalf("%q: expected NeedsSafetyCheck=true, got false (cls=%+v)", q, cls)
+		}
+	}
+}

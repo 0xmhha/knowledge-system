@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -70,6 +71,12 @@ type Adapter struct {
 	chunkBudget    int // >0 overrides the model's default chunk budget
 	runtimeOptions *embedRuntimeOptions
 	client         *http.Client
+
+	verifyTTL    time.Duration
+	verifyMu     sync.Mutex
+	verified     bool
+	lastVerified time.Time
+	now          func() time.Time
 }
 
 // Options configures the Ollama adapter.
@@ -79,6 +86,11 @@ type Options struct {
 	Endpoint    string        // Ollama API URL (default: http://localhost:11434)
 	ModelName   string        // model name as known to Ollama (e.g. "bge-m3")
 	Timeout     time.Duration // per-request timeout (default: DefaultTimeout); <=0 uses the default
+	// VerifyTTL, when >0, caches successful internal model identity checks
+	// performed around Embed calls for this duration, avoiding per-call /api/tags
+	// round-trips. Default 0 preserves strict pre- and post-embed verification on
+	// every call. Explicit Adapter.VerifyIdentity calls always query /api/tags live.
+	VerifyTTL time.Duration
 	// TargetDim, when >0 and smaller than the model's native dimension,
 	// truncates every embedding to its first TargetDim components and
 	// re-normalizes to unit length (Matryoshka Representation Learning). Used
@@ -149,6 +161,8 @@ func Open(opts Options) (*Adapter, error) {
 		chunkBudget:    chunkBudget,
 		runtimeOptions: resolveRuntimeOptions(opts.ModelName),
 		client:         &http.Client{Timeout: timeout},
+		verifyTTL:      opts.VerifyTTL,
+		now:            time.Now,
 	}
 	if opts.ObserveHTTP != nil {
 		a.client.Transport = &observedTransport{base: http.DefaultTransport, observe: opts.ObserveHTTP}
@@ -164,6 +178,12 @@ func Open(opts Options) (*Adapter, error) {
 		return nil, fmt.Errorf("ollama: model identity: %w", err)
 	}
 	a.modelName, a.modelDigest = canonicalName, digest
+	if a.verifyTTL > 0 {
+		a.verifyMu.Lock()
+		a.verified = true
+		a.lastVerified = a.now()
+		a.verifyMu.Unlock()
+	}
 	vecs, err := a.Embed(ctx, []string{"dimension probe"})
 	if err != nil {
 		return nil, fmt.Errorf("ollama: connectivity check failed: %w", err)
@@ -341,7 +361,7 @@ func (a *Adapter) Embed(ctx context.Context, batch []string) ([][]float32, error
 		return nil, nil
 	}
 	if a.modelDigest != "" {
-		if err := a.VerifyIdentity(ctx); err != nil {
+		if err := a.verifyIdentityForEmbed(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -407,7 +427,7 @@ func (a *Adapter) Embed(ctx context.Context, batch []string) ([][]float32, error
 		}
 	}
 	if a.modelDigest != "" {
-		if err := a.VerifyIdentity(ctx); err != nil {
+		if err := a.verifyIdentityForEmbed(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -541,16 +561,47 @@ func (a *Adapter) resolveModel(ctx context.Context) (string, string, error) {
 
 // VerifyIdentity rejects model removal or tag replacement before and after
 // embedding. Ollama does not offer an atomic model pin across these calls.
+// Explicit calls always perform an uncached live /api/tags check.
 func (a *Adapter) VerifyIdentity(ctx context.Context) error {
+	return a.verifyIdentity(ctx, true)
+}
+
+func (a *Adapter) verifyIdentityForEmbed(ctx context.Context) error {
+	return a.verifyIdentity(ctx, a.verifyTTL <= 0)
+}
+
+func (a *Adapter) verifyIdentity(ctx context.Context, bypassTTL bool) error {
 	if a.modelDigest == "" {
 		return fmt.Errorf("ollama: model digest is unavailable")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	a.verifyMu.Lock()
+	defer a.verifyMu.Unlock()
+
+	nowFn := a.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if !bypassTTL && a.verifyTTL > 0 && a.verified && nowFn().Sub(a.lastVerified) < a.verifyTTL {
+		return nil
+	}
+
 	name, digest, err := a.resolveModel(ctx)
 	if err != nil {
+		a.verified = false
 		return fmt.Errorf("ollama: verify model identity: %w", err)
 	}
 	if name != a.modelName || digest != a.modelDigest {
+		a.verified = false
 		return fmt.Errorf("ollama: model_changed: model digest changed; reindex required")
 	}
+	a.verified = true
+	a.lastVerified = nowFn()
 	return nil
 }

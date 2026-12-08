@@ -3489,7 +3489,9 @@ func (e *Engine) collectConstraintsAndHistory(
 			if !includeHistory && (vh.Chunk.SourceKind == "pr" || vh.Chunk.SourceKind == "commit") {
 				continue
 			}
-			if vh.Chunk.SourceKind != "invariant" && vh.Chunk.SourceKind != "policy" && vh.Chunk.SourceKind != "adr" && vh.Chunk.SourceKind != "pr" {
+			switch vh.Chunk.SourceKind {
+			case "invariant", "policy", "adr", "pr", "decision", "incident":
+			default:
 				continue
 			}
 			ver := "unverified"

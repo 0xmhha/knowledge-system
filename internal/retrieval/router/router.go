@@ -143,7 +143,7 @@ func Classify(query string) Classification {
 	lower := strings.ToLower(q)
 	hasCJK := containsCJKOrHangul(q)
 
-	needsSafety := containsAny(lower, safetyKeywords)
+	needsSafety := containsAnyWordBoundary(lower, safetyKeywords)
 	hasRationaleKW := containsAnyWordBoundary(lower, rationaleKeywords)
 	needsRationale := hasRationaleKW ||
 		containsWithWordBoundary(lower, "why") ||
@@ -169,13 +169,13 @@ func Classify(query string) Classification {
 	switch {
 	case strings.Contains(lower, "impact of") && len(syms) > 0:
 		kind = KindExact
-	case containsAny(lower, securityKeywords):
+	case containsAnyWordBoundary(lower, securityKeywords):
 		kind = KindSecurity
 		needsSafety = true
 	case hasRationaleKW && !containsAny(lower, rootCauseSymptomOnly):
 		kind = KindRationale
 		needsRationale = true
-	case containsAny(lower, rootCauseKeywords):
+	case containsAnyWordBoundary(lower, rootCauseKeywords):
 		kind = KindRootCause
 		needsSafety = true
 	case containsAny(lower, multiHopKeywords):
