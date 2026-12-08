@@ -44,9 +44,9 @@ func newRootCmd() *cobra.Command {
 	cmd.PersistentFlags().StringVar(&globalFlags.modelDir, "model-dir", "",
 		"override the model cache directory")
 	cmd.PersistentFlags().StringVar(&globalFlags.modelName, "model-name", "",
-		"model name (for ollama: default bge-m3, also qwen3-embedding:0.6b|4b; for bgeonnx: overrides default; CoreML requires an explicit registered CLS model)")
+		"model name (for ollama: default qwen3-embedding:0.6b, recommended high-precision qwen3-embedding:4b with --embed-dim=512, also bge-m3; for bgeonnx: overrides default; CoreML requires an explicit registered CLS model)")
 	cmd.PersistentFlags().IntVar(&globalFlags.embedDim, "embed-dim", 0,
-		"MRL-truncate ollama embeddings to this dimension (0 = model native; must be a supported dim — qwen3:4b 512|1024|2560, qwen3:0.6b 256|512|1024)")
+		"MRL-truncate ollama embeddings to this dimension (0 = model native; recommended high-precision: 512 with qwen3-embedding:4b; supported — qwen3:4b 512|1024|2560, qwen3:0.6b 256|512|1024)")
 	cmd.PersistentFlags().StringVar(&globalFlags.queryPrefixPolicy, "query-prefix-policy", "registry",
 		"Ollama query transformation: registry | none (recorded in embedding identity)")
 	cmd.PersistentFlags().StringVar(&globalFlags.logLevel, "log-level", "",

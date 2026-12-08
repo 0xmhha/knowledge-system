@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-DEFAULT_MODEL = "bge-m3:latest"
+DEFAULT_MODEL = "qwen3-embedding:0.6b"
 DEFAULT_DIM = 1024
+HIGH_PRECISION_MODEL = "qwen3-embedding:4b"
+HIGH_PRECISION_DIM = 512
 DEFAULT_OLLAMA = "http://127.0.0.1:11434"
 DEFAULT_PORT = 8930
 

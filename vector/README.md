@@ -17,7 +17,7 @@ retrieval.
 ## Features
 
 - **Languages**: Go (`go/parser`), TypeScript / TSX, JavaScript / JSX / MJS / CJS, Solidity, Markdown.
-- **Embedders**: `ollama` (default, BGE-M3), `mock` (deterministic feature-hash), and optional `bgeonnx` (ONNX Runtime + tokenizers).
+- **Embedders**: `ollama` (default: `qwen3-embedding:0.6b` native 1024d; recommended high-precision: `qwen3-embedding:4b` with `--embed-dim 512`), `mock` (deterministic feature-hash), and optional `bgeonnx` (ONNX Runtime + tokenizers).
 - **CLI**: `build`, `query`, `eval`, `freshness`, `mcp`, `model`.
 - **MCP server**: stdio JSON-RPC. Tools: `cks.context.semantic_search`, `cks.ops.health`, `cks.ops.warmup`, `cks.ops.get_freshness`. Every response carries a top-level `schema_version`.
 - **Go API**: import `github.com/0xmhha/knowledge-system/pkg/vector/ckv` for `Open` / `SemanticSearch` / `Warmup` / `Manifest` / `Close` in the calling process.
@@ -103,7 +103,7 @@ Speaks MCP JSON-RPC over stdio. Configure the client to run the absolute binary 
 
 | Backend | Build tag | System deps | Use case |
 |---|---|---|---|
-| `ollama` | none | running Ollama and matching model | default BGE-M3 semantic search |
+| `ollama` | none | running Ollama and matching model | default `qwen3-embedding:0.6b` (high-precision: `qwen3-embedding:4b` MRL 512d) semantic search |
 | `mock` | none | none | tests, smoke checks — no semantic signal |
 | `bgeonnx` | `-tags bgeonnx` | `libonnxruntime`, `libtokenizers.a`, model files | production semantic search |
 

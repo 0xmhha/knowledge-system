@@ -245,7 +245,7 @@ def main():
     reg.add_argument('--project-id')
     reg.add_argument('--source-mode',choices=('snapshot-only','committed','working-tree'),default='snapshot-only')
     reg.add_argument('--embedder',choices=('ollama','mock'),default='ollama')
-    reg.add_argument('--model-name',default='bge-m3:latest')
+    reg.add_argument('--model-name',default='qwen3-embedding:0.6b')
     doctor = commands.add_parser('doctor')
     doctor.add_argument('--registration',required=True)
     doctor.add_argument('--connect',action='store_true')

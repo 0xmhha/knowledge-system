@@ -40,7 +40,8 @@ python3 plugins/knowledge-manager/scripts/manager.py doctor \
   --registration /workspace/manager/acme/registration.json --connect
 ```
 
-The default embedding is local Ollama `bge-m3`; it must actually be available
+The default embedding is local Ollama `qwen3-embedding:0.6b` (native 1024d;
+recommended high-precision tier: `qwen3-embedding:4b` with `--embed-dim 512`); it must actually be available
 before a build can run. `--embedder mock --model-name mock` is only for owned
 lifecycle tests. No paid-model verification is performed by registration or
 metadata discovery. Output/source/state paths must be disjoint. A nonempty

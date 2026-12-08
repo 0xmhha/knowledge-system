@@ -178,8 +178,8 @@ func newMCPCmd() *cobra.Command {
 	cmd.Flags().StringVar(&toolTextFile, "tool-text", "", "JSON file with the server guide and tool definitions another ckg build sent (instructions, tools by name); the server sends those texts instead of its own and hides tools the file does not list. For measuring what tool text changes, with behaviour held the same")
 	cmd.Flags().BoolVar(&facadeV2, "facade-v2", false, "serve the 7-tool compact CKX1 CKS v2 facade backed by SQLite v2 instead of legacy graph tools")
 	cmd.Flags().StringVar(&embedder, "embedder", "hash", "embedding backend for --facade-v2: hash|ollama")
-	cmd.Flags().StringVar(&embedModel, "embed-model", "qwen3-embedding:0.6b", "embedding model name for --facade-v2 when --embedder=ollama")
-	cmd.Flags().IntVar(&embedDim, "embed-dim", 0, "embedding vector dimension for --facade-v2 (0 = backend default)")
+	cmd.Flags().StringVar(&embedModel, "embed-model", "qwen3-embedding:0.6b", "embedding model name for --facade-v2 when --embedder=ollama (default: qwen3-embedding:0.6b; recommended high-precision: qwen3-embedding:4b with --embed-dim 512)")
+	cmd.Flags().IntVar(&embedDim, "embed-dim", 0, "embedding vector dimension for --facade-v2 (0 = backend default; recommended high-precision: 512 with qwen3-embedding:4b)")
 	cmd.Flags().StringVar(&ollamaURL, "ollama-url", "http://127.0.0.1:11434", "Ollama HTTP API base URL for --facade-v2 when --embedder=ollama")
 	_ = cmd.MarkFlagRequired("graph")
 	return cmd

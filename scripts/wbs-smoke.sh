@@ -224,7 +224,7 @@ import sys
 p = Path(sys.argv[1])
 s = p.read_text()
 s = s.replace('provider: ""', 'provider: mock')
-s = s.replace('embed_model: bge-m3', 'embed_model: mock-feature-hash-v1')
+s = s.replace('embed_model: qwen3-embedding:0.6b', 'embed_model: mock-feature-hash-v1')
 s = s.replace('mcp_stdio: false', 'mcp_stdio: true')
 s = s.replace('transport: http', 'transport: stdio')
 p.write_text(s)

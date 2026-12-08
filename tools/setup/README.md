@@ -15,7 +15,7 @@ first failure.
 ╭─ knowledge-system setup ──────────────────────────────────────────╮
 │ Source       /Users/me/work/my-project                           │
 │ Dataset      /Users/me/work/knowledge-data/my-project            │
-│ Index        graph + vector (ollama: bge-m3:latest, 1024d)       │
+│ Index        graph + vector (ollama: qwen3-embedding:0.6b, 1024d)│
 ╰───────────────────────────────────────────────────────────────────╯
 ╭─ Progress 3/6  ·  4m12s ──────────────────────────────────────────╮
 │ ✓  1. Check prerequisites                 0s  9 checks passed     │
@@ -36,7 +36,7 @@ first failure.
 | Running the tool | Python 3.9+, [`rich`](https://github.com/Textualize/rich) and PyYAML (installed automatically by `uv`) |
 | Building the binaries | Go and `make` (skip with `--no-build` or `--bin-dir`) |
 | Indexing | Git; the project must be a Git repository with at least one commit |
-| Vector index | [Ollama](https://ollama.com) with `bge-m3` pulled (`ollama pull bge-m3`); not needed with `--graph-only` |
+| Vector index | [Ollama](https://ollama.com) with `qwen3-embedding:0.6b` pulled (`ollama pull qwen3-embedding:0.6b`; recommended high-precision: `qwen3-embedding:4b` with `--embed-dim 512`); not needed with `--graph-only` |
 
 ## Usage
 
@@ -162,7 +162,7 @@ they opened, so restart them after a rebuild.
 | `--port` | 8930 | HTTP port in the server config |
 | `--graph-only` | off | graph index only; unversioned layout; no Ollama |
 | `--embedder` | `ollama` | `mock` builds without embeddings, to try the flow; such a dataset cannot answer semantic queries |
-| `--model`, `--embed-dim`, `--ollama-url` | `bge-m3:latest`, 1024, `http://127.0.0.1:11434` | embedding settings |
+| `--model`, `--embed-dim`, `--ollama-url` | `qwen3-embedding:0.6b`, 1024, `http://127.0.0.1:11434` | embedding settings (recommended high-precision: `--model qwen3-embedding:4b --embed-dim 512`) |
 | `--source-mode` | `committed` | `working-tree` captures uncommitted edits into its own snapshot; it does not claim a clean committed tree |
 | `--version` | `v<date>-<time>-<commit8>` | version label |
 | `--no-build`, `--bin-dir` | build | reuse existing binaries |

@@ -11,6 +11,7 @@ import (
 
 	kmcp "github.com/0xmhha/knowledge-system/pkg/mcp"
 	"github.com/0xmhha/knowledge-system/pkg/system/contract"
+	"github.com/0xmhha/knowledge-system/pkg/vector/embed/ollama"
 )
 
 // GenerateOptions captures the resolvable inputs a caller supplies to build a
@@ -49,7 +50,8 @@ type GenerateOptions struct {
 	PolicyFile   string
 
 	// EmbedModel is the Ollama model the ckv index was built with (empty →
-	// "bge-m3"). OllamaURL is the Ollama endpoint (empty → http://localhost:11434).
+	// "qwen3-embedding:0.6b"; recommended high-precision: "qwen3-embedding:4b"
+	// with EmbedDim=512). OllamaURL is the Ollama endpoint (empty → http://localhost:11434).
 	EmbedModel        string
 	OllamaURL         string
 	EmbedDim          int
@@ -99,7 +101,7 @@ func Generate(o GenerateOptions) *Config {
 	}
 	embedModel := o.EmbedModel
 	if embedModel == "" {
-		embedModel = "bge-m3"
+		embedModel = ollama.DefaultModel
 	}
 	ollamaURL := o.OllamaURL
 	if ollamaURL == "" {

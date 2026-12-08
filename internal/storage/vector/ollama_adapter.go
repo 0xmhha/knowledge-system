@@ -14,8 +14,15 @@ import (
 const (
 	// DefaultOllamaEndpoint is the default local Ollama HTTP API address.
 	DefaultOllamaEndpoint = "http://127.0.0.1:11434"
-	// DefaultOllamaModel is the default Ollama embedding model for Wave V1.
-	DefaultOllamaModel = "qwen3-embedding:0.6b"
+	// DefaultOllamaModel is the default Ollama embedding model for vector-db.
+	DefaultOllamaModel = ollama.DefaultModel
+	// RecommendedHighPrecisionOllamaModel is the recommended high-precision
+	// Ollama embedding model, paired with RecommendedHighPrecisionOllamaDim
+	// (Matryoshka 512d truncation).
+	RecommendedHighPrecisionOllamaModel = ollama.RecommendedHighPrecisionModel
+	// RecommendedHighPrecisionOllamaDim is the MRL truncation dimension for
+	// RecommendedHighPrecisionOllamaModel.
+	RecommendedHighPrecisionOllamaDim = ollama.RecommendedHighPrecisionDim
 	// DefaultOllamaCacheSize is the default LRU embedding cache capacity.
 	DefaultOllamaCacheSize = 2048
 	// DefaultOllamaVerifyTTL is the TTL for caching successful model identity checks.

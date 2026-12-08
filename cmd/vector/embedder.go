@@ -13,8 +13,9 @@ import (
 )
 
 // resolveEmbedder picks the embedder backend for build/query/mcp/eval
-// from the per-command --embedder flag. ollama/bge-m3 is the default —
-// requires a running `ollama serve` with the model pulled. mock works
+// from the per-command --embedder flag. ollama/qwen3-embedding:0.6b is the
+// default (recommended high-precision: qwen3-embedding:4b with --embed-dim=512)
+// — requires a running `ollama serve` with the model pulled. mock works
 // with no system dependencies and matches the eval baseline.
 // bgeonnx requires the model + libonnxruntime; see docs/d1-onnx-poc.md.
 //
@@ -62,7 +63,7 @@ func resolveUncachedEmbedder(name, modelDir string) (types.Embedder, func(), err
 	case "ollama":
 		modelName := globalFlags.modelName
 		if modelName == "" {
-			modelName = "bge-m3"
+			modelName = ollama.DefaultModel
 		}
 		a, err := ollama.Open(ollama.Options{ModelName: modelName, TargetDim: globalFlags.embedDim, QueryPrefixPolicy: globalFlags.queryPrefixPolicy})
 		if err != nil {
