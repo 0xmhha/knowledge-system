@@ -1493,3 +1493,85 @@ func TestVectorChunks_BulkFTSSync_NoDuplicates_And_Fast(t *testing.T) {
 	}
 	assertExactFTSCount(totalChunks)
 }
+
+func TestStore_IncrementalHelpers_PreserveHumanDecisions(t *testing.T) {
+	st := openMigratedTestStore(t)
+	defer func() { _ = st.Close() }()
+
+	if err := st.InsertChangeRequests([]model.ChangeRequest{
+		{CRID: "commit:11111111", Title: "first", IntentSource: "commit_msg", CommittedAt: 1700000001},
+		{CRID: "commit:22222222", Title: "second", IntentSource: "commit_msg", CommittedAt: 1700000002, ParentCRIDs: []string{"commit:11111111"}},
+	}); err != nil {
+		t.Fatalf("InsertChangeRequests: %v", err)
+	}
+	crIDs, err := st.ListChangeRequestIDs()
+	if err != nil {
+		t.Fatalf("ListChangeRequestIDs: %v", err)
+	}
+	if len(crIDs) != 2 {
+		t.Fatalf("expected 2 CR IDs, got %d: %+v", len(crIDs), crIDs)
+	}
+
+	if err := st.InsertVectorChunks([]model.VectorChunk{
+		{
+			ChunkID:    "code:sym-a",
+			SourceKind: "code",
+			SourcePath: "pkg/calc/calc.go",
+			Title:      "Add",
+			BodyText:   "func Add(a, b int) int { return a + b }",
+			AuthorType: "deterministic",
+			EmbedModel: "qwen3-embedding:4b",
+			Dims:       4,
+			VecF32:     []float32{1, 0, 0, 0},
+		},
+		{
+			ChunkID:    "invariant:pkg/calc/calc.go:1",
+			SourceKind: "invariant",
+			SourcePath: "pkg/calc/calc.go",
+			Title:      "Add invariant",
+			BodyText:   "never delete Add",
+			AuthorType: "deterministic",
+			EmbedModel: "qwen3-embedding:4b",
+			Dims:       4,
+			VecF32:     []float32{0, 1, 0, 0},
+		},
+		{
+			ChunkID:    "decision:dec-keep",
+			SourceKind: "decision",
+			SourcePath: "pkg/calc/calc.go",
+			Title:      "Human approved decision",
+			BodyText:   "Keep arithmetic pure for determinism",
+			AuthorType: "human_verified",
+			Verified:   true,
+			EmbedModel: "qwen3-embedding:4b",
+			Dims:       4,
+			VecF32:     []float32{0, 0, 1, 0},
+		},
+	}); err != nil {
+		t.Fatalf("InsertVectorChunks: %v", err)
+	}
+
+	modelName, dims, total, err := st.DetectVectorEmbedConfig()
+	if err != nil {
+		t.Fatalf("DetectVectorEmbedConfig: %v", err)
+	}
+	if modelName != "qwen3-embedding:4b" || dims != 4 || total != 3 {
+		t.Fatalf("DetectVectorEmbedConfig = (%q, %d, %d), want (qwen3-embedding:4b, 4, 3)", modelName, dims, total)
+	}
+
+	deleted, err := st.DeleteDeterministicVectorChunksByPathAndKinds("pkg/calc/calc.go", []string{"code", "invariant", "constraint"})
+	if err != nil {
+		t.Fatalf("DeleteDeterministicVectorChunksByPathAndKinds: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted = %d, want 2", deleted)
+	}
+
+	rem, err := st.GetVectorChunksByIDs([]string{"code:sym-a", "invariant:pkg/calc/calc.go:1", "decision:dec-keep"})
+	if err != nil {
+		t.Fatalf("GetVectorChunksByIDs: %v", err)
+	}
+	if len(rem) != 1 || rem[0].ChunkID != "decision:dec-keep" {
+		t.Fatalf("expected only human_verified decision:dec-keep to survive, got %+v", rem)
+	}
+}

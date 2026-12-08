@@ -310,3 +310,67 @@ func Double(x int) int {
 		}
 	}
 }
+
+func TestBuildV2_IncrementalPreservesExistingKnowledge(t *testing.T) {
+	modDir := createTinyGoModule(t)
+	outDir := filepath.Join(t.TempDir(), "inc-out")
+
+	if err := runCLIArgs(
+		"build", "--v2", "--with-knowledge",
+		"--embedder", "hash", "--embed-dim", "64",
+		"--src", modDir, "--out", outDir,
+	); err != nil {
+		t.Fatalf("initial ckg build --v2 --with-knowledge: %v", err)
+	}
+
+	dbPath := filepath.Join(outDir, "graph_v2.db")
+	st1, err := v2sqlite.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(1): %v", err)
+	}
+	gen1, _ := st1.ActiveViewGen()
+	_ = st1.Close()
+
+	// Modify one file and run `ckg build --v2 --with-knowledge` WITHOUT --force:
+	// must advance view_gen incrementally in-place.
+	calcPath := filepath.Join(modDir, "pkg", "calc", "calc.go")
+	updated := `package calc
+
+// Add returns a + b.
+func Add(a, b int) int {
+	res := a + b
+	return res
+}
+
+// Double returns 2*x by calling Add.
+func Double(x int) int {
+	return Add(x, x)
+}
+`
+	if err := os.WriteFile(calcPath, []byte(updated), 0o644); err != nil {
+		t.Fatalf("write updated calc.go: %v", err)
+	}
+	if err := runCLIArgs(
+		"build", "--v2", "--with-knowledge",
+		"--src", modDir, "--out", outDir,
+	); err != nil {
+		t.Fatalf("incremental ckg build --v2 --with-knowledge: %v", err)
+	}
+
+	st2, err := v2sqlite.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(2): %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	gen2, _ := st2.ActiveViewGen()
+	if gen2 <= gen1 {
+		t.Fatalf("expected incremental build to publish new view_gen > %d, got %d", gen1, gen2)
+	}
+	stats2, err := st2.Stats(gen2)
+	if err != nil {
+		t.Fatalf("Stats(2): %v", err)
+	}
+	if stats2.VectorChunks == 0 || stats2.ChunkSymbolLinks == 0 {
+		t.Fatalf("expected populated vector_chunks and links after incremental build, got %+v", stats2)
+	}
+}

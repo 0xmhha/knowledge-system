@@ -1061,6 +1061,58 @@ func (s *Store) ListVectorChunkSlabs() ([]VectorChunkSlab, error) {
 	return slabs, nil
 }
 
+// ListChangeRequestIDs returns the set of all change_request IDs currently
+// stored in change_requests so incremental Git ingestion can skip already
+// ingested commits while preserving cross-batch parent edges.
+func (s *Store) ListChangeRequestIDs() (map[string]struct{}, error) {
+	rows, err := s.db.Query(`SELECT cr_id FROM change_requests`)
+	if err != nil {
+		return nil, fmt.Errorf("list change_request ids: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan change_request id: %w", err)
+		}
+		if id != "" {
+			out[id] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate change_request ids: %w", err)
+	}
+	return out, nil
+}
+
+// DetectVectorEmbedConfig returns the dominant (embed_model, dims) pair and
+// total vector_chunks count currently stored in the database so incremental
+// reindexing can automatically reuse the existing embedding space.
+func (s *Store) DetectVectorEmbedConfig() (embedModel string, dims int, totalChunks int64, err error) {
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM vector_chunks`).Scan(&totalChunks); err != nil {
+		return "", 0, 0, fmt.Errorf("count vector_chunks: %w", err)
+	}
+	if totalChunks == 0 {
+		return "", 0, 0, nil
+	}
+	var cnt int64
+	qErr := s.db.QueryRow(`SELECT embed_model, dims, COUNT(*) AS cnt
+		FROM vector_chunks
+		WHERE embed_model <> '' AND dims > 0
+		GROUP BY embed_model, dims
+		ORDER BY cnt DESC, embed_model ASC
+		LIMIT 1`).Scan(&embedModel, &dims, &cnt)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return "", 0, totalChunks, nil
+	}
+	if qErr != nil {
+		return "", 0, totalChunks, fmt.Errorf("detect vector embed config: %w", qErr)
+	}
+	return embedModel, dims, totalChunks, nil
+}
+
 // Stats returns row counts for the given viewGen (and global history/vector tables).
 func (s *Store) Stats(viewGen int64) (StoreStats, error) {
 	st := StoreStats{

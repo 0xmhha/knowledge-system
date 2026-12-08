@@ -53,18 +53,21 @@ func newBuildCmd() *cobra.Command {
 					return fmt.Errorf("--v2 cannot be combined with --files-from or --files-from-main")
 				}
 				return runBuildV2(cmd.Context(), buildV2Options{
-					SrcRoot:       effectiveSrc,
-					OutDir:        effectiveOut,
-					ScopePath:     scopePath,
-					Languages:     langs,
-					Force:         force,
-					NoCache:       noCache,
-					WithKnowledge: withKnowledge,
-					Embedder:      embedder,
-					EmbedModel:    embedModel,
-					EmbedDim:      embedDim,
-					OllamaURL:     ollamaURL,
-					MaxGitCommits: maxGitCommits,
+					SrcRoot:          effectiveSrc,
+					OutDir:           effectiveOut,
+					ScopePath:        scopePath,
+					Languages:        langs,
+					Force:            force,
+					NoCache:          noCache,
+					WithKnowledge:    withKnowledge,
+					Embedder:         embedder,
+					EmbedModel:       embedModel,
+					EmbedDim:         embedDim,
+					OllamaURL:        ollamaURL,
+					MaxGitCommits:    maxGitCommits,
+					EmbedderExplicit: cmd.Flags().Changed("embedder"),
+					EmbedModelSet:    cmd.Flags().Changed("embed-model"),
+					EmbedDimSet:      cmd.Flags().Changed("embed-dim"),
 				})
 			}
 			if withKnowledge {
