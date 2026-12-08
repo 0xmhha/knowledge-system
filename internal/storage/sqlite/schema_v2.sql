@@ -211,28 +211,87 @@ CREATE INDEX IF NOT EXISTS idx_sym_changes_cr ON symbol_changes(cr_id, symbol_id
 
 -- 11. Bidirectional N:M Graph <-> Vector Hybrid Bridge (Decision J1: Rationale, Constraints, Summaries)
 CREATE TABLE IF NOT EXISTS vector_chunks (
-  chunk_id        TEXT PRIMARY KEY,
-  source_kind     TEXT NOT NULL CHECK (source_kind IN ('code', 'summary', 'pr', 'commit', 'adr', 'doc', 'invariant', 'policy')),
-  language        TEXT NOT NULL DEFAULT '',
-  title           TEXT NOT NULL DEFAULT '',
-  body_text       TEXT NOT NULL,
-  verified        INTEGER NOT NULL DEFAULT 0, -- 1 = human/compiler verified constraint
-  created_at      INTEGER NOT NULL DEFAULT 0,
-  embed_model     TEXT NOT NULL,
-  dims            INTEGER NOT NULL,
-  vec_f32         BLOB NOT NULL          -- little-endian float32[] (or sqlite-vec virtual shadow)
+  chunk_id         TEXT PRIMARY KEY,
+  source_kind      TEXT NOT NULL CHECK (source_kind IN ('code', 'summary', 'pr', 'commit', 'adr', 'doc', 'invariant', 'policy', 'incident', 'decision')),
+  language         TEXT NOT NULL DEFAULT '',
+  title            TEXT NOT NULL DEFAULT '',
+  body_text        TEXT NOT NULL,
+  verified         INTEGER NOT NULL DEFAULT 0, -- 1 = human/compiler verified constraint
+  created_at       INTEGER NOT NULL DEFAULT 0,
+  embed_model      TEXT NOT NULL,
+  dims             INTEGER NOT NULL,
+  vec_f32          BLOB NOT NULL,          -- little-endian float32[] (or sqlite-vec virtual shadow)
+  context_prefix   TEXT NOT NULL DEFAULT '',
+  search_tokens    TEXT NOT NULL DEFAULT '',
+  source_path      TEXT NOT NULL DEFAULT '',
+  commit_sha       TEXT NOT NULL DEFAULT '',
+  pr_number        INTEGER,
+  valid_from       INTEGER NOT NULL DEFAULT 0,
+  valid_until      INTEGER,
+  superseded_by    TEXT,
+  recorded_at      INTEGER NOT NULL DEFAULT 0,
+  author_type      TEXT NOT NULL DEFAULT 'deterministic',
+  rationale_slot   TEXT NOT NULL DEFAULT '',
+  linked_code_hash TEXT NOT NULL DEFAULT '',
+  drift_status     TEXT NOT NULL DEFAULT 'fresh',
+  vec_int8         BLOB,
+  vec_scale        REAL NOT NULL DEFAULT 0.0
 ) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_vc_active_kind ON vector_chunks(source_kind, valid_until, superseded_by, valid_from);
+CREATE INDEX IF NOT EXISTS idx_vc_path_commit ON vector_chunks(source_path, commit_sha);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS vector_chunks_fts USING fts5(
+  chunk_id UNINDEXED,
+  source_kind UNINDEXED,
+  title,
+  context_prefix,
+  search_tokens,
+  tokenize = 'unicode61'
+);
 
 CREATE TABLE IF NOT EXISTS chunk_symbol_links (
   chunk_id        TEXT NOT NULL REFERENCES vector_chunks(chunk_id) ON DELETE CASCADE,
   symbol_id       TEXT NOT NULL,         -- joins to symbols.symbol_id
-  role            TEXT NOT NULL CHECK (role IN ('defines', 'part_of', 'motivates', 'constrains', 'changes', 'describes', 'tests')),
+  role            TEXT NOT NULL CHECK (role IN ('defines', 'part_of', 'motivates', 'constrains', 'changes', 'describes', 'tests', 'fixes_regression', 'supersedes', 'warns_against')),
   weight          REAL NOT NULL DEFAULT 1.0,
   provenance      TEXT NOT NULL DEFAULT 'deterministic', -- deterministic | git_hunk | human_verified | llm_cited
   PRIMARY KEY (chunk_id, symbol_id, role)
 ) WITHOUT ROWID;
 -- Fast Graph -> Vector reverse lookup ("fetch all constraints & rationales for this symbol!")
 CREATE INDEX IF NOT EXISTS idx_csl_symbol_role ON chunk_symbol_links(symbol_id, role, weight DESC, chunk_id);
+
+-- 11b. Wave V3 Governance Tables (Pending Decisions & Audit Log)
+CREATE TABLE IF NOT EXISTS pending_decisions (
+  decision_id            TEXT PRIMARY KEY,
+  title                  TEXT NOT NULL DEFAULT '',
+  body_text              TEXT NOT NULL,
+  rationale_slot         TEXT NOT NULL DEFAULT '',
+  symbol_ids_json        TEXT NOT NULL DEFAULT '[]',
+  supersedes_chunk_id    TEXT NOT NULL DEFAULT '',
+  source_path            TEXT NOT NULL DEFAULT '',
+  commit_sha             TEXT NOT NULL DEFAULT '',
+  proposer               TEXT NOT NULL DEFAULT '',
+  status                 TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'revoked')),
+  conflict_warnings_json TEXT NOT NULL DEFAULT '[]',
+  content_sha256         TEXT NOT NULL DEFAULT '',
+  created_at             INTEGER NOT NULL DEFAULT 0,
+  reviewed_at            INTEGER,
+  reviewer               TEXT NOT NULL DEFAULT '',
+  review_note            TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_decisions(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS decision_audit_log (
+  audit_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  decision_id    TEXT NOT NULL REFERENCES pending_decisions(decision_id) ON DELETE CASCADE,
+  action         TEXT NOT NULL,
+  actor          TEXT NOT NULL DEFAULT '',
+  reason         TEXT NOT NULL DEFAULT '',
+  content_sha256 TEXT NOT NULL DEFAULT '',
+  created_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_decision_audit_did ON decision_audit_log(decision_id, created_at DESC);
 
 -- 12. Deterministic Safety, Liveness, Logic & Security Findings Overlay
 CREATE TABLE IF NOT EXISTS safety_findings (

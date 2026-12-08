@@ -32,8 +32,8 @@ func TestChunkBudget_DefaultIsBGEOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := a.Identity().ChunkBudgetBytes; got != 0 {
-		t.Fatalf("qwen3 default chunk budget = %d, want 0", got)
+	if got := a.Identity().ChunkBudgetBytes; got != qwen3ChunkBudgetBytes {
+		t.Fatalf("qwen3 default chunk budget = %d, want %d", got, qwen3ChunkBudgetBytes)
 	}
 }
 

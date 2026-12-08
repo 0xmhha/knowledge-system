@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/0xmhha/knowledge-system/pkg/bm25"
 	"github.com/0xmhha/knowledge-system/pkg/vector/types"
 )
 
@@ -123,41 +124,42 @@ func multiplierOr(v, fallback float64) float64 {
 	return v
 }
 
-// extractKeywords tokenizes the intent into lowercase alphanumeric words.
-// Filters out very short tokens (<3 chars) and common stopwords.
+// extractKeywords tokenizes the intent using bm25.Tokenize (preserving
+// Korean/Japanese/Chinese and code-switching tokens) while filtering out
+// short ASCII tokens (<3 chars) and common English stopwords.
 func extractKeywords(intent string) []string {
 	if intent == "" {
 		return nil
 	}
-	var tokens []string
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() == 0 {
-			return
-		}
-		w := strings.ToLower(cur.String())
-		cur.Reset()
-		if len(w) < 3 {
-			return
+	raw := bm25.Tokenize(intent)
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	tokens := make([]string, 0, len(raw))
+	for _, w := range raw {
+		if isASCII(w) && len(w) < 3 {
+			continue
 		}
 		if isStopword(w) {
-			return
+			continue
 		}
+		if _, dup := seen[w]; dup {
+			continue
+		}
+		seen[w] = struct{}{}
 		tokens = append(tokens, w)
 	}
-	for _, r := range intent {
-		if isAlphaNum(r) {
-			cur.WriteRune(r)
-		} else {
-			flush()
-		}
-	}
-	flush()
 	return tokens
 }
 
-func isAlphaNum(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 var stopwords = map[string]struct{}{

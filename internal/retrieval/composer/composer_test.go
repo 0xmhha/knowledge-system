@@ -2704,3 +2704,305 @@ func TestLocate_ExactQualifierPrefersExactPackageOverSubpackage(t *testing.T) {
 			idCoreNonce, imp.Abstained, imp.Card.Header.Mode, imp.TargetSymbol.SymbolID)
 	}
 }
+
+func TestComposer_CJKScoreTokenOverlap(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "cjktest", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	fPath := "pkg/cjk/engine.go"
+	fid := identity.FileID(vg, fPath)
+	src := `package cjk
+
+// 합의 엔진 블록 최종 확정 검증
+func FinalizeBlock() {}
+
+// 手数料が低いトランザクションを削除する
+func EvictLowFee() {}
+
+// 状态根提交与一致性校验
+func CommitStateRoot() {}
+`
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fid, ViewGen: vg, FilePath: fPath, Language: "go", Layer: model.LayerProduction, Content: []byte(src)},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK("go:cjk:FinalizeBlock"), ViewGen: vg, SymbolID: "go:cjk:FinalizeBlock",
+			Language: "go", Kind: "callable", LangKind: "Function", Name: "FinalizeBlock", SimpleName: "FinalizeBlock",
+			QualifiedName: "cjk.FinalizeBlock", FileID: fid, StartLine: 4, EndLine: 4,
+			Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			DocSummary: "합의 엔진 블록 최종 확정 검증",
+		},
+		{
+			SymPK: identity.SymPK("go:cjk:EvictLowFee"), ViewGen: vg, SymbolID: "go:cjk:EvictLowFee",
+			Language: "go", Kind: "callable", LangKind: "Function", Name: "EvictLowFee", SimpleName: "EvictLowFee",
+			QualifiedName: "cjk.EvictLowFee", FileID: fid, StartLine: 7, EndLine: 7,
+			Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			DocSummary: "手数料が低いトランザクションを削除する",
+		},
+		{
+			SymPK: identity.SymPK("go:cjk:CommitStateRoot"), ViewGen: vg, SymbolID: "go:cjk:CommitStateRoot",
+			Language: "go", Kind: "callable", LangKind: "Function", Name: "CommitStateRoot", SimpleName: "CommitStateRoot",
+			QualifiedName: "cjk.CommitStateRoot", FileID: fid, StartLine: 10, EndLine: 10,
+			Layer: model.LayerProduction, Provenance: model.TierCompilerVerified,
+			DocSummary: "状态根提交与一致性校验",
+		},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	// Nil bridge so recall comes strictly from scoreTokenOverlap + Channel C!
+	eng, err := composer.NewEngine(st, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	cases := []struct {
+		query  string
+		wantID string
+	}{
+		{query: "합의 블록 최종 확정", wantID: "go:cjk:FinalizeBlock"},
+		{query: "手数料 トランザクション 削除", wantID: "go:cjk:EvictLowFee"},
+		{query: "状态根 一致性 校验", wantID: "go:cjk:CommitStateRoot"},
+		{query: "FinalizeBlock에서 블록 확정", wantID: "go:cjk:FinalizeBlock"},
+	}
+	for _, tc := range cases {
+		res, err := eng.Locate(ctx, composer.LocateRequest{Query: tc.query, Kind: "nl", Limit: 3})
+		if err != nil {
+			t.Fatalf("Locate(%q): %v", tc.query, err)
+		}
+		if res.Abstained || len(res.Matches) == 0 || res.Matches[0].Symbol.SymbolID != tc.wantID {
+			t.Fatalf("Locate(%q): got abstained=%v matches=%+v, want %s #1", tc.query, res.Abstained, res.Matches, tc.wantID)
+		}
+	}
+}
+
+func TestComposer_BiTemporalBeforeUnix_And_SupersededSuppression(t *testing.T) {
+	ctx := context.Background()
+	st, br, eng := buildSyntheticWorkspace(t)
+	idReorg := "go:example.com/app/pkg/txpool:(*TxPool).ReorgReset"
+
+	if err := br.IndexChunks(ctx, []model.VectorChunk{
+		{
+			ChunkID:    "adr:reorg-v1",
+			SourceKind: "adr",
+			Language:   "go",
+			Title:      "ADR-001 Reorg v1",
+			BodyText:   "v1 policy flush cache unconditionally.",
+			SourcePath: "docs/adr-001.md",
+			Verified:   true,
+			ValidFrom:  500,
+			AuthorType: "human_verified",
+		},
+		{
+			ChunkID:    "adr:reorg-v2",
+			SourceKind: "adr",
+			Language:   "go",
+			Title:      "ADR-002 Reorg v2",
+			BodyText:   "v2 policy preserve tipCache across reorg.",
+			SourcePath: "docs/adr-002.md",
+			Verified:   true,
+			ValidFrom:  1500,
+			AuthorType: "human_verified",
+		},
+		{
+			ChunkID:    "adr:reorg-future",
+			SourceKind: "adr",
+			Language:   "go",
+			Title:      "ADR-003 Future Reorg v3",
+			BodyText:   "v3 future policy for reorg.",
+			SourcePath: "docs/adr-003.md",
+			Verified:   true,
+			ValidFrom:  3000,
+			AuthorType: "human_verified",
+		},
+	}, []model.ChunkSymbolLink{
+		{ChunkID: "adr:reorg-v1", SymbolID: idReorg, Role: "constrains", Weight: 1.0},
+		{ChunkID: "adr:reorg-v2", SymbolID: idReorg, Role: "constrains", Weight: 1.0},
+		{ChunkID: "adr:reorg-future", SymbolID: idReorg, Role: "constrains", Weight: 1.0},
+	}); err != nil {
+		t.Fatalf("IndexChunks: %v", err)
+	}
+	if err := st.SupersedeVectorChunk("adr:reorg-v1", "adr:reorg-v2", 1500); err != nil {
+		t.Fatalf("SupersedeVectorChunk: %v", err)
+	}
+	br.InvalidateSlab()
+
+	constraintIDSet := func(items []composer.ConstraintItem) map[string]bool {
+		m := make(map[string]bool, len(items))
+		for _, it := range items {
+			m[it.SourceID] = true
+		}
+		return m
+	}
+
+	// 1. ComposeContext at BeforeUnix=1200 sees adr:reorg-v1, excludes v2 and future (anti-leakage).
+	pastCtx, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query:      "(*TxPool).ReorgReset",
+		BeforeUnix: 1200,
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext(BeforeUnix=1200): %v", err)
+	}
+	pastIDs := constraintIDSet(pastCtx.Constraints)
+	if !pastIDs["adr:reorg-v1"] || pastIDs["adr:reorg-v2"] || pastIDs["adr:reorg-future"] {
+		t.Fatalf("ComposeContext(BeforeUnix=1200) temporal leakage: %v", pastIDs)
+	}
+
+	// 2. ComposeContext at BeforeUnix=2000 sees adr:reorg-v2, excludes superseded v1 and future v3.
+	midCtx, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query:      "(*TxPool).ReorgReset",
+		BeforeUnix: 2000,
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext(BeforeUnix=2000): %v", err)
+	}
+	midIDs := constraintIDSet(midCtx.Constraints)
+	if midIDs["adr:reorg-v1"] || !midIDs["adr:reorg-v2"] || midIDs["adr:reorg-future"] {
+		t.Fatalf("ComposeContext(BeforeUnix=2000) mismatch: %v", midIDs)
+	}
+
+	// 3. Default ComposeContext suppresses superseded adr:reorg-v1; IncludeSuperseded=true restores it.
+	defCtx, err := eng.ComposeContext(ctx, composer.ContextRequest{Query: "(*TxPool).ReorgReset"})
+	if err != nil {
+		t.Fatalf("ComposeContext(default): %v", err)
+	}
+	if constraintIDSet(defCtx.Constraints)["adr:reorg-v1"] {
+		t.Fatalf("default ComposeContext leaked superseded adr:reorg-v1")
+	}
+	incCtx, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query:             "(*TxPool).ReorgReset",
+		IncludeSuperseded: true,
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext(IncludeSuperseded=true): %v", err)
+	}
+	incIDs := constraintIDSet(incCtx.Constraints)
+	if !incIDs["adr:reorg-v1"] || !incIDs["adr:reorg-v2"] {
+		t.Fatalf("IncludeSuperseded=true expected both v1 and v2, got %v", incIDs)
+	}
+
+	// 4. GetRationale bi-temporal BeforeUnix=1200 and 2000 anti-leakage.
+	ratPast, err := eng.GetRationale(ctx, composer.RationaleRequest{
+		Target:     "(*TxPool).ReorgReset",
+		BeforeUnix: 1200,
+	})
+	if err != nil {
+		t.Fatalf("GetRationale(BeforeUnix=1200): %v", err)
+	}
+	ratPastIDs := constraintIDSet(ratPast.Constraints)
+	if !ratPastIDs["adr:reorg-v1"] || ratPastIDs["adr:reorg-v2"] || ratPastIDs["adr:reorg-future"] {
+		t.Fatalf("GetRationale(BeforeUnix=1200) temporal leakage: %v", ratPastIDs)
+	}
+
+	ratMid, err := eng.GetRationale(ctx, composer.RationaleRequest{
+		Target:     "(*TxPool).ReorgReset",
+		BeforeUnix: 2000,
+	})
+	if err != nil {
+		t.Fatalf("GetRationale(BeforeUnix=2000): %v", err)
+	}
+	ratMidIDs := constraintIDSet(ratMid.Constraints)
+	if ratMidIDs["adr:reorg-v1"] || !ratMidIDs["adr:reorg-v2"] || ratMidIDs["adr:reorg-future"] {
+		t.Fatalf("GetRationale(BeforeUnix=2000) mismatch: %v", ratMidIDs)
+	}
+}
+
+func TestComposer_DriftStatusSuspectBadgeAndConfidence(t *testing.T) {
+	ctx := context.Background()
+	st, br, eng := buildSyntheticWorkspace(t)
+	idPool := "go:example.com/app/pkg/txpool:TxPool"
+
+	// Index a constraint with LinkedCodeHash so drift detection tracks code changes.
+	if err := br.IndexChunks(ctx, []model.VectorChunk{
+		{
+			ChunkID:        "inv:tipcache-drift",
+			SourceKind:     "invariant",
+			Language:       "go",
+			Title:          "TipCache lock invariant",
+			BodyText:       "Always hold TxPool.mu while clearing tipCache.",
+			Verified:       true,
+			AuthorType:     "human_verified",
+			LinkedCodeHash: "hash_v1",
+			DriftStatus:    "fresh",
+		},
+	}, []model.ChunkSymbolLink{
+		{ChunkID: "inv:tipcache-drift", SymbolID: idPool, Role: "constrains", Weight: 1.0, Provenance: "human_verified"},
+	}); err != nil {
+		t.Fatalf("IndexChunks: %v", err)
+	}
+
+	// 1. Fresh constraint renders without [drift:suspect_drift] badge.
+	freshRes, err := eng.ComposeContext(ctx, composer.ContextRequest{Query: "(*TxPool).ReorgReset"})
+	if err != nil {
+		t.Fatalf("ComposeContext fresh: %v", err)
+	}
+	if freshRes.Abstained || freshRes.Confidence != "high" {
+		t.Fatalf("expected Abstained=false Confidence=high, got abstained=%v conf=%q", freshRes.Abstained, freshRes.Confidence)
+	}
+	if strings.Contains(freshRes.CKX1, "[drift:suspect_drift]") {
+		t.Fatalf("fresh constraints must not emit suspect_drift badge:\n%s", freshRes.CKX1)
+	}
+
+	// 2. Mark drift suspect on TxPool constraint -> propagates DriftStatus & [drift:suspect_drift] in CKX1.
+	n, err := st.MarkDriftSuspectBySymbol(idPool, "new_code_hash_v2")
+	if err != nil || n == 0 {
+		t.Fatalf("MarkDriftSuspectBySymbol: n=%d err=%v", n, err)
+	}
+
+	driftRes, err := eng.ComposeContext(ctx, composer.ContextRequest{Query: "(*TxPool).ReorgReset"})
+	if err != nil {
+		t.Fatalf("ComposeContext drift: %v", err)
+	}
+	var foundSuspect bool
+	for _, c := range driftRes.Constraints {
+		if c.SourceID == "inv:tipcache-drift" {
+			if c.DriftStatus != "suspect_drift" {
+				t.Fatalf("expected DriftStatus=suspect_drift on inv:tipcache-drift, got %q", c.DriftStatus)
+			}
+			if c.AuthorType != "human_verified" {
+				t.Fatalf("expected AuthorType=human_verified on inv:tipcache-drift, got %q", c.AuthorType)
+			}
+			foundSuspect = true
+		}
+	}
+	if !foundSuspect {
+		t.Fatalf("expected inv:tipcache-drift in constraints, got %+v", driftRes.Constraints)
+	}
+	if !strings.Contains(driftRes.CKX1, "[drift:suspect_drift]") {
+		t.Fatalf("expected [drift:suspect_drift] badge in CKX1:\n%s", driftRes.CKX1)
+	}
+	if _, err := wire.Decode(driftRes.CKX1); err != nil {
+		t.Fatalf("wire.Decode with drift badge failed: %v", err)
+	}
+
+	// 3. Abstained ComposeContext reports Confidence="none".
+	absRes, err := eng.ComposeContext(ctx, composer.ContextRequest{Query: "SyncLegacyStateV9"})
+	if err != nil {
+		t.Fatalf("ComposeContext abstained: %v", err)
+	}
+	if !absRes.Abstained || absRes.Confidence != "none" {
+		t.Fatalf("expected Abstained=true Confidence=none, got abstained=%v conf=%q", absRes.Abstained, absRes.Confidence)
+	}
+}

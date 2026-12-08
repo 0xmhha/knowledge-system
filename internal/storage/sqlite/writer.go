@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
@@ -510,7 +511,8 @@ func (s *Store) InsertSymbolChanges(changes []model.SymbolChange) error {
 	return tx.Commit()
 }
 
-// InsertVectorChunks persists embedded vector chunks with little-endian float32 vectors.
+// InsertVectorChunks persists embedded vector chunks with bi-temporal metadata,
+// symmetric INT8 quantization, and synchronized vector_chunks_fts entries.
 func (s *Store) InsertVectorChunks(chunks []model.VectorChunk) error {
 	if len(chunks) == 0 {
 		return nil
@@ -521,14 +523,55 @@ func (s *Store) InsertVectorChunks(chunks []model.VectorChunk) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO vector_chunks
-		(chunk_id, source_kind, language, title, body_text, verified, created_at, embed_model, dims, vec_f32)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT INTO vector_chunks (
+		chunk_id, source_kind, language, title, body_text, verified, created_at,
+		embed_model, dims, vec_f32, context_prefix, search_tokens, source_path,
+		commit_sha, pr_number, valid_from, valid_until, superseded_by, recorded_at,
+		author_type, rationale_slot, linked_code_hash, drift_status, vec_int8, vec_scale
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	ON CONFLICT(chunk_id) DO UPDATE SET
+		source_kind      = excluded.source_kind,
+		language         = excluded.language,
+		title            = excluded.title,
+		body_text        = excluded.body_text,
+		verified         = excluded.verified,
+		created_at       = excluded.created_at,
+		embed_model      = excluded.embed_model,
+		dims             = excluded.dims,
+		vec_f32          = excluded.vec_f32,
+		context_prefix   = excluded.context_prefix,
+		search_tokens    = excluded.search_tokens,
+		source_path      = excluded.source_path,
+		commit_sha       = excluded.commit_sha,
+		pr_number        = excluded.pr_number,
+		valid_from       = excluded.valid_from,
+		valid_until      = excluded.valid_until,
+		superseded_by    = excluded.superseded_by,
+		recorded_at      = excluded.recorded_at,
+		author_type      = excluded.author_type,
+		rationale_slot   = excluded.rationale_slot,
+		linked_code_hash = excluded.linked_code_hash,
+		drift_status     = excluded.drift_status,
+		vec_int8         = excluded.vec_int8,
+		vec_scale        = excluded.vec_scale`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = stmt.Close() }()
 
+	delFTSStmt, err := tx.Prepare(`DELETE FROM vector_chunks_fts WHERE chunk_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = delFTSStmt.Close() }()
+
+	insFTSStmt, err := tx.Prepare(`INSERT INTO vector_chunks_fts (chunk_id, source_kind, title, context_prefix, search_tokens) VALUES (?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = insFTSStmt.Close() }()
+
+	nowUnix := time.Now().UTC().Unix()
 	for _, ch := range chunks {
 		verified := 0
 		if ch.Verified {
@@ -537,15 +580,236 @@ func (s *Store) InsertVectorChunks(chunks []model.VectorChunk) error {
 		dims := ch.Dims
 		if dims == 0 {
 			dims = len(ch.VecF32)
+			if dims == 0 {
+				dims = len(ch.VecInt8)
+			}
 		}
+		authorType := ch.AuthorType
+		if authorType == "" {
+			authorType = "deterministic"
+		}
+		driftStatus := ch.DriftStatus
+		if driftStatus == "" {
+			driftStatus = "fresh"
+		}
+		validFrom := ch.ValidFrom
+		if validFrom == 0 {
+			validFrom = ch.CreatedAt
+		}
+		recordedAt := ch.RecordedAt
+		if recordedAt == 0 {
+			if ch.CreatedAt != 0 {
+				recordedAt = ch.CreatedAt
+			} else {
+				recordedAt = nowUnix
+			}
+		}
+		searchTokens := ch.SearchTokens
+		if searchTokens == "" {
+			searchTokens = dedupSearchTokens(bm25.Tokenize(ch.Title + " " + ch.ContextPrefix + " " + ch.BodyText))
+		}
+
+		vecInt8 := ch.VecInt8
+		vecScale := ch.VecScale
+		if len(vecInt8) == 0 && len(ch.VecF32) > 0 {
+			vecInt8, vecScale = quantizeVecF32ToInt8(ch.VecF32)
+		}
+		var vecInt8Blob []byte
+		if len(vecInt8) > 0 {
+			vecInt8Blob = packInt8s(vecInt8)
+		}
+
+		var prNum sql.NullInt64
+		if ch.PRNumber != nil {
+			prNum = sql.NullInt64{Int64: int64(*ch.PRNumber), Valid: true}
+		}
+		var validUntil sql.NullInt64
+		if ch.ValidUntil != nil {
+			validUntil = sql.NullInt64{Int64: *ch.ValidUntil, Valid: true}
+		}
+		var supersededBy sql.NullString
+		if ch.SupersededBy != "" {
+			supersededBy = sql.NullString{String: ch.SupersededBy, Valid: true}
+		}
+
 		if _, err := stmt.Exec(
 			ch.ChunkID, ch.SourceKind, ch.Language, ch.Title, ch.BodyText,
 			verified, ch.CreatedAt, ch.EmbedModel, dims, packFloat32s(ch.VecF32),
+			ch.ContextPrefix, searchTokens, ch.SourcePath,
+			ch.CommitSHA, prNum, validFrom, validUntil, supersededBy, recordedAt,
+			authorType, ch.RationaleSlot, ch.LinkedCodeHash, driftStatus, vecInt8Blob, float64(vecScale),
 		); err != nil {
 			return fmt.Errorf("insert vector_chunk %q: %w", ch.ChunkID, err)
 		}
+		if _, err := delFTSStmt.Exec(ch.ChunkID); err != nil {
+			return fmt.Errorf("delete vector_chunks_fts %q: %w", ch.ChunkID, err)
+		}
+		if _, err := insFTSStmt.Exec(ch.ChunkID, ch.SourceKind, ch.Title, ch.ContextPrefix, searchTokens); err != nil {
+			return fmt.Errorf("insert vector_chunks_fts %q: %w", ch.ChunkID, err)
+		}
 	}
 	return tx.Commit()
+}
+
+// DeleteVectorChunksByPath atomically deletes vector_chunks (along with their
+// vector_chunks_fts and chunk_symbol_links entries) matching sourcePath.
+func (s *Store) DeleteVectorChunksByPath(sourcePath string) (int64, error) {
+	if sourcePath == "" {
+		return 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(
+		`DELETE FROM vector_chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM vector_chunks WHERE source_path = ?)`,
+		sourcePath,
+	); err != nil {
+		return 0, fmt.Errorf("delete vector_chunks_fts by path %q: %w", sourcePath, err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM chunk_symbol_links WHERE chunk_id IN (SELECT chunk_id FROM vector_chunks WHERE source_path = ?)`,
+		sourcePath,
+	); err != nil {
+		return 0, fmt.Errorf("delete chunk_symbol_links by path %q: %w", sourcePath, err)
+	}
+	res, err := tx.Exec(`DELETE FROM vector_chunks WHERE source_path = ?`, sourcePath)
+	if err != nil {
+		return 0, fmt.Errorf("delete vector_chunks by path %q: %w", sourcePath, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("rows affected deleting vector_chunks by path %q: %w", sourcePath, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// DeleteVectorChunk deletes a single vector_chunk and its FTS5 and link rows.
+func (s *Store) DeleteVectorChunk(chunkID string) error {
+	if chunkID == "" {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM vector_chunks_fts WHERE chunk_id = ?`, chunkID); err != nil {
+		return fmt.Errorf("delete vector_chunks_fts %q: %w", chunkID, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM chunk_symbol_links WHERE chunk_id = ?`, chunkID); err != nil {
+		return fmt.Errorf("delete chunk_symbol_links %q: %w", chunkID, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM vector_chunks WHERE chunk_id = ?`, chunkID); err != nil {
+		return fmt.Errorf("delete vector_chunk %q: %w", chunkID, err)
+	}
+	return tx.Commit()
+}
+
+// PurgeDanglingChunkSymbolLinks removes chunk_symbol_links whose symbol_id no
+// longer exists in symbols for viewGen, and deletes orphaned source_kind='code'
+// chunks that have zero remaining links (returning total purged rows).
+func (s *Store) PurgeDanglingChunkSymbolLinks(viewGen int64) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	linkRes, err := tx.Exec(`DELETE FROM chunk_symbol_links
+		WHERE NOT EXISTS (
+			SELECT 1 FROM symbols s
+			WHERE s.view_gen = ? AND s.symbol_id = chunk_symbol_links.symbol_id
+		)`, viewGen)
+	if err != nil {
+		return 0, fmt.Errorf("purge dangling chunk_symbol_links (view_gen=%d): %w", viewGen, err)
+	}
+	linksDeleted, err := linkRes.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("rows affected purging links: %w", err)
+	}
+
+	if _, err := tx.Exec(`DELETE FROM vector_chunks_fts
+		WHERE chunk_id IN (
+			SELECT vc.chunk_id FROM vector_chunks vc
+			WHERE vc.source_kind = 'code'
+			  AND NOT EXISTS (SELECT 1 FROM chunk_symbol_links csl WHERE csl.chunk_id = vc.chunk_id)
+		)`); err != nil {
+		return 0, fmt.Errorf("purge zombie vector_chunks_fts: %w", err)
+	}
+
+	chunkRes, err := tx.Exec(`DELETE FROM vector_chunks
+		WHERE source_kind = 'code'
+		  AND NOT EXISTS (SELECT 1 FROM chunk_symbol_links csl WHERE csl.chunk_id = vector_chunks.chunk_id)`)
+	if err != nil {
+		return 0, fmt.Errorf("purge zombie code vector_chunks: %w", err)
+	}
+	chunksDeleted, err := chunkRes.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("rows affected purging zombie code chunks: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return linksDeleted + chunksDeleted, nil
+}
+
+// MarkDriftSuspectBySymbol marks non-code, non-superseded chunks linked to
+// symbolID whose linked_code_hash differs from newCodeHash as 'suspect_drift'.
+func (s *Store) MarkDriftSuspectBySymbol(symbolID, newCodeHash string) (int64, error) {
+	if symbolID == "" || newCodeHash == "" {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`UPDATE vector_chunks
+		SET drift_status = 'suspect_drift'
+		WHERE source_kind <> 'code'
+		  AND (superseded_by IS NULL OR superseded_by = '')
+		  AND drift_status <> 'superseded'
+		  AND drift_status <> 'suspect_drift'
+		  AND linked_code_hash <> ''
+		  AND linked_code_hash <> ?
+		  AND chunk_id IN (SELECT chunk_id FROM chunk_symbol_links WHERE symbol_id = ?)`,
+		newCodeHash, symbolID,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("mark drift suspect for symbol %q: %w", symbolID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("rows affected marking drift suspect for %q: %w", symbolID, err)
+	}
+	return n, nil
+}
+
+// SupersedeVectorChunk closes the validity window of oldChunkID at atUnix and
+// marks it superseded by newChunkID.
+func (s *Store) SupersedeVectorChunk(oldChunkID, newChunkID string, atUnix int64) error {
+	if oldChunkID == "" {
+		return fmt.Errorf("supersede vector_chunk: empty oldChunkID")
+	}
+	res, err := s.db.Exec(`UPDATE vector_chunks
+		SET valid_until = ?, superseded_by = ?, drift_status = 'superseded'
+		WHERE chunk_id = ?`,
+		atUnix, newChunkID, oldChunkID,
+	)
+	if err != nil {
+		return fmt.Errorf("supersede vector_chunk %q -> %q: %w", oldChunkID, newChunkID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected superseding vector_chunk %q: %w", oldChunkID, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("supersede vector_chunk %q: %w", oldChunkID, sql.ErrNoRows)
+	}
+	return nil
 }
 
 // InsertChunkSymbolLinks persists bidirectional N:M chunk<->symbol links.
@@ -785,6 +1049,56 @@ func unpackFloat32s(b []byte) []float32 {
 	out := make([]float32, n)
 	for i := 0; i < n; i++ {
 		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return out
+}
+
+func quantizeVecF32ToInt8(vec []float32) ([]int8, float32) {
+	if len(vec) == 0 {
+		return nil, 0
+	}
+	var maxAbs float32
+	for _, v := range vec {
+		av := float32(math.Abs(float64(v)))
+		if av > maxAbs {
+			maxAbs = av
+		}
+	}
+	out := make([]int8, len(vec))
+	if maxAbs == 0 {
+		return out, 0
+	}
+	scale := maxAbs / 127.0
+	for i, v := range vec {
+		q := math.Round(float64(v) / float64(scale))
+		if q > 127 {
+			q = 127
+		} else if q < -127 {
+			q = -127
+		}
+		out[i] = int8(q)
+	}
+	return out, scale
+}
+
+func packInt8s(vals []int8) []byte {
+	if len(vals) == 0 {
+		return nil
+	}
+	buf := make([]byte, len(vals))
+	for i, v := range vals {
+		buf[i] = byte(v)
+	}
+	return buf
+}
+
+func unpackInt8s(b []byte) []int8 {
+	if len(b) == 0 {
+		return nil
+	}
+	out := make([]int8, len(b))
+	for i, v := range b {
+		out[i] = int8(v)
 	}
 	return out
 }

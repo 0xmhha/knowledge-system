@@ -8,6 +8,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
+	"github.com/0xmhha/knowledge-system/pkg/bm25"
 )
 
 // SymbolSearchHit pairs a symbol with its FTS5 relevance scores.
@@ -33,6 +34,36 @@ type SymbolChangeWithCR struct {
 type LinkedChunk struct {
 	Link  model.ChunkSymbolLink
 	Chunk model.VectorChunk
+}
+
+// VectorChunkSearchFilter constrains SearchVectorChunksFTS over metadata and bi-temporal validity.
+type VectorChunkSearchFilter struct {
+	SourceKinds       []string
+	VerifiedOnly      bool
+	AsOfUnix          int64
+	IncludeSuperseded bool
+	Limit             int
+}
+
+// VectorChunkFTSHit pairs a matched vector_chunks chunk_id with its positive BM25 score.
+type VectorChunkFTSHit struct {
+	ChunkID string
+	Score   float64
+}
+
+// VectorChunkSlab holds compact metadata and quantized INT8 vector data for fast Stage-1 scans.
+type VectorChunkSlab struct {
+	ChunkID      string
+	SourceKind   string
+	Verified     bool
+	ValidFrom    int64
+	ValidUntil   *int64
+	SupersededBy string
+	DriftStatus  string
+	SourcePath   string
+	VecInt8      []int8
+	VecScale     float32
+	Dims         int
 }
 
 // StoreStats summarizes row counts for a view generation.
@@ -756,6 +787,47 @@ func (s *Store) GetSafetyFindings(viewGen int64, symPK int64) ([]model.SafetyFin
 	return out, nil
 }
 
+const vectorChunkSelectCols = `
+	vc.chunk_id, vc.source_kind, vc.language, vc.title, vc.body_text, vc.verified, vc.created_at,
+	vc.embed_model, vc.dims, vc.vec_f32, vc.context_prefix, vc.search_tokens, vc.source_path,
+	vc.commit_sha, vc.pr_number, vc.valid_from, vc.valid_until, COALESCE(vc.superseded_by, ''),
+	vc.recorded_at, vc.author_type, vc.rationale_slot, vc.linked_code_hash, vc.drift_status,
+	vc.vec_int8, vc.vec_scale`
+
+func scanVectorChunkFields(sc rowScanner, leadDest ...any) (model.VectorChunk, error) {
+	var ch model.VectorChunk
+	var verified int
+	var vecF32Blob, vecInt8Blob []byte
+	var prNum, validUntil sql.NullInt64
+	var vecScale float64
+
+	dest := make([]any, 0, len(leadDest)+25)
+	dest = append(dest, leadDest...)
+	dest = append(dest,
+		&ch.ChunkID, &ch.SourceKind, &ch.Language, &ch.Title, &ch.BodyText, &verified, &ch.CreatedAt,
+		&ch.EmbedModel, &ch.Dims, &vecF32Blob, &ch.ContextPrefix, &ch.SearchTokens, &ch.SourcePath,
+		&ch.CommitSHA, &prNum, &ch.ValidFrom, &validUntil, &ch.SupersededBy,
+		&ch.RecordedAt, &ch.AuthorType, &ch.RationaleSlot, &ch.LinkedCodeHash, &ch.DriftStatus,
+		&vecInt8Blob, &vecScale,
+	)
+	if err := sc.Scan(dest...); err != nil {
+		return ch, err
+	}
+	ch.Verified = verified != 0
+	ch.VecF32 = unpackFloat32s(vecF32Blob)
+	ch.VecInt8 = unpackInt8s(vecInt8Blob)
+	ch.VecScale = float32(vecScale)
+	if prNum.Valid {
+		n := int(prNum.Int64)
+		ch.PRNumber = &n
+	}
+	if validUntil.Valid {
+		v := validUntil.Int64
+		ch.ValidUntil = &v
+	}
+	return ch, nil
+}
+
 // GetLinkedChunksForSymbol resolves bidirectional Graph->Vector links using idx_csl_symbol_role.
 func (s *Store) GetLinkedChunksForSymbol(symbolID string, roles []string, limit int) ([]LinkedChunk, error) {
 	if symbolID == "" {
@@ -766,8 +838,7 @@ func (s *Store) GetLinkedChunksForSymbol(symbolID string, roles []string, limit 
 	}
 	var b strings.Builder
 	args := []any{symbolID}
-	b.WriteString(`SELECT csl.chunk_id, csl.symbol_id, csl.role, csl.weight, csl.provenance,
-		vc.source_kind, vc.language, vc.title, vc.body_text, vc.verified, vc.created_at, vc.embed_model, vc.dims, vc.vec_f32
+	b.WriteString(`SELECT csl.chunk_id, csl.symbol_id, csl.role, csl.weight, csl.provenance, ` + vectorChunkSelectCols + `
 		FROM chunk_symbol_links csl
 		JOIN vector_chunks vc ON vc.chunk_id = csl.chunk_id
 		WHERE csl.symbol_id = ?`)
@@ -789,24 +860,205 @@ func (s *Store) GetLinkedChunksForSymbol(symbolID string, roles []string, limit 
 	var out []LinkedChunk
 	for rows.Next() {
 		var lc LinkedChunk
-		var verified int
-		var vecBlob []byte
-		if err := rows.Scan(
+		ch, err := scanVectorChunkFields(rows,
 			&lc.Link.ChunkID, &lc.Link.SymbolID, &lc.Link.Role, &lc.Link.Weight, &lc.Link.Provenance,
-			&lc.Chunk.SourceKind, &lc.Chunk.Language, &lc.Chunk.Title, &lc.Chunk.BodyText,
-			&verified, &lc.Chunk.CreatedAt, &lc.Chunk.EmbedModel, &lc.Chunk.Dims, &vecBlob,
-		); err != nil {
+		)
+		if err != nil {
 			return nil, fmt.Errorf("scan linked chunk: %w", err)
 		}
-		lc.Chunk.ChunkID = lc.Link.ChunkID
-		lc.Chunk.Verified = verified != 0
-		lc.Chunk.VecF32 = unpackFloat32s(vecBlob)
+		lc.Chunk = ch
 		out = append(out, lc)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate linked chunks: %w", err)
 	}
 	return out, nil
+}
+
+// SearchVectorChunksFTS executes a code- and multilingual-aware BM25 search over
+// vector_chunks_fts joined with vector_chunks for source kind, verification, and
+// bi-temporal validity filtering.
+func (s *Store) SearchVectorChunksFTS(query string, f VectorChunkSearchFilter) ([]VectorChunkFTSHit, error) {
+	ftsQuery := buildVectorFTSQuery(query)
+	if ftsQuery == "" {
+		return nil, nil
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+
+	var b strings.Builder
+	args := []any{ftsQuery}
+	b.WriteString(`SELECT f.chunk_id, -bm25(vector_chunks_fts) AS score
+		FROM vector_chunks_fts f
+		JOIN vector_chunks vc ON vc.chunk_id = f.chunk_id
+		WHERE vector_chunks_fts MATCH ?`)
+	if len(f.SourceKinds) > 0 {
+		b.WriteString(` AND vc.source_kind IN (` + placeholders(len(f.SourceKinds)) + `)`)
+		for _, sk := range f.SourceKinds {
+			args = append(args, sk)
+		}
+	}
+	if f.VerifiedOnly {
+		b.WriteString(` AND vc.verified = 1`)
+	}
+	if f.AsOfUnix > 0 {
+		b.WriteString(` AND vc.valid_from <= ? AND (vc.valid_until IS NULL OR vc.valid_until > ?)`)
+		args = append(args, f.AsOfUnix, f.AsOfUnix)
+	} else if !f.IncludeSuperseded {
+		b.WriteString(` AND (vc.superseded_by IS NULL OR vc.superseded_by = '') AND vc.valid_until IS NULL`)
+	}
+	b.WriteString(` ORDER BY score DESC, f.chunk_id ASC LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := s.db.Query(b.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("search vector_chunks_fts %q: %w", query, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var hits []VectorChunkFTSHit
+	for rows.Next() {
+		var h VectorChunkFTSHit
+		if err := rows.Scan(&h.ChunkID, &h.Score); err != nil {
+			return nil, fmt.Errorf("scan vector_chunks_fts hit: %w", err)
+		}
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate vector_chunks_fts hits: %w", err)
+	}
+	return hits, nil
+}
+
+func buildVectorFTSQuery(query string) string {
+	tokens := bm25.Tokenize(query)
+	if len(tokens) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	parts := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		if _, ok := seen[tok]; ok {
+			continue
+		}
+		seen[tok] = struct{}{}
+		escaped := strings.ReplaceAll(tok, `"`, `""`)
+		parts = append(parts, `"`+escaped+`"`)
+	}
+	return strings.Join(parts, " OR ")
+}
+
+// GetVectorChunksByIDs hydrates full VectorChunk records for the given chunkIDs,
+// preserving the deduplicated input order.
+func (s *Store) GetVectorChunksByIDs(chunkIDs []string) ([]model.VectorChunk, error) {
+	if len(chunkIDs) == 0 {
+		return nil, nil
+	}
+	orderedIDs := make([]string, 0, len(chunkIDs))
+	seen := make(map[string]struct{}, len(chunkIDs))
+	for _, id := range chunkIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		orderedIDs = append(orderedIDs, id)
+	}
+	if len(orderedIDs) == 0 {
+		return nil, nil
+	}
+
+	byID := make(map[string]model.VectorChunk, len(orderedIDs))
+	const batchSize = 500
+	for start := 0; start < len(orderedIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(orderedIDs) {
+			end = len(orderedIDs)
+		}
+		batch := orderedIDs[start:end]
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		query := `SELECT ` + vectorChunkSelectCols + `
+			FROM vector_chunks vc
+			WHERE vc.chunk_id IN (` + placeholders(len(batch)) + `)`
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("get vector_chunks by ids: %w", err)
+		}
+		for rows.Next() {
+			ch, err := scanVectorChunkFields(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan vector_chunk by id: %w", err)
+			}
+			byID[ch.ChunkID] = ch
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate vector_chunks by ids: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("close vector_chunks by ids rows: %w", err)
+		}
+	}
+
+	out := make([]model.VectorChunk, 0, len(byID))
+	for _, id := range orderedIDs {
+		if ch, ok := byID[id]; ok {
+			out = append(out, ch)
+		}
+	}
+	return out, nil
+}
+
+// ListVectorChunkSlabs loads compact metadata and quantized INT8 vectors for all
+// vector_chunks to support fast Stage-1 in-memory ANN scans.
+func (s *Store) ListVectorChunkSlabs() ([]VectorChunkSlab, error) {
+	rows, err := s.db.Query(`SELECT
+		chunk_id, source_kind, verified, valid_from, valid_until,
+		COALESCE(superseded_by, ''), drift_status, source_path, vec_int8, vec_scale, dims
+		FROM vector_chunks
+		ORDER BY chunk_id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list vector_chunk slabs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var slabs []VectorChunkSlab
+	for rows.Next() {
+		var sl VectorChunkSlab
+		var verified int
+		var validUntil sql.NullInt64
+		var vecInt8Blob []byte
+		var vecScale float64
+		if err := rows.Scan(
+			&sl.ChunkID, &sl.SourceKind, &verified, &sl.ValidFrom, &validUntil,
+			&sl.SupersededBy, &sl.DriftStatus, &sl.SourcePath, &vecInt8Blob, &vecScale, &sl.Dims,
+		); err != nil {
+			return nil, fmt.Errorf("scan vector_chunk slab: %w", err)
+		}
+		sl.Verified = verified != 0
+		if validUntil.Valid {
+			v := validUntil.Int64
+			sl.ValidUntil = &v
+		}
+		sl.VecInt8 = unpackInt8s(vecInt8Blob)
+		sl.VecScale = float32(vecScale)
+		slabs = append(slabs, sl)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate vector_chunk slabs: %w", err)
+	}
+	return slabs, nil
 }
 
 // Stats returns row counts for the given viewGen (and global history/vector tables).

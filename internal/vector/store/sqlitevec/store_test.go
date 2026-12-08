@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -280,7 +281,8 @@ func TestStoreCombinedFilterMatchesExactOracle(t *testing.T) {
 			chunk.CommitHash = "other"
 		}
 		chunks = append(chunks, chunk)
-		vectors = append(vectors, []float32{float32(i) / 60, 0, 0, 0})
+		angle := float64(60-i) * 0.02
+		vectors = append(vectors, []float32{float32(math.Cos(angle)), float32(math.Sin(angle)), 0, 0})
 	}
 	if err := s.Upsert(context.Background(), chunks, vectors); err != nil {
 		t.Fatal(err)
@@ -404,7 +406,7 @@ func TestStoreFilterReturnsKWhenGlobalTopCandidatesAreExcluded(t *testing.T) {
 		mkChunk("target-one", "target.ts", "one", 1, 1, "typescript", types.KindFunction),
 		mkChunk("target-two", "target.ts", "two", 2, 2, "typescript", types.KindFunction),
 	)
-	embs = append(embs, []float32{0, 1, 0, 0}, []float32{0, 0.8, 0.2, 0})
+	embs = append(embs, []float32{0, 1, 0, 0}, []float32{0.3, 0.9, 0, 0})
 	if err := s.Upsert(ctx, chunks, embs); err != nil {
 		t.Fatal(err)
 	}
@@ -422,8 +424,8 @@ func TestStoreFilterReturnsKWhenGlobalTopCandidatesAreExcluded(t *testing.T) {
 	if !seen["target-one"] || !seen["target-two"] {
 		t.Fatalf("wrong filtered hits: %+v", hits)
 	}
-	// target-two (distance ~1.30) is closer than target-one (~1.41); the
-	// filtered result must keep exact distance order, not just membership.
+	// target-two has positive cosine similarity with [1,0,0,0] while target-one is
+	// orthogonal; filtered result must keep exact distance order, not just membership.
 	if hits[0].Chunk.ID != "target-two" || hits[1].Chunk.ID != "target-one" ||
 		hits[0].Score.VectorDistance > hits[1].Score.VectorDistance {
 		t.Fatalf("filtered hits not in exact distance order: %+v", hits)
@@ -680,5 +682,248 @@ func TestStatsReflectsManifest(t *testing.T) {
 	}
 	if st.EmbeddingModel != "bge-large-en-v1.5" || st.IndexedHead != "abc123" || st.EmbeddingDim != testDim {
 		t.Errorf("manifest not surfaced: %+v", st)
+	}
+}
+
+func TestCosineMetric_OrthogonalIdenticalAndOracleAgreement(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cosine.db")
+	s, err := Open(dbPath, testDim)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	ctx := context.Background()
+
+	var metric string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM manifest WHERE key = 'distance_metric'`).Scan(&metric); err != nil {
+		t.Fatalf("read distance_metric manifest: %v", err)
+	}
+	if metric != "cosine" {
+		t.Fatalf("manifest distance_metric = %q, want cosine", metric)
+	}
+
+	chunks := []types.Chunk{
+		mkChunk("ident", "a.go", "identical", 1, 5, "go", types.KindFunction),
+		mkChunk("angled", "a.go", "angled", 6, 10, "go", types.KindFunction),
+		mkChunk("ortho", "a.go", "orthogonal", 11, 15, "go", types.KindFunction),
+		mkChunk("opp", "a.go", "opposite", 16, 20, "go", types.KindFunction),
+	}
+	embs := [][]float32{
+		{5, 0, 0, 0},     // collinear with query -> cos=1, cosine distance=0
+		{0.8, 0.6, 0, 0}, // cos=0.8, cosine distance=0.2
+		{0, 1, 0, 0},     // orthogonal -> cos=0, cosine distance=1
+		{-1, 0, 0, 0},    // opposite -> cos=-1, cosine distance=2
+	}
+	if err := s.Upsert(ctx, chunks, embs); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	query := []float32{2, 0, 0, 0}
+	unfiltered, err := s.Search(ctx, query, 4, types.Filter{})
+	if err != nil {
+		t.Fatalf("unfiltered Search: %v", err)
+	}
+	filtered, err := s.Search(ctx, query, 4, types.Filter{Language: "go"})
+	if err != nil {
+		t.Fatalf("filtered Search: %v", err)
+	}
+	if len(unfiltered) != 4 || len(filtered) != 4 {
+		t.Fatalf("got %d unfiltered / %d filtered hits, want 4", len(unfiltered), len(filtered))
+	}
+
+	type expectation struct {
+		dist float64
+		norm float64
+	}
+	want := map[string]expectation{
+		"ident":  {dist: 0, norm: 1},
+		"angled": {dist: 0.2, norm: 0.8},
+		"ortho":  {dist: 1, norm: 0},
+		"opp":    {dist: 2, norm: 0}, // 1 - 2 = -1 clamped to 0
+	}
+	for i := range filtered {
+		u := unfiltered[i]
+		f := filtered[i]
+		if u.Chunk.ID != f.Chunk.ID {
+			t.Errorf("rank %d: vec0=%s, exactOracle=%s", i+1, u.Chunk.ID, f.Chunk.ID)
+		}
+		if math.Abs(u.Score.VectorDistance-f.Score.VectorDistance) > 1e-6 {
+			t.Errorf("chunk %s distance mismatch: vec0=%v exact=%v", f.Chunk.ID, u.Score.VectorDistance, f.Score.VectorDistance)
+		}
+		if math.Abs(u.Score.Normalized-f.Score.Normalized) > 1e-6 {
+			t.Errorf("chunk %s normalized mismatch: vec0=%v exact=%v", f.Chunk.ID, u.Score.Normalized, f.Score.Normalized)
+		}
+		exp := want[f.Chunk.ID]
+		if math.Abs(f.Score.VectorDistance-exp.dist) > 1e-6 {
+			t.Errorf("chunk %s distance = %v, want %v", f.Chunk.ID, f.Score.VectorDistance, exp.dist)
+		}
+		if math.Abs(f.Score.Normalized-exp.norm) > 1e-6 {
+			t.Errorf("chunk %s normalized = %v, want %v", f.Chunk.ID, f.Score.Normalized, exp.norm)
+		}
+	}
+}
+
+func TestLegacyEuclideanDBBackwardsCompatibility(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	// Construct a legacy DB lacking distance_metric in manifest and chunk_vec.
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE manifest (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+		`INSERT INTO manifest (key, value) VALUES ('schema_version', '1.0'), ('embedding_dim', '4')`,
+		`CREATE TABLE chunks (
+			id TEXT PRIMARY KEY, file TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+			language TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0, symbol_name TEXT, symbol_kind TEXT,
+			chunk_kind TEXT NOT NULL, commit_hash TEXT NOT NULL, content_sha256 TEXT NOT NULL,
+			canonical_id TEXT DEFAULT '', recent_prs TEXT DEFAULT '', parent_id TEXT NOT NULL DEFAULT '',
+			parent_start_line INTEGER NOT NULL DEFAULT 0, parent_end_line INTEGER NOT NULL DEFAULT 0,
+			part_ordinal INTEGER NOT NULL DEFAULT 0, heading_path TEXT NOT NULL DEFAULT '', text TEXT NOT NULL
+		)`,
+		`CREATE VIRTUAL TABLE chunk_vec USING vec0(chunk_id TEXT PRIMARY KEY, embedding FLOAT[4])`,
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("exec %q: %v", ddl, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(dbPath, testDim)
+	if err != nil {
+		t.Fatalf("Open legacy DB: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if s.isCosine() {
+		t.Fatal("legacy DB without distance_metric=cosine must stay Euclidean")
+	}
+
+	ctx := context.Background()
+	chunks := []types.Chunk{
+		mkChunk("near", "a.go", "near", 1, 1, "go", types.KindFunction),
+		mkChunk("far", "a.go", "far", 2, 2, "go", types.KindFunction),
+	}
+	if err := s.Upsert(ctx, chunks, [][]float32{{1, 0, 0, 0}, {5, 0, 0, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.Search(ctx, []float32{1, 0, 0, 0}, 2, types.Filter{Language: "go"})
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("legacy filtered search: hits=%+v err=%v", hits, err)
+	}
+	// Under Euclidean distance, {5,0,0,0} has distance 4.0 while {1,0,0,0} has 0.0.
+	if hits[0].Chunk.ID != "near" || math.Abs(hits[1].Score.VectorDistance-4.0) > 1e-6 {
+		t.Fatalf("legacy Euclidean distance broken: %+v", hits)
+	}
+	if math.Abs(hits[0].Score.Normalized-1.0) > 1e-6 {
+		t.Fatalf("legacy normalized[0] = %v, want 1.0", hits[0].Score.Normalized)
+	}
+}
+
+func TestSchemaIndexesAndBatchedSearchExact(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "batched.db")
+	s, err := Open(dbPath, testDim)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	ctx := context.Background()
+
+	// Verify secondary B-Tree indexes exist.
+	for _, idxName := range []string{
+		"idx_chunks_kind",
+		"idx_chunks_symbol_kind",
+		"idx_chunks_canonical_id",
+		"idx_chunks_commit_hash",
+	} {
+		var name string
+		err := s.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name=?`, idxName).Scan(&name)
+		if err != nil {
+			t.Errorf("missing expected index %s: %v", idxName, err)
+		}
+	}
+
+	// Insert 1100 chunks (> 2 batches of 500) to exercise batched WHERE chunk_id IN (...).
+	const total = 1100
+	chunks := make([]types.Chunk, total)
+	embs := make([][]float32, total)
+	for i := 0; i < total; i++ {
+		chunks[i] = mkChunk(fmt.Sprintf("c-%04d", i), "pkg/a.go", fmt.Sprintf("body %d", i), i+1, i+1, "go", types.KindFunction)
+		angle := float64(total-i) * 0.001
+		embs[i] = []float32{float32(math.Cos(angle)), float32(math.Sin(angle)), 0, 0}
+	}
+	if err := s.Upsert(ctx, chunks, embs); err != nil {
+		t.Fatalf("Upsert 1100 chunks: %v", err)
+	}
+
+	hits, err := s.Search(ctx, []float32{1, 0, 0, 0}, 3, types.Filter{Language: "go"})
+	if err != nil {
+		t.Fatalf("Search across >500 batch: %v", err)
+	}
+	if len(hits) != 3 || hits[0].Chunk.ID != "c-1099" || hits[1].Chunk.ID != "c-1098" || hits[2].Chunk.ID != "c-1097" {
+		t.Fatalf("batched searchExact wrong order: %+v", hits)
+	}
+
+	// Missing embedding in a later batch (>500) must fail closed with ErrIncompleteIndex.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM chunk_vec WHERE chunk_id = 'c-1050'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Search(ctx, []float32{1, 0, 0, 0}, 3, types.Filter{Language: "go"}); !errors.Is(err, ErrIncompleteIndex) {
+		t.Fatalf("expected ErrIncompleteIndex on missing embedding in batch, got %v", err)
+	}
+}
+
+func TestUpdateRecentPRs_MergesAndDeduplicates(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "prs.db")
+	s, err := Open(dbPath, testDim)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	ctx := context.Background()
+
+	c1 := mkChunk("c1", "pkg/a.go", "alpha", 1, 5, "go", types.KindFunction)
+	c2 := mkChunk("c2", "pkg/a.go", "beta", 6, 10, "go", types.KindFunction)
+	if err := s.Upsert(ctx, []types.Chunk{c1, c2}, [][]float32{{1, 0, 0, 0}, {0, 1, 0, 0}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First pass: tag PR #10.
+	n, err := s.UpdateRecentPRs(ctx, map[string][]types.PRRef{
+		"pkg/a.go": {{Number: 10, Title: "Initial fix", MergedAtUTC: "2026-01-01T00:00:00Z"}},
+	})
+	if err != nil || n != 2 {
+		t.Fatalf("first UpdateRecentPRs: n=%d err=%v", n, err)
+	}
+
+	// Second pass: overlap PR #10 and add PR #20 — must merge instead of skipping!
+	n, err = s.UpdateRecentPRs(ctx, map[string][]types.PRRef{
+		"pkg/a.go": {
+			{Number: 10, Title: "Initial fix", MergedAtUTC: "2026-01-01T00:00:00Z"},
+			{Number: 20, Title: "Follow-up", MergedAtUTC: "2026-01-02T00:00:00Z"},
+			{Number: 20, Title: "Follow-up", MergedAtUTC: "2026-01-02T00:00:00Z"},
+		},
+	})
+	if err != nil || n != 2 {
+		t.Fatalf("second UpdateRecentPRs: n=%d err=%v", n, err)
+	}
+
+	got, err := s.LookupByIDs(ctx, []string{"c1", "c2"})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("LookupByIDs: len=%d err=%v", len(got), err)
+	}
+	for _, ch := range got {
+		if len(ch.RecentPRs) != 2 || ch.RecentPRs[0].Number != 10 || ch.RecentPRs[1].Number != 20 {
+			t.Fatalf("chunk %s RecentPRs = %+v, want [10, 20]", ch.ID, ch.RecentPRs)
+		}
+	}
+
+	// Idempotent repeat with identical PRs updates 0 rows.
+	n, err = s.UpdateRecentPRs(ctx, map[string][]types.PRRef{
+		"pkg/a.go": {{Number: 10, Title: "Initial fix", MergedAtUTC: "2026-01-01T00:00:00Z"}},
+	})
+	if err != nil || n != 0 {
+		t.Fatalf("idempotent UpdateRecentPRs: n=%d err=%v, want 0", n, err)
 	}
 }

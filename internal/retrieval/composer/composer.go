@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/0xmhha/knowledge-system/internal/analysis/rules"
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
@@ -19,6 +21,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/retrieval/router"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/bm25"
 )
 
 // Options configures a Single-Turn Context Composer Engine.
@@ -122,12 +125,14 @@ func (e *Engine) getCache(ctx context.Context) (*viewCache, error) {
 
 // ContextRequest configures ComposeContext (code_context).
 type ContextRequest struct {
-	Query        string `json:"query"`
-	Mode         string `json:"mode,omitempty"`
-	BudgetTokens int    `json:"budget_tokens,omitempty"`
-	Layer        string `json:"layer,omitempty"`
-	MaxCore      int    `json:"max_core,omitempty"`
-	Format       string `json:"format,omitempty"`
+	Query             string `json:"query"`
+	Mode              string `json:"mode,omitempty"`
+	BudgetTokens      int    `json:"budget_tokens,omitempty"`
+	Layer             string `json:"layer,omitempty"`
+	MaxCore           int    `json:"max_core,omitempty"`
+	Format            string `json:"format,omitempty"`
+	BeforeUnix        int64  `json:"before_unix,omitempty"`
+	IncludeSuperseded bool   `json:"include_superseded,omitempty"`
 }
 
 // AlertItem captures a resolved safety/liveness/logic/security finding.
@@ -142,10 +147,12 @@ type AlertItem struct {
 
 // ConstraintItem captures a bidirectional N:M rationale or 3NF history record.
 type ConstraintItem struct {
-	SourceID string `json:"source_id"`
-	Role     string `json:"role"`
-	Verified string `json:"verified"`
-	Summary  string `json:"summary"`
+	SourceID    string `json:"source_id"`
+	Role        string `json:"role"`
+	Verified    string `json:"verified"`
+	Summary     string `json:"summary"`
+	DriftStatus string `json:"drift_status,omitempty"`
+	AuthorType  string `json:"author_type,omitempty"`
 }
 
 // EdgeSummary describes a directed edge surfaced in relations or flow.
@@ -163,6 +170,7 @@ type ContextResult struct {
 	Card          wire.Card          `json:"card"`
 	Abstained     bool               `json:"abstained"`
 	AbstainReason string             `json:"abstain_reason,omitempty"`
+	Confidence    string             `json:"confidence,omitempty"`
 	QueryKind     router.QueryKind   `json:"query_kind"`
 	UsedTokens    int                `json:"used_tokens"`
 	BudgetTokens  int                `json:"budget_tokens"`
@@ -328,6 +336,8 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 
 	cls := router.Classify(req.Query)
 	modeOpts := applyModeOverride(&cls, req.Mode)
+	modeOpts.BeforeUnix = req.BeforeUnix
+	modeOpts.IncludeSuperseded = req.IncludeSuperseded
 
 	recall, err := e.recallSeeds(ctx, vc, req.Query, cls, layer, modeOpts)
 	if err != nil {
@@ -365,7 +375,7 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 	alerts, wireAlerts := collectCoherentCoreAlerts(vc, cls, coreSyms, neighborSyms, coWriterSyms, "")
 
 	// Stage 5: Bidirectional N:M Constraints & 3NF Change History.
-	constraints, wireConstraints := e.collectConstraintsAndHistory(ctx, vc, coreSyms, recall.vectorHits, cls.NeedsRationale, true, 0)
+	constraints, wireConstraints := e.collectConstraintsAndHistory(ctx, vc, coreSyms, recall.vectorHits, cls.NeedsRationale, true, req.BeforeUnix, req.IncludeSuperseded)
 
 	// Stage 6: Line-Anchored Top-K Bodies + AST-Elided Relations + Budgeted CKX1.
 	cardCore := make([]wire.CoreSymbol, 0, len(coreSyms))
@@ -410,6 +420,7 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 		CKX1:         ckx1,
 		Card:         finalCard,
 		Abstained:    false,
+		Confidence:   calibrateContextConfidence(recall),
 		QueryKind:    cls.Kind,
 		UsedTokens:   used,
 		BudgetTokens: budget,
@@ -440,12 +451,26 @@ func (e *Engine) buildAbstainedContextResult(vc *viewCache, cls router.Classific
 		Card:          finalCard,
 		Abstained:     true,
 		AbstainReason: reason,
+		Confidence:    "none",
 		QueryKind:     cls.Kind,
 		UsedTokens:    used,
 		BudgetTokens:  budget,
 		ViewGen:       vc.viewGen,
 		Unknowns:      []string{reason},
 	}
+}
+
+func calibrateContextConfidence(recall recallBundle) string {
+	if len(recall.ranked) == 0 {
+		return "none"
+	}
+	if len(recall.exactPKs) > 0 || recall.hybridRes.Confidence == "high" || recall.ranked[0].Score >= 0.70 {
+		return "high"
+	}
+	if recall.hybridRes.Confidence == "medium" || recall.ranked[0].Score >= 0.35 {
+		return "medium"
+	}
+	return "low"
 }
 
 // --- 2. Locate (code_locate) ---
@@ -1267,7 +1292,7 @@ func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*Veri
 		}
 	}
 
-	constraints, wireConstraints := e.collectConstraintsAndHistory(ctx, vc, coreSyms, recall.vectorHits, true, true, 0)
+	constraints, wireConstraints := e.collectConstraintsAndHistory(ctx, vc, coreSyms, recall.vectorHits, true, true, 0, false)
 
 	cardCore := make([]wire.CoreSymbol, 0, len(coreSyms))
 	bodies := make([]wire.BodyBlock, 0, len(coreSyms))
@@ -1336,7 +1361,9 @@ func (e *Engine) GetRationale(ctx context.Context, req RationaleRequest) (*Ratio
 
 	cls := router.Classify(req.Target)
 	cls.NeedsRationale = true
-	recall, err := e.recallSeeds(ctx, vc, req.Target, cls, model.LayerProduction, recallModeOpts{})
+	recall, err := e.recallSeeds(ctx, vc, req.Target, cls, model.LayerProduction, recallModeOpts{
+		BeforeUnix: req.BeforeUnix,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1357,7 +1384,7 @@ func (e *Engine) GetRationale(ctx context.Context, req RationaleRequest) (*Ratio
 		return abstainedRationaleResult(vc, budget, "ABSTAINED: rationale target not found in indexed workspace"), nil
 	}
 
-	allItems, wireConstraints := e.collectConstraintsAndHistory(ctx, vc, coreSyms, recall.vectorHits, true, req.IncludeHistory, req.BeforeUnix)
+	allItems, wireConstraints := e.collectConstraintsAndHistory(ctx, vc, coreSyms, recall.vectorHits, true, req.IncludeHistory, req.BeforeUnix, false)
 	var constraints, history []ConstraintItem
 	for _, it := range allItems {
 		if it.Role == "changes" || strings.HasPrefix(it.SourceID, "pr:") || strings.HasPrefix(it.SourceID, "commit:") {
@@ -1488,12 +1515,15 @@ type recallBundle struct {
 	suppressedPKs map[int64]bool
 	regexMatches  []RegexMatch
 	vectorHits    []vector.VectorHit
+	hybridRes     vector.HybridSearchResult
 }
 
 type recallModeOpts struct {
 	SkipExact         bool
 	ExactShortCircuit bool
 	VectorMin         float64
+	BeforeUnix        int64
+	IncludeSuperseded bool
 }
 
 func applyModeOverride(cls *router.Classification, mode string) recallModeOpts {
@@ -1640,22 +1670,46 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 		scoreSafetyFindingsChannel(vc, query, layer, addCandidate)
 	}
 
-	// Channel E: Vector KNN via Bridge + N:M Linked Symbols.
+	// Channel E: Hybrid Search (Dense INT8+FP32 KNN + FTS5 BM25 + Bi-Temporal/Negation) via Bridge + N:M Linked Symbols.
 	if !shortCircuitExact && e.bridge != nil {
-		vecMin := opts.VectorMin
-		if vecMin <= 0 {
-			vecMin = 0.22
+		vecFloor := opts.VectorMin
+		if vecFloor <= 0 {
+			if _, isHash := e.bridge.Embedder().(*vector.LocalHashEmbedder); isHash {
+				vecFloor = 0.22
+			}
 		}
-		if vHits, err := e.bridge.SearchVectorKNN(ctx, query, vector.SearchOptions{TopK: 15, MinScore: vecMin}); err == nil {
-			out.vectorHits = vHits
-			for _, vh := range vHits {
-				boost := vh.Score
-				if vh.Chunk.Verified {
-					boost += 0.15
-				}
-				for _, symID := range vh.LinkedSymbolIDs {
-					if sym, ok := vc.byID[symID]; ok {
-						addCandidate(sym, 0, boost, false)
+		hRes, err := e.bridge.SearchHybrid(ctx, query, vector.HybridSearchOptions{
+			TopK:              15,
+			QueryKind:         string(cls.Kind),
+			AsOfUnix:          opts.BeforeUnix,
+			IncludeSuperseded: opts.IncludeSuperseded,
+			NegatedTerms:      cls.NegatedTerms,
+			HasExactSymbol:    len(out.exactPKs) > 0,
+			VecAbstainFloor:   vecFloor,
+		})
+		if err == nil {
+			out.hybridRes = hRes
+			if !hRes.Abstained && len(hRes.Hits) > 0 {
+				out.vectorHits = make([]vector.VectorHit, 0, len(hRes.Hits))
+				for _, hh := range hRes.Hits {
+					effScore := math.Max(hh.Score, hh.VectorNorm)
+					if hh.LexicalNorm > 0.5 && effScore < 0.25 {
+						effScore = math.Max(effScore, hh.LexicalNorm*0.5)
+					}
+					out.vectorHits = append(out.vectorHits, vector.VectorHit{
+						Chunk:           hh.Chunk,
+						Score:           effScore,
+						LinkedSymbolIDs: hh.LinkedSymbolIDs,
+						Links:           hh.Links,
+					})
+					boost := effScore
+					if hh.Chunk.Verified {
+						boost += 0.15
+					}
+					for _, symID := range hh.LinkedSymbolIDs {
+						if sym, ok := vc.byID[symID]; ok {
+							addCandidate(sym, hh.LexicalNorm, boost, false)
+						}
 					}
 				}
 			}
@@ -2516,7 +2570,7 @@ func scoreTokenOverlap(
 	}
 	var bodyTokens []string
 	for _, tok := range tokens {
-		if len(tok) >= 4 {
+		if utf8.RuneCountInString(tok) >= 2 && (!isASCIIString(tok) || len(tok) >= 4) {
 			bodyTokens = append(bodyTokens, tok)
 		}
 	}
@@ -3374,26 +3428,29 @@ func (e *Engine) collectConstraintsAndHistory(
 	includeVectorRationale bool,
 	includeHistory bool,
 	beforeUnix int64,
+	includeSuperseded bool,
 ) ([]ConstraintItem, []wire.Constraint) {
 	symIDs := expandCoreAndEnclosingSymbolIDs(vc, coreSyms)
 
 	var items []ConstraintItem
 	seen := make(map[string]bool)
-	addItem := func(sourceID, role, verified, summary string) {
+	addItem := func(sourceID, role, verified, summary, driftStatus, authorType string) {
 		if sourceID == "" || seen[sourceID+"|"+role] {
 			return
 		}
 		seen[sourceID+"|"+role] = true
 		items = append(items, ConstraintItem{
-			SourceID: sourceID,
-			Role:     role,
-			Verified: verified,
-			Summary:  compactSingleLine(summary, 240),
+			SourceID:    sourceID,
+			Role:        role,
+			Verified:    verified,
+			Summary:     compactSingleLine(summary, 240),
+			DriftStatus: driftStatus,
+			AuthorType:  authorType,
 		})
 	}
 
 	if e.bridge != nil && len(symIDs) > 0 {
-		if rationales, err := e.bridge.GetConstraintsForSymbols(symIDs); err == nil {
+		if rationales, err := e.bridge.GetConstraintsForSymbolsAt(symIDs, beforeUnix, includeSuperseded); err == nil {
 			for _, r := range rationales {
 				if !includeHistory && (r.Link.Role == "changes" || r.Chunk.SourceKind == "pr" || r.Chunk.SourceKind == "commit") {
 					continue
@@ -3406,7 +3463,7 @@ func (e *Engine) collectConstraintsAndHistory(
 				if r.Chunk.BodyText != "" && !strings.EqualFold(strings.TrimSpace(r.Chunk.Title), strings.TrimSpace(r.Chunk.BodyText)) {
 					summary = r.Chunk.Title + ": " + r.Chunk.BodyText
 				}
-				addItem(r.Chunk.ChunkID, r.Link.Role, ver, summary)
+				addItem(r.Chunk.ChunkID, r.Link.Role, ver, summary, r.Chunk.DriftStatus, r.Chunk.AuthorType)
 			}
 		}
 	}
@@ -3416,6 +3473,18 @@ func (e *Engine) collectConstraintsAndHistory(
 		for _, vh := range vectorHits {
 			if vh.Score < 0.25 {
 				continue
+			}
+			if beforeUnix > 0 {
+				if vh.Chunk.ValidFrom > beforeUnix {
+					continue
+				}
+				if vh.Chunk.ValidUntil != nil && *vh.Chunk.ValidUntil <= beforeUnix {
+					continue
+				}
+			} else if !includeSuperseded {
+				if vh.Chunk.SupersededBy != "" || vh.Chunk.ValidUntil != nil {
+					continue
+				}
 			}
 			if !includeHistory && (vh.Chunk.SourceKind == "pr" || vh.Chunk.SourceKind == "commit") {
 				continue
@@ -3435,7 +3504,7 @@ func (e *Engine) collectConstraintsAndHistory(
 			if vh.Chunk.BodyText != "" {
 				summary = vh.Chunk.Title + ": " + vh.Chunk.BodyText
 			}
-			addItem(vh.Chunk.ChunkID, role, ver, summary)
+			addItem(vh.Chunk.ChunkID, role, ver, summary, vh.Chunk.DriftStatus, vh.Chunk.AuthorType)
 		}
 	}
 
@@ -3449,22 +3518,13 @@ func (e *Engine) collectConstraintsAndHistory(
 						summary += " — " + ch.Request.IntentSummary
 					}
 					ver := "history:" + ch.Request.IntentSource
-					addItem(ch.Request.CRID, "changes", ver, summary)
+					addItem(ch.Request.CRID, "changes", ver, summary, "", ch.Request.AuthorRole)
 				}
 			}
 		}
 	}
 
-	wireCons := make([]wire.Constraint, len(items))
-	for i, it := range items {
-		wireCons[i] = wire.Constraint{
-			SourceID: it.SourceID,
-			Role:     it.Role,
-			Verified: it.Verified,
-			Summary:  it.Summary,
-		}
-	}
-	return items, wireCons
+	return items, buildWireConstraints(items)
 }
 
 func expandCoreAndEnclosingSymbolIDs(vc *viewCache, coreSyms []model.Symbol) []string {
@@ -3700,20 +3760,37 @@ func tokenizeQueryTerms(q string) []string {
 		"runs": true, "called": true, "becomes": true, "unexpectedly": true,
 		"can": true, "return": true, "returns": true, "error": true, "errors": true,
 		"material": true, "structured": true, "parameter": true,
+		// Multilingual particles / function words that dilute coverage.
+		"에서": true, "으로": true, "부터": true, "까지": true, "하는": true,
+		"되는": true, "하고": true, "어떻게": true, "무엇": true, "있는": true, "없는": true,
+		"です": true, "ます": true, "する": true, "から": true, "まで": true,
+		"について": true, "なぜ": true, "どの": true, "どう": true,
+		"的": true, "了": true, "是": true, "在": true, "和": true, "有": true,
+		"为什么": true, "如何": true, "什么": true, "哪个": true, "哪里": true,
 	}
-	fields := strings.FieldsFunc(strings.ToLower(q), func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_'
-	})
-	seen := make(map[string]bool)
+	fields := bm25.Tokenize(q)
+	seen := make(map[string]bool, len(fields))
 	var out []string
 	for _, f := range fields {
-		if len(f) < 3 || stop[f] || seen[f] {
+		if stop[f] || seen[f] {
+			continue
+		}
+		if isASCIIString(f) && len(f) < 3 {
 			continue
 		}
 		seen[f] = true
 		out = append(out, f)
 	}
 	return out
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func dedupSymbols(in []model.Symbol) []model.Symbol {

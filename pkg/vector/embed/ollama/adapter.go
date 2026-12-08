@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/0xmhha/knowledge-system/internal/vector/embed/registry"
 	"github.com/0xmhha/knowledge-system/pkg/vector/types"
@@ -51,6 +52,10 @@ const DefaultMaxInputTokens = 8192
 // overhead within the 8192-token Ollama window. The byte bound is deliberately
 // conservative: a token cannot consume less than one UTF-8 input byte.
 const bgeM3ChunkBudgetBytes = 6144
+
+// qwen3ChunkBudgetBytes leaves headroom for the contextual prefix, asymmetric
+// query instruction, and tokenizer overhead within Qwen3-Embedding's 32768-token window.
+const qwen3ChunkBudgetBytes = 24576
 
 // Adapter implements types.Embedder via Ollama's /api/embed endpoint.
 type Adapter struct {
@@ -84,9 +89,9 @@ type Options struct {
 	// CKV_DISABLE_QUERY_PREFIX variable is read once only when unset.
 	QueryPrefixPolicy string
 	// ChunkBudgetBytes, when >0, replaces the model's default raw chunk
-	// budget (bge-m3: 6144, others: none). It is part of the embedding
-	// identity, so the build and the query side must agree. When 0, the
-	// CKV_CHUNK_BUDGET_BYTES variable is read once.
+	// budget (bge-m3: 6144, qwen3-embedding:*: 24576, others: none). It is part of
+	// the embedding identity, so the build and the query side must agree. When 0,
+	// the CKV_CHUNK_BUDGET_BYTES variable is read once.
 	ChunkBudgetBytes int
 }
 
@@ -251,7 +256,7 @@ func (a *Adapter) Identity() types.EmbeddingIdentity {
 		DimensionMethod:      method,
 		PassageTransform:     "raw:v1",
 		QueryTransform:       queryTransform,
-		TruncatePolicy:       "reject:v1",
+		TruncatePolicy:       "budget-truncate:v1",
 		RuntimeContextTokens: a.runtimeContextTokens(),
 		RuntimeBatchTokens:   a.runtimeBatchTokens(),
 		ChunkBudgetBytes:     a.chunkBudgetBytes(),
@@ -262,10 +267,57 @@ func (a *Adapter) chunkBudgetBytes() int {
 	if a.chunkBudget > 0 {
 		return a.chunkBudget
 	}
-	if strings.SplitN(a.modelName, ":", 2)[0] == "bge-m3" {
+	switch strings.SplitN(a.modelName, ":", 2)[0] {
+	case "bge-m3":
 		return bgeM3ChunkBudgetBytes
+	case "qwen3-embedding":
+		return qwen3ChunkBudgetBytes
+	default:
+		return 0
 	}
-	return 0
+}
+
+func (a *Adapter) safeInputByteLimit() int {
+	if budget := a.chunkBudgetBytes(); budget > 0 {
+		return budget
+	}
+	return a.MaxInputTokens() * 3 / 4
+}
+
+func (a *Adapter) prepareBatch(batch []string) ([]string, bool) {
+	limit := a.safeInputByteLimit()
+	if limit <= 0 {
+		return batch, false
+	}
+	var guarded []string
+	for i, text := range batch {
+		if len(text) <= limit {
+			continue
+		}
+		if guarded == nil {
+			guarded = make([]string, len(batch))
+			copy(guarded, batch)
+		}
+		guarded[i] = truncateUTF8(text, limit)
+	}
+	if guarded == nil {
+		return batch, false
+	}
+	return guarded, true
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func (a *Adapter) runtimeContextTokens() int {
@@ -294,10 +346,11 @@ func (a *Adapter) Embed(ctx context.Context, batch []string) ([][]float32, error
 		}
 	}
 
+	guardedBatch, allowTruncate := a.prepareBatch(batch)
 	reqBody := embedRequest{
 		Model:    a.modelName,
-		Input:    batch,
-		Truncate: false,
+		Input:    guardedBatch,
+		Truncate: allowTruncate,
 		Options:  a.runtimeOptions,
 	}
 	body, err := json.Marshal(reqBody)

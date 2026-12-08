@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/vector/freshness"
 	"github.com/0xmhha/knowledge-system/internal/vector/query"
 	"github.com/0xmhha/knowledge-system/internal/vector/store/sqlitevec"
+	"github.com/0xmhha/knowledge-system/pkg/bm25"
 	"github.com/0xmhha/knowledge-system/pkg/vector/types"
 )
 
@@ -248,7 +250,7 @@ func (s *Server) registerTools() {
 	), s.handleVectorSearch)
 
 	s.mcp.AddTool(mcpgo.NewTool(nsName("context.rerank"),
-		mcpgo.WithDescription("Rerank candidate chunks using BM25 + RRF fusion against the given intent. Input is a list of chunk IDs from a prior vector_search. READ-ONLY."),
+		mcpgo.WithDescription("Rerank candidate chunk IDs against an intent using code- and CJK-aware Okapi BM25 scoring. Input is a list of chunk IDs from a prior vector_search. READ-ONLY."),
 		mcpgo.WithString("intent",
 			mcpgo.Description("Natural-language intent for BM25 scoring."),
 			mcpgo.Required(),
@@ -676,12 +678,136 @@ func (s *Server) handleRerank(ctx context.Context, req mcpgo.CallToolRequest) (*
 
 	args := req.GetArguments()
 	intent, _ := args["intent"].(string)
-	if intent == "" {
+	if strings.TrimSpace(intent) == "" {
 		return mcpgo.NewToolResultError("intent is required"), nil
+	}
+	idsJSON, _ := args["chunk_ids_json"].(string)
+	if strings.TrimSpace(idsJSON) == "" {
+		return mcpgo.NewToolResultError("chunk_ids_json is required"), nil
+	}
+
+	var rawIDs []string
+	if err := json.Unmarshal([]byte(idsJSON), &rawIDs); err != nil {
+		return mcpgo.NewToolResultError(fmt.Sprintf("parse chunk_ids_json: %v", err)), nil
+	}
+	seenID := make(map[string]bool, len(rawIDs))
+	ids := make([]string, 0, len(rawIDs))
+	for _, id := range rawIDs {
+		if id == "" || seenID[id] {
+			continue
+		}
+		seenID[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return jsonResult(map[string]any{
+			"hits":   []query.Hit{},
+			"count":  0,
+			"intent": intent,
+		})
+	}
+
+	outDir := s.engine.OutDir()
+	if outDir == "" {
+		return mcpgo.NewToolResultError("engine has no out directory configured"), nil
+	}
+	dim := s.engine.Manifest().EmbeddingDim
+	if emb := s.engine.Embedder(); emb != nil && emb.Dimension() > 0 {
+		dim = emb.Dimension()
+	}
+	st, err := sqlitevec.OpenReadOnly(filepath.Join(outDir, "vector.db"), dim)
+	if err != nil {
+		return mcpgo.NewToolResultError(fmt.Sprintf("open store: %v", err)), nil
+	}
+	defer func() { _ = st.Close() }()
+
+	chunks, err := st.LookupByIDs(ctx, ids)
+	if err != nil {
+		return mcpgo.NewToolResultError(fmt.Sprintf("lookup chunks: %v", err)), nil
+	}
+	byID := make(map[string]types.Chunk, len(chunks))
+	for _, ch := range chunks {
+		byID[ch.ID] = ch
+	}
+
+	type candEntry struct {
+		chunk   types.Chunk
+		origIdx int
+		score   float64
+	}
+	entries := make([]candEntry, 0, len(chunks))
+	docs := make([]bm25.Document, 0, len(chunks))
+	for idx, id := range ids {
+		ch, ok := byID[id]
+		if !ok {
+			continue
+		}
+		fr := s.filter.Scan(ch.Text)
+		if fr.Status == filter.StatusBlocked {
+			continue
+		}
+		if fr.Status == filter.StatusRedacted {
+			ch.Text = fr.FilteredText
+		}
+		entries = append(entries, candEntry{chunk: ch, origIdx: idx})
+		docs = append(docs, bm25.Document{
+			ID:     ch.ID,
+			Tokens: bm25.Tokenize(ch.SymbolName + " " + ch.File + " " + ch.Text),
+		})
+	}
+	if len(entries) == 0 {
+		return jsonResult(map[string]any{
+			"hits":   []query.Hit{},
+			"count":  0,
+			"intent": intent,
+		})
+	}
+
+	scorer := bm25.NewOkapi()
+	scorer.Index(docs)
+	qTokens := bm25.Tokenize(intent)
+	for i := range entries {
+		entries[i].score = scorer.Score(qTokens, entries[i].chunk.ID)
+	}
+
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].score != entries[j].score {
+			return entries[i].score > entries[j].score
+		}
+		return entries[i].origIdx < entries[j].origIdx
+	})
+
+	hits := make([]query.Hit, len(entries))
+	for rank, e := range entries {
+		c := e.chunk
+		norm := 0.0
+		if e.score > 0 {
+			norm = e.score / (1.0 + e.score)
+		}
+		hits[rank] = query.Hit{
+			ChunkID:  c.ID,
+			Citation: c.Citation(),
+			Snippet:  c.Text,
+			Score: types.HitScore{
+				Normalized: norm,
+				BM25Score:  e.score,
+				VectorRank: e.origIdx + 1,
+				HybridRank: rank + 1,
+			},
+			Language:    c.Language,
+			IsTest:      c.IsTest,
+			Symbol:      c.SymbolName,
+			SymbolKind:  c.SymbolKind,
+			ChunkKind:   c.ChunkKind,
+			CanonicalID: c.CanonicalID,
+			Category:    c.Category,
+			Guidance:    c.Guidance,
+		}
 	}
 
 	return jsonResult(map[string]any{
-		"status": "rerank requires vector_search results — use cks.context.semantic_search for the full pipeline",
+		"hits":   hits,
+		"count":  len(hits),
 		"intent": intent,
 	})
 }

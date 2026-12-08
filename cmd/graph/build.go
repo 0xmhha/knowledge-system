@@ -21,8 +21,9 @@ func newBuildCmd() *cobra.Command {
 	var src, out, outTag, atCommit, dbDsn, filesFrom, policyFile, securityPatternFile, scopePath string
 	var projectID, snapshotID, datasetID, fileManifestDigest, capturePolicyDigest, sourceMode, logicalSrcRoot string
 	var langs, filesFromMain, solInclude, excludes []string
-	var noCache, force, rebuildMetrics, strictValidate, lockPropagation, reflectLinks, failOnParseErrors, v2 bool
-	var temporalDepth int
+	var noCache, force, rebuildMetrics, strictValidate, lockPropagation, reflectLinks, failOnParseErrors, v2, withKnowledge bool
+	var temporalDepth, embedDim, maxGitCommits int
+	var embedder, embedModel, ollamaURL string
 	cmd := &cobra.Command{
 		Use:   "build",
 		Short: "Parse a source tree and produce graph.db",
@@ -52,13 +53,22 @@ func newBuildCmd() *cobra.Command {
 					return fmt.Errorf("--v2 cannot be combined with --files-from or --files-from-main")
 				}
 				return runBuildV2(cmd.Context(), buildV2Options{
-					SrcRoot:   effectiveSrc,
-					OutDir:    effectiveOut,
-					ScopePath: scopePath,
-					Languages: langs,
-					Force:     force,
-					NoCache:   noCache,
+					SrcRoot:       effectiveSrc,
+					OutDir:        effectiveOut,
+					ScopePath:     scopePath,
+					Languages:     langs,
+					Force:         force,
+					NoCache:       noCache,
+					WithKnowledge: withKnowledge,
+					Embedder:      embedder,
+					EmbedModel:    embedModel,
+					EmbedDim:      embedDim,
+					OllamaURL:     ollamaURL,
+					MaxGitCommits: maxGitCommits,
 				})
+			}
+			if withKnowledge {
+				return fmt.Errorf("--with-knowledge requires --v2")
 			}
 
 			if !force && !noCache && graphExists(effectiveOut) {
@@ -211,6 +221,18 @@ func newBuildCmd() *cobra.Command {
 		"exit non-zero if any source file fails to parse (default: skip the file and report the count); use in CI to reject partial graphs")
 	cmd.Flags().BoolVar(&v2, "v2", false,
 		"build CKS v2 normalized graph (graph_v2.db) using the hexagonal SPI frontends and orchestrator")
+	cmd.Flags().BoolVar(&withKnowledge, "with-knowledge", false,
+		"ingest code chunks, multilingual constraints, ADRs, and git history into graph_v2.db (requires --v2)")
+	cmd.Flags().StringVar(&embedder, "embedder", "hash",
+		"embedding backend for --with-knowledge: hash|ollama")
+	cmd.Flags().StringVar(&embedModel, "embed-model", "qwen3-embedding:0.6b",
+		"embedding model name when --embedder=ollama")
+	cmd.Flags().IntVar(&embedDim, "embed-dim", 0,
+		"embedding vector dimension (0 = backend default)")
+	cmd.Flags().StringVar(&ollamaURL, "ollama-url", "http://127.0.0.1:11434",
+		"Ollama HTTP API base URL when --embedder=ollama")
+	cmd.Flags().IntVar(&maxGitCommits, "max-git-commits", 200,
+		"maximum git commits to ingest when --with-knowledge is set")
 	_ = cmd.MarkFlagRequired("src")
 	_ = cmd.MarkFlagRequired("out")
 	return cmd

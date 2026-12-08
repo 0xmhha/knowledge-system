@@ -386,6 +386,23 @@ func formatProvenance(e model.Edge) string {
 	return base
 }
 
+func buildWireConstraints(items []ConstraintItem) []wire.Constraint {
+	wireCons := make([]wire.Constraint, len(items))
+	for i, it := range items {
+		summary := it.Summary
+		if it.DriftStatus == "suspect_drift" {
+			summary = "[drift:suspect_drift] " + summary
+		}
+		wireCons[i] = wire.Constraint{
+			SourceID: it.SourceID,
+			Role:     it.Role,
+			Verified: it.Verified,
+			Summary:  summary,
+		}
+	}
+	return wireCons
+}
+
 // EstimateTokens provides a deterministic BPE-approximated token counter tuned
 // to cl100k_base characteristics.
 func EstimateTokens(text string) int {

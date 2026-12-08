@@ -28,6 +28,14 @@ type Embedder interface {
 	EmbedBatch(ctx context.Context, texts []string) ([][]float32, error)
 }
 
+// QueryEmbedder is an optional Embedder extension for asymmetric embedding
+// models (such as Qwen3-Embedding) whose query representation uses an instruct
+// prompt while passages are embedded raw via Embed.
+type QueryEmbedder interface {
+	Embedder
+	EmbedQuery(ctx context.Context, query string) ([]float32, error)
+}
+
 // LocalHashEmbedder is a zero-external-service deterministic embedder using
 // signed feature hashing over code-aware tokens, character 3-grams, and
 // Hangul/CJK n-grams, L2-normalized to unit length.

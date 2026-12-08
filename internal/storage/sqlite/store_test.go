@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -773,6 +774,478 @@ func setupSeededStoreAt(t *testing.T, dbPath string) *Store {
 	}
 	if err := st.PublishViewGen(vg); err != nil {
 		t.Fatalf("PublishViewGen: %v", err)
+	}
+	return st
+}
+
+func TestStore_IdempotentMigration_V20ToV25(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_v20.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed a legacy v2.0 vector_chunks + chunk_symbol_links schema without v2.5 columns/tables.
+	legacyDDL := `
+CREATE TABLE vector_chunks (
+  chunk_id    TEXT PRIMARY KEY,
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('code', 'summary', 'pr', 'commit', 'adr', 'doc', 'invariant', 'policy')),
+  language    TEXT NOT NULL DEFAULT '',
+  title       TEXT NOT NULL DEFAULT '',
+  body_text   TEXT NOT NULL,
+  verified    INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL DEFAULT 0,
+  embed_model TEXT NOT NULL,
+  dims        INTEGER NOT NULL,
+  vec_f32     BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE chunk_symbol_links (
+  chunk_id   TEXT NOT NULL REFERENCES vector_chunks(chunk_id) ON DELETE CASCADE,
+  symbol_id  TEXT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('defines', 'part_of', 'motivates', 'constrains', 'changes', 'describes', 'tests')),
+  weight     REAL NOT NULL DEFAULT 1.0,
+  provenance TEXT NOT NULL DEFAULT 'deterministic',
+  PRIMARY KEY (chunk_id, symbol_id, role)
+) WITHOUT ROWID;`
+	if _, err := st.DB().Exec(legacyDDL); err != nil {
+		t.Fatalf("seed legacy v2.0 DDL: %v", err)
+	}
+	if _, err := st.DB().Exec(
+		`INSERT INTO vector_chunks (chunk_id, source_kind, language, title, body_text, verified, created_at, embed_model, dims, vec_f32)
+		 VALUES ('legacy:1', 'invariant', 'go', 'LegacyTipCacheInvariant', 'Keep tip cache intact', 1, 1700000000, 'minilm', 2, ?)`,
+		packFloat32s([]float32{0.6, 0.8}),
+	); err != nil {
+		t.Fatalf("insert legacy vector_chunk: %v", err)
+	}
+	if _, err := st.DB().Exec(
+		`INSERT INTO chunk_symbol_links (chunk_id, symbol_id, role, weight, provenance)
+		 VALUES ('legacy:1', 'go:acme/core:(*Pool).Promote', 'constrains', 1.0, 'human_verified')`,
+	); err != nil {
+		t.Fatalf("insert legacy chunk_symbol_link: %v", err)
+	}
+
+	// Run Migrate twice to verify idempotency.
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate (1st): %v", err)
+	}
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate (2nd): %v", err)
+	}
+
+	// Verify all v2.5 columns exist via PRAGMA table_info.
+	rows, err := st.DB().Query(`PRAGMA table_info(vector_chunks)`)
+	if err != nil {
+		t.Fatalf("PRAGMA table_info: %v", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			t.Fatalf("scan table_info: %v", err)
+		}
+		cols[name] = true
+	}
+	_ = rows.Close()
+	for _, wantCol := range []string{
+		"context_prefix", "search_tokens", "source_path", "commit_sha", "pr_number",
+		"valid_from", "valid_until", "superseded_by", "recorded_at", "author_type",
+		"rationale_slot", "linked_code_hash", "drift_status", "vec_int8", "vec_scale",
+	} {
+		if !cols[wantCol] {
+			t.Fatalf("missing migrated column %q in vector_chunks", wantCol)
+		}
+	}
+
+	// Verify pre-existing chunk & link survived upgrade without FK cascade loss.
+	links, err := st.GetLinkedChunksForSymbol("go:acme/core:(*Pool).Promote", nil, 10)
+	if err != nil || len(links) != 1 || links[0].Chunk.ChunkID != "legacy:1" {
+		t.Fatalf("expected legacy link to survive migration, got %+v, err=%v", links, err)
+	}
+	if links[0].Chunk.AuthorType != "deterministic" || links[0].Chunk.DriftStatus != "fresh" {
+		t.Fatalf("expected default author_type/drift_status on migrated row, got %+v", links[0].Chunk)
+	}
+
+	// Verify legacy chunk was backfilled into vector_chunks_fts.
+	hits, err := st.SearchVectorChunksFTS("LegacyTipCacheInvariant", VectorChunkSearchFilter{})
+	if err != nil || len(hits) != 1 || hits[0].ChunkID != "legacy:1" {
+		t.Fatalf("expected backfilled FTS hit for legacy:1, got %+v, err=%v", hits, err)
+	}
+
+	// Verify new source_kind ('incident', 'decision') and new roles work post-migration.
+	if err := st.InsertVectorChunks([]model.VectorChunk{
+		{ChunkID: "inc:1", SourceKind: "incident", Title: "Outage root cause", BodyText: "Nil map panic", EmbedModel: "minilm", VecF32: []float32{0.1, 0.9}},
+		{ChunkID: "dec:1", SourceKind: "decision", Title: "Guard nil map", BodyText: "Always initialize map", EmbedModel: "minilm", VecF32: []float32{0.2, 0.8}},
+	}); err != nil {
+		t.Fatalf("InsertVectorChunks new source_kind: %v", err)
+	}
+	if err := st.InsertChunkSymbolLinks([]model.ChunkSymbolLink{
+		{ChunkID: "inc:1", SymbolID: "go:acme/core:(*Pool).Promote", Role: "fixes_regression"},
+		{ChunkID: "dec:1", SymbolID: "go:acme/core:(*Pool).Promote", Role: "supersedes"},
+		{ChunkID: "dec:1", SymbolID: "go:acme/core:(*Pool).Reset", Role: "warns_against"},
+	}); err != nil {
+		t.Fatalf("InsertChunkSymbolLinks new roles: %v", err)
+	}
+
+	// Verify governance tables exist and accept inserts.
+	if _, err := st.DB().Exec(
+		`INSERT INTO pending_decisions (decision_id, title, body_text, status, created_at) VALUES ('pd-1', 'Use WAL', 'WAL avoids lock contention', 'pending', 1700000000)`,
+	); err != nil {
+		t.Fatalf("insert pending_decisions: %v", err)
+	}
+	if _, err := st.DB().Exec(
+		`INSERT INTO decision_audit_log (decision_id, action, actor, reason, created_at) VALUES ('pd-1', 'proposed', 'agent', 'bench', 1700000001)`,
+	); err != nil {
+		t.Fatalf("insert decision_audit_log: %v", err)
+	}
+}
+
+func TestStore_VectorChunks_Quantization_And_MultilingualFTS(t *testing.T) {
+	st := openMigratedTestStore(t)
+	defer func() { _ = st.Close() }()
+
+	pr42 := 42
+	chunks := []model.VectorChunk{
+		{
+			ChunkID:        "ko:1",
+			SourceKind:     "invariant",
+			Language:       "ko",
+			Title:          "TxPool에서 검증하는 상태 불변식",
+			ContextPrefix:  "core/txpool/pool.go",
+			BodyText:       "Promote 호출 전에 nonce 순서를 검증해야 합니다",
+			Verified:       true,
+			CreatedAt:      1700000100,
+			EmbedModel:     "test-embed",
+			SourcePath:     "core/txpool/pool.go",
+			CommitSHA:      "abc111",
+			PRNumber:       &pr42,
+			RationaleSlot:  "constraint",
+			LinkedCodeHash: "hash-v1",
+			VecF32:         []float32{0.0, 1.27, -0.635, 0.3175},
+		},
+		{
+			ChunkID:    "ja:1",
+			SourceKind: "decision",
+			Language:   "ja",
+			Title:      "policyEvaluatorのロール制限",
+			BodyText:   "管理者ロールの権限検証を必須とする",
+			Verified:   false,
+			CreatedAt:  1700000200,
+			EmbedModel: "test-embed",
+			SourcePath: "auth/policy.go",
+			VecF32:     []float32{0.5, -0.5, 0.25, -0.25},
+		},
+		{
+			ChunkID:    "zh:1",
+			SourceKind: "doc",
+			Language:   "zh",
+			Title:      "缓存校验 CacheValidator 逻辑",
+			BodyText:   "提交前必须执行缓存一致性校验",
+			Verified:   true,
+			CreatedAt:  1700000300,
+			EmbedModel: "test-embed",
+			SourcePath: "cache/validator.go",
+			VecF32:     []float32{-1.0, 0.2, 0.4, 0.8},
+		},
+	}
+	if err := st.InsertVectorChunks(chunks); err != nil {
+		t.Fatalf("InsertVectorChunks: %v", err)
+	}
+
+	// Verify defaults, quantization, and hydration via GetVectorChunksByIDs.
+	got, err := st.GetVectorChunksByIDs([]string{"zh:1", "ko:1", "missing:999"})
+	if err != nil {
+		t.Fatalf("GetVectorChunksByIDs: %v", err)
+	}
+	if len(got) != 2 || got[0].ChunkID != "zh:1" || got[1].ChunkID != "ko:1" {
+		t.Fatalf("GetVectorChunksByIDs order/len mismatch: %+v", got)
+	}
+	ko := got[1]
+	if ko.AuthorType != "deterministic" || ko.DriftStatus != "fresh" {
+		t.Fatalf("unexpected defaults: author=%q drift=%q", ko.AuthorType, ko.DriftStatus)
+	}
+	if ko.ValidFrom != 1700000100 || ko.RecordedAt != 1700000100 {
+		t.Fatalf("unexpected timestamps: valid_from=%d recorded_at=%d", ko.ValidFrom, ko.RecordedAt)
+	}
+	if ko.PRNumber == nil || *ko.PRNumber != 42 {
+		t.Fatalf("PRNumber = %v, want 42", ko.PRNumber)
+	}
+	if len(ko.VecInt8) != 4 || ko.VecScale <= 0 {
+		t.Fatalf("expected quantized VecInt8(len=4) and positive VecScale, got len=%d scale=%v", len(ko.VecInt8), ko.VecScale)
+	}
+	for i, orig := range chunks[0].VecF32 {
+		dequant := float32(ko.VecInt8[i]) * ko.VecScale
+		if diff := math.Abs(float64(orig - dequant)); diff > float64(ko.VecScale)+1e-5 {
+			t.Fatalf("quantization error too large at %d: orig=%v dequant=%v scale=%v", i, orig, dequant, ko.VecScale)
+		}
+	}
+
+	// Verify ListVectorChunkSlabs returns compact INT8 slabs.
+	slabs, err := st.ListVectorChunkSlabs()
+	if err != nil || len(slabs) != 3 {
+		t.Fatalf("ListVectorChunkSlabs = len %d, err=%v; want 3", len(slabs), err)
+	}
+	if slabs[1].ChunkID != "ko:1" || len(slabs[1].VecInt8) != 4 || slabs[1].Dims != 4 {
+		t.Fatalf("unexpected ko:1 slab: %+v", slabs[1])
+	}
+
+	// Multilingual & code-switching FTS queries.
+	cases := []struct {
+		name   string
+		query  string
+		filter VectorChunkSearchFilter
+		wantID string
+	}{
+		{"korean_stem", "검증", VectorChunkSearchFilter{}, "ko:1"},
+		{"korean_code_switch", "TxPool에서 검증", VectorChunkSearchFilter{}, "ko:1"},
+		{"japanese_katakana", "ロール", VectorChunkSearchFilter{}, "ja:1"},
+		{"japanese_code_switch", "policyEvaluator 権限", VectorChunkSearchFilter{}, "ja:1"},
+		{"chinese_bigram", "缓存", VectorChunkSearchFilter{}, "zh:1"},
+		{"chinese_code_switch", "CacheValidator 校验", VectorChunkSearchFilter{}, "zh:1"},
+		{"filter_verified_only", "ロール", VectorChunkSearchFilter{VerifiedOnly: true}, ""},
+		{"filter_source_kind", "검증", VectorChunkSearchFilter{SourceKinds: []string{"invariant"}}, "ko:1"},
+		{"filter_source_kind_miss", "검증", VectorChunkSearchFilter{SourceKinds: []string{"doc"}}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits, err := st.SearchVectorChunksFTS(tc.query, tc.filter)
+			if err != nil {
+				t.Fatalf("SearchVectorChunksFTS(%q): %v", tc.query, err)
+			}
+			if tc.wantID == "" {
+				if len(hits) != 0 {
+					t.Fatalf("expected 0 hits for %q, got %+v", tc.query, hits)
+				}
+				return
+			}
+			if len(hits) == 0 || hits[0].ChunkID != tc.wantID {
+				t.Fatalf("expected top hit %q for %q, got %+v", tc.wantID, tc.query, hits)
+			}
+			if hits[0].Score <= 0 {
+				t.Fatalf("expected positive BM25 score, got %v", hits[0].Score)
+			}
+		})
+	}
+}
+
+func TestStore_VectorChunks_BiTemporal_And_Supersede(t *testing.T) {
+	st := openMigratedTestStore(t)
+	defer func() { _ = st.Close() }()
+
+	if err := st.InsertVectorChunks([]model.VectorChunk{
+		{
+			ChunkID:    "adr:v1",
+			SourceKind: "adr",
+			Title:      "Consensus Timeout Policy",
+			BodyText:   "Timeout is 5s for block validation",
+			CreatedAt:  1000,
+			ValidFrom:  1000,
+			EmbedModel: "m",
+			VecF32:     []float32{1, 0},
+		},
+		{
+			ChunkID:    "adr:v2",
+			SourceKind: "adr",
+			Title:      "Consensus Timeout Policy",
+			BodyText:   "Timeout is 2s for block validation",
+			CreatedAt:  2000,
+			ValidFrom:  2000,
+			EmbedModel: "m",
+			VecF32:     []float32{0.9, 0.1},
+		},
+	}); err != nil {
+		t.Fatalf("InsertVectorChunks: %v", err)
+	}
+	if err := st.SupersedeVectorChunk("adr:v1", "adr:v2", 2000); err != nil {
+		t.Fatalf("SupersedeVectorChunk: %v", err)
+	}
+
+	// Anti-leakage at t=1500: adr:v1 was active, adr:v2 did not exist yet!
+	at1500, err := st.SearchVectorChunksFTS("Consensus Timeout", VectorChunkSearchFilter{AsOfUnix: 1500})
+	if err != nil {
+		t.Fatalf("Search AsOfUnix=1500: %v", err)
+	}
+	if len(at1500) != 1 || at1500[0].ChunkID != "adr:v1" {
+		t.Fatalf("AsOfUnix=1500 = %+v; want [adr:v1]", at1500)
+	}
+
+	// At t=2000: valid_until=2000 excludes adr:v1, valid_from=2000 includes adr:v2.
+	at2000, err := st.SearchVectorChunksFTS("Consensus Timeout", VectorChunkSearchFilter{AsOfUnix: 2000})
+	if err != nil {
+		t.Fatalf("Search AsOfUnix=2000: %v", err)
+	}
+	if len(at2000) != 1 || at2000[0].ChunkID != "adr:v2" {
+		t.Fatalf("AsOfUnix=2000 = %+v; want [adr:v2]", at2000)
+	}
+
+	// Latest (AsOfUnix=0, IncludeSuperseded=false): only adr:v2.
+	latest, err := st.SearchVectorChunksFTS("Consensus Timeout", VectorChunkSearchFilter{})
+	if err != nil {
+		t.Fatalf("Search latest: %v", err)
+	}
+	if len(latest) != 1 || latest[0].ChunkID != "adr:v2" {
+		t.Fatalf("latest = %+v; want [adr:v2]", latest)
+	}
+
+	// IncludeSuperseded=true returns both.
+	all, err := st.SearchVectorChunksFTS("Consensus Timeout", VectorChunkSearchFilter{IncludeSuperseded: true})
+	if err != nil {
+		t.Fatalf("Search IncludeSuperseded: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("IncludeSuperseded = %+v; want 2 hits", all)
+	}
+}
+
+func TestStore_VectorChunks_DriftDetection(t *testing.T) {
+	st := openMigratedTestStore(t)
+	defer func() { _ = st.Close() }()
+
+	symID := "go:acme/core:(*Pool).Promote"
+	supUntil := int64(500)
+	if err := st.InsertVectorChunks([]model.VectorChunk{
+		{ChunkID: "code:1", SourceKind: "code", Title: "Promote", BodyText: "func Promote()", LinkedCodeHash: "hash-old", EmbedModel: "m", VecF32: []float32{1, 0}},
+		{ChunkID: "inv:fresh", SourceKind: "invariant", Title: "Inv1", BodyText: "Must hold", LinkedCodeHash: "hash-old", EmbedModel: "m", VecF32: []float32{1, 0}},
+		{ChunkID: "inv:nohash", SourceKind: "invariant", Title: "Inv2", BodyText: "General rule", LinkedCodeHash: "", EmbedModel: "m", VecF32: []float32{1, 0}},
+		{ChunkID: "dec:sup", SourceKind: "decision", Title: "OldDec", BodyText: "Superseded", LinkedCodeHash: "hash-old", ValidUntil: &supUntil, SupersededBy: "dec:new", DriftStatus: "superseded", EmbedModel: "m", VecF32: []float32{1, 0}},
+	}); err != nil {
+		t.Fatalf("InsertVectorChunks: %v", err)
+	}
+	if err := st.InsertChunkSymbolLinks([]model.ChunkSymbolLink{
+		{ChunkID: "code:1", SymbolID: symID, Role: "defines"},
+		{ChunkID: "inv:fresh", SymbolID: symID, Role: "constrains"},
+		{ChunkID: "inv:nohash", SymbolID: symID, Role: "constrains"},
+		{ChunkID: "dec:sup", SymbolID: symID, Role: "motivates"},
+	}); err != nil {
+		t.Fatalf("InsertChunkSymbolLinks: %v", err)
+	}
+
+	// Same hash marks nothing.
+	n, err := st.MarkDriftSuspectBySymbol(symID, "hash-old")
+	if err != nil || n != 0 {
+		t.Fatalf("MarkDriftSuspectBySymbol(same hash) = (%d, %v); want (0, nil)", n, err)
+	}
+
+	// New hash marks ONLY inv:fresh (not code:1, not inv:nohash, not dec:sup).
+	n, err = st.MarkDriftSuspectBySymbol(symID, "hash-new")
+	if err != nil || n != 1 {
+		t.Fatalf("MarkDriftSuspectBySymbol(new hash) = (%d, %v); want (1, nil)", n, err)
+	}
+
+	chunks, err := st.GetVectorChunksByIDs([]string{"code:1", "inv:fresh", "inv:nohash", "dec:sup"})
+	if err != nil {
+		t.Fatalf("GetVectorChunksByIDs: %v", err)
+	}
+	statusByID := make(map[string]string, len(chunks))
+	for _, ch := range chunks {
+		statusByID[ch.ChunkID] = ch.DriftStatus
+	}
+	if statusByID["inv:fresh"] != "suspect_drift" {
+		t.Fatalf("inv:fresh drift_status = %q; want suspect_drift", statusByID["inv:fresh"])
+	}
+	if statusByID["code:1"] != "fresh" || statusByID["inv:nohash"] != "fresh" || statusByID["dec:sup"] != "superseded" {
+		t.Fatalf("unexpected drift statuses: %+v", statusByID)
+	}
+}
+
+func TestStore_VectorChunks_DeleteByPath_And_PurgeZeroZombies(t *testing.T) {
+	st := openMigratedTestStore(t)
+	defer func() { _ = st.Close() }()
+
+	vg, err := st.BeginViewGen(0, "c1", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+	liveSym := "go:acme/pkg:LiveFunc"
+	deadSym := "go:acme/pkg:DeletedFunc"
+	if err := st.InsertSymbols([]model.Symbol{
+		{
+			ViewGen:       vg,
+			SymbolID:      liveSym,
+			Language:      "go",
+			Kind:          "callable",
+			LangKind:      "Function",
+			Name:          "LiveFunc",
+			SimpleName:    "LiveFunc",
+			QualifiedName: "pkg.LiveFunc",
+			Layer:         model.LayerProduction,
+		},
+	}); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+
+	if err := st.InsertVectorChunks([]model.VectorChunk{
+		{ChunkID: "path:a1", SourceKind: "code", SourcePath: "pkg/a.go", Title: "AlphaNeedle", BodyText: "alpha body", EmbedModel: "m", VecF32: []float32{1, 0}},
+		{ChunkID: "path:b1", SourceKind: "code", SourcePath: "pkg/b.go", Title: "BetaHammer", BodyText: "beta body", EmbedModel: "m", VecF32: []float32{0, 1}},
+		{ChunkID: "code:zombie", SourceKind: "code", SourcePath: "pkg/c.go", Title: "ZombieWidget", BodyText: "deleted func body", EmbedModel: "m", VecF32: []float32{0.5, 0.5}},
+		{ChunkID: "rat:keep", SourceKind: "invariant", SourcePath: "docs/adr.md", Title: "RationaleAnchor", BodyText: "keep rationale even if symbol deleted", EmbedModel: "m", VecF32: []float32{0.3, 0.7}},
+	}); err != nil {
+		t.Fatalf("InsertVectorChunks: %v", err)
+	}
+	if err := st.InsertChunkSymbolLinks([]model.ChunkSymbolLink{
+		{ChunkID: "path:a1", SymbolID: liveSym, Role: "defines"},
+		{ChunkID: "path:b1", SymbolID: liveSym, Role: "defines"},
+		{ChunkID: "code:zombie", SymbolID: deadSym, Role: "defines"},
+		{ChunkID: "rat:keep", SymbolID: deadSym, Role: "constrains"},
+	}); err != nil {
+		t.Fatalf("InsertChunkSymbolLinks: %v", err)
+	}
+
+	// Empty path guard must not delete anything.
+	if n, err := st.DeleteVectorChunksByPath(""); err != nil || n != 0 {
+		t.Fatalf("DeleteVectorChunksByPath(\"\") = (%d, %v); want (0, nil)", n, err)
+	}
+
+	// DeleteVectorChunksByPath removes path:a1 from chunks, FTS, and links.
+	deleted, err := st.DeleteVectorChunksByPath("pkg/a.go")
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteVectorChunksByPath(pkg/a.go) = (%d, %v); want (1, nil)", deleted, err)
+	}
+	if hits, err := st.SearchVectorChunksFTS("AlphaNeedle", VectorChunkSearchFilter{}); err != nil || len(hits) != 0 {
+		t.Fatalf("expected AlphaNeedle removed from FTS, got %+v, err=%v", hits, err)
+	}
+
+	// PurgeDanglingChunkSymbolLinks removes links to deadSym and deletes zombie code chunk (but keeps rationale chunk).
+	purged, err := st.PurgeDanglingChunkSymbolLinks(vg)
+	if err != nil {
+		t.Fatalf("PurgeDanglingChunkSymbolLinks: %v", err)
+	}
+	if purged != 3 {
+		// 2 dangling links (code:zombie, rat:keep) + 1 zombie code chunk (code:zombie) = 3
+		t.Fatalf("PurgeDanglingChunkSymbolLinks = %d; want 3", purged)
+	}
+	if hits, err := st.SearchVectorChunksFTS("ZombieWidget", VectorChunkSearchFilter{}); err != nil || len(hits) != 0 {
+		t.Fatalf("expected ZombieWidget purged from FTS, got %+v, err=%v", hits, err)
+	}
+	remaining, err := st.GetVectorChunksByIDs([]string{"path:a1", "path:b1", "code:zombie", "rat:keep"})
+	if err != nil {
+		t.Fatalf("GetVectorChunksByIDs: %v", err)
+	}
+	if len(remaining) != 2 || remaining[0].ChunkID != "path:b1" || remaining[1].ChunkID != "rat:keep" {
+		t.Fatalf("unexpected remaining chunks after purge: %+v", remaining)
+	}
+
+	// DeleteVectorChunk removes path:b1 cleanly.
+	if err := st.DeleteVectorChunk("path:b1"); err != nil {
+		t.Fatalf("DeleteVectorChunk: %v", err)
+	}
+	if hits, err := st.SearchVectorChunksFTS("BetaHammer", VectorChunkSearchFilter{}); err != nil || len(hits) != 0 {
+		t.Fatalf("expected BetaHammer removed from FTS, got %+v, err=%v", hits, err)
+	}
+}
+
+func openMigratedTestStore(t *testing.T) *Store {
+	t.Helper()
+	st, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := st.Migrate(); err != nil {
+		_ = st.Close()
+		t.Fatalf("Migrate: %v", err)
 	}
 	return st
 }

@@ -255,10 +255,11 @@ func joinCase(parts []string, pascal bool) string {
 // keywords that don't hit real code, so noise is filtered automatically.
 var identifierRE = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]{2,}`)
 
-// extractIdentifiers returns identifier-shaped tokens from text. The result
-// preserves source order so the first identifier the user typed appears
-// first in the candidate list (small but useful signal for tie-breaking
-// after rerank).
+// extractIdentifiers returns identifier-shaped tokens from text, including
+// ASCII identifiers embedded inside code-switching tokens such as
+// "pkceVerifier에서" or "WaveDispatcher에서". The result preserves source
+// order so the first identifier the user typed appears first in the candidate
+// list (small but useful signal for tie-breaking after rerank).
 func extractIdentifiers(text string) []string {
 	matches := identifierRE.FindAllString(text, -1)
 	if matches == nil {
@@ -269,6 +270,10 @@ func extractIdentifiers(text string) []string {
 	// English-only by design.
 	out := make([]string, 0, len(matches))
 	for _, m := range matches {
+		m = strings.TrimRight(m, "_")
+		if len(m) <= 2 {
+			continue
+		}
 		if isStopword(strings.ToLower(m)) {
 			continue
 		}

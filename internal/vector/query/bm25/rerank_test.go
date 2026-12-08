@@ -2,7 +2,9 @@ package bm25
 
 import (
 	"math"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/0xmhha/knowledge-system/pkg/vector/types"
 )
@@ -169,26 +171,45 @@ func TestRerank_RRFFusionMath(t *testing.T) {
 	}
 }
 
-func TestBuildCorpusText_SymbolPlusFirstLine(t *testing.T) {
+func TestBuildCorpusText_SymbolPlusFullBody(t *testing.T) {
 	h := types.Hit{Chunk: types.Chunk{
 		SymbolName: "Server.Listen",
-		Text:       "func (s *Server) Listen(addr string) error {\n  // body\n  return nil\n}\n",
+		Text:       "func (s *Server) Listen(addr string) error {\n  // body comment\n  return nil\n}\n",
 	}}
 	got := BuildCorpusText(h)
-	want := "Server.Listen func (s *Server) Listen(addr string) error {"
+	want := "Server.Listen func (s *Server) Listen(addr string) error {\n  // body comment\n  return nil\n}"
 	if got != want {
 		t.Errorf("BuildCorpusText:\n  got:  %q\n  want: %q", got, want)
 	}
 }
 
-func TestBuildCorpusText_NoSymbolFallsBackToFirstLine(t *testing.T) {
+func TestBuildCorpusText_NoSymbolFallsBackToFullBody(t *testing.T) {
 	h := types.Hit{Chunk: types.Chunk{
 		SymbolName: "",
 		Text:       "# Heading\nbody continues here\n",
 	}}
 	got := BuildCorpusText(h)
-	if got != "# Heading" {
-		t.Errorf("no-symbol fallback should return first line; got %q", got)
+	if got != "# Heading\nbody continues here" {
+		t.Errorf("no-symbol fallback should return trimmed body; got %q", got)
+	}
+}
+
+func TestBuildCorpusText_TruncatesAtMaxCorpusBytesUTF8Safe(t *testing.T) {
+	// 2000 Korean runes = 6000 UTF-8 bytes (> MaxCorpusBytes=4096).
+	longKR := strings.Repeat("합", 2000)
+	h := types.Hit{Chunk: types.Chunk{
+		SymbolName: "Consensus",
+		Text:       longKR,
+	}}
+	got := BuildCorpusText(h)
+	if len(got) > MaxCorpusBytes {
+		t.Errorf("corpus exceeded MaxCorpusBytes: %d > %d", len(got), MaxCorpusBytes)
+	}
+	if !utf8.ValidString(got) {
+		t.Errorf("truncated corpus is not valid UTF-8")
+	}
+	if !strings.HasPrefix(got, "Consensus ") {
+		t.Errorf("truncated corpus missing symbol prefix")
 	}
 }
 
@@ -196,6 +217,54 @@ func TestBuildCorpusText_NoTextReturnsSymbolOnly(t *testing.T) {
 	h := types.Hit{Chunk: types.Chunk{SymbolName: "OrphanSym", Text: ""}}
 	if got := BuildCorpusText(h); got != "OrphanSym" {
 		t.Errorf("symbol-only path; got %q", got)
+	}
+}
+
+func TestRerank_FloorsLowDenseLexicalWinnerAndPreservesOrdering(t *testing.T) {
+	// Candidate 1 has low raw dense score (0.25 < 0.4 DefaultThreshold)
+	// but is the top BM25 match. Candidate 0 has higher dense score (0.75)
+	// and zero lexical matches.
+	c0 := mkHit(0, "AlphaUnrelated", "unrelated body")
+	c0.Score.Normalized = 0.75
+	c1 := mkHit(1, "TxPool", "TxPool validates transactions and checks nonce")
+	c1.Score.Normalized = 0.25
+	c2 := mkHit(2, "TxOther", "unrelated helper")
+	c2.Score.Normalized = 0.20
+
+	cands := []Candidate{
+		{Hit: c0, Corpus: BuildCorpusText(c0)},
+		{Hit: c1, Corpus: BuildCorpusText(c1)},
+		{Hit: c2, Corpus: BuildCorpusText(c2)},
+	}
+
+	got, _ := Rerank(cands, "TxPool에서 validates")
+	if got[0].OriginalIdx != 1 {
+		t.Fatalf("expected TxPool (idx=1) to rank first, got idx=%d", got[0].OriginalIdx)
+	}
+	if got[0].Hit.Score.Normalized < 0.45 {
+		t.Errorf("top lexical winner Score.Normalized = %v, want >= 0.45 (threshold safe)", got[0].Hit.Score.Normalized)
+	}
+	if got[0].Hit.Score.Normalized <= got[1].Hit.Score.Normalized {
+		t.Errorf("score ordering broken: top1 (%v) <= top2 (%v)",
+			got[0].Hit.Score.Normalized, got[1].Hit.Score.Normalized)
+	}
+}
+
+func TestRerank_BodyMatchContributesToReranking(t *testing.T) {
+	// Neither symbol name mentions "quorum", only the body of idx=1 does.
+	c0 := mkHit(0, "Alpha", "func Alpha() {\n  return\n}")
+	c1 := mkHit(1, "Beta", "func Beta() {\n  // 합의 알고리즘 quorum 체크\n  checkQuorum()\n}")
+	c2 := mkHit(2, "Gamma", "func Gamma() {\n  // quorum partial\n}")
+
+	cands := []Candidate{
+		{Hit: c0, Corpus: BuildCorpusText(c0)},
+		{Hit: c1, Corpus: BuildCorpusText(c1)},
+		{Hit: c2, Corpus: BuildCorpusText(c2)},
+	}
+
+	got, _ := Rerank(cands, "합의에서 quorum")
+	if got[0].OriginalIdx != 1 {
+		t.Fatalf("expected body-matched Beta (idx=1) to rank first, got idx=%d", got[0].OriginalIdx)
 	}
 }
 

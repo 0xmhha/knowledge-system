@@ -140,6 +140,11 @@ func (c ModelConfig) DefaultModelDir() (string, error) {
 // DefaultModelName is used when no model is explicitly specified.
 const DefaultModelName = "bge-m3"
 
+// RecommendedDefaultModel is the recommended model for Ollama-backed
+// deployments, providing strong multilingual code, ADR, incident, and history
+// retrieval with a 32K context window.
+const RecommendedDefaultModel = "qwen3-embedding:0.6b"
+
 // models is the global model catalog.
 var models = map[string]ModelConfig{
 	"bge-large-en-v1.5": {
@@ -234,6 +239,23 @@ var models = map[string]ModelConfig{
 		QueryInstruct: qwen3CodeInstruct,
 		KnownDims:     []int{512, 1024, 2560},
 	},
+	"qwen3-embedding:8b": {
+		Name:          "qwen3-embedding:8b",
+		Dim:           4096,
+		MaxInput:      32768,
+		Normalize:     "l2",
+		Pooling:       PoolingLastToken,
+		QueryInstruct: qwen3CodeInstruct,
+		KnownDims:     []int{512, 1024, 2048, 4096},
+	},
+	"snowflake-arctic-embed2": {
+		Name:      "snowflake-arctic-embed2",
+		Dim:       1024,
+		MaxInput:  8192,
+		Normalize: "l2",
+		Pooling:   PoolingCLS,
+		KnownDims: []int{256, 1024},
+	},
 }
 
 // KnownDims returns a model's standard MRL truncation dimensions (ascending,
@@ -249,8 +271,8 @@ func KnownDims(modelName string) []int {
 // qwen3CodeInstruct is the query-side task description for Qwen3-Embedding on a
 // code corpus. Qwen3 prepends "Instruct: {task}\nQuery: {q}" to queries only;
 // passages are embedded raw. The task nudges the query embedding toward
-// code-retrieval intent.
-const qwen3CodeInstruct = "Given a natural-language question about a codebase, retrieve the most relevant code."
+// code, design rationale, ADR, incident, and git history retrieval intent.
+const qwen3CodeInstruct = "Given a software engineering question in any language (Korean, Japanese, Chinese, or English), retrieve the most relevant source code symbols, design rationales, ADRs, incident causes, and git history."
 
 // QueryInstruct returns a model's query-side task instruction, or "" when the
 // model embeds queries and passages symmetrically (no query prefix). Unknown
