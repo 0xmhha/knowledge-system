@@ -1,0 +1,315 @@
+package mcpcli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	mcp "github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/0xmhha/knowledge-system/internal/core/identity"
+	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/internal/core/score"
+	"github.com/0xmhha/knowledge-system/internal/mcp/facade"
+	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
+	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	v2vector "github.com/0xmhha/knowledge-system/internal/storage/vector"
+)
+
+func buildTempV2DB(t *testing.T, dir string) string {
+	t.Helper()
+	dbPath := filepath.Join(dir, "graph_v2.db")
+	st, err := v2sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("v2sqlite.Open(%s): %v", dbPath, err)
+	}
+	if err := st.Migrate(); err != nil {
+		_ = st.Close()
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "serve-v2-test", false)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	src := "package demo\n\nfunc ServeCheck() int { return 42 }\n"
+	fID := identity.FileID(vg, "pkg/demo/serve.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fID, ViewGen: vg, FilePath: "pkg/demo/serve.go", Language: "go", Layer: model.LayerProduction, Content: []byte(src)},
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+	postings := make(map[[3]byte][]uint32)
+	low := strings.ToLower(src)
+	for i := 0; i <= len(low)-3; i++ {
+		tri := [3]byte{low[i], low[i+1], low[i+2]}
+		if len(postings[tri]) == 0 {
+			postings[tri] = []uint32{0}
+		}
+	}
+	var triRows []v2sqlite.FileTrigram
+	for tri, ids := range postings {
+		triRows = append(triRows, v2sqlite.FileTrigram{ViewGen: vg, Layer: 0, Trigram: tri, PostingRoaring: trigram.EncodePostings(ids)})
+	}
+	if err := st.InsertFileTrigrams(triRows); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertFileTrigrams: %v", err)
+	}
+
+	symID := "go:example.com/demo:ServeCheck"
+	syms := []model.Symbol{
+		{
+			SymPK: identity.SymPK(symID), ViewGen: vg, SymbolID: symID,
+			Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "ServeCheck", SimpleName: "ServeCheck", QualifiedName: "demo.ServeCheck",
+			FileID: fID, StartLine: 3, EndLine: 3, Layer: model.LayerProduction,
+			Provenance: model.TierCompilerVerified, Signature: "func ServeCheck() int",
+		},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, nil, score.DefaultReachOptions())); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		_ = st.Close()
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		_ = st.Close()
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	br := v2vector.NewBridge(st, v2vector.NewLocalHashEmbedder(256))
+	if err := br.IndexChunk(context.Background(), model.VectorChunk{
+		ChunkID:     "doc:serve-check",
+		SourceKind:  "doc",
+		Language:    "go",
+		Title:       "ServeCheck invariant",
+		BodyText:    "ServeCheck must always return 42",
+		SourcePath:  "pkg/demo/serve.go",
+		Verified:    true,
+		ValidFrom:   100,
+		RecordedAt:  100,
+		AuthorType:  "human_verified",
+		DriftStatus: "fresh",
+	}, []model.ChunkSymbolLink{
+		{SymbolID: symID, Role: "constrains", Weight: 1.0, Provenance: "human_verified"},
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("IndexChunk: %v", err)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close writable v2 db: %v", err)
+	}
+	return dbPath
+}
+
+func TestServeV2_FlagDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
+	cmd := NewCmd("test-ver")
+
+	if got, err := cmd.Flags().GetString("engine"); err != nil || got != "v1" {
+		t.Fatalf("default --engine = %q, err=%v; want v1", got, err)
+	}
+	if got, err := cmd.Flags().GetBool("compat-v1-tools"); err != nil || got {
+		t.Fatalf("default --compat-v1-tools = %v, err=%v; want false", got, err)
+	}
+	if got, err := cmd.Flags().GetString("embedder"); err != nil || got != "hash" {
+		t.Fatalf("default --embedder = %q, err=%v; want hash", got, err)
+	}
+	if got, err := cmd.Flags().GetString("embed-model"); err != nil || got != v2vector.DefaultOllamaModel {
+		t.Fatalf("default --embed-model = %q, err=%v; want %q", got, err, v2vector.DefaultOllamaModel)
+	}
+	if got, err := cmd.Flags().GetInt("embed-dim"); err != nil || got != 0 {
+		t.Fatalf("default --embed-dim = %d, err=%v; want 0", got, err)
+	}
+	if got, err := cmd.Flags().GetString("ollama-url"); err != nil || got != v2vector.DefaultOllamaEndpoint {
+		t.Fatalf("default --ollama-url = %q, err=%v; want %q", got, err, v2vector.DefaultOllamaEndpoint)
+	}
+
+	// Reject invalid --engine values cleanly.
+	badEngineCmd := NewCmd("")
+	badEngineCmd.SetArgs([]string{"--engine=v3"})
+	err := badEngineCmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "invalid --engine") {
+		t.Fatalf("expected invalid --engine error, got %v", err)
+	}
+
+	// Reject --engine=v2 without any DB path.
+	noDBCmd := NewCmd("")
+	noDBCmd.SetArgs([]string{"--engine=v2"})
+	err = noDBCmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "requires --v2-db") {
+		t.Fatalf("expected missing db error, got %v", err)
+	}
+
+	// Reject invalid --embedder on v2.
+	dbPath := buildTempV2DB(t, t.TempDir())
+	badEmbCmd := NewCmd("")
+	badEmbCmd.SetArgs([]string{"--engine=v2", "--v2-db=" + dbPath, "--embedder=bogus"})
+	err = badEmbCmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "invalid --embedder") {
+		t.Fatalf("expected invalid --embedder error, got %v", err)
+	}
+}
+
+func TestServeV2_InitServer_7And10Tools(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbPath := buildTempV2DB(t, dir)
+
+	// 1. Without --compat-v1-tools: exactly 7 compact CKX1 tools via --v2-db.
+	srv7, cleanup7, err := initV2Server(v2ServeOptions{
+		V2DBPath: dbPath,
+		Embedder: "hash",
+	})
+	if err != nil {
+		t.Fatalf("initV2Server(7 tools): %v", err)
+	}
+	defer func() {
+		if cerr := cleanup7(); cerr != nil {
+			t.Errorf("cleanup7: %v", cerr)
+		}
+	}()
+	if got := len(srv7.ListTools()); got != 7 {
+		t.Fatalf("7-tool mode registered %d tools, want 7", got)
+	}
+	for _, name := range facade.ToolNames() {
+		if srv7.GetTool(name) == nil {
+			t.Fatalf("missing compact tool %q", name)
+		}
+	}
+	for _, cname := range facade.CompatV1ToolNames() {
+		if srv7.GetTool(cname) != nil {
+			t.Fatalf("compat tool %q should NOT be registered when --compat-v1-tools=false", cname)
+		}
+	}
+
+	// 2. With --compat-v1-tools via --dataset fallback: 10 tools (7 + 3).
+	srv10, cleanup10, err := initV2Server(v2ServeOptions{
+		DatasetDir:    dir,
+		Embedder:      "hash",
+		CompatV1Tools: true,
+	})
+	if err != nil {
+		t.Fatalf("initV2Server(10 tools via --dataset): %v", err)
+	}
+	defer func() {
+		if cerr := cleanup10(); cerr != nil {
+			t.Errorf("cleanup10: %v", cerr)
+		}
+	}()
+	if got := len(srv10.ListTools()); got != 10 {
+		t.Fatalf("compat mode registered %d tools, want 10", got)
+	}
+	for _, cname := range facade.CompatV1ToolNames() {
+		if srv10.GetTool(cname) == nil {
+			t.Fatalf("missing compat tool %q", cname)
+		}
+	}
+
+	// 3. --ckg fallback pointing to graph_v2.db works as well.
+	srvCKG, cleanupCKG, err := initV2Server(v2ServeOptions{
+		CKGPath:  dbPath,
+		Embedder: "hash",
+	})
+	if err != nil {
+		t.Fatalf("initV2Server(--ckg fallback): %v", err)
+	}
+	if err := cleanupCKG(); err != nil {
+		t.Fatalf("cleanupCKG: %v", err)
+	}
+	if len(srvCKG.ListTools()) != 7 {
+		t.Fatalf("expected 7 tools via --ckg fallback")
+	}
+
+	// Execute a compat tool on srv10 to verify end-to-end query execution.
+	req := mcp.CallToolRequest{}
+	req.Params.Name = facade.CompatToolGetForTaskV2
+	req.Params.Arguments = map[string]any{"task": "ServeCheck"}
+	res, err := srv10.GetTool(facade.CompatToolGetForTaskV2).Handler(context.Background(), req)
+	if err != nil || res.IsError {
+		t.Fatalf("compat get_for_task_v2 failed: err=%v res=%+v", err, res)
+	}
+	txt := res.Content[0].(mcp.TextContent).Text
+	if !strings.Contains(txt, "ServeCheck") || !strings.Contains(txt, `"engine":"v2"`) {
+		t.Fatalf("unexpected get_for_task_v2 payload: %s", txt)
+	}
+}
+
+func TestServeV2_CommandFlagParsingAndStdioRoundTrip(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbPath := buildTempV2DB(t, dir)
+
+	// Send MCP initialize + tools/list over stdio pipes to NewCmd with --engine=v2 --compat-v1-tools.
+	inReader, inWriter := io.Pipe()
+	var outBuf bytes.Buffer
+
+	cmd := NewCmd("v2-test")
+	cmd.SetIn(inReader)
+	cmd.SetOut(&outBuf)
+	cmd.SetArgs([]string{
+		"--engine=v2",
+		"--v2-db=" + dbPath,
+		"--embedder=hash",
+		"--compat-v1-tools",
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.ExecuteContext(context.Background())
+	}()
+
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}` + "\n"
+	listReq := `{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n"
+	if _, err := io.WriteString(inWriter, initReq+listReq); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_ = inWriter.Close()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("cmd.ExecuteContext: %v", err)
+	}
+
+	scanner := bufio.NewScanner(&outBuf)
+	var listResp struct {
+		ID     int `json:"id"`
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	foundList := false
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		var probe struct {
+			ID int `json:"id"`
+		}
+		if err := json.Unmarshal(line, &probe); err == nil && probe.ID == 2 {
+			if err := json.Unmarshal(line, &listResp); err != nil {
+				t.Fatalf("unmarshal tools/list response: %v", err)
+			}
+			foundList = true
+		}
+	}
+	if !foundList {
+		t.Fatalf("did not receive tools/list response; stdout:\n%s", outBuf.String())
+	}
+	if len(listResp.Result.Tools) != 10 {
+		t.Fatalf("tools/list count = %d, want 10", len(listResp.Result.Tools))
+	}
+}
