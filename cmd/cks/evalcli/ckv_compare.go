@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/0xmhha/knowledge-system/eval/ckvgolden"
+	"github.com/0xmhha/knowledge-system/pkg/vector/embed/ollama"
 )
 
 func newCKVCompareCmd() *cobra.Command {
@@ -87,8 +88,8 @@ func newCKVCompareCmd() *cobra.Command {
 	cmd.Flags().StringVar(&splitsRaw, "splits", "dev+tune", "splits to evaluate (dev, tune, holdout, dev+tune, all)")
 	cmd.Flags().StringVar(&armsRaw, "arms", "all", "comma-separated arms to run (all, arm0_grep, arm1_fts, arm2_dense, arm3_baseline, arm4_ckv_v2, arm5_cks_v2)")
 	cmd.Flags().StringVar(&embedder, "embedder", "hash", "dense embedder backend (hash|ollama)")
-	cmd.Flags().StringVar(&ollamaModel, "ollama-model", "bge-m3", "Ollama model name when --embedder=ollama")
-	cmd.Flags().IntVar(&embedDim, "embed-dim", 0, "optional embedding dimension (MRL truncation for Ollama or dim for hash)")
+	cmd.Flags().StringVar(&ollamaModel, "ollama-model", ollama.DefaultModel, "Ollama model name when --embedder=ollama (default: qwen3-embedding:0.6b; recommended high-precision: qwen3-embedding:4b with --embed-dim 512)")
+	cmd.Flags().IntVar(&embedDim, "embed-dim", 0, "optional embedding dimension (MRL truncation for Ollama, e.g. 512 for qwen3-embedding:4b, or dim for hash)")
 	cmd.Flags().StringVar(&ollamaURL, "ollama-url", "", "Ollama API endpoint URL (empty = default/CKV_OLLAMA_ENDPOINT)")
 	cmd.Flags().BoolVar(&enableRerank, "rerank", false, "enable CrossFeatureReranker on arm4_ckv_v2 and arm5_cks_v2")
 	cmd.Flags().StringVar(&outputPath, "output", "-", "output file path ('-' for stdout)")

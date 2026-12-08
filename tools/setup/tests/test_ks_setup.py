@@ -294,7 +294,7 @@ class PreflightTests(unittest.TestCase):
 
     def test_ollama(self):
         o = Options(src=Path("/s"), out=Path("/d"), name="x")
-        tags = {"models": [{"name": "bge-m3:latest"}]}
+        tags = {"models": [{"name": "qwen3-embedding:0.6b"}]}
         fake = lambda url: {"version": "0.9"} if url.endswith("/api/version") else tags  # noqa: E731
         self.assertTrue(all(c.ok for c in preflight.check_ollama(o, fake)))
         tags["models"] = []

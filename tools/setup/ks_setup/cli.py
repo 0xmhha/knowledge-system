@@ -13,7 +13,17 @@ from pathlib import Path
 from typing import List, Optional
 
 from .pack import PATH_FLAGS
-from .options import DEFAULT_DIM, DEFAULT_MODEL, DEFAULT_OLLAMA, DEFAULT_PORT, Options, expand, slug
+from .options import (
+    DEFAULT_DIM,
+    DEFAULT_MODEL,
+    DEFAULT_OLLAMA,
+    DEFAULT_PORT,
+    HIGH_PRECISION_DIM,
+    HIGH_PRECISION_MODEL,
+    Options,
+    expand,
+    slug,
+)
 from .pipeline import Pipeline, new_run
 from .ui import PlainView, header_rows
 
@@ -35,8 +45,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--graph-only", action="store_true", help="build only the graph index; no Ollama needed")
     p.add_argument("--embedder", choices=["ollama", "mock"], default="ollama",
                    help="embedding backend; mock produces a dataset that cannot answer semantic queries (default ollama)")
-    p.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama embedding model (default {DEFAULT_MODEL})")
-    p.add_argument("--embed-dim", type=int, default=DEFAULT_DIM, help=f"embedding dimension (default {DEFAULT_DIM})")
+    p.add_argument("--model", default=DEFAULT_MODEL,
+                   help=f"Ollama embedding model (default {DEFAULT_MODEL}; recommended high-precision: {HIGH_PRECISION_MODEL} with --embed-dim {HIGH_PRECISION_DIM})")
+    p.add_argument("--embed-dim", type=int, default=DEFAULT_DIM,
+                   help=f"embedding dimension (default {DEFAULT_DIM}; recommended high-precision: {HIGH_PRECISION_DIM} with {HIGH_PRECISION_MODEL})")
     p.add_argument("--ollama-url", default=DEFAULT_OLLAMA, help=f"Ollama endpoint (default {DEFAULT_OLLAMA})")
     p.add_argument("--source-mode", choices=["committed", "working-tree"], default="committed",
                    help="index the committed HEAD (reproducible) or include uncommitted edits (default committed)")

@@ -136,7 +136,7 @@ def main():
         rebuilt_config = scratch / 'rebuilt-mcp.yaml'
         run([str(CURRENT / 'cks'), 'mcp', 'gen-config', '--dataset-dir', str(dataset / 'current'), '--source-root', str(source), '--sanitize-rules', str(CURRENT / 'policies/sanitization_rules.yaml'), '--out', str(rebuilt_config)], output=scratch / 'rebuilt-config.log')
         prepare_config(rebuilt_config)
-        raw = rebuilt_config.read_text().replace('provider: ""', 'provider: mock').replace('embed_model: bge-m3', 'embed_model: mock-feature-hash-v1')
+        raw = rebuilt_config.read_text().replace('provider: ""', 'provider: mock').replace('embed_model: qwen3-embedding:0.6b', 'embed_model: mock-feature-hash-v1')
         rebuilt_config.write_text(raw)
         requests = scratch / 'requests.json'
         requests.write_text(json.dumps({'schema_version': 1, 'requests': [{'id': 'rebuilt-v2', 'tool': 'cks.context.get_for_task_v2', 'arguments': {'prompt': 'Where is Alpha implemented?'}}]}) + '\n')

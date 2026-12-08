@@ -48,7 +48,7 @@ p = Path(sys.argv[1])
 s = p.read_text()
 for before, after in (
     ('provider: ""', 'provider: mock'),
-    ('embed_model: bge-m3', 'embed_model: mock-feature-hash-v1'),
+    ('embed_model: qwen3-embedding:0.6b', 'embed_model: mock-feature-hash-v1'),
     ('mcp_stdio: false', 'mcp_stdio: true'),
     ('transport: http', 'transport: stdio'),
 ):

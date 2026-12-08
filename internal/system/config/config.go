@@ -185,8 +185,10 @@ type CKVConfig struct {
 	// TimeoutMS is unused by the in-process query path (kept for config
 	// back-compat; the subprocess call timeout it bounded no longer exists).
 	TimeoutMS int `yaml:"timeout_ms"`
-	// EmbedModel is the Ollama model name (e.g. "bge-m3") used to construct
-	// the in-process embedder. Must match the model the index was built with.
+	// EmbedModel is the Ollama model name (default: "qwen3-embedding:0.6b";
+	// recommended high-precision: "qwen3-embedding:4b" with EmbedDim=512) used
+	// to construct the in-process embedder. Must match the model the index was
+	// built with.
 	EmbedModel        string `yaml:"embed_model"`
 	EmbedDim          int    `yaml:"embed_dim,omitempty"`
 	QueryPrefixPolicy string `yaml:"query_prefix_policy,omitempty"`

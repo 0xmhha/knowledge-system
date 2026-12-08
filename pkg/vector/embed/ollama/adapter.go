@@ -3,11 +3,13 @@
 // blocked) or when the user prefers Ollama's model management.
 //
 // Prerequisites: Ollama running locally (ollama serve) with the
-// desired model pulled (ollama pull bge-m3).
+// desired model pulled (ollama pull qwen3-embedding:0.6b).
 //
 // Usage:
 //
-//	ckv build --embedder=ollama --model-name=bge-m3 --src ./project
+//	ckv build --embedder=ollama --model-name=qwen3-embedding:0.6b --src ./project
+//	# Recommended high-precision tier (MRL 512d):
+//	ckv build --embedder=ollama --model-name=qwen3-embedding:4b --embed-dim=512 --src ./project
 package ollama
 
 import (
@@ -36,6 +38,19 @@ import (
 // DefaultEndpoint is the default Ollama API base URL.
 // Override with CKV_OLLAMA_ENDPOINT environment variable.
 const DefaultEndpoint = "http://localhost:11434"
+
+// DefaultModel is the project-wide default Ollama embedding model for vector-db
+// indexing and retrieval (native 1024d, 32K context, ~639MB).
+const DefaultModel = "qwen3-embedding:0.6b"
+
+// RecommendedHighPrecisionModel is the recommended high-precision Ollama
+// embedding model, intended to be paired with RecommendedHighPrecisionDim
+// (Matryoshka 512d truncation).
+const RecommendedHighPrecisionModel = "qwen3-embedding:4b"
+
+// RecommendedHighPrecisionDim is the recommended MRL output dimension for
+// RecommendedHighPrecisionModel.
+const RecommendedHighPrecisionDim = 512
 
 // DefaultTimeout bounds every request to the Ollama daemon. Without it a
 // wedged daemon (model loading, stuck GPU) that accepts the connection but
@@ -84,7 +99,7 @@ type Options struct {
 	// ObserveHTTP is optional telemetry, excluded from embedding identity.
 	ObserveHTTP HTTPObserver
 	Endpoint    string        // Ollama API URL (default: http://localhost:11434)
-	ModelName   string        // model name as known to Ollama (e.g. "bge-m3")
+	ModelName   string        // model name as known to Ollama (e.g. "qwen3-embedding:0.6b", high-precision: "qwen3-embedding:4b" with TargetDim=512)
 	Timeout     time.Duration // per-request timeout (default: DefaultTimeout); <=0 uses the default
 	// VerifyTTL, when >0, caches successful internal model identity checks
 	// performed around Embed calls for this duration, avoiding per-call /api/tags

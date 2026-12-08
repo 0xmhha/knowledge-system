@@ -226,9 +226,9 @@ func newBuildCmd() *cobra.Command {
 	cmd.Flags().StringVar(&embedder, "embedder", "hash",
 		"embedding backend for --with-knowledge: hash|ollama")
 	cmd.Flags().StringVar(&embedModel, "embed-model", "qwen3-embedding:0.6b",
-		"embedding model name when --embedder=ollama")
+		"embedding model name when --embedder=ollama (default: qwen3-embedding:0.6b; recommended high-precision: qwen3-embedding:4b with --embed-dim 512)")
 	cmd.Flags().IntVar(&embedDim, "embed-dim", 0,
-		"embedding vector dimension (0 = backend default)")
+		"embedding vector dimension (0 = backend default; recommended high-precision: 512 with qwen3-embedding:4b)")
 	cmd.Flags().StringVar(&ollamaURL, "ollama-url", "http://127.0.0.1:11434",
 		"Ollama HTTP API base URL when --embedder=ollama")
 	cmd.Flags().IntVar(&maxGitCommits, "max-git-commits", 200,

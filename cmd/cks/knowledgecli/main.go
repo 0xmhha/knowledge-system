@@ -120,8 +120,8 @@ func newApproveCmd() *cobra.Command {
 	cmd.Flags().StringVar(&approver, "approver", "", "human reviewer/approver identity (required)")
 	cmd.Flags().StringVar(&note, "note", "", "optional approval note")
 	cmd.Flags().StringVar(&embedKind, "embedder", "hash", "embedder backend (hash|ollama)")
-	cmd.Flags().StringVar(&embedModel, "embed-model", vector.DefaultOllamaModel, "Ollama embedding model name when --embedder=ollama")
-	cmd.Flags().IntVar(&embedDim, "embed-dim", 0, "embedding dimension (0 = default)")
+	cmd.Flags().StringVar(&embedModel, "embed-model", vector.DefaultOllamaModel, "Ollama embedding model name when --embedder=ollama (default: qwen3-embedding:0.6b; recommended high-precision: qwen3-embedding:4b with --embed-dim 512)")
+	cmd.Flags().IntVar(&embedDim, "embed-dim", 0, "embedding dimension (0 = native Ollama dim or backend default; recommended high-precision: 512 with qwen3-embedding:4b)")
 	cmd.Flags().StringVar(&ollamaURL, "ollama-url", vector.DefaultOllamaEndpoint, "Ollama API base URL when --embedder=ollama")
 	return cmd
 }

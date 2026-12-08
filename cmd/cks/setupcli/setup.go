@@ -4,7 +4,10 @@
 // scripts that used to encode this sequence.
 //
 //	knowledge-setup --src /path/to/repo --out /path/to/dataset \
-//	    --embedder ollama --model-name bge-m3
+//	    --embedder ollama --model-name qwen3-embedding:0.6b
+//	# Recommended high-precision tier (MRL 512d):
+//	knowledge-setup --src /path/to/repo --out /path/to/dataset \
+//	    --embedder ollama --model-name qwen3-embedding:4b --embed-dim 512
 //
 // The graph build is cold every time (it parses every file), so the same
 // command serves both first-time setup and refresh runs.

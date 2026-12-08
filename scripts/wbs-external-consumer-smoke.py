@@ -139,7 +139,7 @@ def main():
     config=out/'pinned-mcp.yaml'
     run('pinned-config',[stage/'cks','mcp','gen-config','--dataset-dir',dataset/'current','--source-root',src,'--sanitize-rules',stage/'policies/sanitization_rules.yaml','--out',config])
     text=config.read_text()
-    for old,new in [('provider: ""','provider: mock'),('embed_model: bge-m3','embed_model: mock-feature-hash-v1'),('mcp_stdio: false','mcp_stdio: true'),('transport: http','transport: stdio')]:
+    for old,new in [('provider: ""','provider: mock'),('embed_model: qwen3-embedding:0.6b','embed_model: mock-feature-hash-v1'),('mcp_stdio: false','mcp_stdio: true'),('transport: http','transport: stdio')]:
         if old not in text:raise ValueError('generated fixture config changed: '+old)
         text=text.replace(old,new)
     config.write_text(text)

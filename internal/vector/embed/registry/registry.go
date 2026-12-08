@@ -137,13 +137,25 @@ func (c ModelConfig) DefaultModelDir() (string, error) {
 	return filepath.Join(home, ".cache", "ckv", "models", c.Name), nil
 }
 
-// DefaultModelName is used when no model is explicitly specified.
+// DefaultModelName is the default ONNX/bgeonnx model when no model is explicitly
+// specified (qwen3-embedding entries are Ollama-only without an ONNX export).
 const DefaultModelName = "bge-m3"
 
-// RecommendedDefaultModel is the recommended model for Ollama-backed
-// deployments, providing strong multilingual code, ADR, incident, and history
-// retrieval with a 32K context window.
-const RecommendedDefaultModel = "qwen3-embedding:0.6b"
+// DefaultOllamaModel is the default embedding model for Ollama-backed vector-db
+// indexing and retrieval (native 1024d, 32K context window).
+const DefaultOllamaModel = "qwen3-embedding:0.6b"
+
+// RecommendedDefaultModel is an alias of DefaultOllamaModel retained for callers
+// querying the default Ollama recommendation.
+const RecommendedDefaultModel = DefaultOllamaModel
+
+// RecommendedHighPrecisionModel is the recommended high-precision Ollama model,
+// paired with RecommendedHighPrecisionDim (MRL 512d truncation).
+const RecommendedHighPrecisionModel = "qwen3-embedding:4b"
+
+// RecommendedHighPrecisionDim is the recommended MRL dimension for
+// RecommendedHighPrecisionModel.
+const RecommendedHighPrecisionDim = 512
 
 // models is the global model catalog.
 var models = map[string]ModelConfig{

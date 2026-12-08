@@ -10,10 +10,19 @@ func TestLookup_DefaultAndRecommendedExist(t *testing.T) {
 	if DefaultModelName != "bge-m3" {
 		t.Errorf("DefaultModelName = %q, want bge-m3", DefaultModelName)
 	}
+	if DefaultOllamaModel != "qwen3-embedding:0.6b" {
+		t.Errorf("DefaultOllamaModel = %q, want qwen3-embedding:0.6b", DefaultOllamaModel)
+	}
 	if RecommendedDefaultModel != "qwen3-embedding:0.6b" {
 		t.Errorf("RecommendedDefaultModel = %q, want qwen3-embedding:0.6b", RecommendedDefaultModel)
 	}
-	for _, name := range []string{DefaultModelName, RecommendedDefaultModel} {
+	if RecommendedHighPrecisionModel != "qwen3-embedding:4b" {
+		t.Errorf("RecommendedHighPrecisionModel = %q, want qwen3-embedding:4b", RecommendedHighPrecisionModel)
+	}
+	if RecommendedHighPrecisionDim != 512 {
+		t.Errorf("RecommendedHighPrecisionDim = %d, want 512", RecommendedHighPrecisionDim)
+	}
+	for _, name := range []string{DefaultModelName, DefaultOllamaModel, RecommendedDefaultModel, RecommendedHighPrecisionModel} {
 		cfg, err := Lookup(name)
 		if err != nil {
 			t.Fatalf("Lookup(%q): %v", name, err)
@@ -24,6 +33,20 @@ func TestLookup_DefaultAndRecommendedExist(t *testing.T) {
 		if cfg.Dim <= 0 {
 			t.Errorf("Dim = %d, want > 0", cfg.Dim)
 		}
+	}
+	hpCfg, err := Lookup(RecommendedHighPrecisionModel)
+	if err != nil {
+		t.Fatalf("Lookup(%q): %v", RecommendedHighPrecisionModel, err)
+	}
+	foundDim := false
+	for _, d := range hpCfg.KnownDims {
+		if d == RecommendedHighPrecisionDim {
+			foundDim = true
+			break
+		}
+	}
+	if !foundDim {
+		t.Errorf("RecommendedHighPrecisionDim %d not in %s KnownDims %v", RecommendedHighPrecisionDim, hpCfg.Name, hpCfg.KnownDims)
 	}
 }
 

@@ -57,7 +57,7 @@ def mcp_config(name, root):
     cfg = out / (name + '.yaml')
     run(name + '-config', [bins / 'cks', 'mcp', 'gen-config', '--dataset-dir', root / 'current', '--source-root', src, '--sanitize-rules', bins / 'policies/sanitization_rules.yaml', '--out', cfg])
     s = cfg.read_text()
-    for before, after in [('provider: ""', 'provider: mock'), ('embed_model: bge-m3', 'embed_model: mock-feature-hash-v1'), ('mcp_stdio: false', 'mcp_stdio: true'), ('transport: http', 'transport: stdio')]:
+    for before, after in [('provider: ""', 'provider: mock'), ('embed_model: qwen3-embedding:0.6b', 'embed_model: mock-feature-hash-v1'), ('mcp_stdio: false', 'mcp_stdio: true'), ('transport: http', 'transport: stdio')]:
         assert before in s
         s = s.replace(before, after)
     cfg.write_text(s)

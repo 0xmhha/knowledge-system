@@ -72,15 +72,20 @@ python3 --version
 # if absent: brew install python@3.12   (or: sudo apt install python3)
 ```
 
-### Ollama with the bge-m3 model
+### Ollama with the qwen3-embedding model
 
 Embeddings for the vector index. Skip this if you only build graph
 indexes (`cks setup --skip-vector`).
 
+- **Default**: `qwen3-embedding:0.6b` (native `1024d`, 32K context, ~639MB)
+- **Recommended high-precision**: `qwen3-embedding:4b` with Matryoshka `512d` (`--embed-dim 512`, ~2.5GB)
+
 ```sh
 brew install --cask ollama          # see the caveat below
 ollama serve &                      # if not already running
-ollama pull bge-m3
+ollama pull qwen3-embedding:0.6b    # default
+# optional high-precision tier (use with --model-name qwen3-embedding:4b --embed-dim 512):
+# ollama pull qwen3-embedding:4b
 ```
 
 Use a complete Ollama installation that serves the embedding API. Verify the endpoint and model response below rather than inferring capability from the package name.
@@ -89,7 +94,7 @@ Check it answers and returns the expected 1024 dimensions:
 
 ```sh
 curl -fsS localhost:11434/api/version
-curl -fsS localhost:11434/api/embed -d '{"model":"bge-m3","input":"x"}' \
+curl -fsS localhost:11434/api/embed -d '{"model":"qwen3-embedding:0.6b","input":"x"}' \
   | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["embeddings"][0]))'
 # 1024
 ```
@@ -203,7 +208,7 @@ Retrieval changes are judged by the evaluation suite rather than by
 inspection:
 
 ```sh
-make -C system dogfood-eval USE_CKV=1 CKV_EMBEDDER=ollama CKV_MODEL=bge-m3 \
+make -C system dogfood-eval USE_CKV=1 CKV_EMBEDDER=ollama CKV_MODEL=qwen3-embedding:0.6b \
      CKG=$PWD/bin/ckg CKV=$PWD/bin/ckv
 ```
 
