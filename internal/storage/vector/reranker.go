@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
 )
@@ -23,11 +24,12 @@ const DefaultHTTPRerankerTimeout = 10 * time.Second
 
 // RerankCandidate represents a retrieved candidate passed into a Reranker.
 type RerankCandidate struct {
-	ID         string
-	Title      string
-	Body       string
-	BaseScore  float64
-	SourceKind string
+	ID           string
+	Title        string
+	Body         string
+	BaseScore    float64
+	SourceKind   string
+	NegatedTerms []string
 }
 
 // Reranker reorders and rescores a candidate slice against a query.
@@ -68,8 +70,8 @@ func (*NoopReranker) Rerank(ctx context.Context, _ string, candidates []RerankCa
 
 // CrossFeatureReranker is a deterministic zero-dependency reranker combining
 // bm25.Tokenize query-token coverage (with 2.0x title boost), exact identifier
-// matching, and rationale/constraint alignment for "why"/constraint queries,
-// blended as 0.70*BaseScore + 0.30*crossFeature.
+// matching, rationale/constraint alignment for "why"/constraint queries, and
+// negated-term homonym penalties, blended as 0.72*BaseScore + 0.28*crossFeature.
 type CrossFeatureReranker struct{}
 
 var _ Reranker = (*CrossFeatureReranker)(nil)
@@ -91,9 +93,64 @@ func (*CrossFeatureReranker) Rerank(ctx context.Context, query string, candidate
 		return nil, nil
 	}
 
-	qTokens := dedupNonEmptyStrings(bm25.Tokenize(query))
+	rawAllTokens := bm25.Tokenize(query)
+	rawTokenCounts := make(map[string]int, len(rawAllTokens))
+	for _, t := range rawAllTokens {
+		rawTokenCounts[t]++
+	}
+	rawQTokens := dedupNonEmptyStrings(rawAllTokens)
+	fallbackNegTerms := extractNegatedCueTerms(query)
 	qIdents := extractRerankIdentifiers(query)
 	isRationaleQ := isRationaleIntentQuery(query)
+
+	type negPlan struct {
+		matcher  compiledTermMatcher
+		posTerms []string
+		qTokens  []string
+	}
+	planCache := make(map[string]negPlan)
+	getPlan := func(negTerms []string) negPlan {
+		key := strings.Join(negTerms, "\x00")
+		if p, ok := planCache[key]; ok {
+			return p
+		}
+		// Exclude shared homonym headwords that appear in both the positive query
+		// and the negated clause (e.g., "OAuth token ... not fencing token" keeps
+		// only "fencing" in distinctNegTerms, never penalizing "token").
+		negCounts := make(map[string]int, len(negTerms))
+		for _, nt := range negTerms {
+			for _, tok := range bm25.Tokenize(nt) {
+				negCounts[tok]++
+			}
+		}
+		distinctNeg := make([]string, 0, len(negTerms))
+		for _, nt := range negTerms {
+			toks := bm25.Tokenize(nt)
+			if len(toks) == 0 {
+				continue
+			}
+			sharedHeadword := true
+			for _, tok := range toks {
+				if rawTokenCounts[tok] <= negCounts[tok] {
+					sharedHeadword = false
+					break
+				}
+			}
+			if !sharedHeadword {
+				distinctNeg = append(distinctNeg, nt)
+			}
+		}
+		matcher := newTermMatcher(distinctNeg)
+		posTerms := derivePositiveTerms(query, distinctNeg)
+		qTokens := filterTokensExcluding(rawQTokens, matcher.tokens)
+		p := negPlan{
+			matcher:  matcher,
+			posTerms: posTerms,
+			qTokens:  qTokens,
+		}
+		planCache[key] = p
+		return p
+	}
 
 	type scored struct {
 		cand  RerankCandidate
@@ -101,9 +158,25 @@ func (*CrossFeatureReranker) Rerank(ctx context.Context, query string, candidate
 	}
 	ranked := make([]scored, len(candidates))
 	for i, c := range candidates {
+		negTerms := c.NegatedTerms
+		if len(negTerms) == 0 {
+			negTerms = fallbackNegTerms
+		}
+		var plan negPlan
+		qTokens := rawQTokens
+		if len(negTerms) > 0 {
+			plan = getPlan(negTerms)
+			if len(plan.qTokens) > 0 {
+				qTokens = plan.qTokens
+			}
+		}
+
 		cf := computeCrossFeatureScore(c, qTokens, qIdents, isRationaleQ)
 		updated := c
-		updated.BaseScore = 0.70*c.BaseScore + 0.30*cf
+		updated.BaseScore = 0.78*c.BaseScore + 0.22*cf
+		if len(negTerms) > 0 && !plan.matcher.empty() {
+			updated.BaseScore = applyRerankNegationPenalty(updated.BaseScore, c, plan.matcher, plan.posTerms)
+		}
 		ranked[i] = scored{cand: updated, index: i}
 	}
 
@@ -123,6 +196,242 @@ func (*CrossFeatureReranker) Rerank(ctx context.Context, query string, candidate
 		out[i] = ranked[i].cand
 	}
 	return out, nil
+}
+
+func filterTokensExcluding(tokens []string, exclude map[string]struct{}) []string {
+	if len(tokens) == 0 || len(exclude) == 0 {
+		return tokens
+	}
+	out := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if _, drop := exclude[tok]; drop {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func applyRerankNegationPenalty(score float64, c RerankCandidate, negMatcher compiledTermMatcher, posTerms []string) float64 {
+	candText := strings.TrimSpace(c.Title + "\n" + c.Body)
+	if candText == "" {
+		return score
+	}
+	candLower := strings.ToLower(candText)
+	candTokSet := tokenSet(bm25.Tokenize(candText))
+	if !negMatcher.matches(candLower, candTokSet) {
+		return score
+	}
+	posMatched := 0
+	for _, pt := range posTerms {
+		if _, ok := candTokSet[pt]; ok {
+			posMatched++
+		}
+	}
+	// When a candidate matches negated-exclusive homonym qualifiers and has zero
+	// positive domain coverage, apply a crisp 0.45x penalty; otherwise keep a
+	// gentler 0.85x demotion so mixed contrast docs aren't crushed.
+	if posMatched == 0 {
+		return score * 0.45
+	}
+	return score * 0.85
+}
+
+func extractNegatedCueTerms(query string) []string {
+	if strings.TrimSpace(query) == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	addClause := func(clause string) {
+		for _, tok := range bm25.Tokenize(clause) {
+			if tok == "" || rerankNegationStopwords[tok] {
+				continue
+			}
+			if _, dup := seen[tok]; dup {
+				continue
+			}
+			seen[tok] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+
+	// 1. Post-positional negation markers (Korean / Japanese).
+	postMarkers := []struct {
+		text string
+		isKO bool
+		isJA bool
+	}{
+		{text: "제외하고", isKO: true},
+		{text: "제외한", isKO: true},
+		{text: "제외", isKO: true},
+		{text: "말고", isKO: true},
+		{text: "아님", isKO: true},
+		{text: "아니라", isKO: true},
+		{text: "ではなくて", isJA: true},
+		{text: "ではなく", isJA: true},
+		{text: "ではない", isJA: true},
+		{text: "以外", isJA: true},
+	}
+	for i := 0; i < len(query); {
+		matched := false
+		for _, pm := range postMarkers {
+			if !strings.HasPrefix(query[i:], pm.text) {
+				continue
+			}
+			mEnd := i + len(pm.text)
+			if i == 0 {
+				continue
+			}
+			if pm.isKO && mEnd < len(query) {
+				if nr, _ := utf8.DecodeRuneInString(query[mEnd:]); unicode.Is(unicode.Hangul, nr) {
+					continue
+				}
+			}
+			if pm.isJA && mEnd < len(query) && pm.text == "以外" {
+				if nr, _ := utf8.DecodeRuneInString(query[mEnd:]); unicode.Is(unicode.Han, nr) {
+					continue
+				}
+			}
+			clause := extractPreMarkerClause(query[:i])
+			addClause(clause)
+			i = mEnd
+			matched = true
+			break
+		}
+		if !matched {
+			_, size := utf8.DecodeRuneInString(query[i:])
+			if size <= 0 {
+				break
+			}
+			i += size
+		}
+	}
+
+	// 2. Pre-positional negation markers (English / Chinese).
+	lower := strings.ToLower(query)
+	preMarkers := []struct {
+		text    string
+		isASCII bool
+		isNot   bool
+	}{
+		{text: "instead of ", isASCII: true},
+		{text: "rather than ", isASCII: true},
+		{text: "excluding ", isASCII: true},
+		{text: "without ", isASCII: true},
+		{text: "except ", isASCII: true},
+		{text: "not ", isASCII: true, isNot: true},
+		{text: "不是"},
+		{text: "而非"},
+		{text: "除了"},
+	}
+	for i := 0; i < len(lower); {
+		matched := false
+		for _, pm := range preMarkers {
+			if !strings.HasPrefix(lower[i:], pm.text) {
+				continue
+			}
+			if pm.isASCII && i > 0 && isASCIIAlphaNumOrUnderscore(lower[i-1]) {
+				continue
+			}
+			mEnd := i + len(pm.text)
+			if pm.isNot && !isNegationNotContext(lower[:i], lower[mEnd:]) {
+				continue
+			}
+			clause := extractPostMarkerClause(query[mEnd:])
+			addClause(clause)
+			i = mEnd
+			matched = true
+			break
+		}
+		if !matched {
+			_, size := utf8.DecodeRuneInString(lower[i:])
+			if size <= 0 {
+				break
+			}
+			i += size
+		}
+	}
+
+	return out
+}
+
+func extractPreMarkerClause(before string) string {
+	start := 0
+	for idx := len(before) - 1; idx >= 0; idx-- {
+		c := before[idx]
+		if c == ',' || c == ';' || c == '.' || c == '?' || c == '!' || c == '(' || c == '[' || c == ':' {
+			start = idx + 1
+			break
+		}
+	}
+	sub := strings.TrimSpace(before[start:])
+	fields := strings.Fields(sub)
+	if len(fields) > 2 {
+		// Without an explicit clause delimiter, keep only the immediate noun
+		// preceding the post-positional marker (e.g. "JWT 검증 OAuth 말고").
+		if start == 0 {
+			return fields[len(fields)-1]
+		}
+		return strings.Join(fields[len(fields)-2:], " ")
+	}
+	return sub
+}
+
+func extractPostMarkerClause(after string) string {
+	end := len(after)
+	for i, r := range after {
+		if r == ',' || r == ';' || r == '.' || r == '?' || r == '!' || r == ')' || r == ']' || r == ':' {
+			end = i
+			break
+		}
+	}
+	clause := after[:end]
+	clauseLower := strings.ToLower(clause)
+	for _, stopSep := range []string{
+		" and ", " but ", " only ", " use ", " using ",
+		" for ", " in ", " on ", " with ", " when ", " where ", " why ", " how ",
+	} {
+		if idx := strings.Index(clauseLower, stopSep); idx >= 0 && idx < end {
+			end = idx
+		}
+	}
+	return strings.TrimSpace(after[:end])
+}
+
+func isASCIIAlphaNumOrUnderscore(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isNegationNotContext(beforeLower, afterLower string) bool {
+	trimmedBefore := strings.TrimSpace(beforeLower)
+	if trimmedBefore != "" {
+		fields := strings.Fields(trimmedBefore)
+		last := strings.Trim(fields[len(fields)-1], ".,;:!?()[]{}\"'`")
+		switch last {
+		case "do", "does", "did", "must", "should", "would", "could", "can",
+			"will", "is", "are", "was", "were", "has", "have", "had", "may", "might", "why":
+			return false
+		}
+	}
+	trimmedAfter := strings.TrimSpace(afterLower)
+	for _, auxAfter := range []string{"be ", "been ", "being "} {
+		if strings.HasPrefix(trimmedAfter, auxAfter) {
+			return false
+		}
+	}
+	return true
+}
+
+var rerankNegationStopwords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "from": true,
+	"that": true, "this": true, "are": true, "was": true, "were": true,
+	"not": true, "without": true, "except": true, "excluding": true,
+	"instead": true, "rather": true, "than": true, "only": true,
+	"into": true, "about": true, "use": true, "using": true,
+	"말고": true, "아님": true, "제외": true, "제외하고": true, "제외한": true, "아니라": true,
+	"ではなく": true, "ではなくて": true, "ではない": true, "以外": true,
+	"不是": true, "而非": true, "除了": true,
 }
 
 func computeCrossFeatureScore(c RerankCandidate, qTokens, qIdents []string, isRationaleQ bool) float64 {

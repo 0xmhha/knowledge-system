@@ -80,6 +80,7 @@ func NewOllamaEmbedderAdapter(opts OllamaOptions) (*OllamaEmbedderAdapter, error
 		QueryPrefixPolicy: opts.QueryPrefixPolicy,
 		ChunkBudgetBytes:  opts.ChunkBudgetBytes,
 		ObserveHTTP:       opts.ObserveHTTP,
+		VerifyTTL:         verifyTTL,
 	})
 	if err != nil {
 		return nil, err

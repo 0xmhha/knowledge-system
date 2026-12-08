@@ -313,3 +313,168 @@ func TestServeV2_CommandFlagParsingAndStdioRoundTrip(t *testing.T) {
 		t.Fatalf("tools/list count = %d, want 10", len(listResp.Result.Tools))
 	}
 }
+
+func TestServeV2_EnableGovernanceTools_StdioRoundTrip(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbPath := buildTempV2DB(t, dir)
+
+	inReader, inWriter := io.Pipe()
+	var outBuf bytes.Buffer
+
+	cmd := NewCmd("v2-gov-test")
+	cmd.SetIn(inReader)
+	cmd.SetOut(&outBuf)
+	cmd.SetArgs([]string{
+		"--engine=v2",
+		"--v2-db=" + dbPath,
+		"--embedder=hash",
+		"--enable-governance-tools",
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.ExecuteContext(context.Background())
+	}()
+
+	reqs := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_check_intent_conflict","arguments":{"symbol_ids":["go:example.com/demo:ServeCheck"],"proposed_summary":"change ServeCheck return value from 42"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_record_decision","arguments":{"title":"Quarantined ServeCheck ABI rule","body_text":"ServeCheck must keep returning 42 for ABI stability.","rationale_slot":"constraint","symbol_ids":["go:example.com/demo:ServeCheck"],"proposer":"stdio-test"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_rationale","arguments":{"target":"ServeCheck","format":"json"}}}`,
+	}
+	if _, err := io.WriteString(inWriter, strings.Join(reqs, "\n")+"\n"); err != nil {
+		t.Fatalf("write stdin: %v", err)
+	}
+	_ = inWriter.Close()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("cmd.ExecuteContext: %v", err)
+	}
+
+	type rpcToolCallResp struct {
+		ID     int `json:"id"`
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+
+	byID := make(map[int][]byte)
+	scanner := bufio.NewScanner(&outBuf)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := append([]byte(nil), scanner.Bytes()...)
+		var probe struct {
+			ID int `json:"id"`
+		}
+		if err := json.Unmarshal(line, &probe); err == nil && probe.ID != 0 {
+			byID[probe.ID] = line
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan stdout: %v", err)
+	}
+
+	// Verify id=2 tools/list returns 10 tools (7 read-only + 3 governance).
+	listLine, ok := byID[2]
+	if !ok {
+		t.Fatalf("missing tools/list response; stdout:\n%s", outBuf.String())
+	}
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(listLine, &listResp); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	if len(listResp.Result.Tools) != 10 {
+		t.Fatalf("tools/list count = %d, want 10", len(listResp.Result.Tools))
+	}
+	toolSet := make(map[string]bool, len(listResp.Result.Tools))
+	for _, tl := range listResp.Result.Tools {
+		toolSet[tl.Name] = true
+	}
+	for _, want := range append(facade.ToolNames(), facade.GovernanceToolNames()...) {
+		if !toolSet[want] {
+			t.Fatalf("tools/list missing expected tool %q (got=%v)", want, toolSet)
+		}
+	}
+
+	// Verify id=3 code_check_intent_conflict finds doc:serve-check warning.
+	conflictLine, ok := byID[3]
+	if !ok {
+		t.Fatalf("missing code_check_intent_conflict response; stdout:\n%s", outBuf.String())
+	}
+	var conflictRPC rpcToolCallResp
+	if err := json.Unmarshal(conflictLine, &conflictRPC); err != nil {
+		t.Fatalf("unmarshal conflict rpc: %v", err)
+	}
+	if conflictRPC.Error != nil || conflictRPC.Result.IsError || len(conflictRPC.Result.Content) == 0 {
+		t.Fatalf("code_check_intent_conflict failed: %s", string(conflictLine))
+	}
+	var conflictPayload struct {
+		ConflictCount int `json:"conflict_count"`
+		Warnings      []struct {
+			ChunkID string `json:"chunk_id"`
+		} `json:"warnings"`
+	}
+	if err := json.Unmarshal([]byte(conflictRPC.Result.Content[0].Text), &conflictPayload); err != nil {
+		t.Fatalf("unmarshal conflict payload: %v", err)
+	}
+	if conflictPayload.ConflictCount == 0 || conflictPayload.Warnings[0].ChunkID != "doc:serve-check" {
+		t.Fatalf("expected doc:serve-check conflict warning, got %+v", conflictPayload)
+	}
+
+	// Verify id=4 code_record_decision stages in quarantine (pending, active_in_retrieval=false).
+	recLine, ok := byID[4]
+	if !ok {
+		t.Fatalf("missing code_record_decision response; stdout:\n%s", outBuf.String())
+	}
+	var recRPC rpcToolCallResp
+	if err := json.Unmarshal(recLine, &recRPC); err != nil {
+		t.Fatalf("unmarshal record_decision rpc: %v", err)
+	}
+	if recRPC.Error != nil || recRPC.Result.IsError || len(recRPC.Result.Content) == 0 {
+		t.Fatalf("code_record_decision failed: %s", string(recLine))
+	}
+	var recPayload struct {
+		DecisionID        string `json:"decision_id"`
+		Status            string `json:"status"`
+		Quarantined       bool   `json:"quarantined"`
+		ActiveInRetrieval bool   `json:"active_in_retrieval"`
+	}
+	if err := json.Unmarshal([]byte(recRPC.Result.Content[0].Text), &recPayload); err != nil {
+		t.Fatalf("unmarshal record_decision payload: %v", err)
+	}
+	if recPayload.DecisionID == "" || recPayload.Status != "pending" || !recPayload.Quarantined || recPayload.ActiveInRetrieval {
+		t.Fatalf("unexpected quarantine payload: %+v", recPayload)
+	}
+
+	// Verify id=5 code_rationale does NOT leak the quarantined decision before human approval.
+	ratLine, ok := byID[5]
+	if !ok {
+		t.Fatalf("missing code_rationale response; stdout:\n%s", outBuf.String())
+	}
+	var ratRPC rpcToolCallResp
+	if err := json.Unmarshal(ratLine, &ratRPC); err != nil {
+		t.Fatalf("unmarshal code_rationale rpc: %v", err)
+	}
+	if ratRPC.Error != nil || ratRPC.Result.IsError || len(ratRPC.Result.Content) == 0 {
+		t.Fatalf("code_rationale failed: %s", string(ratLine))
+	}
+	if strings.Contains(ratRPC.Result.Content[0].Text, recPayload.DecisionID) {
+		t.Fatalf("quarantined decision %q leaked into code_rationale before approval", recPayload.DecisionID)
+	}
+}

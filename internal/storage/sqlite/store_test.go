@@ -1249,3 +1249,247 @@ func openMigratedTestStore(t *testing.T) *Store {
 	}
 	return st
 }
+
+func TestDecisionAuditLog_AppendOnlyTriggers_And_IdempotentMigrate(t *testing.T) {
+	// 1. Fresh DB via Migrate() enforces append-only triggers.
+	st := openMigratedTestStore(t)
+	defer func() { _ = st.Close() }()
+
+	if _, err := st.DB().Exec(
+		`INSERT INTO pending_decisions (decision_id, title, body_text, status, created_at)
+		 VALUES ('pd-audit-1', 'Audit Test', 'Body', 'pending', 1700000000)`,
+	); err != nil {
+		t.Fatalf("insert pending_decisions: %v", err)
+	}
+	if _, err := st.DB().Exec(
+		`INSERT INTO decision_audit_log (decision_id, action, actor, reason, created_at)
+		 VALUES ('pd-audit-1', 'proposed', 'agent', 'initial', 1700000001)`,
+	); err != nil {
+		t.Fatalf("insert decision_audit_log: %v", err)
+	}
+
+	_, err := st.DB().Exec(`UPDATE decision_audit_log SET action = 'tampered' WHERE decision_id = 'pd-audit-1'`)
+	if err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("expected UPDATE to fail with 'append-only', got err=%v", err)
+	}
+
+	_, err = st.DB().Exec(`DELETE FROM decision_audit_log WHERE decision_id = 'pd-audit-1'`)
+	if err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("expected DELETE to fail with 'append-only', got err=%v", err)
+	}
+
+	// 2. Existing DB that pre-dates triggers gets them idempotently on Migrate().
+	legacyDBPath := filepath.Join(t.TempDir(), "legacy_audit.db")
+	legacySt, err := Open(legacyDBPath)
+	if err != nil {
+		t.Fatalf("Open legacy: %v", err)
+	}
+	defer func() { _ = legacySt.Close() }()
+
+	if _, err := legacySt.DB().Exec(`
+CREATE TABLE pending_decisions (
+  decision_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  body_text TEXT NOT NULL,
+  rationale_slot TEXT NOT NULL DEFAULT '',
+  symbol_ids_json TEXT NOT NULL DEFAULT '[]',
+  supersedes_chunk_id TEXT NOT NULL DEFAULT '',
+  source_path TEXT NOT NULL DEFAULT '',
+  commit_sha TEXT NOT NULL DEFAULT '',
+  proposer TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  conflict_warnings_json TEXT NOT NULL DEFAULT '[]',
+  content_sha256 TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0,
+  reviewed_at INTEGER,
+  reviewer TEXT NOT NULL DEFAULT '',
+  review_note TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
+CREATE TABLE decision_audit_log (
+  audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  decision_id TEXT NOT NULL REFERENCES pending_decisions(decision_id) ON DELETE CASCADE,
+  action TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  content_sha256 TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO pending_decisions (decision_id, title, body_text, status, created_at)
+VALUES ('pd-old', 'Legacy', 'Old body', 'pending', 1700000000);
+INSERT INTO decision_audit_log (decision_id, action, actor, reason, created_at)
+VALUES ('pd-old', 'proposed', 'agent', 'old', 1700000001);
+`); err != nil {
+		t.Fatalf("seed legacy audit tables: %v", err)
+	}
+
+	if err := legacySt.Migrate(); err != nil {
+		t.Fatalf("Migrate (1st) on legacy DB: %v", err)
+	}
+	if err := legacySt.Migrate(); err != nil {
+		t.Fatalf("Migrate (2nd) idempotent on legacy DB: %v", err)
+	}
+
+	if _, err := legacySt.DB().Exec(`UPDATE decision_audit_log SET reason = 'rewritten' WHERE decision_id = 'pd-old'`); err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("expected migrated legacy DB UPDATE to fail with 'append-only', got err=%v", err)
+	}
+	if _, err := legacySt.DB().Exec(`DELETE FROM decision_audit_log WHERE decision_id = 'pd-old'`); err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("expected migrated legacy DB DELETE to fail with 'append-only', got err=%v", err)
+	}
+}
+
+func TestVectorChunks_SearchTokensAlwaysMergeBodyText(t *testing.T) {
+	st := openMigratedTestStore(t)
+	defer func() { _ = st.Close() }()
+
+	if err := st.InsertVectorChunks([]model.VectorChunk{
+		{
+			ChunkID:      "chunk:merged-tokens",
+			SourceKind:   "decision",
+			Title:        "Quorum Check",
+			BodyText:     "Validate cryptographic finality signature before committing block",
+			SearchTokens: "alias_tag",
+			EmbedModel:   "m",
+			VecF32:       []float32{1, 0},
+		},
+	}); err != nil {
+		t.Fatalf("InsertVectorChunks: %v", err)
+	}
+
+	aliasHits, err := st.SearchVectorChunksFTS("alias_tag", VectorChunkSearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchVectorChunksFTS(alias_tag): %v", err)
+	}
+	if len(aliasHits) != 1 || aliasHits[0].ChunkID != "chunk:merged-tokens" {
+		t.Fatalf("expected hit for custom SearchTokens 'alias_tag', got %+v", aliasHits)
+	}
+
+	bodyHits, err := st.SearchVectorChunksFTS("cryptographic finality", VectorChunkSearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchVectorChunksFTS(cryptographic finality): %v", err)
+	}
+	if len(bodyHits) != 1 || bodyHits[0].ChunkID != "chunk:merged-tokens" {
+		t.Fatalf("expected hit for BodyText words 'cryptographic finality', got %+v", bodyHits)
+	}
+}
+
+func TestVectorChunks_BulkFTSSync_NoDuplicates_And_Fast(t *testing.T) {
+	st := openMigratedTestStore(t)
+	defer func() { _ = st.Close() }()
+
+	const totalChunks = 2000
+	batch := make([]model.VectorChunk, totalChunks)
+	for i := 0; i < totalChunks; i++ {
+		body := fmt.Sprintf("pipeline step %d", i)
+		if i == 0 {
+			body = "obsoletealphaonly executes deterministic pipeline step"
+		}
+		batch[i] = model.VectorChunk{
+			ChunkID:    fmt.Sprintf("bulk:%04d", i),
+			SourceKind: "code",
+			Title:      fmt.Sprintf("symbol%04d", i),
+			BodyText:   body,
+			EmbedModel: "m",
+			VecF32:     []float32{1, 0},
+		}
+	}
+
+	startCold := time.Now()
+	if err := st.InsertVectorChunks(batch); err != nil {
+		t.Fatalf("InsertVectorChunks(2000 cold): %v", err)
+	}
+	coldElapsed := time.Since(startCold)
+	t.Logf("InsertVectorChunks 2000 cold elapsed: %v", coldElapsed)
+	if coldElapsed > 10*time.Second {
+		t.Fatalf("cold bulk insert of 2000 chunks took %v (> 10s)", coldElapsed)
+	}
+
+	assertExactFTSCount := func(want int) {
+		t.Helper()
+		var ftsCount, vcCount int
+		if err := st.DB().QueryRow(`SELECT COUNT(*) FROM vector_chunks_fts`).Scan(&ftsCount); err != nil {
+			t.Fatalf("count vector_chunks_fts: %v", err)
+		}
+		if err := st.DB().QueryRow(`SELECT COUNT(*) FROM vector_chunks`).Scan(&vcCount); err != nil {
+			t.Fatalf("count vector_chunks: %v", err)
+		}
+		if vcCount != want || ftsCount != want {
+			t.Fatalf("row count mismatch: vector_chunks=%d vector_chunks_fts=%d, want=%d", vcCount, ftsCount, want)
+		}
+	}
+	assertExactFTSCount(totalChunks)
+
+	// Incremental update of 10 existing chunks must delete old FTS rows only for those 10 and avoid duplicates.
+	updates := make([]model.VectorChunk, 10)
+	for i := 0; i < 10; i++ {
+		body := fmt.Sprintf("updated step %d", i)
+		if i == 0 {
+			body = "refactoredbetaonly replaces previous logic"
+		}
+		updates[i] = model.VectorChunk{
+			ChunkID:    fmt.Sprintf("bulk:%04d", i),
+			SourceKind: "code",
+			Title:      fmt.Sprintf("updated%04d", i),
+			BodyText:   body,
+			EmbedModel: "m",
+			VecF32:     []float32{0, 1},
+		}
+	}
+	startUpd := time.Now()
+	if err := st.InsertVectorChunks(updates); err != nil {
+		t.Fatalf("InsertVectorChunks(10 updates): %v", err)
+	}
+	updElapsed := time.Since(startUpd)
+	t.Logf("InsertVectorChunks 10 updates over 2000 rows elapsed: %v", updElapsed)
+	if updElapsed > 5*time.Second {
+		t.Fatalf("incremental update of 10 chunks took %v (> 5s)", updElapsed)
+	}
+	assertExactFTSCount(totalChunks)
+
+	// Old token for updated chunk 0 should no longer match; new token should match.
+	oldHits, err := st.SearchVectorChunksFTS("obsoletealphaonly", VectorChunkSearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchVectorChunksFTS(old): %v", err)
+	}
+	if len(oldHits) != 0 {
+		t.Fatalf("expected 0 hits for replaced body token, got %+v", oldHits)
+	}
+	newHits, err := st.SearchVectorChunksFTS("refactoredbetaonly", VectorChunkSearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchVectorChunksFTS(new): %v", err)
+	}
+	if len(newHits) != 1 || newHits[0].ChunkID != "bulk:0000" {
+		t.Fatalf("expected [bulk:0000] for updated body token, got %+v", newHits)
+	}
+
+	// Incremental update of >100 existing chunks exercises single-pass FTS rebuild path.
+	bulkUpdates := make([]model.VectorChunk, 120)
+	for i := 0; i < 120; i++ {
+		body := fmt.Sprintf("mass updated step %d", i+100)
+		if i == 50 {
+			body = "massrebuilduniquealpha verified"
+		}
+		bulkUpdates[i] = model.VectorChunk{
+			ChunkID:    fmt.Sprintf("bulk:%04d", i+100),
+			SourceKind: "code",
+			Title:      fmt.Sprintf("massupdated%04d", i+100),
+			BodyText:   body,
+			EmbedModel: "m",
+			VecF32:     []float32{0.5, 0.5},
+		}
+	}
+	if err := st.InsertVectorChunks(bulkUpdates); err != nil {
+		t.Fatalf("InsertVectorChunks(120 updates): %v", err)
+	}
+	assertExactFTSCount(totalChunks)
+
+	massHits, err := st.SearchVectorChunksFTS("massrebuilduniquealpha", VectorChunkSearchFilter{})
+	if err != nil || len(massHits) != 1 || massHits[0].ChunkID != "bulk:0150" {
+		t.Fatalf("expected [bulk:0150] after bulk FTS rebuild path, got %+v, err=%v", massHits, err)
+	}
+
+	// Explicit RebuildVectorChunksFTS preserves exact row count.
+	if err := st.RebuildVectorChunksFTS(); err != nil {
+		t.Fatalf("RebuildVectorChunksFTS: %v", err)
+	}
+	assertExactFTSCount(totalChunks)
+}

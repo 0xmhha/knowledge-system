@@ -69,6 +69,20 @@ type parsedGitHunk struct {
 // file [StartLine, EndLine]. Returns an empty result with nil error when
 // repoRoot is not a git repository or has no commits.
 func IngestGitHistory(ctx context.Context, repoRoot string, symbols []model.Symbol, maxCommits int) (GitIngestResult, error) {
+	return IngestGitHistoryWithExistingParents(ctx, repoRoot, symbols, maxCommits, nil)
+}
+
+// IngestGitHistoryWithExistingParents inspects up to maxCommits commits from
+// repoRoot (identical to IngestGitHistory) and additionally treats existingCRIDs
+// as already-stored parent change_request IDs so incremental ingestions
+// preserve parent edges across batches.
+func IngestGitHistoryWithExistingParents(
+	ctx context.Context,
+	repoRoot string,
+	symbols []model.Symbol,
+	maxCommits int,
+	existingCRIDs map[string]struct{},
+) (GitIngestResult, error) {
 	var res GitIngestResult
 	repoRoot = strings.TrimSpace(repoRoot)
 	if repoRoot == "" {
@@ -106,7 +120,12 @@ func IngestGitHistory(ctx context.Context, repoRoot string, symbols []model.Symb
 		repoName = ""
 	}
 
-	knownCRIDs := make(map[string]struct{}, len(commits))
+	knownCRIDs := make(map[string]struct{}, len(commits)+len(existingCRIDs))
+	for id := range existingCRIDs {
+		if id != "" {
+			knownCRIDs[id] = struct{}{}
+		}
+	}
 	for _, c := range commits {
 		knownCRIDs["commit:"+c.shortSHA] = struct{}{}
 	}

@@ -316,6 +316,7 @@ func NewCmd() *cobra.Command {
 	recordCmd.Flags().StringVar(&reviewReason, "reason", "", "human review reason")
 	reviewCmd.AddCommand(recordCmd)
 	cmd.AddCommand(initCmd, validateCmd, lockCmd, digestCmd, reviewCmd)
+	AddGovernanceCommands(cmd)
 	return cmd
 }
 

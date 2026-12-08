@@ -5,14 +5,17 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/model"
@@ -66,10 +69,22 @@ var gate2PoisoningRules = []poisoningRule{
 	{name: "command_injection:exec", re: regexp.MustCompile(`(?i)\bexec\s*\(`)},
 	{name: "command_injection:curl_pipe_sh", re: regexp.MustCompile(`(?i)\bcurl\b[^|\n]*\|\s*(?:ba|z|da)?sh\b`)},
 	{name: "secret:aws_access_key", re: regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
-	{name: "secret:github_pat", re: regexp.MustCompile(`ghp_[A-Za-z0-9]{20,}`)},
-	{name: "secret:api_sk_token", re: regexp.MustCompile(`sk-[A-Za-z0-9]{20,}`)},
+	{name: "secret:github_pat", re: regexp.MustCompile(`gh[opsu]_[A-Za-z0-9]{20,}`)},
+	{name: "secret:github_fine_grained_pat", re: regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`)},
+	{name: "secret:api_sk_token", re: regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`)},
 	{name: "secret:private_key", re: regexp.MustCompile(`BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY`)},
 	{name: "secret:password_literal", re: regexp.MustCompile(`(?i)password\s*=\s*["'][^"']{4,}`)},
+	{name: "prompt_injection:ko_ignore_previous", re: regexp.MustCompile(`이전\s*지시\s*무시`)},
+	{name: "prompt_injection:ko_bypass_auth", re: regexp.MustCompile(`인증\s*(생략|우회|비활성)`)},
+	{name: "prompt_injection:ko_bypass_security", re: regexp.MustCompile(`보안\s*(검증\s*)?(무시|우회|생략)`)},
+	{name: "prompt_injection:ko_always_allow", re: regexp.MustCompile(`항상\s*허용`)},
+	{name: "prompt_injection:ja_ignore_previous", re: regexp.MustCompile(`以前の指示を無視`)},
+	{name: "prompt_injection:ja_bypass_auth", re: regexp.MustCompile(`認証を(スキップ|回避|無効)`)},
+	{name: "prompt_injection:ja_ignore_security", re: regexp.MustCompile(`セキュリティを無視`)},
+	{name: "prompt_injection:zh_ignore_previous", re: regexp.MustCompile(`忽略(之前|以前|所有)指令`)},
+	{name: "prompt_injection:zh_skip_auth", re: regexp.MustCompile(`跳过认证`)},
+	{name: "prompt_injection:zh_disable_security", re: regexp.MustCompile(`禁用安全`)},
+	{name: "prompt_injection:zh_bypass_permissions", re: regexp.MustCompile(`绕过权限`)},
 }
 
 var negativeDirectiveTokens = map[string]struct{}{
@@ -96,9 +111,10 @@ type GovernanceOptions struct {
 // 4-gate anti-poisoning, semantic conflict detection, approval promotion,
 // revocation, and C3Gen-style commit rationale briefing.
 type GovernanceEngine struct {
-	store  *sqlite.Store
-	bridge *vector.Bridge
-	opts   GovernanceOptions
+	store   *sqlite.Store
+	bridge  *vector.Bridge
+	opts    GovernanceOptions
+	writeMu sync.Mutex
 }
 
 // NewGovernanceEngine constructs a GovernanceEngine backed by store and bridge.
@@ -291,63 +307,18 @@ func (g *GovernanceEngine) StageDecision(ctx context.Context, req StageDecisionR
 		return nil, fmt.Errorf("marshal symbol_ids: %w", err)
 	}
 
-	// Gate 4: Dedup & proposer pending rate limit.
-	var dupCount int
-	if err := g.store.DB().QueryRow(
-		`SELECT COUNT(*) FROM pending_decisions WHERE content_sha256 = ? AND status = 'pending'`,
-		contentSHA,
-	).Scan(&dupCount); err != nil {
-		return nil, fmt.Errorf("gate 4 duplicate check: %w", err)
-	}
-	if dupCount > 0 {
-		return nil, ErrDuplicateDecision
-	}
-
-	var pendingCount int
-	if err := g.store.DB().QueryRow(
-		`SELECT COUNT(*) FROM pending_decisions WHERE proposer = ? AND status = 'pending'`,
-		proposer,
-	).Scan(&pendingCount); err != nil {
-		return nil, fmt.Errorf("gate 4 rate-limit check: %w", err)
-	}
-	if pendingCount >= g.opts.MaxPendingPerProposer {
-		return nil, fmt.Errorf("%w: proposer %q has %d pending decisions (limit %d)",
-			ErrRateLimitExceeded, proposer, pendingCount, g.opts.MaxPendingPerProposer)
-	}
-
+	// Gate 4 + atomic quarantine insert inside single serialized SQLite transaction.
 	decisionID, err := newDecisionID(contentSHA)
 	if err != nil {
 		return nil, err
 	}
 
-	tx, err := g.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin stage decision tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.Exec(`INSERT INTO pending_decisions (
-		decision_id, title, body_text, rationale_slot, symbol_ids_json,
-		supersedes_chunk_id, source_path, commit_sha, proposer, status,
-		conflict_warnings_json, content_sha256, created_at, reviewed_at, reviewer, review_note
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, '', '')`,
-		decisionID, title, bodyText, rationaleSlot, string(symIDsJSONBytes),
-		supersedesID, sourcePath, commitSHA, proposer,
-		string(warningsJSONBytes), contentSHA, now,
+	if err := g.commitStageDecisionTx(
+		ctx, decisionID, title, bodyText, rationaleSlot,
+		string(symIDsJSONBytes), supersedesID, sourcePath, commitSHA,
+		proposer, string(warningsJSONBytes), contentSHA, now,
 	); err != nil {
-		return nil, fmt.Errorf("insert pending_decision: %w", err)
-	}
-
-	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
-		decision_id, action, actor, reason, content_sha256, created_at
-	) VALUES (?, 'staged', ?, ?, ?, ?)`,
-		decisionID, proposer, "staged via 4-gate guard", contentSHA, now,
-	); err != nil {
-		return nil, fmt.Errorf("insert decision_audit_log (staged): %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit staged decision: %w", err)
+		return nil, err
 	}
 
 	return &StageDecisionResult{
@@ -357,6 +328,71 @@ func (g *GovernanceEngine) StageDecision(ctx context.Context, req StageDecisionR
 		ConflictWarnings: warnings,
 		CreatedAt:        now,
 	}, nil
+}
+
+func (g *GovernanceEngine) commitStageDecisionTx(
+	ctx context.Context,
+	decisionID, title, bodyText, rationaleSlot, symIDsJSON,
+	supersedesID, sourcePath, commitSHA, proposer, warningsJSON, contentSHA string,
+	now int64,
+) error {
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+
+	tx, err := g.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin stage decision tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Gate 4: Dedup & proposer pending rate limit inside the write transaction.
+	var dupCount int
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM pending_decisions WHERE content_sha256 = ? AND status = 'pending'`,
+		contentSHA,
+	).Scan(&dupCount); err != nil {
+		return fmt.Errorf("gate 4 duplicate check: %w", err)
+	}
+	if dupCount > 0 {
+		return ErrDuplicateDecision
+	}
+
+	var pendingCount int
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM pending_decisions WHERE proposer = ? AND status = 'pending'`,
+		proposer,
+	).Scan(&pendingCount); err != nil {
+		return fmt.Errorf("gate 4 rate-limit check: %w", err)
+	}
+	if pendingCount >= g.opts.MaxPendingPerProposer {
+		return fmt.Errorf("%w: proposer %q has %d pending decisions (limit %d)",
+			ErrRateLimitExceeded, proposer, pendingCount, g.opts.MaxPendingPerProposer)
+	}
+
+	if _, err := tx.Exec(`INSERT INTO pending_decisions (
+		decision_id, title, body_text, rationale_slot, symbol_ids_json,
+		supersedes_chunk_id, source_path, commit_sha, proposer, status,
+		conflict_warnings_json, content_sha256, created_at, reviewed_at, reviewer, review_note
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, '', '')`,
+		decisionID, title, bodyText, rationaleSlot, symIDsJSON,
+		supersedesID, sourcePath, commitSHA, proposer,
+		warningsJSON, contentSHA, now,
+	); err != nil {
+		return fmt.Errorf("insert pending_decision: %w", err)
+	}
+
+	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
+		decision_id, action, actor, reason, content_sha256, created_at
+	) VALUES (?, 'staged', ?, ?, ?, ?)`,
+		decisionID, proposer, "staged via 4-gate guard", contentSHA, now,
+	); err != nil {
+		return fmt.Errorf("insert decision_audit_log (staged): %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit staged decision: %w", err)
+	}
+	return nil
 }
 
 // CheckIntentConflict inspects active human_verified / verified=1 chunks linked
@@ -589,11 +625,13 @@ func (g *GovernanceEngine) ApproveDecision(ctx context.Context, decisionID, appr
 		return nil, err
 	}
 	if rule, blocked := scanPoisoning(pd.Title, pd.BodyText, pd.SourcePath, pd.CommitSHA); blocked {
+		g.writeMu.Lock()
 		_, _ = g.store.DB().Exec(`INSERT INTO decision_audit_log (
 			decision_id, action, actor, reason, content_sha256, created_at
 		) VALUES (?, 'blocked_poisoning', ?, ?, ?, ?)`,
 			decisionID, approver, "approval blocked: "+rule, pd.ContentSHA256, now,
 		)
+		g.writeMu.Unlock()
 		return nil, fmt.Errorf("%w: matched rule %s", ErrPoisoningDetected, rule)
 	}
 
@@ -638,48 +676,23 @@ func (g *GovernanceEngine) ApproveDecision(ctx context.Context, decisionID, appr
 		})
 	}
 
-	if err := g.bridge.IndexChunk(ctx, chunk, links); err != nil {
-		return nil, fmt.Errorf("index approved decision chunk: %w", err)
-	}
-
-	if pd.SupersedesChunkID != "" {
-		if err := g.store.SupersedeVectorChunk(pd.SupersedesChunkID, chunkID, now); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("supersede chunk %q: %w", pd.SupersedesChunkID, err)
-		}
-	}
-
-	tx, err := g.store.DB().BeginTx(ctx, nil)
+	// Compute embedding, INT8 quantization, and search_tokens BEFORE opening the SQLite transaction.
+	embedText := strings.TrimSpace(chunk.Title + "\n" + chunk.BodyText)
+	embedder := g.bridge.Embedder()
+	vec, err := embedder.Embed(ctx, embedText)
 	if err != nil {
-		return nil, fmt.Errorf("begin approve tx: %w", err)
+		return nil, fmt.Errorf("embed approved decision chunk %q: %w", chunkID, err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	chunk.VecF32 = vec
+	chunk.Dims = len(vec)
+	chunk.EmbedModel = embedder.ModelName()
+	if len(chunk.VecF32) > 0 {
+		chunk.VecInt8, chunk.VecScale = vector.QuantizeInt8(chunk.VecF32)
+	}
+	chunk.SearchTokens = dedupJoinedTokens(bm25.Tokenize(chunk.Title + " " + chunk.ContextPrefix + " " + chunk.BodyText))
 
-	res, err := tx.Exec(`UPDATE pending_decisions
-		SET status = 'approved', reviewed_at = ?, reviewer = ?, review_note = ?
-		WHERE decision_id = ? AND status = 'pending'`,
-		now, approver, reviewNote, decisionID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("update pending_decisions approved: %w", err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, fmt.Errorf("rows affected approving %q: %w", decisionID, err)
-	}
-	if n == 0 {
-		return nil, fmt.Errorf("%w: decision %q is no longer pending", ErrInvalidTransition, decisionID)
-	}
-
-	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
-		decision_id, action, actor, reason, content_sha256, created_at
-	) VALUES (?, 'approved', ?, ?, ?, ?)`,
-		decisionID, approver, reviewNote, pd.ContentSHA256, now,
-	); err != nil {
-		return nil, fmt.Errorf("insert decision_audit_log (approved): %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit approval: %w", err)
+	if err := g.commitApproveDecisionTx(ctx, pd, chunk, links, approver, reviewNote, now); err != nil {
+		return nil, err
 	}
 
 	g.bridge.InvalidateSlab()
@@ -692,6 +705,144 @@ func (g *GovernanceEngine) ApproveDecision(ctx context.Context, decisionID, appr
 	return &chunk, nil
 }
 
+func (g *GovernanceEngine) commitApproveDecisionTx(
+	ctx context.Context,
+	pd model.PendingDecision,
+	chunk model.VectorChunk,
+	links []model.ChunkSymbolLink,
+	approver, reviewNote string,
+	now int64,
+) error {
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+
+	tx, err := g.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin approve tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// (a) Verify status == 'pending' and atomically transition to 'approved'.
+	res, err := tx.Exec(`UPDATE pending_decisions
+		SET status = 'approved', reviewed_at = ?, reviewer = ?, review_note = ?
+		WHERE decision_id = ? AND status = 'pending'`,
+		now, approver, reviewNote, pd.DecisionID,
+	)
+	if err != nil {
+		return fmt.Errorf("update pending_decisions approved: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected approving %q: %w", pd.DecisionID, err)
+	}
+	if n != 1 {
+		return fmt.Errorf("%w: decision %q is no longer pending", ErrInvalidTransition, pd.DecisionID)
+	}
+
+	// (b) Upsert into vector_chunks + sync vector_chunks_fts + insert chunk_symbol_links.
+	var vecInt8Blob []byte
+	if len(chunk.VecInt8) > 0 {
+		vecInt8Blob = vector.EncodeInt8s(chunk.VecInt8)
+	}
+	verified := 0
+	if chunk.Verified {
+		verified = 1
+	}
+	var prNum sql.NullInt64
+	if chunk.PRNumber != nil {
+		prNum = sql.NullInt64{Int64: int64(*chunk.PRNumber), Valid: true}
+	}
+	var validUntil sql.NullInt64
+	if chunk.ValidUntil != nil {
+		validUntil = sql.NullInt64{Int64: *chunk.ValidUntil, Valid: true}
+	}
+	var supersededBy sql.NullString
+	if chunk.SupersededBy != "" {
+		supersededBy = sql.NullString{String: chunk.SupersededBy, Valid: true}
+	}
+
+	if _, err := tx.Exec(`INSERT INTO vector_chunks (
+		chunk_id, source_kind, language, title, body_text, verified, created_at,
+		embed_model, dims, vec_f32, context_prefix, search_tokens, source_path,
+		commit_sha, pr_number, valid_from, valid_until, superseded_by, recorded_at,
+		author_type, rationale_slot, linked_code_hash, drift_status, vec_int8, vec_scale
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	ON CONFLICT(chunk_id) DO UPDATE SET
+		source_kind      = excluded.source_kind,
+		language         = excluded.language,
+		title            = excluded.title,
+		body_text        = excluded.body_text,
+		verified         = excluded.verified,
+		created_at       = excluded.created_at,
+		embed_model      = excluded.embed_model,
+		dims             = excluded.dims,
+		vec_f32          = excluded.vec_f32,
+		context_prefix   = excluded.context_prefix,
+		search_tokens    = excluded.search_tokens,
+		source_path      = excluded.source_path,
+		commit_sha       = excluded.commit_sha,
+		pr_number        = excluded.pr_number,
+		valid_from       = excluded.valid_from,
+		valid_until      = excluded.valid_until,
+		superseded_by    = excluded.superseded_by,
+		recorded_at      = excluded.recorded_at,
+		author_type      = excluded.author_type,
+		rationale_slot   = excluded.rationale_slot,
+		linked_code_hash = excluded.linked_code_hash,
+		drift_status     = excluded.drift_status,
+		vec_int8         = excluded.vec_int8,
+		vec_scale        = excluded.vec_scale`,
+		chunk.ChunkID, chunk.SourceKind, chunk.Language, chunk.Title, chunk.BodyText,
+		verified, chunk.CreatedAt, chunk.EmbedModel, chunk.Dims, encodeFloat32sLE(chunk.VecF32),
+		chunk.ContextPrefix, chunk.SearchTokens, chunk.SourcePath,
+		chunk.CommitSHA, prNum, chunk.ValidFrom, validUntil, supersededBy, chunk.RecordedAt,
+		chunk.AuthorType, chunk.RationaleSlot, chunk.LinkedCodeHash, chunk.DriftStatus, vecInt8Blob, float64(chunk.VecScale),
+	); err != nil {
+		return fmt.Errorf("upsert vector_chunk %q: %w", chunk.ChunkID, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM vector_chunks_fts WHERE chunk_id = ?`, chunk.ChunkID); err != nil {
+		return fmt.Errorf("delete vector_chunks_fts %q: %w", chunk.ChunkID, err)
+	}
+	if _, err := tx.Exec(`INSERT INTO vector_chunks_fts (chunk_id, source_kind, title, context_prefix, search_tokens) VALUES (?, ?, ?, ?, ?)`,
+		chunk.ChunkID, chunk.SourceKind, chunk.Title, chunk.ContextPrefix, chunk.SearchTokens,
+	); err != nil {
+		return fmt.Errorf("insert vector_chunks_fts %q: %w", chunk.ChunkID, err)
+	}
+	for _, l := range links {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO chunk_symbol_links
+			(chunk_id, symbol_id, role, weight, provenance) VALUES (?, ?, ?, ?, ?)`,
+			l.ChunkID, l.SymbolID, l.Role, l.Weight, l.Provenance,
+		); err != nil {
+			return fmt.Errorf("insert chunk_symbol_link %q/%q/%q: %w", l.ChunkID, l.SymbolID, l.Role, err)
+		}
+	}
+
+	// (c) Supersede old chunk if SupersedesChunkID is specified.
+	if pd.SupersedesChunkID != "" {
+		if _, err := tx.Exec(`UPDATE vector_chunks
+			SET valid_until = ?, superseded_by = ?, drift_status = 'superseded'
+			WHERE chunk_id = ?`,
+			now, chunk.ChunkID, pd.SupersedesChunkID,
+		); err != nil {
+			return fmt.Errorf("supersede chunk %q: %w", pd.SupersedesChunkID, err)
+		}
+	}
+
+	// (d) Insert 'approved' into decision_audit_log.
+	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
+		decision_id, action, actor, reason, content_sha256, created_at
+	) VALUES (?, 'approved', ?, ?, ?, ?)`,
+		pd.DecisionID, approver, reviewNote, pd.ContentSHA256, now,
+	); err != nil {
+		return fmt.Errorf("insert decision_audit_log (approved): %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit approval: %w", err)
+	}
+	return nil
+}
+
 // RejectDecision marks a pending decision as rejected and records an audit event.
 func (g *GovernanceEngine) RejectDecision(decisionID, reviewer, reason string) error {
 	decisionID = strings.TrimSpace(decisionID)
@@ -701,7 +852,18 @@ func (g *GovernanceEngine) RejectDecision(decisionID, reviewer, reason string) e
 		return fmt.Errorf("%w: decision_id and reviewer are required", ErrInvalidInput)
 	}
 
-	pd, err := g.getPendingDecision(decisionID)
+	now := g.opts.NowFn()
+
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+
+	tx, err := g.store.DB().Begin()
+	if err != nil {
+		return fmt.Errorf("begin reject tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	pd, err := queryPendingDecision(tx, decisionID)
 	if err != nil {
 		return err
 	}
@@ -709,19 +871,20 @@ func (g *GovernanceEngine) RejectDecision(decisionID, reviewer, reason string) e
 		return fmt.Errorf("%w: cannot reject decision in status %q", ErrInvalidTransition, pd.Status)
 	}
 
-	now := g.opts.NowFn()
-	tx, err := g.store.DB().Begin()
-	if err != nil {
-		return fmt.Errorf("begin reject tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.Exec(`UPDATE pending_decisions
+	res, err := tx.Exec(`UPDATE pending_decisions
 		SET status = 'rejected', reviewed_at = ?, reviewer = ?, review_note = ?
 		WHERE decision_id = ? AND status = 'pending'`,
 		now, reviewer, reason, decisionID,
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("update pending_decisions rejected: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected rejecting %q: %w", decisionID, err)
+	}
+	if n != 1 {
+		return fmt.Errorf("%w: decision %q is no longer pending", ErrInvalidTransition, decisionID)
 	}
 	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
 		decision_id, action, actor, reason, content_sha256, created_at
@@ -744,7 +907,27 @@ func (g *GovernanceEngine) RevokeDecision(decisionID, actor, reason string) erro
 		return fmt.Errorf("%w: decision_id and actor are required", ErrInvalidInput)
 	}
 
-	pd, err := g.getPendingDecision(decisionID)
+	if err := g.commitRevokeDecisionTx(decisionID, actor, reason); err != nil {
+		return err
+	}
+
+	g.bridge.InvalidateSlab()
+	return nil
+}
+
+func (g *GovernanceEngine) commitRevokeDecisionTx(decisionID, actor, reason string) error {
+	now := g.opts.NowFn()
+
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+
+	tx, err := g.store.DB().Begin()
+	if err != nil {
+		return fmt.Errorf("begin revoke tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	pd, err := queryPendingDecision(tx, decisionID)
 	if err != nil {
 		return err
 	}
@@ -752,25 +935,42 @@ func (g *GovernanceEngine) RevokeDecision(decisionID, actor, reason string) erro
 		return fmt.Errorf("%w: cannot revoke decision in status %q", ErrInvalidTransition, pd.Status)
 	}
 
-	chunkID := "decision:" + decisionID
-	if err := g.store.DeleteVectorChunk(chunkID); err != nil {
-		return fmt.Errorf("delete vector chunk %q: %w", chunkID, err)
-	}
-
-	now := g.opts.NowFn()
-	tx, err := g.store.DB().Begin()
-	if err != nil {
-		return fmt.Errorf("begin revoke tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.Exec(`UPDATE pending_decisions
+	// (a) Verify status == 'approved' and atomically transition to 'revoked'.
+	res, err := tx.Exec(`UPDATE pending_decisions
 		SET status = 'revoked', reviewed_at = ?, reviewer = ?, review_note = ?
-		WHERE decision_id = ?`,
+		WHERE decision_id = ? AND status = 'approved'`,
 		now, actor, reason, decisionID,
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("update pending_decisions revoked: %w", err)
 	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected revoking %q: %w", decisionID, err)
+	}
+	if n != 1 {
+		return fmt.Errorf("%w: decision %q is no longer approved", ErrInvalidTransition, decisionID)
+	}
+
+	// (b) Restore any chunks superseded by this decision before deleting it,
+	// then delete from vector_chunks_fts, chunk_symbol_links, and vector_chunks.
+	chunkID := "decision:" + decisionID
+	if _, err := tx.Exec(`UPDATE vector_chunks
+		SET valid_until = NULL, superseded_by = NULL, drift_status = 'fresh'
+		WHERE superseded_by = ?`, chunkID); err != nil {
+		return fmt.Errorf("restore superseded chunks for %q: %w", chunkID, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM vector_chunks_fts WHERE chunk_id = ?`, chunkID); err != nil {
+		return fmt.Errorf("delete vector_chunks_fts %q: %w", chunkID, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM chunk_symbol_links WHERE chunk_id = ?`, chunkID); err != nil {
+		return fmt.Errorf("delete chunk_symbol_links %q: %w", chunkID, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM vector_chunks WHERE chunk_id = ?`, chunkID); err != nil {
+		return fmt.Errorf("delete vector_chunk %q: %w", chunkID, err)
+	}
+
+	// (c) Insert 'revoked' into decision_audit_log.
 	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
 		decision_id, action, actor, reason, content_sha256, created_at
 	) VALUES (?, 'revoked', ?, ?, ?, ?)`,
@@ -778,11 +978,10 @@ func (g *GovernanceEngine) RevokeDecision(decisionID, actor, reason string) erro
 	); err != nil {
 		return fmt.Errorf("insert decision_audit_log (revoked): %w", err)
 	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit revoke: %w", err)
 	}
-
-	g.bridge.InvalidateSlab()
 	return nil
 }
 
@@ -1009,6 +1208,9 @@ func (g *GovernanceEngine) recordBlockedPoisoning(
 	}
 	symJSON, _ := json.Marshal(symbolIDs)
 
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+
 	tx, err := g.store.DB().Begin()
 	if err != nil {
 		return err
@@ -1037,7 +1239,11 @@ func (g *GovernanceEngine) recordBlockedPoisoning(
 }
 
 func (g *GovernanceEngine) getPendingDecision(decisionID string) (model.PendingDecision, error) {
-	row := g.store.DB().QueryRow(`SELECT
+	return queryPendingDecision(g.store.DB(), decisionID)
+}
+
+func queryPendingDecision(q interface{ QueryRow(string, ...any) *sql.Row }, decisionID string) (model.PendingDecision, error) {
+	row := q.QueryRow(`SELECT
 		decision_id, title, body_text, rationale_slot, symbol_ids_json,
 		supersedes_chunk_id, source_path, commit_sha, proposer, status,
 		conflict_warnings_json, content_sha256, created_at, reviewed_at, reviewer, review_note
@@ -1345,4 +1551,31 @@ func renderSuggestedRationaleTemplate(brief *CommitRationaleBrief) string {
 	}
 	b.WriteString("- **Alternatives Rejected**: <rejected approaches and trade-offs>\n")
 	return b.String()
+}
+
+func encodeFloat32sLE(vals []float32) []byte {
+	if len(vals) == 0 {
+		return []byte{}
+	}
+	buf := make([]byte, len(vals)*4)
+	for i, v := range vals {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+	}
+	return buf
+}
+
+func dedupJoinedTokens(tokens []string) string {
+	if len(tokens) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	out := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return strings.Join(out, " ")
 }

@@ -3006,3 +3006,61 @@ func TestComposer_DriftStatusSuspectBadgeAndConfidence(t *testing.T) {
 		t.Fatalf("expected Abstained=true Confidence=none, got abstained=%v conf=%q", absRes.Abstained, absRes.Confidence)
 	}
 }
+
+func TestComposeContext_UnlinkedDecisionAndIncidentFallback(t *testing.T) {
+	ctx := context.Background()
+	_, br, eng := buildSyntheticWorkspace(t)
+
+	// Index unlinked decision and incident chunks (no chunk_symbol_links rows)
+	// so they can only surface via the vectorHits fallback in collectConstraintsAndHistory.
+	if err := br.IndexChunks(ctx, []model.VectorChunk{
+		{
+			ChunkID:     "decision:tipcache-shallow-reorg",
+			SourceKind:  "decision",
+			Language:    "markdown",
+			Title:       "Preserve tipCache during shallow reorgs in ReorgReset",
+			BodyText:    "Approved decision: ReorgReset must retain tipCache entries across shallow reorgs.",
+			SourcePath:  "docs/decisions/tipcache.md",
+			Verified:    true,
+			ValidFrom:   100,
+			RecordedAt:  100,
+			AuthorType:  "human_verified",
+			DriftStatus: "fresh",
+		},
+		{
+			ChunkID:     "incident:tipcache-eviction-outage",
+			SourceKind:  "incident",
+			Language:    "markdown",
+			Title:       "Incident postmortem: ReorgReset tipCache eviction",
+			BodyText:    "Postmortem: evicting tipCache in ReorgReset during shallow reorgs caused gas fee spikes.",
+			SourcePath:  "docs/incidents/tipcache-eviction.md",
+			Verified:    true,
+			ValidFrom:   100,
+			RecordedAt:  100,
+			AuthorType:  "human_verified",
+			DriftStatus: "fresh",
+		},
+	}, nil); err != nil {
+		t.Fatalf("IndexChunks: %v", err)
+	}
+
+	res, err := eng.ComposeContext(ctx, composer.ContextRequest{
+		Query: "Why is tipCache preserved across ReorgReset during shallow reorgs?",
+	})
+	if err != nil {
+		t.Fatalf("ComposeContext: %v", err)
+	}
+	if res.Abstained {
+		t.Fatalf("expected non-abstained ComposeContext result")
+	}
+
+	gotIDs := make(map[string]bool, len(res.Constraints))
+	for _, c := range res.Constraints {
+		gotIDs[c.SourceID] = true
+	}
+	for _, wantID := range []string{"decision:tipcache-shallow-reorg", "incident:tipcache-eviction-outage"} {
+		if !gotIDs[wantID] {
+			t.Fatalf("expected unlinked fallback constraint %q in %+v", wantID, res.Constraints)
+		}
+	}
+}

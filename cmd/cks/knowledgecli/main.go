@@ -18,16 +18,19 @@ import (
 // NewGovernanceCmd returns the `cks knowledge` command tree with both v1 pack
 // commands and v2 SQLite governance commands attached.
 func NewGovernanceCmd() *cobra.Command {
-	cmd := NewCmd()
-	AddGovernanceCommands(cmd)
-	return cmd
+	return NewCmd()
 }
 
 // AddGovernanceCommands attaches v2 approval-gated governance subcommands
-// (pending, approve, reject, revoke, audit) onto cmd.
+// (pending, approve, reject, revoke, audit) onto cmd (idempotent).
 func AddGovernanceCommands(cmd *cobra.Command) {
 	if cmd == nil {
 		return
+	}
+	for _, existing := range cmd.Commands() {
+		if existing.Name() == "pending" {
+			return
+		}
 	}
 	cmd.AddCommand(
 		newPendingCmd(),
@@ -49,7 +52,7 @@ func newPendingCmd() *cobra.Command {
 		Short: "List pending (or reviewed) v2 knowledge decisions in graph_v2.db",
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			gov, cleanup, err := openGovernanceEngine(dbPath, "hash", "", 0, "")
+			gov, cleanup, err := openReadOnlyGovernanceEngine(dbPath)
 			if err != nil {
 				return err
 			}
@@ -209,7 +212,7 @@ func newAuditCmd() *cobra.Command {
 		Short: "List decision governance audit log entries from graph_v2.db",
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			gov, cleanup, err := openGovernanceEngine(dbPath, "hash", "", 0, "")
+			gov, cleanup, err := openReadOnlyGovernanceEngine(dbPath)
 			if err != nil {
 				return err
 			}
@@ -235,17 +238,46 @@ func newAuditCmd() *cobra.Command {
 	return cmd
 }
 
-func openGovernanceEngine(dbPath, embedKind, embedModel string, embedDim int, ollamaURL string) (*knowledge.GovernanceEngine, func() error, error) {
+func validateDBPath(dbPath string) (string, error) {
 	dbPath = strings.TrimSpace(dbPath)
 	if dbPath == "" {
-		return nil, nil, errors.New("--db is required")
+		return "", errors.New("--db is required")
 	}
 	info, err := os.Stat(dbPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("stat v2 db %q: %w", dbPath, err)
+		return "", fmt.Errorf("stat v2 db %q: %w", dbPath, err)
 	}
 	if info.IsDir() {
-		return nil, nil, fmt.Errorf("--db %q is a directory, expected graph_v2.db file", dbPath)
+		return "", fmt.Errorf("--db %q is a directory, expected graph_v2.db file", dbPath)
+	}
+	return dbPath, nil
+}
+
+func openReadOnlyGovernanceEngine(dbPath string) (*knowledge.GovernanceEngine, func() error, error) {
+	var err error
+	dbPath, err = validateDBPath(dbPath)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	store, err := sqlite.OpenReadOnly(dbPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open graph_v2.db read-only: %w", err)
+	}
+	bridge := vector.NewBridge(store, nil)
+	gov, err := knowledge.NewGovernanceEngine(store, bridge, knowledge.GovernanceOptions{})
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, err
+	}
+	return gov, store.Close, nil
+}
+
+func openGovernanceEngine(dbPath, embedKind, embedModel string, embedDim int, ollamaURL string) (*knowledge.GovernanceEngine, func() error, error) {
+	var err error
+	dbPath, err = validateDBPath(dbPath)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	store, err := sqlite.Open(dbPath)

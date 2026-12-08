@@ -52,9 +52,7 @@ func main() {
 	}
 	root.AddCommand(mcpcli.NewCmd(builderVersion))
 	root.AddCommand(domaincli.NewCmd())
-	knowledgeCmd := knowledgecli.NewCmd()
-	knowledgecli.AddGovernanceCommands(knowledgeCmd)
-	root.AddCommand(knowledgeCmd)
+	root.AddCommand(knowledgecli.NewCmd())
 	root.AddCommand(patchcli.NewCmd())
 	root.AddCommand(packagecli.NewCmd())
 	root.AddCommand(agentcli.NewCmd())

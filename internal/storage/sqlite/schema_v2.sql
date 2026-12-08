@@ -293,6 +293,18 @@ CREATE TABLE IF NOT EXISTS decision_audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_decision_audit_did ON decision_audit_log(decision_id, created_at DESC);
 
+CREATE TRIGGER IF NOT EXISTS trg_decision_audit_no_update
+BEFORE UPDATE ON decision_audit_log
+BEGIN
+  SELECT RAISE(ABORT, 'decision_audit_log is append-only: UPDATE forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_decision_audit_no_delete
+BEFORE DELETE ON decision_audit_log
+BEGIN
+  SELECT RAISE(ABORT, 'decision_audit_log is append-only: DELETE forbidden');
+END;
+
 -- 12. Deterministic Safety, Liveness, Logic & Security Findings Overlay
 CREATE TABLE IF NOT EXISTS safety_findings (
   finding_id      INTEGER PRIMARY KEY AUTOINCREMENT,

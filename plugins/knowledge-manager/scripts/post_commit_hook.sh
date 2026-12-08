@@ -9,6 +9,8 @@
 #   CKS_V2_DB        Path to SQLite v2 database (default: <repo_root>/.cks/graph_v2.db)
 #   CKS_AUTO_REINDEX Set to 1 to opt into non-blocking background refresh on commit
 #                    (default: 0, log-only). Never auto-promotes unreviewed decisions.
+#   CKS_EMBEDDER     Optional embedding backend for --with-knowledge (e.g. hash|ollama)
+#   CKS_EMBED_MODEL  Optional embedding model name for --with-knowledge (e.g. qwen3-embedding:0.6b)
 #   CKS_HOOK_LOG     Log file path (default: <dirname(CKS_V2_DB)>/post-commit.log)
 #
 # Design principles:
@@ -71,11 +73,17 @@ fi
 # Note: Only refreshes the local graph_v2.db index; never auto-promotes
 # unreviewed decisions or alters approved pack locks.
 if [ -n "$CKG_BIN" ]; then
+    set -- build --v2 --with-knowledge --src "$REPO_ROOT" --out "$CKS_DIR" --force
+    if [ -n "${CKS_EMBEDDER:-}" ]; then
+        set -- "$@" --embedder "$CKS_EMBEDDER"
+    fi
+    if [ -n "${CKS_EMBED_MODEL:-}" ]; then
+        set -- "$@" --embed-model "$CKS_EMBED_MODEL"
+    fi
     (
-        nohup "$CKG_BIN" build --v2 --src "$REPO_ROOT" --out "$CKS_DIR" --force \
-            >> "$LOG_FILE" 2>&1 </dev/null &
+        nohup "$CKG_BIN" "$@" >> "$LOG_FILE" 2>&1 </dev/null &
     ) >/dev/null 2>&1 || true
-    log_line "[$STAMP] triggered background ckg build --v2 (out=$CKS_DIR)"
+    log_line "[$STAMP] triggered background ckg build --v2 --with-knowledge (out=$CKS_DIR embedder=${CKS_EMBEDDER:-default} embed_model=${CKS_EMBED_MODEL:-default})"
 else
     log_line "[$STAMP] ckg binary not found; skipping automatic graph_v2.db rebuild (cks requires explicit reviewed setup)"
 fi
