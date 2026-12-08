@@ -35,3 +35,22 @@ The default binding is loopback. Remote access is an explicit opt-in and generat
 Ontology/spec inputs and semantic store/mode/budget options are explicit. Extraction, review, storing, readiness and retrieval activation are separate steps. A mode request is not a review approval. [Ontology MCP](./ontology-mcp.md) describes readiness and reads with mode off. Knowledge content is included only when explicitly requested under its reviewed scope/date.
 
 For refresh/rollback use [versioned operations](./ops-blue-green-reindex.md), not an in-place write to pinned active data. For independent effect/scale or new OS/model support, follow [remaining work](../../docs/REMAINING-WORK.md); an installation smoke does not close those scopes.
+
+## Unified CKS v2 single-DB workflow
+
+When `--engine v2` is selected, `cks init` and `cks setup` build graph symbols/edges, vector chunks, bidirectional `chunk_symbol_links`, and Git history into a single SQLite database (`<out>/<version>/graph_v2.db` with `v2-manifest.json`), without requiring `ckv`:
+
+```sh
+bin/cks init --engine v2 --src /abs/source --dataset /abs/dataset-v2 --config-out /abs/setup-v2.yaml \
+    --embedder ollama --model-name qwen3-embedding:0.6b
+bin/cks setup --config /abs/setup-v2.yaml --version next
+bin/cks mcp --engine v2 --dataset /abs/dataset-v2 --embedder auto
+```
+
+Default Ollama embedding is `qwen3-embedding:0.6b` (native 1024d); recommended high-precision mode is `--model-name qwen3-embedding:4b --embed-dim 512`. Offline deterministic wiring tests can use `--embedder hash`.
+
+For an unversioned developer-local `graph_v2.db`, `cks reindex --v2` refreshes graph, changed vector chunks, Git commits, and drift status in place without deleting quarantined `pending_decisions` or human-approved decisions:
+
+```sh
+bin/cks reindex --v2 --src /abs/source --db /abs/dataset-v2/graph_v2.db
+```

@@ -34,11 +34,12 @@ subcommand.
 
 | Subcommand | Purpose |
 |---|---|
-| `cks mcp` | MCP server (stdio or HTTP) — exposes `cks.context.*`, `cks.ops.*`, `cks.semantic.*` |
+| `cks mcp` | MCP server (stdio or HTTP) — exposes v1 `cks.context.*`/`cks.ops.*`/`cks.semantic.*` or v2 7-tool facade (`--engine v2`) |
 | `cks agent` | Coding agent CLI — vibe prompt → LLM-ready evidence markdown |
 | `cks eval` | Evaluation harness — scenario runs, metric collection |
 | `cks eval-gate` | Baseline drift gate (CI) |
-| `cks setup` | Dataset build orchestrator (graph → vector → verify) |
+| `cks setup` | Dataset build orchestrator (v1 graph → vector → verify, or v2 unified `graph_v2.db` via `--engine v2`) |
+| `cks reindex` | In-place incremental refresh for unified CKS v2 `graph_v2.db` (`--v2`) |
 | `cks filelist` | Build-scope file-list derivation |
 | `cks viewer` | Unified graph+vector dashboard (spawns `ckg api`) |
 | `cks domain glossary-gen` | Build the alias glossary that feeds the vocab resolver |
@@ -105,13 +106,14 @@ make tidy          # go mod tidy
 
 ```
 make build-bins                                 # -> ./bin/cks  (CGO required: sqlite-vec)
-cp policies/cks.yaml.example ./cks.yaml          # edit backend paths / source_root / bge-m3 / ollama_url
-./bin/cks mcp --config ./cks.yaml               # serves stdio by default
+cp policies/cks.yaml.example ./cks.yaml          # edit backend paths / source_root / qwen3-embedding:0.6b / ollama_url
+./bin/cks mcp --config ./cks.yaml               # serves stdio by default (v1)
+./bin/cks mcp --engine v2 --dataset /abs/v2-ds --embedder auto  # unified CKS v2 single-DB stdio MCP
 ```
 
 `--config` is optional — omitted, it falls back to `config.Default()` (dummy backends, dev
-mode). Real backends activate when `backends.ckv.path` / `backends.ckg.path` point at built
-ckv/ckg datasets and a live Ollama serves the `embed_model` (bge-m3, 1024-dim).
+mode). Real v1 backends activate when `backends.ckv.path` / `backends.ckg.path` point at built
+ckv/ckg datasets and a live Ollama serves the `embed_model` (default `qwen3-embedding:0.6b`, 1024-dim; recommended high-precision: `qwen3-embedding:4b` with `--embed-dim 512`). For unified v2 datasets, `--engine v2 --embedder auto` auto-detects the stored embedding model and dimensions from `graph_v2.db` (and resolves `<dataset>/current/graph_v2.db`).
 
 Register it with a client:
 

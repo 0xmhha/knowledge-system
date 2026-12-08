@@ -184,8 +184,10 @@ same command serves first-time setup and refresh.
 
 | Flag | Effect |
 |---|---|
+| `--engine v1\|v2` | dataset engine: `v1` (default separate graph + vector) or `v2` (unified single-DB `<out>/graph_v2.db` with bidirectional symbol↔chunk links and Git history DAG) |
 | `--skip-vector` | graph only — skips the embed pass when you want a fast check; unversioned only (refused with `--version`) |
 | `--version <name>`, `--version auto` | blue-green: build into `<out>/<version>`, gate it, then swap `<out>/current` atomically |
+| `--max-git-commits <n>` | maximum recent Git commits ingested into the v2 knowledge DAG (default 200) |
 | `--progress json` | one JSON event per line, for orchestrators |
 
 A `current` swap is not visible to an already-running server, which holds
@@ -197,6 +199,28 @@ that the declared domain and flow corpora actually reached the index, and
 that the committed policy/glossary renderings still match the domain
 entries they derive from. A build that would silently ship a smaller index
 fails instead of exiting zero.
+
+### Unified CKS v2 single-DB workflow (`graph_v2.db`)
+
+Use `--engine v2` to build graph, vector chunks, bidirectional `chunk_symbol_links`,
+and Git change history into a single SQLite database (`<out>/graph_v2.db`) with
+blue-green promotion (`v2-manifest.json`), in-place incremental refresh, and the
+7-tool compact v2 MCP facade:
+
+```sh
+# Guided v2 build (default Ollama qwen3-embedding:0.6b, or add --model qwen3-embedding:4b --embed-dim 512)
+tools/setup/ks-setup --engine v2 --src "$CKS_CODE_ROOT" --out /abs/path/for/the/v2-dataset
+
+# Or directly with cks (offline deterministic hash mode uses --embedder hash)
+bin/cks setup --engine v2 --src "$CKS_CODE_ROOT" --out "$DATASET" --version auto \
+    --embedder ollama --model-name qwen3-embedding:0.6b
+
+# In-place incremental refresh (preserves quarantined pending_decisions and human-approved decisions)
+bin/cks reindex --v2 --src "$CKS_CODE_ROOT" --db "$DATASET/graph_v2.db"
+
+# Serve over stdio MCP (auto-detects stored embedding model and dimensions)
+bin/cks mcp --engine v2 --dataset "$DATASET" --embedder auto
+```
 
 ## Development
 
