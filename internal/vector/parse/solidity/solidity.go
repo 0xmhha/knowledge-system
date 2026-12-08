@@ -14,6 +14,7 @@ package solidity
 
 import (
 	"fmt"
+	"strings"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
 
@@ -145,17 +146,82 @@ func spanFor(n *sitter.Node, src []byte, name string, kind types.SymbolKind) (cp
 		return cparse.SymbolSpan{}, false
 	}
 	startB := n.StartByte()
+	startLine := int(n.StartPosition().Row) + 1
 	endB := n.EndByte()
+
+	if commentB, commentRow, ok := leadingNatSpecStart(n, src); ok && commentB < startB {
+		startB = commentB
+		startLine = commentRow + 1
+	}
+
 	if int(endB) > len(src) || startB > endB {
 		return cparse.SymbolSpan{}, false
 	}
 	return cparse.SymbolSpan{
 		Name:      name,
 		Kind:      kind,
-		StartLine: int(n.StartPosition().Row) + 1,
+		StartLine: startLine,
 		EndLine:   int(n.EndPosition().Row) + 1,
 		Text:      string(src[startB:endB]),
 	}, true
+}
+
+// leadingNatSpecStart walks immediately preceding NatSpec comment siblings
+// (/// ... lines or /** ... */ blocks) of n, extending the declaration span
+// to include them.
+func leadingNatSpecStart(target *sitter.Node, src []byte) (startByte uint, startRow int, ok bool) {
+	nextRow := int(target.StartPosition().Row)
+	maxGap := 1 // allow at most 1 blank line between NatSpec block and declaration
+	cur := target.PrevSibling()
+	for cur != nil {
+		if cur.Kind() != "comment" {
+			break
+		}
+		cb := cur.StartByte()
+		ce := cur.EndByte()
+		if int(ce) > len(src) || cb > ce {
+			break
+		}
+		if !startsOnOwnLine(src, cb) {
+			break
+		}
+		cStartRow := int(cur.StartPosition().Row)
+		cEndRow := int(cur.EndPosition().Row)
+		gap := nextRow - cEndRow - 1
+		if gap > maxGap {
+			break
+		}
+		text := string(src[cb:ce])
+		if !isSolidityNatSpec(text) {
+			break
+		}
+		startByte = cb
+		startRow = cStartRow
+		ok = true
+		nextRow = cStartRow
+		maxGap = 0
+		cur = cur.PrevSibling()
+	}
+	return startByte, startRow, ok
+}
+
+func isSolidityNatSpec(text string) bool {
+	return strings.HasPrefix(text, "///") || strings.HasPrefix(text, "/**")
+}
+
+func startsOnOwnLine(src []byte, pos uint) bool {
+	i := int(pos)
+	for i > 0 {
+		b := src[i-1]
+		if b == '\n' {
+			return true
+		}
+		if b != ' ' && b != '\t' && b != '\r' {
+			return false
+		}
+		i--
+	}
+	return true
 }
 
 func nameFromField(n *sitter.Node, fieldName string, src []byte) string {

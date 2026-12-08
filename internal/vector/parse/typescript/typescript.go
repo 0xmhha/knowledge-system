@@ -11,6 +11,7 @@ package typescript
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
@@ -137,24 +138,106 @@ func collectArrowFunctions(declNode *sitter.Node, src []byte, out *[]cparse.Symb
 	}
 }
 
-// spanFor turns a sitter.Node into a SymbolSpan. Returns ok=false
-// when name is empty (anonymous expressions we can't usefully index).
+// spanFor turns a sitter.Node into a SymbolSpan, extending StartLine and Text
+// to include any immediately preceding JSDoc (/** ... */) or contiguous //
+// comment block. Returns ok=false when name is empty (anonymous expressions we
+// can't usefully index).
 func spanFor(n *sitter.Node, src []byte, name string, kind types.SymbolKind) (cparse.SymbolSpan, bool) {
 	if name == "" {
 		return cparse.SymbolSpan{}, false
 	}
 	startB := n.StartByte()
+	startLine := int(n.StartPosition().Row) + 1
 	endB := n.EndByte()
+
+	anchor := n
+	if parent := n.Parent(); parent != nil && parent.Kind() == "export_statement" {
+		anchor = parent
+	}
+	if commentB, commentRow, ok := leadingCommentStart(anchor, n, src); ok && commentB < startB {
+		startB = commentB
+		startLine = commentRow + 1
+	}
+
 	if int(endB) > len(src) || startB > endB {
 		return cparse.SymbolSpan{}, false
 	}
 	return cparse.SymbolSpan{
 		Name:      name,
 		Kind:      kind,
-		StartLine: int(n.StartPosition().Row) + 1,
+		StartLine: startLine,
 		EndLine:   int(n.EndPosition().Row) + 1,
 		Text:      string(src[startB:endB]),
 	}, true
+}
+
+func leadingCommentStart(anchor, decl *sitter.Node, src []byte) (startByte uint, startRow int, ok bool) {
+	if sb, sr, found := scanPrevComments(anchor, src); found {
+		return sb, sr, true
+	}
+	if anchor != decl {
+		if sb, sr, found := scanPrevComments(decl, src); found {
+			return sb, sr, true
+		}
+	}
+	return 0, 0, false
+}
+
+func scanPrevComments(target *sitter.Node, src []byte) (startByte uint, startRow int, ok bool) {
+	nextRow := int(target.StartPosition().Row)
+	maxGap := 1 // allow at most 1 blank line between doc comment and declaration
+	cur := target.PrevSibling()
+	for cur != nil {
+		if cur.Kind() != "comment" {
+			break
+		}
+		cb := cur.StartByte()
+		ce := cur.EndByte()
+		if int(ce) > len(src) || cb > ce {
+			break
+		}
+		if !startsOnOwnLine(src, cb) {
+			break
+		}
+		cStartRow := int(cur.StartPosition().Row)
+		cEndRow := int(cur.EndPosition().Row)
+		gap := nextRow - cEndRow - 1
+		if gap > maxGap {
+			break
+		}
+		text := string(src[cb:ce])
+		if !isTSDocComment(text) {
+			break
+		}
+		startByte = cb
+		startRow = cStartRow
+		ok = true
+		// Once inside a comment block, require contiguous lines so unrelated
+		// header comments separated by a blank line are not absorbed.
+		nextRow = cStartRow
+		maxGap = 0
+		cur = cur.PrevSibling()
+	}
+	return startByte, startRow, ok
+}
+
+func isTSDocComment(text string) bool {
+	return strings.HasPrefix(text, "/**") || strings.HasPrefix(text, "//")
+}
+
+func startsOnOwnLine(src []byte, pos uint) bool {
+	i := int(pos)
+	for i > 0 {
+		b := src[i-1]
+		if b == '\n' {
+			return true
+		}
+		if b != ' ' && b != '\t' && b != '\r' {
+			return false
+		}
+		i--
+	}
+	return true
 }
 
 // nameFromField fetches the named-child under fieldName (e.g. "name")

@@ -468,25 +468,71 @@ type SymbolChange struct {
 
 // VectorChunk stores an embedded text/code/rationale chunk for hybrid retrieval.
 type VectorChunk struct {
-	ChunkID    string
-	SourceKind string // "code" | "summary" | "pr" | "commit" | "adr" | "doc" | "invariant" | "policy"
-	Language   string
-	Title      string
-	BodyText   string
-	Verified   bool
-	CreatedAt  int64
-	EmbedModel string
-	Dims       int
-	VecF32     []float32
+	ChunkID        string
+	SourceKind     string // "code" | "summary" | "pr" | "commit" | "adr" | "doc" | "invariant" | "policy" | "incident" | "decision"
+	Language       string
+	Title          string
+	BodyText       string
+	Verified       bool
+	CreatedAt      int64
+	EmbedModel     string
+	Dims           int
+	VecF32         []float32
+	ContextPrefix  string
+	SearchTokens   string
+	SourcePath     string
+	CommitSHA      string
+	PRNumber       *int
+	ValidFrom      int64
+	ValidUntil     *int64
+	SupersededBy   string
+	RecordedAt     int64
+	AuthorType     string // "deterministic" | "human_verified" | "llm_captured"
+	RationaleSlot  string // "" | "goal" | "constraint" | "alternative" | "incident" | "business_rule" | "summary"
+	LinkedCodeHash string
+	DriftStatus    string // "fresh" | "suspect_drift" | "superseded"
+	VecInt8        []int8
+	VecScale       float32
 }
 
 // ChunkSymbolLink forms the bidirectional N:M bridge between VectorChunks and Symbols.
 type ChunkSymbolLink struct {
 	ChunkID    string
 	SymbolID   string
-	Role       string // "defines" | "part_of" | "motivates" | "constrains" | "changes" | "describes" | "tests"
+	Role       string // "defines" | "part_of" | "motivates" | "constrains" | "changes" | "describes" | "tests" | "fixes_regression" | "supersedes" | "warns_against"
 	Weight     float64
 	Provenance string // "deterministic" | "git_hunk" | "human_verified" | "llm_cited"
+}
+
+// PendingDecision represents a proposed architectural or domain decision awaiting governance review.
+type PendingDecision struct {
+	DecisionID           string
+	Title                string
+	BodyText             string
+	RationaleSlot        string
+	SymbolIDsJSON        string
+	SupersedesChunkID    string
+	SourcePath           string
+	CommitSHA            string
+	Proposer             string
+	Status               string // "pending" | "approved" | "rejected" | "revoked"
+	ConflictWarningsJSON string
+	ContentSHA256        string
+	CreatedAt            int64
+	ReviewedAt           *int64
+	Reviewer             string
+	ReviewNote           string
+}
+
+// DecisionAuditEntry records an immutable governance audit event for a PendingDecision.
+type DecisionAuditEntry struct {
+	AuditID       int64
+	DecisionID    string
+	Action        string
+	Actor         string
+	Reason        string
+	ContentSHA256 string
+	CreatedAt     int64
 }
 
 // SafetyFinding records a deterministic safety, liveness, logic, or security diagnostic.

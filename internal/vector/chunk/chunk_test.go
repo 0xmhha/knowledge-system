@@ -534,3 +534,194 @@ func TestSummarize_CanonicalAndFlow(t *testing.T) {
 		t.Errorf("symbol=%d total=%d, want 3 / 6", s.Symbol, s.Total)
 	}
 }
+
+func TestSplitLongSpan_OverlapAndContextHeader(t *testing.T) {
+	var body strings.Builder
+	body.WriteString("// ValidateBlock checks block invariants before commit.\n")
+	body.WriteString("func ValidateBlock(ctx context.Context, b *Block) error {\n")
+	for i := 1; i <= 40; i++ {
+		if i%10 == 0 {
+			body.WriteString("\tif err := checkStep(); err != nil {\n")
+			body.WriteString("\t\treturn err\n")
+			body.WriteString("\t}\n\n")
+			continue
+		}
+		body.WriteString("\tstep_" + itoa(i) + "_work()\n")
+	}
+	body.WriteString("\treturn nil\n}")
+	text := body.String()
+	endLine := 10 + strings.Count(text, "\n")
+
+	const budget = 420
+	in := Input{
+		File:       "consensus/validate.go",
+		Language:   "go",
+		CommitHash: "deadbeef",
+		Source:     []byte("package consensus\n"),
+		Spans: []parse.SymbolSpan{
+			{
+				Name:      "ValidateBlock",
+				Kind:      types.KindFunction,
+				StartLine: 10,
+				EndLine:   endLine,
+				Text:      text,
+			},
+		},
+	}
+
+	chunksA := filterSplits(New(Options{MaxInputTokens: 8192, MaxTextBytes: budget}).Chunk(in))
+	chunksB := filterSplits(New(Options{MaxInputTokens: 8192, MaxTextBytes: budget}).Chunk(in))
+	if len(chunksA) < 3 {
+		t.Fatalf("expected at least 3 split chunks, got %d", len(chunksA))
+	}
+
+	// Deterministic ChunkIDs and shared ParentID across all parts.
+	parentID := chunksA[0].ParentID
+	if parentID == "" {
+		t.Fatal("expected ParentID to be populated")
+	}
+	total := len(chunksA)
+	for i, c := range chunksA {
+		if c.ID != chunksB[i].ID {
+			t.Errorf("part %d ChunkID not deterministic: %s vs %s", i+1, c.ID, chunksB[i].ID)
+		}
+		if c.ChunkKind != types.ChunkFunctionSplit {
+			t.Errorf("part %d ChunkKind = %s, want function_split", i+1, c.ChunkKind)
+		}
+		if len(c.Text) > budget {
+			t.Errorf("part %d bytes = %d exceeds MaxTextBytes %d", i+1, len(c.Text), budget)
+		}
+		if !utf8.ValidString(c.Text) {
+			t.Errorf("part %d is not valid UTF-8", i+1)
+		}
+		if c.ParentID != parentID || c.ParentStartLine != 10 || c.ParentEndLine != endLine || c.PartOrdinal != i+1 {
+			t.Errorf("part %d metadata mismatch: %+v", i+1, c)
+		}
+		if i == 0 {
+			if strings.HasPrefix(c.Text, "// [context:") {
+				t.Errorf("part 1 should not carry context header, got %q", c.Text)
+			}
+		} else {
+			wantHeader := "// [context: consensus/validate.go | func ValidateBlock(ctx context.Context, b *Block) error | part " + itoa(i+1) + "/" + itoa(total) + "]\n"
+			if !strings.HasPrefix(c.Text, wantHeader) {
+				t.Errorf("part %d missing expected context header %q; got %q", i+1, wantHeader, c.Text)
+			}
+		}
+	}
+
+	// Verify consecutive parts have line overlap (StartLine of part k <= EndLine of part k-1)
+	// and shared source lines in their bodies.
+	overlapCount := 0
+	for i := 1; i < len(chunksA); i++ {
+		if chunksA[i].StartLine <= chunksA[i-1].EndLine {
+			overlapCount++
+		}
+		if chunksA[i].StartLine <= chunksA[i-1].StartLine {
+			t.Errorf("part %d StartLine=%d must strictly exceed part %d StartLine=%d", i+1, chunksA[i].StartLine, i, chunksA[i-1].StartLine)
+		}
+	}
+	if overlapCount == 0 {
+		t.Fatalf("expected consecutive split parts to overlap in line ranges; got %+v", chunksA)
+	}
+}
+
+func TestSplitLongSpan_PythonContextPrefix(t *testing.T) {
+	var body strings.Builder
+	body.WriteString("def process_items(items: list[str]) -> int:\n")
+	for i := 0; i < 35; i++ {
+		body.WriteString("    total += len(items)\n")
+	}
+	body.WriteString("    return total")
+	text := body.String()
+
+	chunks := filterSplits(New(Options{MaxTextBytes: 350}).Chunk(Input{
+		File:     "worker/batch.py",
+		Language: "python",
+		Source:   []byte(text),
+		Spans: []parse.SymbolSpan{
+			{Name: "process_items", Kind: types.KindFunction, StartLine: 1, EndLine: 1 + strings.Count(text, "\n"), Text: text},
+		},
+	}))
+	if len(chunks) < 2 {
+		t.Fatalf("expected >= 2 chunks, got %d", len(chunks))
+	}
+	if !strings.HasPrefix(chunks[1].Text, "# [context: worker/batch.py | def process_items(items: list[str]) -> int: | part 2/") {
+		t.Errorf("expected python # [context: ...] header on part 2, got %q", chunks[1].Text)
+	}
+	for i, c := range chunks {
+		if len(c.Text) > 350 {
+			t.Errorf("part %d len=%d > 350", i+1, len(c.Text))
+		}
+	}
+}
+
+func TestSplitLongSpan_PrefersStructuralBoundary(t *testing.T) {
+	// Put a closing brace + blank line right before the target window end
+	// so chooseStructuralBoundary prefers splitting cleanly at the block end.
+	var lines []string
+	lines = append(lines, "func Run() {")
+	for i := 0; i < 12; i++ {
+		lines = append(lines, "\tif cond() {")
+		lines = append(lines, "\t\tdoSomethingLongEnoughToCount()")
+		lines = append(lines, "\t}")
+		lines = append(lines, "")
+	}
+	lines = append(lines, "}")
+	text := strings.Join(lines, "\n")
+
+	chunks := filterSplits(New(Options{MaxTextBytes: 360}).Chunk(Input{
+		File:     "pkg/run.go",
+		Language: "go",
+		Source:   []byte(text),
+		Spans: []parse.SymbolSpan{
+			{Name: "Run", Kind: types.KindFunction, StartLine: 1, EndLine: len(lines), Text: text},
+		},
+	}))
+	if len(chunks) < 2 {
+		t.Fatalf("expected >= 2 chunks, got %d", len(chunks))
+	}
+	// First chunk should end on a clean block boundary (blank line or '}'), not mid-if.
+	firstLines := strings.Split(chunks[0].Text, "\n")
+	last := strings.TrimSpace(firstLines[len(firstLines)-1])
+	if last != "" && last != "}" {
+		t.Errorf("expected part 1 to split at '}' or blank line boundary, ended with %q", last)
+	}
+}
+
+func TestSplitLongSpan_TinyBudgetNoInfiniteLoop(t *testing.T) {
+	text := "func SmallSteps() {\n" + strings.Repeat("\twork(alpha, beta)\n", 15) + "}"
+	for _, budget := range []int{12, 24, 48, 80} {
+		chunks := filterSplits(New(Options{MaxTextBytes: budget}).Chunk(Input{
+			File:     "a/b/c.go",
+			Language: "go",
+			Source:   []byte(text),
+			Spans: []parse.SymbolSpan{
+				{Name: "SmallSteps", Kind: types.KindFunction, StartLine: 1, EndLine: 17, Text: text},
+			},
+		}))
+		if len(chunks) < 2 {
+			t.Fatalf("budget=%d: expected split chunks, got %d", budget, len(chunks))
+		}
+		for i, c := range chunks {
+			if len(c.Text) > budget {
+				t.Errorf("budget=%d part %d len=%d exceeds budget", budget, i+1, len(c.Text))
+			}
+			if !utf8.ValidString(c.Text) {
+				t.Errorf("budget=%d part %d invalid UTF-8", budget, i+1)
+			}
+			if i > 0 && c.StartLine <= chunks[i-1].StartLine {
+				t.Errorf("budget=%d part %d did not advance StartLine (%d <= %d)", budget, i+1, c.StartLine, chunks[i-1].StartLine)
+			}
+		}
+	}
+}
+
+func filterSplits(chunks []types.Chunk) []types.Chunk {
+	var out []types.Chunk
+	for _, c := range chunks {
+		if c.ChunkKind == types.ChunkFunctionSplit {
+			out = append(out, c)
+		}
+	}
+	return out
+}
