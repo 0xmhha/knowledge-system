@@ -722,6 +722,63 @@ func (s *Store) DeleteVectorChunksByPath(sourcePath string) (int64, error) {
 	return n, nil
 }
 
+// DeleteDeterministicVectorChunksByPathAndKinds atomically deletes deterministic
+// vector_chunks (and their FTS5 and chunk_symbol_links rows) matching sourcePath
+// and one of sourceKinds. Human-verified decisions (author_type='human_verified')
+// and pending_decisions are never touched.
+func (s *Store) DeleteDeterministicVectorChunksByPathAndKinds(sourcePath string, sourceKinds []string) (int64, error) {
+	if sourcePath == "" || len(sourceKinds) == 0 {
+		return 0, nil
+	}
+	cleanKinds := make([]string, 0, len(sourceKinds))
+	for _, k := range sourceKinds {
+		if k != "" {
+			cleanKinds = append(cleanKinds, k)
+		}
+	}
+	if len(cleanKinds) == 0 {
+		return 0, nil
+	}
+
+	args := make([]any, 0, 1+len(cleanKinds))
+	args = append(args, sourcePath)
+	for _, k := range cleanKinds {
+		args = append(args, k)
+	}
+	whereClause := `source_path = ? AND author_type = 'deterministic' AND source_kind IN (` + placeholders(len(cleanKinds)) + `)`
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(
+		`DELETE FROM vector_chunks_fts WHERE chunk_id IN (SELECT chunk_id FROM vector_chunks WHERE `+whereClause+`)`,
+		args...,
+	); err != nil {
+		return 0, fmt.Errorf("delete deterministic vector_chunks_fts for %q: %w", sourcePath, err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM chunk_symbol_links WHERE chunk_id IN (SELECT chunk_id FROM vector_chunks WHERE `+whereClause+`)`,
+		args...,
+	); err != nil {
+		return 0, fmt.Errorf("delete deterministic chunk_symbol_links for %q: %w", sourcePath, err)
+	}
+	res, err := tx.Exec(`DELETE FROM vector_chunks WHERE `+whereClause, args...)
+	if err != nil {
+		return 0, fmt.Errorf("delete deterministic vector_chunks for %q: %w", sourcePath, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("rows affected deleting deterministic vector_chunks for %q: %w", sourcePath, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // DeleteVectorChunk deletes a single vector_chunk and its FTS5 and link rows.
 func (s *Store) DeleteVectorChunk(chunkID string) error {
 	if chunkID == "" {

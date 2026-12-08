@@ -76,6 +76,7 @@ jobs:
   # build-and-test — the two are independent signals.
   eval-gate-graph:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
@@ -88,6 +89,14 @@ jobs:
           # Self-indexing also loads retained source modules captured with Go 1.26.
           go-version: '1.26.11'
       - name: make eval (self-index + 4 probes)
+        env:
+          # Ubuntu 26.04 mounts /tmp as RAM-backed tmpfs (50% of RAM); direct Go
+          # build/packages temp files to runner.temp (SSD) and bound Go's soft heap
+          # limit so self-indexing 6K+ packages / 288K SSA functions does not OOM
+          # or wedge the runner VM.
+          TMPDIR: ${{ runner.temp }}
+          GOTMPDIR: ${{ runner.temp }}
+          GOMEMLIMIT: 11GiB
         run: make -C graph eval
       - name: eval-gate (compare against committed baseline)
         run: go run ./cmd/cks eval-gate --baseline graph/eval/baseline --latest graph/eval/results/latest

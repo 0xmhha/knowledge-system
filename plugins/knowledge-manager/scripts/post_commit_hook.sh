@@ -9,8 +9,9 @@
 #   CKS_V2_DB        Path to SQLite v2 database (default: <repo_root>/.cks/graph_v2.db)
 #   CKS_AUTO_REINDEX Set to 1 to opt into non-blocking background refresh on commit
 #                    (default: 0, log-only). Never auto-promotes unreviewed decisions.
-#   CKS_EMBEDDER     Optional embedding backend for --with-knowledge (e.g. hash|ollama)
-#   CKS_EMBED_MODEL  Optional embedding model name for --with-knowledge (e.g. qwen3-embedding:0.6b)
+#   CKS_EMBEDDER     Optional embedding backend override (default: auto-detected from graph_v2.db)
+#   CKS_EMBED_MODEL  Optional embedding model override (e.g. qwen3-embedding:0.6b or qwen3-embedding:4b)
+#   CKS_EMBED_DIM    Optional MRL embedding dimension override (e.g. 512 for qwen3-embedding:4b)
 #   CKS_HOOK_LOG     Log file path (default: <dirname(CKS_V2_DB)>/post-commit.log)
 #
 # Design principles:
@@ -69,23 +70,41 @@ if [ "${CKS_AUTO_REINDEX:-0}" != "1" ]; then
     exit 0
 fi
 
-# Launch detached background refresh so git commit returns immediately.
-# Note: Only refreshes the local graph_v2.db index; never auto-promotes
-# unreviewed decisions or alters approved pack locks.
-if [ -n "$CKG_BIN" ]; then
-    set -- build --v2 --with-knowledge --src "$REPO_ROOT" --out "$CKS_DIR" --force
+# Launch detached background incremental refresh so git commit returns immediately.
+# Note: Runs in-place incremental refresh (never --force), preserving all
+# approved decisions, pending_decisions, and immutable decision_audit_log rows.
+if [ -n "$CKS_BIN" ]; then
+    set -- reindex --v2 --src "$REPO_ROOT" --db "$DB_PATH"
     if [ -n "${CKS_EMBEDDER:-}" ]; then
         set -- "$@" --embedder "$CKS_EMBEDDER"
     fi
     if [ -n "${CKS_EMBED_MODEL:-}" ]; then
         set -- "$@" --embed-model "$CKS_EMBED_MODEL"
     fi
+    if [ -n "${CKS_EMBED_DIM:-}" ]; then
+        set -- "$@" --embed-dim "$CKS_EMBED_DIM"
+    fi
+    (
+        nohup "$CKS_BIN" "$@" >> "$LOG_FILE" 2>&1 </dev/null &
+    ) >/dev/null 2>&1 || true
+    log_line "[$STAMP] triggered background cks reindex --v2 (db=$DB_PATH embedder=${CKS_EMBEDDER:-auto} embed_model=${CKS_EMBED_MODEL:-auto})"
+elif [ -n "$CKG_BIN" ]; then
+    set -- build --v2 --with-knowledge --src "$REPO_ROOT" --out "$CKS_DIR"
+    if [ -n "${CKS_EMBEDDER:-}" ]; then
+        set -- "$@" --embedder "$CKS_EMBEDDER"
+    fi
+    if [ -n "${CKS_EMBED_MODEL:-}" ]; then
+        set -- "$@" --embed-model "$CKS_EMBED_MODEL"
+    fi
+    if [ -n "${CKS_EMBED_DIM:-}" ]; then
+        set -- "$@" --embed-dim "$CKS_EMBED_DIM"
+    fi
     (
         nohup "$CKG_BIN" "$@" >> "$LOG_FILE" 2>&1 </dev/null &
     ) >/dev/null 2>&1 || true
-    log_line "[$STAMP] triggered background ckg build --v2 --with-knowledge (out=$CKS_DIR embedder=${CKS_EMBEDDER:-default} embed_model=${CKS_EMBED_MODEL:-default})"
+    log_line "[$STAMP] triggered background incremental ckg build --v2 --with-knowledge (out=$CKS_DIR embedder=${CKS_EMBEDDER:-auto} embed_model=${CKS_EMBED_MODEL:-auto})"
 else
-    log_line "[$STAMP] ckg binary not found; skipping automatic graph_v2.db rebuild (cks requires explicit reviewed setup)"
+    log_line "[$STAMP] neither cks nor ckg binary found; skipping automatic graph_v2.db refresh"
 fi
 
 exit 0

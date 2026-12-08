@@ -3,226 +3,117 @@ package main
 import (
 	"context"
 	"fmt"
-	"go/parser"
-	"go/token"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/0xmhha/knowledge-system/internal/buildscope"
-	"github.com/0xmhha/knowledge-system/internal/core/merge"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
-	ccfe "github.com/0xmhha/knowledge-system/internal/frontends/cc"
-	gofe "github.com/0xmhha/knowledge-system/internal/frontends/golang"
-	javafe "github.com/0xmhha/knowledge-system/internal/frontends/java"
-	"github.com/0xmhha/knowledge-system/internal/frontends/linkers"
-	pyfe "github.com/0xmhha/knowledge-system/internal/frontends/python"
-	rsfe "github.com/0xmhha/knowledge-system/internal/frontends/rust"
-	tsfe "github.com/0xmhha/knowledge-system/internal/frontends/typescript"
 	"github.com/0xmhha/knowledge-system/internal/graph/detect"
-	"github.com/0xmhha/knowledge-system/internal/knowledge"
-	ccscope "github.com/0xmhha/knowledge-system/internal/scope/cc"
-	goscope "github.com/0xmhha/knowledge-system/internal/scope/golang"
-	javascope "github.com/0xmhha/knowledge-system/internal/scope/java"
-	pyscope "github.com/0xmhha/knowledge-system/internal/scope/python"
-	rsscope "github.com/0xmhha/knowledge-system/internal/scope/rust"
-	tsscope "github.com/0xmhha/knowledge-system/internal/scope/typescript"
 	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
-	"github.com/0xmhha/knowledge-system/pkg/system/testpath"
+	"github.com/0xmhha/knowledge-system/internal/v2build"
 )
 
 type buildV2Options struct {
-	SrcRoot       string
-	OutDir        string
-	ScopePath     string
-	Languages     []string
-	Force         bool
-	NoCache       bool
-	WithKnowledge bool
-	Embedder      string
-	EmbedModel    string
-	EmbedDim      int
-	OllamaURL     string
-	MaxGitCommits int
+	SrcRoot          string
+	OutDir           string
+	ScopePath        string
+	Languages        []string
+	Force            bool
+	NoCache          bool
+	WithKnowledge    bool
+	Embedder         string
+	EmbedModel       string
+	EmbedDim         int
+	OllamaURL        string
+	MaxGitCommits    int
+	EmbedderExplicit bool
+	EmbedModelSet    bool
+	EmbedDimSet      bool
 }
 
-// runBuildV2 executes a native CKS v2 cold build into <OutDir>/graph_v2.db.
+// runBuildV2 executes a native CKS v2 cold build (or in-place incremental
+// refresh when graph_v2.db already exists and neither --force nor --no-cache
+// is set) into <OutDir>/graph_v2.db.
 func runBuildV2(ctx context.Context, opts buildV2Options) error {
-	start := time.Now()
-	dbPath := filepath.Join(opts.OutDir, "graph_v2.db")
-
-	if fileExists(dbPath) {
-		if !opts.Force && !opts.NoCache {
-			_, _ = fmt.Fprintf(os.Stderr, "ckg: graph_v2 already exists at %s (use --force to rebuild)\n", dbPath)
-			return nil
-		}
-		if err := removeSQLiteFiles(dbPath); err != nil {
-			return fmt.Errorf("remove existing graph_v2.db: %w", err)
-		}
-	}
-
-	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
-		return fmt.Errorf("create output dir %s: %w", opts.OutDir, err)
-	}
-
-	absSrc, err := resolveAbsRoot(opts.SrcRoot)
+	absSrc, err := v2build.ResolveAbsRoot(opts.SrcRoot)
 	if err != nil {
 		return err
 	}
 
-	reg := newV2Registry(absSrc)
-
-	var scope spi.BuildScope
+	var explicitScope *spi.BuildScope
 	if opts.ScopePath != "" {
-		var goBuild *detect.GoBuild
-		scope, goBuild, err = buildScopeFromFile(reg, absSrc, opts.ScopePath)
-		if err != nil {
-			return err
+		reg := v2build.NewRegistry(absSrc)
+		s, goBuild, sErr := buildScopeFromFile(reg, absSrc, opts.ScopePath)
+		if sErr != nil {
+			return sErr
 		}
 		_, _ = fmt.Fprintf(os.Stderr, "ckg: scope %s: %d files for %s/%s cgo=%s\n",
-			scope.ConfigID, len(scope.Files), goBuild.GOOS, goBuild.GOARCH, goBuild.CGOEnabled)
-	} else {
-		scope, err = walkBuildScope(reg, absSrc, opts.Languages)
-		if err != nil {
-			return err
-		}
+			s.ConfigID, len(s.Files), goBuild.GOOS, goBuild.GOARCH, goBuild.CGOEnabled)
+		explicitScope = &s
 	}
 
-	v2Store, err := v2sqlite.Open(dbPath)
+	embedderArg := opts.Embedder
+	if !opts.EmbedderExplicit {
+		embedderArg = "auto"
+	}
+
+	res, err := v2build.Run(ctx, v2build.Options{
+		SrcRoot:          absSrc,
+		OutDir:           opts.OutDir,
+		Scope:            explicitScope,
+		Languages:        opts.Languages,
+		ForceCold:        opts.Force || opts.NoCache,
+		Incremental:      !opts.Force && !opts.NoCache,
+		WithKnowledge:    opts.WithKnowledge,
+		Embedder:         embedderArg,
+		DefaultEmbedder:  "hash",
+		EmbedModel:       opts.EmbedModel,
+		EmbedDim:         opts.EmbedDim,
+		OllamaURL:        opts.OllamaURL,
+		MaxGitCommits:    opts.MaxGitCommits,
+		EmbedderExplicit: opts.EmbedderExplicit,
+		EmbedModelSet:    opts.EmbedModelSet,
+		EmbedDimSet:      opts.EmbedDimSet,
+	})
 	if err != nil {
-		return fmt.Errorf("open v2 store: %w", err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = v2Store.Close()
-		}
-	}()
-
-	if err := v2Store.Migrate(); err != nil {
-		return fmt.Errorf("migrate v2 schema: %w", err)
+		return err
 	}
 
-	var orchOpts []merge.Option
-	if sha, shaErr := srcCommitHash(absSrc); shaErr == nil && sha != "" {
-		orchOpts = append(orchOpts, merge.WithCommitSHA(sha))
-	}
-	report, err := merge.NewOrchestrator(v2Store, reg, orchOpts...).BuildCold(ctx, scope)
-	if err != nil {
-		return fmt.Errorf("v2 build cold: %w", err)
-	}
-
-	var ingestRep *knowledge.IngestReport
-	if opts.WithKnowledge {
-		emb, closeEmb, err := newV2Embedder(opts.Embedder, opts.EmbedModel, opts.EmbedDim, opts.OllamaURL)
-		if err != nil {
-			return fmt.Errorf("init v2 embedder: %w", err)
-		}
-		if closeEmb != nil {
-			defer func() { _ = closeEmb() }()
-		}
-		bridge := vector.NewBridge(v2Store, emb)
-		ingestRep, err = knowledge.IngestWorkspace(ctx, v2Store, bridge, knowledge.IngestOptions{
-			Root:          absSrc,
-			ViewGen:       report.ViewGen,
-			MaxGitCommits: opts.MaxGitCommits,
-		})
-		if err != nil {
-			return fmt.Errorf("v2 knowledge ingest: %w", err)
-		}
-		if err := v2Store.Analyze(); err != nil {
-			return fmt.Errorf("analyze v2 store after knowledge ingest: %w", err)
-		}
-	}
-
-	if err := v2Store.Close(); err != nil {
-		return fmt.Errorf("close v2 store: %w", err)
-	}
-	closed = true
-
-	var dbBytes int64
-	if info, statErr := os.Stat(dbPath); statErr == nil {
-		dbBytes = info.Size()
-	}
-
+	report := res.BuildReport
 	_, _ = fmt.Fprintf(os.Stderr,
-		"ckg: built v2 graph %s in %.2fs (%d bytes, view_gen=%d, files=%d, symbols=%d, edges=%d, facts=%d, findings=%d)\n",
-		dbPath, time.Since(start).Seconds(), dbBytes, report.ViewGen,
-		report.FilesProcessed, report.SymbolsWritten, report.EdgesWritten,
+		"ckg: built v2 graph %s in %.2fs (route=%s, %d bytes, view_gen=%d, files=%d, changed=%d, deleted=%d, symbols=%d, edges=%d, facts=%d, findings=%d)\n",
+		res.DBPath, res.Duration.Seconds(), report.Route, res.DBBytes, report.ViewGen,
+		report.FilesProcessed, len(report.ChangedFiles), len(report.DeletedFiles),
+		report.SymbolsWritten, report.EdgesWritten,
 		report.StmtFactsWritten, report.FindingsWritten)
-	if ingestRep != nil {
+	if res.FullIngest != nil {
+		ingestRep := res.FullIngest
 		_, _ = fmt.Fprintf(os.Stderr,
 			"ckg: ingested v2 knowledge (code=%d, constraints=%d, docs=%d, commits=%d, crs=%d, links=%d, superseded=%d)\n",
 			ingestRep.CodeChunks, ingestRep.ConstraintChunks, ingestRep.DocChunks,
 			ingestRep.CommitChunks, ingestRep.ChangeRequests, ingestRep.LinksWritten,
 			ingestRep.SupersededApplied)
+	} else if res.IncrementalSync != nil {
+		syncRep := res.IncrementalSync
+		_, _ = fmt.Fprintf(os.Stderr,
+			"ckg: synced v2 knowledge incrementally (bootstrapped=%t, code_updated=%d, code_deleted=%d, constraints=%d, docs_updated=%d, docs_unchanged=%d, docs_deleted=%d, commits_added=%d, crs_added=%d, drift_suspect=%d, purged=%d)\n",
+			syncRep.BootstrappedFull, syncRep.CodeChunksUpdated, syncRep.CodeChunksDeleted,
+			syncRep.ConstraintChunks, syncRep.DocChunksUpdated, syncRep.DocChunksUnchanged,
+			syncRep.DocChunksDeleted, syncRep.CommitChunksAdded, syncRep.ChangeRequestsAdded,
+			syncRep.DriftReport.ChunksMarkedSuspect, syncRep.DriftReport.PurgedLinksAndZombies)
 	}
 	return nil
 }
 
 func newV2Embedder(backend, modelName string, dim int, ollamaURL string) (vector.Embedder, func() error, error) {
-	switch strings.ToLower(strings.TrimSpace(backend)) {
-	case "", "hash":
-		return vector.NewLocalHashEmbedder(dim), nil, nil
-	case "ollama":
-		adapter, err := vector.NewOllamaEmbedderAdapter(vector.OllamaOptions{
-			Endpoint:  ollamaURL,
-			ModelName: modelName,
-			TargetDim: dim,
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		return adapter, adapter.Close, nil
-	default:
-		return nil, nil, fmt.Errorf("unsupported embedder %q (expected hash or ollama)", backend)
-	}
-}
-
-// newV2Registry registers all available frontends, analyzers, scope extractors,
-// and cross-language linkers into a fresh SPI Registry.
-func newV2Registry(root string) *spi.Registry {
-	reg := spi.NewRegistry()
-
-	reg.RegisterScopeExtractor(goscope.NewExtractor())
-	reg.RegisterScopeExtractor(tsscope.NewExtractor())
-	reg.RegisterScopeExtractor(pyscope.NewExtractor())
-	reg.RegisterScopeExtractor(rsscope.NewExtractor())
-	reg.RegisterScopeExtractor(javascope.NewExtractor())
-	reg.RegisterScopeExtractor(ccscope.NewExtractor())
-
-	frontends := []spi.LanguageFrontend{
-		gofe.NewFrontend(),
-		tsfe.NewFrontend(),
-		pyfe.NewFrontend(),
-		rsfe.NewFrontend(),
-		javafe.NewFrontend(),
-		ccfe.NewCFrontend(ccfe.WithEnableLSP(false)),
-		ccfe.NewCPPFrontend(ccfe.WithEnableLSP(false)),
-		linkers.NewProtoFrontend(),
-		linkers.NewSolidityFrontend(),
-	}
-	for _, fe := range frontends {
-		reg.RegisterFrontend(fe)
-		if oda, ok := fe.(spi.OnDemandAnalyzer); ok {
-			reg.RegisterAnalyzer(oda)
-		}
-	}
-
-	reg.RegisterLinker(linkers.NewProtoGRPCLinker())
-	reg.RegisterLinker(linkers.NewSolidityABILinker())
-	reg.RegisterLinker(linkers.NewCGoFFILinker(linkers.WithCGoWorkspaceRoot(root)))
-
-	return reg
+	return v2build.NewEmbedder(backend, modelName, dim, ollamaURL)
 }
 
 func buildScopeFromFile(reg *spi.Registry, absSrc, scopePath string) (spi.BuildScope, *detect.GoBuild, error) {
@@ -296,74 +187,6 @@ func buildScopeFromFile(reg *spi.Registry, absSrc, scopePath string) (spi.BuildS
 	return scope, b, nil
 }
 
-func walkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.BuildScope, error) {
-	langFilter := buildLangFilter(reg, langs)
-	goModPath := readGoModModulePath(filepath.Join(absSrc, "go.mod"))
-
-	var files []spi.ScopedFile
-	err := filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			if p != absSrc && shouldSkipWalkDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		relFS, err := filepath.Rel(absSrc, p)
-		if err != nil {
-			return err
-		}
-		rel := filepath.ToSlash(relFS)
-		fe, ok := reg.FrontendForPath(rel)
-		if !ok {
-			return nil
-		}
-		lang := fe.Language()
-		if langFilter != nil && !langFilter[lang] {
-			return nil
-		}
-
-		layer := model.LayerProduction
-		if testpath.IsTest(rel) {
-			layer = model.LayerTest
-		}
-		pkg := inferWalkPackage(lang, p, rel, goModPath)
-		files = append(files, spi.ScopedFile{
-			Path:     rel,
-			AbsPath:  p,
-			Language: lang,
-			Package:  pkg,
-			Layer:    layer,
-		})
-		return nil
-	})
-	if err != nil {
-		return spi.BuildScope{}, fmt.Errorf("walk source tree %s: %w", absSrc, err)
-	}
-
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].Path < files[j].Path
-	})
-
-	buildSystem := "auto"
-	if goModPath != "" {
-		buildSystem = "go"
-	}
-
-	return spi.BuildScope{
-		Root:         absSrc,
-		BuildSystem:  buildSystem,
-		ConfigID:     "default",
-		TargetTriple: runtime.GOOS + "/" + runtime.GOARCH,
-		Files:        files,
-	}, nil
-}
-
 func resolveScopeFileLang(reg *spi.Registry, rawLang, relPath string) string {
 	norm := strings.ToLower(strings.TrimSpace(rawLang))
 	if norm != "" {
@@ -375,101 +198,6 @@ func resolveScopeFileLang(reg *spi.Registry, rawLang, relPath string) string {
 		return fe.Language()
 	}
 	return norm
-}
-
-func buildLangFilter(reg *spi.Registry, langs []string) map[string]bool {
-	if len(langs) == 0 {
-		return nil
-	}
-	filter := make(map[string]bool, len(langs))
-	for _, raw := range langs {
-		for _, part := range strings.Split(raw, ",") {
-			p := strings.ToLower(strings.TrimSpace(part))
-			if p == "" || p == "auto" {
-				return nil
-			}
-			switch p {
-			case "golang":
-				p = "go"
-			case "python":
-				p = "py"
-			case "typescript", "javascript", "js":
-				p = "ts"
-			case "rust":
-				p = "rs"
-			case "solidity":
-				p = "sol"
-			case "c++":
-				p = "cpp"
-			}
-			if _, ok := reg.Frontend(p); ok {
-				filter[p] = true
-			} else {
-				filter[p] = true
-			}
-		}
-	}
-	if len(filter) == 0 {
-		return nil
-	}
-	return filter
-}
-
-func shouldSkipWalkDir(name string) bool {
-	switch name {
-	case ".git", ".hg", ".svn", ".ckg", "vendor", "node_modules", ".next", "dist", ".venv", "__pycache__", ".cache", ".tox":
-		return true
-	default:
-		return false
-	}
-}
-
-func readGoModModulePath(goModFile string) string {
-	raw, err := os.ReadFile(goModFile)
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if idx := strings.Index(line, "//"); idx >= 0 {
-			line = line[:idx]
-		}
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "module" {
-			return strings.Trim(fields[1], `"'`)
-		}
-	}
-	return ""
-}
-
-func inferWalkPackage(lang, absFile, relPath, goModPath string) string {
-	if lang != "go" || goModPath == "" {
-		return ""
-	}
-	dir := filepath.ToSlash(filepath.Dir(relPath))
-	pkg := goModPath
-	if dir != "." && dir != "" {
-		pkg = goModPath + "/" + dir
-	}
-	if strings.HasSuffix(relPath, "_test.go") {
-		fset := token.NewFileSet()
-		if f, err := parser.ParseFile(fset, absFile, nil, parser.PackageClauseOnly); err == nil && f.Name != nil {
-			if strings.HasSuffix(f.Name.Name, "_test") && !strings.HasSuffix(pkg, "_test") {
-				pkg += "_test"
-			}
-		}
-	}
-	return pkg
-}
-
-func resolveAbsRoot(root string) (string, error) {
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return "", fmt.Errorf("resolve source path %s: %w", root, err)
-	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved, nil
-	}
-	return abs, nil
 }
 
 func fileExists(path string) bool {

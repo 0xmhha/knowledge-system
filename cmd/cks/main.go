@@ -31,6 +31,7 @@ import (
 	"github.com/0xmhha/knowledge-system/cmd/cks/mcpcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/packagecli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/patchcli"
+	"github.com/0xmhha/knowledge-system/cmd/cks/reindexcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/semanticcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/setupcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/viewercli"
@@ -58,6 +59,7 @@ func main() {
 	root.AddCommand(agentcli.NewCmd())
 	root.AddCommand(evalcli.NewCmd())
 	root.AddCommand(setupcli.NewCmd())
+	root.AddCommand(reindexcli.NewCmd())
 	root.AddCommand(setupcli.NewDatasetStepCmd())
 	root.AddCommand(setupcli.NewRollbackCmd())
 	root.AddCommand(setupcli.NewGCCmd())

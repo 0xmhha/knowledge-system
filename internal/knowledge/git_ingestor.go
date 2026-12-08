@@ -110,8 +110,93 @@ func IngestGitHistoryWithExistingParents(
 	}
 
 	commits := parseGitLogOutput(out, prefix)
-	if len(commits) == 0 {
+	return buildGitIngestResult(commits, repoRoot, symbols, existingCRIDs, false), nil
+}
+
+// IngestIncrementalGitHistory inspects up to maxCommits recent commits from
+// repoRoot and ingests ONLY commits whose cr_id ("commit:<shortSHA>") is not
+// already present in existingCRIDs. Parent CR links still resolve against both
+// existingCRIDs and the newly ingested commits so cross-batch parent edges stay
+// intact without re-diffing or re-embedding already stored commits.
+func IngestIncrementalGitHistory(
+	ctx context.Context,
+	repoRoot string,
+	symbols []model.Symbol,
+	maxCommits int,
+	existingCRIDs map[string]struct{},
+) (GitIngestResult, error) {
+	var res GitIngestResult
+	repoRoot = strings.TrimSpace(repoRoot)
+	if repoRoot == "" {
 		return res, nil
+	}
+	if maxCommits <= 0 {
+		maxCommits = defaultMaxGitCommits
+	}
+	if !isGitRepoWithCommits(ctx, repoRoot) {
+		return res, nil
+	}
+	if len(existingCRIDs) == 0 {
+		return IngestGitHistoryWithExistingParents(ctx, repoRoot, symbols, maxCommits, nil)
+	}
+
+	// Fast SHA-only scan (no -p diff) to identify commits missing from existingCRIDs.
+	listCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "log", "-n", strconv.Itoa(maxCommits), "--format=%H")
+	listOut, err := listCmd.Output()
+	if err != nil {
+		return res, fmt.Errorf("git log shas in %s: %w", repoRoot, err)
+	}
+
+	var newSHAs []string
+	for _, rawLine := range strings.Split(string(listOut), "\n") {
+		sha := strings.TrimSpace(rawLine)
+		if sha == "" {
+			continue
+		}
+		crID := "commit:" + shortGitSHA(sha)
+		if _, exists := existingCRIDs[crID]; exists {
+			continue
+		}
+		newSHAs = append(newSHAs, sha)
+	}
+	if len(newSHAs) == 0 {
+		return res, nil
+	}
+
+	prefix := gitShowPrefix(ctx, repoRoot)
+	formatArg := fmt.Sprintf("--format=%s%%n%%H%%x1f%%P%%x1f%%an%%x1f%%ae%%x1f%%ct%%x1f%%s%%n%%b%s",
+		gitCommitStartMarker, gitCommitMetaEnd)
+
+	const shaBatchSize = 100
+	var commits []parsedGitCommit
+	for start := 0; start < len(newSHAs); start += shaBatchSize {
+		end := start + shaBatchSize
+		if end > len(newSHAs) {
+			end = len(newSHAs)
+		}
+		args := []string{"-C", repoRoot, "log", "--no-walk=unsorted", formatArg, "--unified=0", "--no-color", "-p"}
+		args = append(args, newSHAs[start:end]...)
+		cmd := exec.CommandContext(ctx, "git", args...)
+		out, err := cmd.Output()
+		if err != nil {
+			return res, fmt.Errorf("git incremental log in %s: %w", repoRoot, err)
+		}
+		commits = append(commits, parseGitLogOutput(out, prefix)...)
+	}
+
+	return buildGitIngestResult(commits, repoRoot, symbols, existingCRIDs, true), nil
+}
+
+func buildGitIngestResult(
+	commits []parsedGitCommit,
+	repoRoot string,
+	symbols []model.Symbol,
+	existingCRIDs map[string]struct{},
+	skipExisting bool,
+) GitIngestResult {
+	var res GitIngestResult
+	if len(commits) == 0 {
+		return res
 	}
 
 	symsByFile := groupSymbolsByFile(symbols)
@@ -132,6 +217,11 @@ func IngestGitHistoryWithExistingParents(
 
 	for _, c := range commits {
 		crID := "commit:" + c.shortSHA
+		if skipExisting {
+			if _, exists := existingCRIDs[crID]; exists {
+				continue
+			}
+		}
 		intentSummary := c.subject
 		if strings.TrimSpace(c.body) != "" {
 			intentSummary = strings.TrimSpace(c.subject + "\n\n" + c.body)
@@ -282,7 +372,7 @@ func IngestGitHistoryWithExistingParents(
 		})
 	}
 
-	return res, nil
+	return res
 }
 
 func isGitRepoWithCommits(ctx context.Context, repoRoot string) bool {
