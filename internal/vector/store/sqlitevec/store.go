@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	sqlitevec "github.com/asg017/sqlite-vec-go-bindings/cgo"
 	_ "github.com/mattn/go-sqlite3" // sqlite3 driver
@@ -74,10 +75,21 @@ type SearchResult struct {
 	Reason         string
 }
 
+// distanceMetricCosine is the vec0 distance metric stamped in the manifest for
+// new databases.
+const distanceMetricCosine = "cosine"
+
+// exactEmbeddingBatchSize bounds the SQLite IN (...) batch size when fetching
+// vectors in searchExact.
+const exactEmbeddingBatchSize = 500
+
 // Store implements types.VectorStore over SQLite + vec0.
 type Store struct {
-	db  *sql.DB
-	dim int
+	db             *sql.DB
+	dim            int
+	metricMu       sync.Mutex
+	distanceMetric string
+	metricLoaded   bool
 }
 
 var registerOnce = func() {
@@ -183,6 +195,10 @@ func (s *Store) initSchema(dim int) error {
 	if storedDim != 0 && storedDim != dim {
 		return fmt.Errorf("sqlitevec: embedding dim mismatch: db=%d, caller=%d (rebuild required)", storedDim, dim)
 	}
+	storedMetric, err := s.getStoredDistanceMetric()
+	if err != nil {
+		return err
+	}
 
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS chunks (
 		id              TEXT PRIMARY KEY,
@@ -236,10 +252,14 @@ func (s *Store) initSchema(dim int) error {
 	}
 
 	for _, idx := range []string{
-		`CREATE INDEX IF NOT EXISTS idx_chunks_file     ON chunks(file)`,
-		`CREATE INDEX IF NOT EXISTS idx_chunks_lang     ON chunks(language)`,
-		`CREATE INDEX IF NOT EXISTS idx_chunks_symbol   ON chunks(symbol_name)`,
-		`CREATE INDEX IF NOT EXISTS idx_chunks_is_test  ON chunks(is_test)`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_file         ON chunks(file)`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_lang         ON chunks(language)`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_symbol       ON chunks(symbol_name)`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_is_test      ON chunks(is_test)`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_kind         ON chunks(chunk_kind)`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_symbol_kind  ON chunks(symbol_kind)`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_canonical_id ON chunks(canonical_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_chunks_commit_hash  ON chunks(commit_hash)`,
 	} {
 		if _, err := s.db.Exec(idx); err != nil {
 			return fmt.Errorf("create index: %w", err)
@@ -251,21 +271,27 @@ func (s *Store) initSchema(dim int) error {
 	// rejected by the virtual table parser.
 	createVec := fmt.Sprintf(`CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vec USING vec0(
 		chunk_id TEXT PRIMARY KEY,
-		embedding FLOAT[%d]
+		embedding FLOAT[%d] distance_metric=cosine
 	)`, dim)
 	if _, err := s.db.Exec(createVec); err != nil {
 		return fmt.Errorf("create chunk_vec: %w", err)
 	}
 
-	// Stamp dim + schema version on first init.
+	// Stamp dim + schema version + distance metric on first init.
 	if storedDim == 0 {
 		if err := s.setManifestKVs(context.Background(), map[string]string{
-			"schema_version": SchemaVersion,
-			"embedding_dim":  fmt.Sprintf("%d", dim),
+			"schema_version":  SchemaVersion,
+			"embedding_dim":   fmt.Sprintf("%d", dim),
+			"distance_metric": distanceMetricCosine,
 		}); err != nil {
 			return err
 		}
+		storedMetric = distanceMetricCosine
 	}
+	s.metricMu.Lock()
+	s.distanceMetric = storedMetric
+	s.metricLoaded = true
+	s.metricMu.Unlock()
 	return nil
 }
 
@@ -317,6 +343,30 @@ func (s *Store) getStoredDim() (int, error) {
 		return 0, fmt.Errorf("parse embedding_dim %q: %w", v, err)
 	}
 	return n, nil
+}
+
+func (s *Store) getStoredDistanceMetric() (string, error) {
+	var v string
+	err := s.db.QueryRow(`SELECT value FROM manifest WHERE key = 'distance_metric'`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read distance_metric: %w", err)
+	}
+	return strings.TrimSpace(v), nil
+}
+
+func (s *Store) isCosine() bool {
+	s.metricMu.Lock()
+	defer s.metricMu.Unlock()
+	if !s.metricLoaded && s.db != nil {
+		if metric, err := s.getStoredDistanceMetric(); err == nil {
+			s.distanceMetric = metric
+		}
+		s.metricLoaded = true
+	}
+	return s.distanceMetric == distanceMetricCosine
 }
 
 // setManifestKVs upserts the given key/value pairs in a single transaction, so
@@ -782,7 +832,7 @@ func (s *Store) SearchDetailed(ctx context.Context, query []float32, k int, filt
 		out = append(out, types.Hit{
 			Chunk: c,
 			Score: types.HitScore{
-				Normalized:     normalize(distance),
+				Normalized:     s.normalizeScore(distance),
 				VectorDistance: distance,
 				VectorRank:     rank,
 			},
@@ -907,9 +957,11 @@ func (s *Store) candidateCount(ctx context.Context, filter types.Filter) (int, e
 	return count, nil
 }
 
-// searchExact scores every eligible vector with vec0's Euclidean metric and
-// retains the nearest k. The SQL predicate narrows the scan before the full
-// filter is applied, including PathGlob and test-support path rules.
+// searchExact scores every eligible vector using the store's distance metric
+// (cosine for new DBs, Euclidean for legacy DBs without distance_metric="cosine"
+// in manifest) and retains the nearest k. The SQL predicate narrows the scan
+// before the full filter is applied, including PathGlob and test-support path
+// rules.
 func (s *Store) searchExact(ctx context.Context, query []float32, k int, filter types.Filter, eligible *int) ([]types.Hit, error) {
 	where, args := candidateWhere(filter)
 	stmt := `SELECT ` + chunkSelectCols + ` FROM chunks c WHERE ` + where
@@ -935,31 +987,71 @@ func (s *Store) searchExact(ctx context.Context, query []float32, k int, filter 
 	}
 	*eligible = len(chunks)
 
+	useCosine := s.isCosine()
 	scored := make([]types.Hit, 0, len(chunks))
-	for _, c := range chunks {
+	for start := 0; start < len(chunks); start += exactEmbeddingBatchSize {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var blob []byte
-		err := s.db.QueryRowContext(ctx,
-			`SELECT embedding FROM chunk_vec WHERE chunk_id = ?`, c.ID).Scan(&blob)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: missing embedding for chunk %s", ErrIncompleteIndex, c.ID)
+		end := start + exactEmbeddingBatchSize
+		if end > len(chunks) {
+			end = len(chunks)
 		}
+		batch := chunks[start:end]
+
+		ph := make([]string, len(batch))
+		idArgs := make([]any, len(batch))
+		for i, c := range batch {
+			ph[i] = "?"
+			idArgs[i] = c.ID
+		}
+		vecQuery := `SELECT chunk_id, embedding FROM chunk_vec WHERE chunk_id IN (` + strings.Join(ph, ",") + `)`
+		vecRows, err := s.db.QueryContext(ctx, vecQuery, idArgs...)
 		if err != nil {
-			return nil, fmt.Errorf("filtered scan embedding %s: %w", c.ID, err)
+			return nil, fmt.Errorf("filtered scan embeddings: %w", err)
 		}
-		vec, err := deserializeFloat32(blob)
-		if err != nil {
-			return nil, fmt.Errorf("filtered scan embedding %s: %w", c.ID, err)
+		vecs := make(map[string][]float32, len(batch))
+		for vecRows.Next() {
+			var (
+				id   string
+				blob []byte
+			)
+			if err := vecRows.Scan(&id, &blob); err != nil {
+				_ = vecRows.Close()
+				return nil, fmt.Errorf("filtered scan embedding %s: %w", id, err)
+			}
+			vec, err := deserializeFloat32(blob)
+			if err != nil {
+				_ = vecRows.Close()
+				return nil, fmt.Errorf("filtered scan embedding %s: %w", id, err)
+			}
+			vecs[id] = vec
 		}
-		if len(vec) != len(query) {
-			return nil, fmt.Errorf("filtered scan: embedding dim %d != query dim %d for %s", len(vec), len(query), c.ID)
+		vecErr := vecRows.Err()
+		_ = vecRows.Close()
+		if vecErr != nil {
+			return nil, fmt.Errorf("filtered scan embeddings: %w", vecErr)
 		}
-		scored = append(scored, types.Hit{
-			Chunk: c,
-			Score: types.HitScore{VectorDistance: euclidean(query, vec)},
-		})
+
+		for _, c := range batch {
+			vec, ok := vecs[c.ID]
+			if !ok {
+				return nil, fmt.Errorf("%w: missing embedding for chunk %s", ErrIncompleteIndex, c.ID)
+			}
+			if len(vec) != len(query) {
+				return nil, fmt.Errorf("filtered scan: embedding dim %d != query dim %d for %s", len(vec), len(query), c.ID)
+			}
+			var dist float64
+			if useCosine {
+				dist = cosineDistance(query, vec)
+			} else {
+				dist = euclidean(query, vec)
+			}
+			scored = append(scored, types.Hit{
+				Chunk: c,
+				Score: types.HitScore{VectorDistance: dist},
+			})
+		}
 	}
 	sort.Slice(scored, func(i, j int) bool {
 		if scored[i].Score.VectorDistance != scored[j].Score.VectorDistance {
@@ -972,7 +1064,7 @@ func (s *Store) searchExact(ctx context.Context, query []float32, k int, filter 
 	}
 	for i := range scored {
 		scored[i].Score.VectorRank = i + 1
-		scored[i].Score.Normalized = normalize(scored[i].Score.VectorDistance)
+		scored[i].Score.Normalized = s.normalizeScore(scored[i].Score.VectorDistance)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -993,7 +1085,31 @@ func deserializeFloat32(blob []byte) ([]float32, error) {
 	return out, nil
 }
 
-// euclidean is vec0's default KNN metric.
+// cosineDistance returns 1 - cosine_similarity(a, b) in [0, 2], matching
+// sqlite-vec's distance_metric=cosine.
+func cosineDistance(a, b []float32) float64 {
+	var dot, normA, normB float64
+	for i := range a {
+		fa := float64(a[i])
+		fb := float64(b[i])
+		dot += fa * fb
+		normA += fa * fa
+		normB += fb * fb
+	}
+	denom := math.Sqrt(normA) * math.Sqrt(normB)
+	if denom == 0 {
+		return 1.0
+	}
+	cos := dot / denom
+	if cos > 1 {
+		cos = 1
+	} else if cos < -1 {
+		cos = -1
+	}
+	return 1.0 - cos
+}
+
+// euclidean is vec0's legacy default KNN metric.
 func euclidean(a, b []float32) float64 {
 	var sum float64
 	for i := range a {
@@ -1297,8 +1413,29 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-// normalize maps cosine distance [0,2] to a similarity score [0,1]
-// where higher is better.
+func (s *Store) normalizeScore(distance float64) float64 {
+	if s.isCosine() {
+		return normalizeCosine(distance)
+	}
+	return normalize(distance)
+}
+
+// normalizeCosine maps cosine distance [0,2] to cosine similarity 1 - distance,
+// clamped to [0,1] so orthogonal vectors score 0 and identical vectors score 1.
+func normalizeCosine(distance float64) float64 {
+	sim := 1 - distance
+	if sim < 0 {
+		return 0
+	}
+	if sim > 1 {
+		return 1
+	}
+	return sim
+}
+
+// normalize maps legacy distance [0,2] to a similarity score [0,1]
+// where higher is better. Kept for backwards compatibility with legacy DBs
+// lacking distance_metric="cosine" in manifest.
 func normalize(distance float64) float64 {
 	s := 1 - distance/2
 	if s < 0 {
@@ -1426,34 +1563,97 @@ func (s *Store) Close() error {
 // Dim reports the embedding dimension this store was opened with.
 func (s *Store) Dim() int { return s.dim }
 
-// UpdateRecentPRs sets the recent_prs JSON column for source chunks
-// whose file matches entries in filePRs. Only updates rows where
-// recent_prs is currently empty (avoids overwriting prior tagging).
+// UpdateRecentPRs merges new PR entries into the recent_prs JSON column for
+// source chunks whose file matches entries in filePRs, deduplicating by PR
+// number so repeat runs append/refresh rather than skipping non-empty rows.
 // Returns the total number of rows updated.
 func (s *Store) UpdateRecentPRs(ctx context.Context, filePRs map[string][]types.PRRef) (int, error) {
+	if len(filePRs) == 0 {
+		return 0, nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, `UPDATE chunks SET recent_prs = ? WHERE file = ? AND (recent_prs IS NULL OR recent_prs = '')`)
+	selStmt, err := tx.PrepareContext(ctx, `SELECT id, COALESCE(recent_prs, '') FROM chunks WHERE file = ?`)
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = stmt.Close() }()
+	defer func() { _ = selStmt.Close() }()
+
+	updStmt, err := tx.PrepareContext(ctx, `UPDATE chunks SET recent_prs = ? WHERE id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = updStmt.Close() }()
+
+	type rowState struct {
+		id          string
+		existingRaw string
+	}
 
 	tagged := 0
-	for file, refs := range filePRs {
-		prJSON := marshalPRRefs(refs)
-		res, err := stmt.ExecContext(ctx, prJSON, file)
-		if err != nil {
+	for file, newRefs := range filePRs {
+		if len(newRefs) == 0 {
 			continue
 		}
-		n, _ := res.RowsAffected()
-		tagged += int(n)
+		rows, err := selStmt.QueryContext(ctx, file)
+		if err != nil {
+			return 0, fmt.Errorf("select recent_prs for %s: %w", file, err)
+		}
+		var chunkRows []rowState
+		for rows.Next() {
+			var rs rowState
+			if err := rows.Scan(&rs.id, &rs.existingRaw); err != nil {
+				_ = rows.Close()
+				return 0, fmt.Errorf("scan recent_prs for %s: %w", file, err)
+			}
+			chunkRows = append(chunkRows, rs)
+		}
+		iterErr := rows.Err()
+		_ = rows.Close()
+		if iterErr != nil {
+			return 0, fmt.Errorf("iterate recent_prs for %s: %w", file, iterErr)
+		}
+
+		for _, rs := range chunkRows {
+			merged := mergePRRefs(unmarshalPRRefs(rs.existingRaw), newRefs)
+			mergedJSON := marshalPRRefs(merged)
+			if mergedJSON == rs.existingRaw {
+				continue
+			}
+			res, err := updStmt.ExecContext(ctx, mergedJSON, rs.id)
+			if err != nil {
+				return 0, fmt.Errorf("update recent_prs for %s: %w", rs.id, err)
+			}
+			n, _ := res.RowsAffected()
+			tagged += int(n)
+		}
 	}
 	return tagged, tx.Commit()
+}
+
+func mergePRRefs(existing, incoming []types.PRRef) []types.PRRef {
+	indexByNum := make(map[int]int, len(existing)+len(incoming))
+	merged := make([]types.PRRef, 0, len(existing)+len(incoming))
+	for _, r := range existing {
+		if _, ok := indexByNum[r.Number]; ok {
+			continue
+		}
+		indexByNum[r.Number] = len(merged)
+		merged = append(merged, r)
+	}
+	for _, r := range incoming {
+		if idx, ok := indexByNum[r.Number]; ok {
+			merged[idx] = r
+			continue
+		}
+		indexByNum[r.Number] = len(merged)
+		merged = append(merged, r)
+	}
+	return merged
 }
 
 // LookupPRsByFile returns the merged PRRef lists for all chunks matching

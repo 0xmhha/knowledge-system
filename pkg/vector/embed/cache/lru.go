@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/pkg/vector/types"
 )
@@ -31,6 +32,10 @@ const DefaultSize = 1024
 // MaxSize bounds explicitly configured process-local caches. Zero disables
 // factory caching; New retains its historical default for nonpositive sizes.
 const MaxSize = 65536
+
+// DefaultVerifyTTL is how long a successful VerifyIdentity check remains valid
+// before re-querying the underlying IdentityVerifier.
+const DefaultVerifyTTL = 5 * time.Minute
 
 func ValidateSize(size int) error {
 	if size < 0 || size > MaxSize {
@@ -50,6 +55,12 @@ type Cached struct {
 	data map[string][]float32 // key → vector
 	hits int
 	miss int
+
+	verifyMu     sync.Mutex
+	verifyTTL    time.Duration
+	verified     bool
+	lastVerified time.Time
+	now          func() time.Time
 }
 
 var _ types.QueryEmbedder = (*Cached)(nil)
@@ -57,15 +68,36 @@ var _ types.IdentityVerifier = (*Cached)(nil)
 var _ types.EmbeddingProber = (*Cached)(nil)
 
 // New wraps emb with an LRU cache. size <= 0 uses DefaultSize.
+// By default verifyTTL is 0 (strict per-call identity verification); callers
+// wanting TTL-cached identity checks on hot-path reads should use
+// NewWithVerifyTTL(emb, size, DefaultVerifyTTL) or SetVerifyTTL.
 func New(emb types.Embedder, size int) *Cached {
+	return NewWithVerifyTTL(emb, size, 0)
+}
+
+// NewWithVerifyTTL wraps emb with an LRU cache and caches successful hot-path
+// identity verification checks for ttl (e.g. DefaultVerifyTTL = 5m).
+// Explicit VerifyIdentity and ProbeEmbedding calls always bypass the TTL.
+func NewWithVerifyTTL(emb types.Embedder, size int, ttl time.Duration) *Cached {
 	if size <= 0 {
 		size = DefaultSize
 	}
 	return &Cached{
-		inner: emb,
-		size:  size,
-		data:  make(map[string][]float32, size),
+		inner:     emb,
+		size:      size,
+		data:      make(map[string][]float32, size),
+		verifyTTL: ttl,
+		now:       time.Now,
 	}
+}
+
+// SetVerifyTTL configures how long a successful VerifyIdentity check is cached.
+// A non-positive duration disables verification caching so every call queries
+// the inner IdentityVerifier.
+func (c *Cached) SetVerifyTTL(ttl time.Duration) {
+	c.verifyMu.Lock()
+	c.verifyTTL = ttl
+	c.verifyMu.Unlock()
 }
 
 // Name / Dimension / MaxInputTokens forward to the inner embedder so
@@ -81,18 +113,41 @@ func (c *Cached) Capacity() int { return c.size }
 // embedding space, so cached vectors carry the inner's identity.
 func (c *Cached) Identity() types.EmbeddingIdentity { return c.inner.Identity() }
 
-// VerifyIdentity preserves publication checks and verifies cached vectors still
-// belong to the configured external model. It never caches a verification.
+// VerifyIdentity performs an uncached live verification of the underlying
+// model identity (used by publication gates and liveness probes).
 func (c *Cached) VerifyIdentity(ctx context.Context) error {
+	return c.verifyIdentity(ctx, true)
+}
+
+func (c *Cached) verifyIdentity(ctx context.Context, bypassTTL bool) error {
 	if ctx == nil {
 		return fmt.Errorf("embedding cache: context required")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if verifier, ok := c.inner.(types.IdentityVerifier); ok {
-		return verifier.VerifyIdentity(ctx)
+	verifier, ok := c.inner.(types.IdentityVerifier)
+	if !ok {
+		return nil
 	}
+
+	c.verifyMu.Lock()
+	defer c.verifyMu.Unlock()
+
+	nowFn := c.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	if !bypassTTL && c.verifyTTL > 0 && c.verified && now.Sub(c.lastVerified) < c.verifyTTL {
+		return nil
+	}
+	if err := verifier.VerifyIdentity(ctx); err != nil {
+		c.verified = false
+		return err
+	}
+	c.verified = true
+	c.lastVerified = nowFn()
 	return nil
 }
 
@@ -168,7 +223,7 @@ func (c *Cached) embed(ctx context.Context, batch []string, namespace string, em
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := c.VerifyIdentity(ctx); err != nil {
+	if err := c.verifyIdentity(ctx, false); err != nil {
 		return nil, err
 	}
 	out := make([][]float32, len(batch))
@@ -197,7 +252,7 @@ func (c *Cached) embed(ctx context.Context, batch []string, namespace string, em
 	c.mu.Unlock()
 
 	if len(missTexts) == 0 {
-		if err := c.VerifyIdentity(ctx); err != nil {
+		if err := c.verifyIdentity(ctx, false); err != nil {
 			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
@@ -215,7 +270,7 @@ func (c *Cached) embed(ctx context.Context, batch []string, namespace string, em
 	if err := validateVectors(vecs, len(missTexts), c.Dimension()); err != nil {
 		return nil, err
 	}
-	if err := c.VerifyIdentity(ctx); err != nil {
+	if err := c.verifyIdentity(ctx, false); err != nil {
 		return nil, err
 	}
 

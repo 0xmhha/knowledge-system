@@ -62,10 +62,10 @@ func TestSearchWithinKinds_FindsRareKindsKNNWouldMiss(t *testing.T) {
 	if got[0].Score.VectorRank != 1 || got[1].Score.VectorRank != 2 {
 		t.Errorf("ranks not 1-based monotonic: %+v, %+v", got[0].Score, got[1].Score)
 	}
-	// Distance must match vec0's metric: Euclidean. |(0.9,0.1)-(0,1)| = sqrt(0.81+0.81).
-	wantDist := math.Sqrt(0.81 + 0.81)
+	// Distance must match vec0's metric: Cosine. 1 - (0.9*0 + 0.1*1)/(sqrt(0.82)*1).
+	wantDist := 1.0 - (0.1 / math.Sqrt(0.82))
 	if d := got[0].Score.VectorDistance; math.Abs(d-wantDist) > 1e-6 {
-		t.Errorf("VectorDistance = %v, want %v (euclidean)", d, wantDist)
+		t.Errorf("VectorDistance = %v, want %v (cosine)", d, wantDist)
 	}
 	if got[0].Score.Normalized <= got[1].Score.Normalized {
 		t.Errorf("normalized not rank-monotone: %v then %v", got[0].Score.Normalized, got[1].Score.Normalized)

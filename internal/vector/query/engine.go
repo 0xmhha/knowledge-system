@@ -119,10 +119,10 @@ type Options struct {
 	// EnableBM25Rerank turns on the optional BM25 rerank pass between
 	// store.search and threshold.drop. When true, the engine builds a
 	// candidate-set BM25 over the vector hits (corpus = chunk.SymbolName
-	// + first text line), scores each candidate against the *original*
-	// intent (alias expansion is embed-side only), and reorders by RRF
-	// fusion of vector + BM25 ranks. Default false — vector-only
-	// behavior preserved as the baseline.
+	// + bounded chunk.Text), scores each candidate against the intent plus
+	// any expanded alias keywords, and reorders by RRF fusion of vector +
+	// BM25 ranks. Default false — vector-only behavior preserved as the
+	// baseline.
 	//
 	// The flag intentionally lives at the query-call level rather than
 	// the Engine: comparison runs (`--bm25-rerank` vs no-flag) share
@@ -798,9 +798,8 @@ func (e *Engine) Search(ctx context.Context, intent string, opts Options) (*Resp
 
 	// 3. Rerank (conditional)
 	doneBM25 := e.fp.Span("query.bm25.rerank", "trace_id", traceID, "enabled", opts.EnableBM25Rerank)
-	if err := e.rerankSvc.RunContext(ctx, sc); err != nil {
-		doneBM25("error", err.Error())
-		return nil, err
+	if opts.EnableBM25Rerank && len(sc.RawHits) > 0 {
+		sc.RawHits, _ = e.rerankSvc.Run(ctx, sc.RawHits, rerankIntent(sc.Intent, sc.EmbedIntent))
 	}
 	doneBM25("candidates_out", len(sc.RawHits))
 
@@ -911,6 +910,26 @@ func splitByTest(hits []types.Hit, separateTests bool) (primary, examples []type
 		}
 	}
 	return primary, examples
+}
+
+// rerankIntent returns the intent string passed to BM25 reranking.
+// When alias expansion widened the query ("<intent> [aliases: kw1, kw2]"),
+// the "[aliases: " / "]" wrapper is stripped so expanded bilingual keywords
+// participate in BM25 scoring without injecting "aliases" as a token.
+func rerankIntent(intent, embedIntent string) string {
+	if embedIntent == "" || embedIntent == intent {
+		return intent
+	}
+	const marker = " [aliases: "
+	if idx := strings.Index(embedIntent, marker); idx >= 0 {
+		head := embedIntent[:idx]
+		tail := strings.TrimSuffix(embedIntent[idx+len(marker):], "]")
+		if tail != "" {
+			return head + " " + tail
+		}
+		return head
+	}
+	return embedIntent
 }
 
 // intentHash is the SHA256 prefix of the intent string. Stable across

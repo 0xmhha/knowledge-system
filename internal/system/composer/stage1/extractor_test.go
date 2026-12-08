@@ -434,3 +434,91 @@ func TestAugmentQuery_NoKeywordsReturnsPromptUnchanged(t *testing.T) {
 		t.Errorf("augmentQuery with empty reranked = %q, want unchanged", got)
 	}
 }
+
+func TestExtract_PreservesHitKeywordsForCJKAndSparsePrompts(t *testing.T) {
+	t.Parallel()
+
+	hits := []contract.Hit{
+		{
+			Citation: contract.Citation{File: "consensus/wbft.go", StartLine: 1, EndLine: 10, CommitHash: "abc"},
+			Symbol:   "WBFT.Consensus",
+			Score:    0.9,
+			Source:   contract.HitSourceCKV,
+		},
+		{
+			Citation: contract.Citation{File: "consensus/quorum_test.go", StartLine: 1, EndLine: 10, CommitHash: "abc"},
+			Score:    0.8,
+			Source:   contract.HitSourceCKV,
+		},
+	}
+
+	cases := []struct {
+		name        string
+		prompt      string
+		wantPresent []string
+		wantAbsent  []string
+	}{
+		{
+			name:        "Korean-only prompt preserves CKV hit symbols and files",
+			prompt:      "합의 알고리즘이 어떻게 동작하나요?",
+			wantPresent: []string{"WBFT.Consensus", "quorum"},
+		},
+		{
+			name:        "Korean code-switching prompt preserves both prompt ID and CKV hits",
+			prompt:      "pkceVerifier에서 토큰 검증",
+			wantPresent: []string{"pkceVerifier", "WBFT.Consensus", "quorum"},
+		},
+		{
+			name:        "Japanese prompt preserves CKV hit symbols",
+			prompt:      "設定ファイルはどこですか",
+			wantPresent: []string{"WBFT.Consensus", "quorum"},
+		},
+		{
+			name:        "Sparse single-identifier English prompt preserves CKV hit symbols",
+			prompt:      "quorum",
+			wantPresent: []string{"quorum", "WBFT.Consensus"},
+		},
+		{
+			name:        "Multi-identifier English prompt still drops hit keywords by default",
+			prompt:      "fix the Login handler",
+			wantPresent: []string{"Login"},
+			wantAbsent:  []string{"WBFT.Consensus", "quorum"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := DefaultConfig()
+			cfg.MaxRounds = 1
+			cfg.KnowledgeK = 0
+			cfg.KeepHitKeywords = false
+
+			ckv := &ckvclient.Fake{SearchHits: hits}
+			ckg := &ckgclient.Fake{BM25Hits: []contract.Hit{hit("consensus/wbft.go", 1, 1.0, contract.HitSourceCKG)}}
+			e, err := New(ckv, ckg, WithConfig(cfg))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := e.Extract(context.Background(), tc.prompt, contract.IntentArchExplain)
+			if err != nil {
+				t.Fatalf("Extract(%q): %v", tc.prompt, err)
+			}
+			got := make(map[string]bool, len(out.Keywords))
+			for _, kw := range out.Keywords {
+				got[kw] = true
+			}
+			for _, want := range tc.wantPresent {
+				if !got[want] {
+					t.Errorf("prompt %q: expected keyword %q in %v", tc.prompt, want, out.Keywords)
+				}
+			}
+			for _, unwant := range tc.wantAbsent {
+				if got[unwant] {
+					t.Errorf("prompt %q: unexpected hit keyword %q in %v", tc.prompt, unwant, out.Keywords)
+				}
+			}
+		})
+	}
+}

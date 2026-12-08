@@ -535,6 +535,46 @@ func TestCheckFreshness_FreshIndexReturnsNil(t *testing.T) {
 	}
 }
 
+func TestRerankIntent_StripsAliasWrapper(t *testing.T) {
+	if got := rerankIntent("합의", "합의"); got != "합의" {
+		t.Errorf("unchanged intent = %q, want 합의", got)
+	}
+	if got := rerankIntent("합의", "합의 [aliases: WBFT, consensus]"); got != "합의 WBFT, consensus" {
+		t.Errorf("expanded intent = %q, want %q", got, "합의 WBFT, consensus")
+	}
+}
+
+func TestSearch_AliasesBoostBM25Rerank(t *testing.T) {
+	out, _ := buildSample(t)
+	eng, err := Open(out, mock.Default())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	res, err := eng.Search(context.Background(), "소켓 바인딩", Options{
+		K:                5,
+		Threshold:        -1,
+		EnableBM25Rerank: true,
+		Aliases: AliasMap{
+			"소켓": {"Listen", "server"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	var sawListenBM25 bool
+	for _, h := range res.Hits {
+		if h.Citation.File == "server.go" && h.Score.BM25Score > 0 {
+			sawListenBM25 = true
+			break
+		}
+	}
+	if !sawListenBM25 {
+		t.Errorf("expected expanded alias keywords to produce BM25Score > 0 on server.go, got %+v", res.Hits)
+	}
+}
+
 func filesOf(hits []types.Hit) []string {
 	out := make([]string, len(hits))
 	for i, h := range hits {

@@ -1,17 +1,29 @@
 package registry
 
-import "testing"
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
 
-func TestLookup_DefaultExists(t *testing.T) {
-	cfg, err := Lookup(DefaultModelName)
-	if err != nil {
-		t.Fatalf("Lookup(%q): %v", DefaultModelName, err)
+func TestLookup_DefaultAndRecommendedExist(t *testing.T) {
+	if DefaultModelName != "bge-m3" {
+		t.Errorf("DefaultModelName = %q, want bge-m3", DefaultModelName)
 	}
-	if cfg.Name != DefaultModelName {
-		t.Errorf("Name = %q, want %q", cfg.Name, DefaultModelName)
+	if RecommendedDefaultModel != "qwen3-embedding:0.6b" {
+		t.Errorf("RecommendedDefaultModel = %q, want qwen3-embedding:0.6b", RecommendedDefaultModel)
 	}
-	if cfg.Dim <= 0 {
-		t.Errorf("Dim = %d, want > 0", cfg.Dim)
+	for _, name := range []string{DefaultModelName, RecommendedDefaultModel} {
+		cfg, err := Lookup(name)
+		if err != nil {
+			t.Fatalf("Lookup(%q): %v", name, err)
+		}
+		if cfg.Name != name {
+			t.Errorf("Name = %q, want %q", cfg.Name, name)
+		}
+		if cfg.Dim <= 0 {
+			t.Errorf("Dim = %d, want > 0", cfg.Dim)
+		}
 	}
 }
 
@@ -210,5 +222,32 @@ func TestBGECodeV1Entry(t *testing.T) {
 	}
 	if _, ok := cfg.ExtraInputs["token_type_ids"]; ok {
 		t.Errorf("decoder-only model must not use token_type_ids")
+	}
+}
+
+func TestModernOllamaEntries(t *testing.T) {
+	q8, err := Lookup("qwen3-embedding:8b")
+	if err != nil {
+		t.Fatalf("qwen3-embedding:8b should be registered: %v", err)
+	}
+	if q8.Dim != 4096 || q8.MaxInput != 32768 || q8.Normalize != "l2" {
+		t.Errorf("qwen3-embedding:8b unexpected config: %+v", q8)
+	}
+	if !reflect.DeepEqual(q8.KnownDims, []int{512, 1024, 2048, 4096}) {
+		t.Errorf("qwen3-embedding:8b KnownDims = %v, want [512 1024 2048 4096]", q8.KnownDims)
+	}
+	if q8.QueryInstruct == "" || !strings.Contains(q8.QueryInstruct, "ADRs") || !strings.Contains(q8.QueryInstruct, "git history") {
+		t.Errorf("qwen3-embedding:8b QueryInstruct missing expected domains: %q", q8.QueryInstruct)
+	}
+
+	arctic, err := Lookup("snowflake-arctic-embed2")
+	if err != nil {
+		t.Fatalf("snowflake-arctic-embed2 should be registered: %v", err)
+	}
+	if arctic.Dim != 1024 || arctic.MaxInput != 8192 || arctic.Normalize != "l2" {
+		t.Errorf("snowflake-arctic-embed2 unexpected config: %+v", arctic)
+	}
+	if !reflect.DeepEqual(arctic.KnownDims, []int{256, 1024}) {
+		t.Errorf("snowflake-arctic-embed2 KnownDims = %v, want [256 1024]", arctic.KnownDims)
 	}
 }

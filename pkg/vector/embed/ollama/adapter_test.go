@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestResolveMaxInput_RegistryAware(t *testing.T) {
@@ -303,5 +304,56 @@ func TestOpen_RejectsMissingDigestAndAmbiguousAlias(t *testing.T) {
 	defer missing.Close()
 	if _, err := Open(Options{Endpoint: missing.URL, ModelName: "bge-m3"}); err == nil || !strings.Contains(err.Error(), "valid SHA-256 digest") {
 		t.Fatalf("missing digest should fail, got %v", err)
+	}
+}
+
+func TestQwen3ChunkBudgetAndSafeTruncation(t *testing.T) {
+	for _, model := range []string{"qwen3-embedding:0.6b", "qwen3-embedding:4b", "qwen3-embedding:8b"} {
+		a := &Adapter{modelName: model, maxInput: 32768}
+		if got := a.Identity().ChunkBudgetBytes; got != qwen3ChunkBudgetBytes {
+			t.Errorf("%s ChunkBudgetBytes = %d, want %d", model, got, qwen3ChunkBudgetBytes)
+		}
+	}
+
+	var receivedInput []string
+	var receivedTruncate bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req embedRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		receivedInput = req.Input
+		receivedTruncate = req.Truncate
+		_ = json.NewEncoder(w).Encode(embedResponse{
+			Embeddings: [][]float32{{0.1, 0.2, 0.3}},
+		})
+	}))
+	defer server.Close()
+
+	a := &Adapter{
+		endpoint:    server.URL,
+		modelName:   "qwen3-embedding:0.6b",
+		dim:         3,
+		maxInput:    32768,
+		chunkBudget: 10, // small explicit budget to exercise UTF-8 boundary guard
+	}
+	// 4 Korean chars = 12 UTF-8 bytes; budget 10 must trim cleanly to 9 bytes (3 runes).
+	oversized := "가나다라"
+	if _, err := a.Embed(context.Background(), []string{oversized}); err != nil {
+		t.Fatalf("Embed oversized: %v", err)
+	}
+	if !receivedTruncate {
+		t.Error("expected Truncate=true when input exceeds chunk budget")
+	}
+	if len(receivedInput) != 1 || receivedInput[0] != "가나다" || !utf8.ValidString(receivedInput[0]) {
+		t.Errorf("oversized input = %q (valid utf8=%v), want %q", receivedInput[0], utf8.ValidString(receivedInput[0]), "가나다")
+	}
+
+	// Normal within-budget input must still keep Truncate=false.
+	if _, err := a.Embed(context.Background(), []string{"ok"}); err != nil {
+		t.Fatalf("Embed normal: %v", err)
+	}
+	if receivedTruncate {
+		t.Error("expected Truncate=false for within-budget input")
 	}
 }

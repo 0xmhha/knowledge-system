@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,5 +177,111 @@ func TestOracleKeepsFullEligibleInventoryOutsideTopK(t *testing.T) {
 	}
 	if !report.ExactAgreement || report.Budget.Status != sqlitevec.SearchIncomplete {
 		t.Fatal("additional inventory changed search semantics")
+	}
+}
+
+func TestOracleCosineAlignmentNonCollinear(t *testing.T) {
+	root := t.TempDir()
+	embedding := mock.Default()
+	ctx := context.Background()
+	dbPath := filepath.Join(root, "vector.db")
+	store, err := sqlitevec.Open(dbPath, embedding.Dimension())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vecs, err := embedding.Embed(ctx, []string{"Alpha route", "Beta protocol", "Gamma storage"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := []types.Chunk{
+		{ID: "e1", File: "src/one.go", StartLine: 1, EndLine: 5, Language: "go", SymbolKind: types.KindFunction, ChunkKind: types.ChunkSymbol, CommitHash: strings.Repeat("1", 40), Text: "beta", ContentSHA256: types.ContentSHA256("beta")},
+		{ID: "e2", File: "src/two.go", StartLine: 1, EndLine: 5, Language: "go", SymbolKind: types.KindFunction, ChunkKind: types.ChunkSymbol, CommitHash: strings.Repeat("1", 40), Text: "gamma", ContentSHA256: types.ContentSHA256("gamma")},
+	}
+	if err := store.Upsert(ctx, chunks, [][]float32{vecs[1], vecs[2]}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetManifest(ctx, map[string]string{"embedding_checksum": embedding.Identity().Checksum()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := fileHash(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata := manifest.Manifest{EmbeddingChecksum: embedding.Identity().Checksum(), EmbeddingDim: embedding.Dimension(), DBSHA256: digest}
+	raw, _ := json.Marshal(metadata)
+	if err := os.WriteFile(filepath.Join(root, "manifest.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	filter := types.Filter{Language: "go", PathGlob: "src/*.go", SymbolKinds: []types.SymbolKind{types.KindFunction}, ChunkKinds: []types.ChunkKind{types.ChunkSymbol}, ExcludeTests: true}
+	report, err := probe(ctx, root, "Alpha route", filter, 2, 1, embedding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.ExactAgreement {
+		t.Fatalf("expected ExactAgreement=true for non-collinear cosine DB, filtered=%+v oracle=%+v", report.Filtered.Hits, report.Oracle.Hits)
+	}
+}
+
+func TestOracleLegacyEuclideanPreserved(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE manifest (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+		`INSERT INTO manifest (key, value) VALUES ('schema_version', '1.0'), ('embedding_dim', '4')`,
+		`CREATE TABLE chunks (
+			id TEXT PRIMARY KEY, file TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+			language TEXT NOT NULL, is_test INTEGER NOT NULL DEFAULT 0, symbol_name TEXT, symbol_kind TEXT,
+			chunk_kind TEXT NOT NULL, commit_hash TEXT NOT NULL, content_sha256 TEXT NOT NULL,
+			canonical_id TEXT DEFAULT '', recent_prs TEXT DEFAULT '', parent_id TEXT NOT NULL DEFAULT '',
+			parent_start_line INTEGER NOT NULL DEFAULT 0, parent_end_line INTEGER NOT NULL DEFAULT 0,
+			part_ordinal INTEGER NOT NULL DEFAULT 0, heading_path TEXT NOT NULL DEFAULT '', text TEXT NOT NULL
+		)`,
+		`CREATE VIRTUAL TABLE chunk_vec USING vec0(chunk_id TEXT PRIMARY KEY, embedding FLOAT[4])`,
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("exec %q: %v", ddl, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := sqlitevec.Open(dbPath, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	chunks := []types.Chunk{
+		{ID: "c1", File: "a.go", StartLine: 1, EndLine: 2, Language: "go", SymbolKind: types.KindFunction, ChunkKind: types.ChunkSymbol, CommitHash: strings.Repeat("1", 40), Text: "c1", ContentSHA256: types.ContentSHA256("c1")},
+		{ID: "c2", File: "a.go", StartLine: 3, EndLine: 4, Language: "go", SymbolKind: types.KindFunction, ChunkKind: types.ChunkSymbol, CommitHash: strings.Repeat("1", 40), Text: "c2", ContentSHA256: types.ContentSHA256("c2")},
+	}
+	// [4,0,0,0] vs query [1,0,0,0]: cosine distance = 0, Euclidean distance = 3.
+	if err := s.Upsert(ctx, chunks, [][]float32{{4, 0, 0, 0}, {0, 1, 0, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := exactOracle(ctx, dbPath, []float32{1, 0, 0, 0}, types.Filter{}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 2 {
+		t.Fatalf("expected 2 hits, got %d", len(res.Hits))
+	}
+	// Under Euclidean: c2 ([0,1,0,0]) has dist sqrt(2) ~= 1.4142, c1 ([4,0,0,0]) has dist 3.0.
+	if res.Hits[0].ID != "c2" || math.Abs(res.Hits[0].Distance-math.Sqrt(2)) > 1e-6 {
+		t.Fatalf("legacy Euclidean hit[0] = %+v, want c2 dist sqrt(2)", res.Hits[0])
+	}
+	if res.Hits[1].ID != "c1" || math.Abs(res.Hits[1].Distance-3.0) > 1e-6 {
+		t.Fatalf("legacy Euclidean hit[1] = %+v, want c1 dist 3.0", res.Hits[1])
 	}
 }
