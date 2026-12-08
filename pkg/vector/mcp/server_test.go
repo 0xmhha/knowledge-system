@@ -404,3 +404,123 @@ func TestServerRecoversFromHandlerPanic(t *testing.T) {
 		t.Errorf("post-panic health call returned error, server may have been disturbed: %v", follow)
 	}
 }
+
+func TestRerankTool(t *testing.T) {
+	eng := buildSample(t)
+	s := NewServer(eng)
+	ctx := context.Background()
+
+	// 1. Validate required parameters & invalid JSON handling.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"missing_intent", map[string]any{"chunk_ids_json": `["a"]`}},
+		{"missing_chunk_ids", map[string]any{"intent": "TCP socket"}},
+		{"invalid_json", map[string]any{"intent": "TCP socket", "chunk_ids_json": `{not-json`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := s.handleRerank(ctx, callRequest("cks.context.rerank", tc.args))
+			if err != nil {
+				t.Fatalf("handleRerank: %v", err)
+			}
+			if !res.IsError {
+				t.Fatalf("expected IsError=true for %s, got %s", tc.name, textContent(t, res))
+			}
+		})
+	}
+
+	// 2. Collect real chunk IDs via keyword_search (some unrelated, some matching "TCP socket bind").
+	kwA, err := s.handleKeywordSearch(ctx, callRequest("cks.context.keyword_search", map[string]any{
+		"query": "cache",
+		"k":     float64(3),
+	}))
+	if err != nil || kwA.IsError {
+		t.Fatalf("keyword_search cache: err=%v res=%+v", err, kwA)
+	}
+	kwB, err := s.handleKeywordSearch(ctx, callRequest("cks.context.keyword_search", map[string]any{
+		"query": "TCP socket",
+		"k":     float64(3),
+	}))
+	if err != nil || kwB.IsError {
+		t.Fatalf("keyword_search TCP socket: err=%v res=%+v", err, kwB)
+	}
+
+	extractIDs := func(res *mcpgo.CallToolResult) []string {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(textContent(t, res)), &m); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		hits, _ := m["hits"].([]any)
+		var out []string
+		for _, h := range hits {
+			hm, _ := h.(map[string]any)
+			if id, _ := hm["chunk_id"].(string); id != "" {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+
+	cacheIDs := extractIDs(kwA)
+	tcpIDs := extractIDs(kwB)
+	if len(cacheIDs) == 0 || len(tcpIDs) == 0 {
+		t.Fatalf("expected sample corpus to return hits for cache (%d) and TCP socket (%d)", len(cacheIDs), len(tcpIDs))
+	}
+
+	// Put unrelated cache chunk IDs FIRST, and TCP socket chunk IDs LAST to verify BM25 reranking promotes TCP socket chunk!
+	var ordered []string
+	seen := make(map[string]bool)
+	for _, id := range append(append([]string(nil), cacheIDs...), tcpIDs...) {
+		if !seen[id] {
+			seen[id] = true
+			ordered = append(ordered, id)
+		}
+	}
+	idsJSON, _ := json.Marshal(ordered)
+
+	rerankRes, err := s.handleRerank(ctx, callRequest("cks.context.rerank", map[string]any{
+		"intent":         "TCP socket bind on port",
+		"chunk_ids_json": string(idsJSON),
+	}))
+	if err != nil {
+		t.Fatalf("handleRerank: %v", err)
+	}
+	if rerankRes.IsError {
+		t.Fatalf("handleRerank returned error: %s", textContent(t, rerankRes))
+	}
+
+	var decoded struct {
+		SchemaVersion string      `json:"schema_version"`
+		Intent        string      `json:"intent"`
+		Count         int         `json:"count"`
+		Hits          []query.Hit `json:"hits"`
+	}
+	body := textContent(t, rerankRes)
+	if err := json.Unmarshal([]byte(body), &decoded); err != nil {
+		t.Fatalf("decode rerank response: %v\n%s", err, body)
+	}
+	if decoded.SchemaVersion != ResponseSchemaVersion {
+		t.Fatalf("schema_version = %q, want %q", decoded.SchemaVersion, ResponseSchemaVersion)
+	}
+	if decoded.Count != len(ordered) || len(decoded.Hits) != len(ordered) {
+		t.Fatalf("count/hits mismatch: count=%d len=%d want=%d", decoded.Count, len(decoded.Hits), len(ordered))
+	}
+	if decoded.Hits[0].Score.BM25Score <= 0 {
+		t.Fatalf("expected top hit BM25Score > 0, got %+v", decoded.Hits[0].Score)
+	}
+	if decoded.Hits[0].Score.HybridRank != 1 {
+		t.Fatalf("expected top hit HybridRank=1, got %d", decoded.Hits[0].Score.HybridRank)
+	}
+	// Top hit must be one of the TCP hits (from server.go), not the first-passed cache distractor.
+	isTCPTop := false
+	for _, id := range tcpIDs {
+		if decoded.Hits[0].ChunkID == id {
+			isTCPTop = true
+			break
+		}
+	}
+	if !isTCPTop {
+		t.Fatalf("expected a TCP socket chunk ranked #1 after rerank, got %s (%s)", decoded.Hits[0].ChunkID, decoded.Hits[0].Citation.File)
+	}
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -202,4 +203,110 @@ func TestMigrateV2_EndToEnd(t *testing.T) {
 		t.Fatalf("ckg migrate-v2 --skip-reach: %v", err)
 	}
 	assertV2EngineQueries(t, skipOut, false)
+}
+
+func TestBuildV2_WithKnowledge_And_MCPFlags(t *testing.T) {
+	modDir := createTinyGoModule(t)
+
+	// Add ADR + constraint comment + real git commit.
+	calcPath := filepath.Join(modDir, "pkg", "calc", "calc.go")
+	src := `package calc
+
+// Add returns the sum of two integers.
+// 주의: 절대 삭제 금지 - core arithmetic invariant.
+func Add(a, b int) int {
+	return a + b
+}
+
+// Double returns 2*x by calling Add.
+func Double(x int) int {
+	return Add(x, x)
+}
+`
+	if err := os.WriteFile(calcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write calc.go: %v", err)
+	}
+	adrPath := filepath.Join(modDir, "docs", "adr", "ADR-001.md")
+	if err := os.MkdirAll(filepath.Dir(adrPath), 0o755); err != nil {
+		t.Fatalf("mkdir adr: %v", err)
+	}
+	if err := os.WriteFile(adrPath, []byte("# ADR-001: Arithmetic\n\nAdd must remain pure.\n"), 0o644); err != nil {
+		t.Fatalf("write ADR-001: %v", err)
+	}
+
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Tester"},
+		{"config", "user.email", "tester@example.com"},
+		{"add", "."},
+		{"commit", "-m", "feat: add calc with invariant"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", modDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+
+	// Default build --v2 (without --with-knowledge) keeps vector_chunks empty.
+	defaultOut := filepath.Join(t.TempDir(), "default-out")
+	if err := runCLIArgs("build", "--v2", "--src", modDir, "--out", defaultOut); err != nil {
+		t.Fatalf("ckg build --v2: %v", err)
+	}
+	defStore, err := v2sqlite.OpenReadOnly(filepath.Join(defaultOut, "graph_v2.db"))
+	if err != nil {
+		t.Fatalf("OpenReadOnly(default): %v", err)
+	}
+	defGen, _ := defStore.ActiveViewGen()
+	defStats, err := defStore.Stats(defGen)
+	_ = defStore.Close()
+	if err != nil {
+		t.Fatalf("Stats(default): %v", err)
+	}
+	if defStats.VectorChunks != 0 {
+		t.Fatalf("expected 0 vector_chunks when --with-knowledge is false, got %d", defStats.VectorChunks)
+	}
+
+	// Build with --with-knowledge populates vector_chunks, chunk_symbol_links, change_requests, symbol_changes.
+	knowOut := filepath.Join(t.TempDir(), "know-out")
+	if err := runCLIArgs(
+		"build", "--v2", "--with-knowledge",
+		"--embedder", "hash", "--embed-dim", "128", "--max-git-commits", "10",
+		"--src", modDir, "--out", knowOut,
+	); err != nil {
+		t.Fatalf("ckg build --v2 --with-knowledge: %v", err)
+	}
+	knowStore, err := v2sqlite.OpenReadOnly(filepath.Join(knowOut, "graph_v2.db"))
+	if err != nil {
+		t.Fatalf("OpenReadOnly(know): %v", err)
+	}
+	t.Cleanup(func() { _ = knowStore.Close() })
+
+	knowGen, _ := knowStore.ActiveViewGen()
+	knowStats, err := knowStore.Stats(knowGen)
+	if err != nil {
+		t.Fatalf("Stats(know): %v", err)
+	}
+	if knowStats.VectorChunks == 0 || knowStats.ChunkSymbolLinks == 0 || knowStats.ChangeRequests == 0 {
+		t.Fatalf("expected populated knowledge tables with --with-knowledge, got %+v", knowStats)
+	}
+
+	// --with-knowledge without --v2 must fail cleanly.
+	if err := runCLIArgs("build", "--with-knowledge", "--src", modDir, "--out", filepath.Join(t.TempDir(), "bad")); err == nil {
+		t.Fatalf("expected error when --with-knowledge is used without --v2")
+	}
+
+	// Verify newV2Embedder and mcp command flag registration.
+	emb, closeFn, err := newV2Embedder("hash", "", 128, "")
+	if err != nil || emb == nil || emb.Dims() != 128 || closeFn != nil {
+		t.Fatalf("newV2Embedder(hash, 128): emb=%v err=%v", emb, err)
+	}
+	if _, _, err := newV2Embedder("invalid-backend", "", 0, ""); err == nil {
+		t.Fatalf("expected error on unsupported embedder backend")
+	}
+	mcpCmd := newMCPCmd()
+	for _, flagName := range []string{"facade-v2", "embedder", "embed-model", "embed-dim", "ollama-url"} {
+		if mcpCmd.Flags().Lookup(flagName) == nil {
+			t.Fatalf("expected mcp flag --%s to be registered", flagName)
+		}
+	}
 }

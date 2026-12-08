@@ -28,6 +28,7 @@ import (
 	rsfe "github.com/0xmhha/knowledge-system/internal/frontends/rust"
 	tsfe "github.com/0xmhha/knowledge-system/internal/frontends/typescript"
 	"github.com/0xmhha/knowledge-system/internal/graph/detect"
+	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	ccscope "github.com/0xmhha/knowledge-system/internal/scope/cc"
 	goscope "github.com/0xmhha/knowledge-system/internal/scope/golang"
 	javascope "github.com/0xmhha/knowledge-system/internal/scope/java"
@@ -35,16 +36,23 @@ import (
 	rsscope "github.com/0xmhha/knowledge-system/internal/scope/rust"
 	tsscope "github.com/0xmhha/knowledge-system/internal/scope/typescript"
 	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/system/testpath"
 )
 
 type buildV2Options struct {
-	SrcRoot   string
-	OutDir    string
-	ScopePath string
-	Languages []string
-	Force     bool
-	NoCache   bool
+	SrcRoot       string
+	OutDir        string
+	ScopePath     string
+	Languages     []string
+	Force         bool
+	NoCache       bool
+	WithKnowledge bool
+	Embedder      string
+	EmbedModel    string
+	EmbedDim      int
+	OllamaURL     string
+	MaxGitCommits int
 }
 
 // runBuildV2 executes a native CKS v2 cold build into <OutDir>/graph_v2.db.
@@ -113,6 +121,29 @@ func runBuildV2(ctx context.Context, opts buildV2Options) error {
 		return fmt.Errorf("v2 build cold: %w", err)
 	}
 
+	var ingestRep *knowledge.IngestReport
+	if opts.WithKnowledge {
+		emb, closeEmb, err := newV2Embedder(opts.Embedder, opts.EmbedModel, opts.EmbedDim, opts.OllamaURL)
+		if err != nil {
+			return fmt.Errorf("init v2 embedder: %w", err)
+		}
+		if closeEmb != nil {
+			defer func() { _ = closeEmb() }()
+		}
+		bridge := vector.NewBridge(v2Store, emb)
+		ingestRep, err = knowledge.IngestWorkspace(ctx, v2Store, bridge, knowledge.IngestOptions{
+			Root:          absSrc,
+			ViewGen:       report.ViewGen,
+			MaxGitCommits: opts.MaxGitCommits,
+		})
+		if err != nil {
+			return fmt.Errorf("v2 knowledge ingest: %w", err)
+		}
+		if err := v2Store.Analyze(); err != nil {
+			return fmt.Errorf("analyze v2 store after knowledge ingest: %w", err)
+		}
+	}
+
 	if err := v2Store.Close(); err != nil {
 		return fmt.Errorf("close v2 store: %w", err)
 	}
@@ -128,7 +159,33 @@ func runBuildV2(ctx context.Context, opts buildV2Options) error {
 		dbPath, time.Since(start).Seconds(), dbBytes, report.ViewGen,
 		report.FilesProcessed, report.SymbolsWritten, report.EdgesWritten,
 		report.StmtFactsWritten, report.FindingsWritten)
+	if ingestRep != nil {
+		_, _ = fmt.Fprintf(os.Stderr,
+			"ckg: ingested v2 knowledge (code=%d, constraints=%d, docs=%d, commits=%d, crs=%d, links=%d, superseded=%d)\n",
+			ingestRep.CodeChunks, ingestRep.ConstraintChunks, ingestRep.DocChunks,
+			ingestRep.CommitChunks, ingestRep.ChangeRequests, ingestRep.LinksWritten,
+			ingestRep.SupersededApplied)
+	}
 	return nil
+}
+
+func newV2Embedder(backend, modelName string, dim int, ollamaURL string) (vector.Embedder, func() error, error) {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "", "hash":
+		return vector.NewLocalHashEmbedder(dim), nil, nil
+	case "ollama":
+		adapter, err := vector.NewOllamaEmbedderAdapter(vector.OllamaOptions{
+			Endpoint:  ollamaURL,
+			ModelName: modelName,
+			TargetDim: dim,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return adapter, adapter.Close, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported embedder %q (expected hash or ollama)", backend)
+	}
 }
 
 // newV2Registry registers all available frontends, analyzers, scope extractors,

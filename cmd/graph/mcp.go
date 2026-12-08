@@ -44,6 +44,8 @@ func newMCPCmd() *cobra.Command {
 	var toolTextFile string
 	var nameAsBoth, reasonTail, facadeV2 bool
 	var content string
+	var embedder, embedModel, ollamaURL string
+	var embedDim int
 	cmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "Run the MCP stdio server",
@@ -69,7 +71,14 @@ func newMCPCmd() *cobra.Command {
 					return fmt.Errorf("open graph v2: %w", err)
 				}
 				defer func() { _ = v2Store.Close() }()
-				bridge := vector.NewBridge(v2Store, nil)
+				emb, closeEmb, err := newV2Embedder(embedder, embedModel, embedDim, ollamaURL)
+				if err != nil {
+					return fmt.Errorf("init v2 embedder: %w", err)
+				}
+				if closeEmb != nil {
+					defer func() { _ = closeEmb() }()
+				}
+				bridge := vector.NewBridge(v2Store, emb)
 				v2Engine, err = composer.NewEngine(v2Store, bridge, composer.Options{})
 				if err != nil {
 					return fmt.Errorf("init composer engine: %w", err)
@@ -168,6 +177,10 @@ func newMCPCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&reasonTail, "reason-tail", false, "give search_code a reasons argument; graph neighbours of the hits that hold a reason word are listed after the hits under related")
 	cmd.Flags().StringVar(&toolTextFile, "tool-text", "", "JSON file with the server guide and tool definitions another ckg build sent (instructions, tools by name); the server sends those texts instead of its own and hides tools the file does not list. For measuring what tool text changes, with behaviour held the same")
 	cmd.Flags().BoolVar(&facadeV2, "facade-v2", false, "serve the 7-tool compact CKX1 CKS v2 facade backed by SQLite v2 instead of legacy graph tools")
+	cmd.Flags().StringVar(&embedder, "embedder", "hash", "embedding backend for --facade-v2: hash|ollama")
+	cmd.Flags().StringVar(&embedModel, "embed-model", "qwen3-embedding:0.6b", "embedding model name for --facade-v2 when --embedder=ollama")
+	cmd.Flags().IntVar(&embedDim, "embed-dim", 0, "embedding vector dimension for --facade-v2 (0 = backend default)")
+	cmd.Flags().StringVar(&ollamaURL, "ollama-url", "http://127.0.0.1:11434", "Ollama HTTP API base URL for --facade-v2 when --embedder=ollama")
 	_ = cmd.MarkFlagRequired("graph")
 	return cmd
 }
