@@ -159,7 +159,7 @@ func NewCmd(version string) *cobra.Command {
 	mcpCmd.Flags().StringVar(&v2DBPath, "v2-db", "", "path to unified graph_v2.db (or directory containing it) when --engine=v2")
 	mcpCmd.Flags().StringVar(&datasetDir, "dataset", "", "dataset directory (<dataset>/graph_v2.db) when --engine=v2")
 	mcpCmd.Flags().StringVar(&ckgPath, "ckg", "", "fallback path to graph_v2.db or graph directory when --engine=v2")
-	mcpCmd.Flags().StringVar(&embedderKind, "embedder", "hash", "dense embedder backend for --engine=v2 (hash|ollama; defaults to ollama when --ollama-model is set)")
+	mcpCmd.Flags().StringVar(&embedderKind, "embedder", "hash", "dense embedder backend for --engine=v2 (hash|ollama|auto; defaults to ollama when --ollama-model is set)")
 	mcpCmd.Flags().StringVar(&embedModel, "embed-model", v2vector.DefaultOllamaModel, "Ollama embedding model name for --engine=v2 (default: qwen3-embedding:0.6b; recommended high-precision: qwen3-embedding:4b with --embed-dim 512)")
 	mcpCmd.Flags().StringVar(&ollamaModel, "ollama-model", "", "Ollama model name (implies --embedder=ollama unless --embedder is explicitly set)")
 	mcpCmd.Flags().IntVar(&embedDim, "embed-dim", 0, "embedding dimension (0 = native Ollama dim or 256 for hash; recommended high-precision: 512 with qwen3-embedding:4b)")
@@ -1032,7 +1032,7 @@ func initV2Server(opts v2ServeOptions) (*mcpserver.MCPServer, func() error, erro
 		return nil, nil, fmt.Errorf("open graph_v2.db: %w", err)
 	}
 
-	emb, embClose, err := buildV2Embedder(opts)
+	emb, embClose, err := buildV2Embedder(v2Store, opts)
 	if err != nil {
 		_ = v2Store.Close()
 		return nil, nil, err
@@ -1103,15 +1103,22 @@ func resolveV2DBPath(opts v2ServeOptions) (string, string, error) {
 	}
 	if opts.DatasetDir != "" {
 		root := filepath.Clean(opts.DatasetDir)
-		direct := filepath.Join(root, "graph_v2.db")
-		if _, err := os.Stat(direct); err == nil {
-			return direct, cfgName, nil
+		candidates := []string{
+			filepath.Join(root, "graph_v2.db"),
+			filepath.Join(root, "current", "graph_v2.db"),
+			filepath.Join(root, "graph", "graph_v2.db"),
 		}
-		nested := filepath.Join(root, "graph", "graph_v2.db")
-		if _, err := os.Stat(nested); err == nil {
-			return nested, cfgName, nil
+		for _, cand := range candidates {
+			if resolved, rerr := filepath.EvalSymlinks(cand); rerr == nil {
+				if info, serr := os.Stat(resolved); serr == nil && !info.IsDir() {
+					return resolved, cfgName, nil
+				}
+			}
+			if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+				return cand, cfgName, nil
+			}
 		}
-		return direct, cfgName, nil
+		return filepath.Join(root, "graph_v2.db"), cfgName, nil
 	}
 	if opts.CKGPath != "" {
 		p := filepath.Clean(opts.CKGPath)
@@ -1154,7 +1161,7 @@ func resolveV2DBPath(opts v2ServeOptions) (string, string, error) {
 	return "", "", fmt.Errorf("--engine=v2 requires --v2-db, --dataset, or --ckg pointing to graph_v2.db")
 }
 
-func buildV2Embedder(opts v2ServeOptions) (v2vector.Embedder, func() error, error) {
+func buildV2Embedder(store *v2sqlite.Store, opts v2ServeOptions) (v2vector.Embedder, func() error, error) {
 	kind := strings.ToLower(strings.TrimSpace(opts.Embedder))
 	if kind == "" {
 		kind = "hash"
@@ -1163,8 +1170,47 @@ func buildV2Embedder(opts v2ServeOptions) (v2vector.Embedder, func() error, erro
 		kind = "ollama"
 	}
 
+	if kind == "auto" {
+		if store != nil {
+			if storedModel, storedDim, total, err := store.DetectVectorEmbedConfig(); err == nil && total > 0 && storedModel != "" {
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(storedModel)), "local-hash") {
+					dims := storedDim
+					if opts.EmbedDim > 0 {
+						dims = opts.EmbedDim
+					}
+					if dims <= 0 {
+						dims = v2vector.DefaultDims
+					}
+					return v2vector.NewLocalHashEmbedder(dims), nil, nil
+				}
+				endpoint := strings.TrimSpace(opts.OllamaURL)
+				if endpoint == "" {
+					endpoint = v2vector.DefaultOllamaEndpoint
+				}
+				targetDim := storedDim
+				if opts.EmbedDim > 0 {
+					targetDim = opts.EmbedDim
+				}
+				adapter, err := v2vector.NewOllamaEmbedderAdapter(v2vector.OllamaOptions{
+					Endpoint:  endpoint,
+					ModelName: storedModel,
+					TargetDim: targetDim,
+				})
+				if err != nil {
+					return nil, nil, fmt.Errorf("init v2 ollama embedder (%s): %w", storedModel, err)
+				}
+				return adapter, adapter.Close, nil
+			}
+		}
+		dims := opts.EmbedDim
+		if dims <= 0 {
+			dims = v2vector.DefaultDims
+		}
+		return v2vector.NewLocalHashEmbedder(dims), nil, nil
+	}
+
 	switch kind {
-	case "hash", "local-hash":
+	case "hash", "local-hash", "mock":
 		dims := opts.EmbedDim
 		if dims <= 0 {
 			dims = v2vector.DefaultDims
@@ -1192,7 +1238,7 @@ func buildV2Embedder(opts v2ServeOptions) (v2vector.Embedder, func() error, erro
 		}
 		return adapter, adapter.Close, nil
 	default:
-		return nil, nil, fmt.Errorf("invalid --embedder %q (supported: hash, ollama)", opts.Embedder)
+		return nil, nil, fmt.Errorf("invalid --embedder %q (supported: hash, ollama, auto)", opts.Embedder)
 	}
 }
 

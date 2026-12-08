@@ -17,6 +17,9 @@ import (
 // External reviewed corpora carry their own input digest and are not selected
 // by the committed-source query below.
 func VerifyEngineInputs(versionDir string, captured CapturedSource) error {
+	if IsV2VersionDir(versionDir) {
+		return VerifyV2EngineInputs(versionDir, captured)
+	}
 	if captured.Identity.SourceMode == "" {
 		return fmt.Errorf("engine input reconciliation requires pinned source mode")
 	}

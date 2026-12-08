@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -476,5 +477,65 @@ func TestServeV2_EnableGovernanceTools_StdioRoundTrip(t *testing.T) {
 	}
 	if strings.Contains(ratRPC.Result.Content[0].Text, recPayload.DecisionID) {
 		t.Fatalf("quarantined decision %q leaked into code_rationale before approval", recPayload.DecisionID)
+	}
+}
+
+func TestServeV2_AutoEmbedderAndCurrentSymlink(t *testing.T) {
+	t.Parallel()
+	ds := t.TempDir()
+	verDir := filepath.Join(ds, "v1")
+	if err := os.MkdirAll(verDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantDB := buildTempV2DB(t, verDir)
+	if err := os.Symlink("v1", filepath.Join(ds, "current")); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, _, err := resolveV2DBPath(v2ServeOptions{DatasetDir: ds})
+	if err != nil {
+		t.Fatalf("resolveV2DBPath(current symlink): %v", err)
+	}
+	evalWant, _ := filepath.EvalSymlinks(wantDB)
+	if resolved != evalWant {
+		t.Fatalf("resolved = %q, want %q", resolved, evalWant)
+	}
+
+	// Serve via --dataset <ds> and --embedder auto: auto-detects local-hash-v1 (256d)
+	// and serves code_workspace over stdio cleanly.
+	var inBuf bytes.Buffer
+	inBuf.WriteString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"auto-test","version":"1.0"}}}` + "\n")
+	inBuf.WriteString(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n")
+	inBuf.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_workspace","arguments":{"format":"json"}}}` + "\n")
+
+	var outBuf bytes.Buffer
+	if err := runV2(context.Background(), v2ServeOptions{
+		DatasetDir:  ds,
+		Embedder:    "auto",
+		EmbedderSet: true,
+	}, &inBuf, &outBuf); err != nil {
+		t.Fatalf("runV2(--embedder=auto, --dataset=current): %v", err)
+	}
+
+	found := false
+	sc := bufio.NewScanner(&outBuf)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var env struct {
+			ID     int             `json:"id"`
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal(line, &env); err == nil && env.ID == 2 {
+			if !strings.Contains(string(env.Result), `"view_gen":1`) && !strings.Contains(string(env.Result), `\"view_gen\":1`) {
+				t.Fatalf("expected view_gen 1 in code_workspace result, got %s", string(env.Result))
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing code_workspace reply; stdout:\n%s", outBuf.String())
 	}
 }

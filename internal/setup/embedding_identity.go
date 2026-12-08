@@ -13,6 +13,9 @@ import (
 // is independent of engine outputs. CKV verifies Ollama model bytes again
 // during embedding and before publishing its own manifest.
 func ResolveEmbeddingIdentity(ctx context.Context, o Options) (json.RawMessage, error) {
+	if o.IsV2() {
+		return ResolveV2EmbeddingIdentity(ctx, o)
+	}
 	bin := o.VectorBin
 	if bin == "" {
 		bin = "ckv"

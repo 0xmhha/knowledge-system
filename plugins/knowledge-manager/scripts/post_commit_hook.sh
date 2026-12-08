@@ -6,7 +6,11 @@
 #   chmod 0755 .git/hooks/post-commit
 #
 # Optional environment variables:
-#   CKS_V2_DB        Path to SQLite v2 database (default: <repo_root>/.cks/graph_v2.db)
+#   CKS_MANAGER_REGISTRATION Optional path to a registered v2 knowledge-manager
+#                            registration.json; when set with CKS_AUTO_REINDEX=1,
+#                            triggers `manager.py v2-sync` against the owned v2 DB.
+#   CKS_MANAGER_SCRIPT       Optional override path to manager.py
+#   CKS_V2_DB                Path to SQLite v2 database (default: <repo_root>/.cks/graph_v2.db)
 #   CKS_AUTO_REINDEX Set to 1 to opt into non-blocking background refresh on commit
 #                    (default: 0, log-only). Never auto-promotes unreviewed decisions.
 #   CKS_EMBEDDER     Optional embedding backend override (default: auto-detected from graph_v2.db)
@@ -28,16 +32,21 @@ if [ -z "$REPO_ROOT" ] || [ ! -d "$REPO_ROOT" ]; then
     exit 0
 fi
 
-# 2. Verify SQLite v2 DB exists (.cks/graph_v2.db or $CKS_V2_DB).
+# 2. Verify either a v2 manager registration or SQLite v2 DB exists.
+MANAGER_REG="${CKS_MANAGER_REGISTRATION:-}"
 DB_PATH="${CKS_V2_DB:-$REPO_ROOT/.cks/graph_v2.db}"
-if [ ! -f "$DB_PATH" ]; then
+if [ -n "$MANAGER_REG" ]; then
+    if [ ! -f "$MANAGER_REG" ]; then
+        exit 0
+    fi
+elif [ ! -f "$DB_PATH" ]; then
     exit 0
 fi
 
-# 3. Verify at least one CKS/CKG binary is installed in PATH.
+# 3. Verify at least one CKS/CKG binary is installed in PATH (unless delegating to a registered manager).
 CKG_BIN=$(command -v ckg 2>/dev/null || true)
 CKS_BIN=$(command -v cks 2>/dev/null || true)
-if [ -z "$CKG_BIN" ] && [ -z "$CKS_BIN" ]; then
+if [ -z "$MANAGER_REG" ] && [ -z "$CKG_BIN" ] && [ -z "$CKS_BIN" ]; then
     exit 0
 fi
 
@@ -49,7 +58,11 @@ fi
 
 CHANGED_COUNT=$(printf '%s\n' "$CHANGED_FILES" | wc -l | tr -d ' ')
 HEAD_SHA=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || printf 'unknown')
-CKS_DIR=$(dirname "$DB_PATH")
+if [ -n "$MANAGER_REG" ]; then
+    CKS_DIR=$(dirname "$MANAGER_REG")
+else
+    CKS_DIR=$(dirname "$DB_PATH")
+fi
 LOG_FILE="${CKS_HOOK_LOG:-$CKS_DIR/post-commit.log}"
 STAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || printf 'unknown-time')
 
@@ -73,7 +86,18 @@ fi
 # Launch detached background incremental refresh so git commit returns immediately.
 # Note: Runs in-place incremental refresh (never --force), preserving all
 # approved decisions, pending_decisions, and immutable decision_audit_log rows.
-if [ -n "$CKS_BIN" ]; then
+if [ -n "$MANAGER_REG" ]; then
+    MANAGER_SCRIPT="${CKS_MANAGER_SCRIPT:-$REPO_ROOT/plugins/knowledge-manager/scripts/manager.py}"
+    PYTHON_BIN=$(command -v python3 2>/dev/null || true)
+    if [ -n "$PYTHON_BIN" ] && [ -f "$MANAGER_SCRIPT" ]; then
+        (
+            nohup "$PYTHON_BIN" "$MANAGER_SCRIPT" v2-sync --registration "$MANAGER_REG" >> "$LOG_FILE" 2>&1 </dev/null &
+        ) >/dev/null 2>&1 || true
+        log_line "[$STAMP] triggered background knowledge-manager v2-sync (registration=$MANAGER_REG)"
+    else
+        log_line "[$STAMP] python3 or manager.py unavailable; skipping registration v2-sync"
+    fi
+elif [ -n "$CKS_BIN" ]; then
     set -- reindex --v2 --src "$REPO_ROOT" --db "$DB_PATH"
     if [ -n "${CKS_EMBEDDER:-}" ]; then
         set -- "$@" --embedder "$CKS_EMBEDDER"

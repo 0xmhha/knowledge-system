@@ -538,6 +538,9 @@ type gateVecManifest struct {
 // (commit+digest+schema≥1.19), vector chunk_count>0, canonical_id coverage,
 // ckg audit (soft).
 func Gate(ctx context.Context, dataset, version string, o GateOptions, r Runner, emit func(Event)) error {
+	if IsV2VersionDir(filepath.Join(dataset, version)) {
+		return gateV2(ctx, dataset, version, o, emit)
+	}
 	warn := func(msg string) {
 		if emit != nil {
 			emit(Event{Time: time.Now().UTC(), Step: "reindex-gate", Type: "warning", Message: msg})
