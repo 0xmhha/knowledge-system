@@ -16,6 +16,7 @@ import (
 // against the config file's directory so a pack can reference its own data
 // portably.
 type fileConfig struct {
+	Engine               string   `yaml:"engine,omitempty"`
 	ProjectID            string   `yaml:"project_id"`
 	SourceMode           string   `yaml:"source_mode"`
 	Src                  string   `yaml:"src"`
@@ -34,6 +35,7 @@ type fileConfig struct {
 	SemanticCorpus       string   `yaml:"semantic_corpus"`
 	DocumentCorpora      []string `yaml:"document_corpora"`
 	SkipVector           bool     `yaml:"skip_vector"`
+	MaxGitCommits        int      `yaml:"max_git_commits,omitempty"`
 	Filelist             string   `yaml:"filelist"`
 	DomainKnowledge      string   `yaml:"domain_knowledge"`
 	DerivedDir           string   `yaml:"derived_dir"`
@@ -94,6 +96,16 @@ func loadConfig(path string, strict bool) (Options, error) {
 	if fc.MinFreeBytes < 0 {
 		return Options{}, fmt.Errorf("invalid min_free_bytes")
 	}
+	engine, err := NormalizeEngine(fc.Engine)
+	if err != nil {
+		return Options{}, err
+	}
+	if fc.Engine == "" {
+		engine = ""
+	}
+	if fc.MaxGitCommits < 0 {
+		return Options{}, fmt.Errorf("invalid max_git_commits")
+	}
 	rel := func(p string) string {
 		if p == "" || filepath.IsAbs(p) {
 			return p
@@ -108,6 +120,7 @@ func loadConfig(path string, strict bool) (Options, error) {
 		documents = append(documents, rel(root))
 	}
 	return Options{
+		Engine:              engine,
 		ProjectID:           fc.ProjectID,
 		SourceMode:          fc.SourceMode,
 		Src:                 rel(fc.Src),
@@ -126,6 +139,7 @@ func loadConfig(path string, strict bool) (Options, error) {
 		SemanticCorpus:      rel(fc.SemanticCorpus),
 		DocumentCorpora:     documents,
 		SkipVector:          fc.SkipVector,
+		MaxGitCommits:       fc.MaxGitCommits,
 		FilelistConfig:      rel(fc.Filelist),
 		DomainKnowledge:     rel(fc.DomainKnowledge),
 		DerivedDir:          rel(fc.DerivedDir),

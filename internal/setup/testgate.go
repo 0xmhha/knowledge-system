@@ -68,7 +68,11 @@ func runTestGateWithLimits(ctx context.Context, candidateDir, sourceRoot string,
 		SrcCommit   string `json:"src_commit"`
 		GraphDigest string `json:"graph_digest"`
 	}
-	if err := readJSON(filepath.Join(candidateDir, "graph", "manifest.json"), &graph); err != nil {
+	manifestPath := filepath.Join(candidateDir, "graph", "manifest.json")
+	if IsV2VersionDir(candidateDir) {
+		manifestPath = filepath.Join(candidateDir, V2ManifestFilename)
+	}
+	if err := readJSON(manifestPath, &graph); err != nil {
 		return err
 	}
 	if len(graph.SrcCommit) != 40 && (len(pinned) != 1 || pinned[0].SourceMode != "snapshot-only" || graph.SrcCommit != "") {

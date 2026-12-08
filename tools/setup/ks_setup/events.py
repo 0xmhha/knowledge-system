@@ -21,6 +21,8 @@ STAGE_TITLES = {
     "vector-preflight": "Embedding service check",
     "graph-build": "Graph index (ckg)",
     "vector-build": "Vector index (ckv)",
+    "v2-build": "Unified v2 database (graph_v2.db)",
+    "verify-v2": "Verify unified v2 database",
     "verify-align": "Graph/vector alignment",
     "reindex-gate": "Promotion gate",
     "reindex-review": "Hold for review",

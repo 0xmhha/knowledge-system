@@ -41,8 +41,17 @@ def new_run(opts: Options) -> Run:
 # --- command builders (pure, unit-tested) ---------------------------------
 
 def init_argv(opts: Options) -> List[str]:
+    embedder = "hash" if opts.is_v2 and opts.embedder == "mock" else opts.embedder
     argv = [str(opts.binary("cks")), "init", "--src", str(opts.src), "--dataset", str(opts.out),
-            "--embedder", opts.embedder, "--model-name", opts.model, "--config-out", str(opts.setup_config)]
+            "--embedder", embedder, "--config-out", str(opts.setup_config)]
+    if opts.is_v2:
+        argv += ["--engine", "v2"]
+        if embedder == "ollama":
+            argv += ["--model-name", opts.model]
+            if opts.embed_dim > 0:
+                argv += ["--embed-dim", str(opts.embed_dim)]
+    else:
+        argv += ["--model-name", opts.model]
     if opts.project_id:
         argv += ["--project-id", opts.project_id]
     return argv
@@ -61,6 +70,24 @@ def setup_argv(opts: Options, version: Optional[str], pack: Optional[packs.Pack]
                build_sources: Optional[Path] = None) -> List[str]:
     cks = str(opts.binary("cks"))
     common = ["--progress", "json", "--build-timeout", opts.build_timeout]
+    if opts.is_v2:
+        v2_embedder = "hash" if opts.embedder in ("mock", "hash") else opts.embedder
+        pack_flags = []
+        if pack and "filelist" in pack.inputs:
+            pack_flags = ["--filelist", str(pack.inputs["filelist"])]
+        if opts.graph_only:
+            return ([cks, "setup", "--engine", "v2", "--src", str(opts.src), "--out", str(opts.out),
+                     "--skip-vector"] + common + pack_flags + opts.extra_setup_args)
+        argv = [cks, "setup", "--engine", "v2", "--config", str(opts.setup_config), "--version", str(version),
+                "--source-mode", opts.source_mode, "--embedder", v2_embedder,
+                "--max-git-commits", str(opts.max_git_commits)] + common
+        if v2_embedder == "ollama":
+            argv += ["--model-name", opts.model, "--embed-dim", str(opts.embed_dim),
+                     "--ollama-url", opts.ollama_url]
+        elif opts.embed_dim > 0 and opts.embed_dim != 1024:
+            argv += ["--embed-dim", str(opts.embed_dim)]
+        argv += pack_flags + opts.extra_setup_args
+        return argv
     pack_flags = pack.setup_flags(opts.graph_only, opts.derived_dir) if pack else []
     if opts.graph_only:
         return ([cks, "setup", "--src", str(opts.src), "--out", str(opts.out), "--skip-vector"] + common
@@ -79,9 +106,29 @@ def setup_argv(opts: Options, version: Optional[str], pack: Optional[packs.Pack]
     return argv
 
 
+def v2_mcp_argv(opts: Options, compat_v1: bool = False) -> List[str]:
+    """Build the stdio `cks mcp --engine=v2` command for verification and client config."""
+    argv = [str(opts.binary("cks")), "mcp", "--engine=v2", "--dataset", str(opts.serving_dir),
+            "--name", opts.name]
+    if opts.graph_only:
+        argv += ["--embedder", "hash"]
+    else:
+        v2_embedder = "hash" if opts.embedder in ("mock", "hash") else opts.embedder
+        argv += ["--embedder", v2_embedder]
+        if v2_embedder == "ollama":
+            argv += ["--embed-model", opts.model, "--ollama-url", opts.ollama_url]
+            if opts.embed_dim > 0:
+                argv += ["--embed-dim", str(opts.embed_dim)]
+        elif opts.embed_dim > 0 and opts.embed_dim != 1024:
+            argv += ["--embed-dim", str(opts.embed_dim)]
+    if compat_v1:
+        argv.append("--compat-v1-tools")
+    return argv
+
+
 def setup_env(opts: Options) -> Dict[str, str]:
     env = dict(os.environ)
-    if opts.strict_embeddings and opts.embedder == "ollama" and not opts.graph_only:
+    if not opts.is_v2 and opts.strict_embeddings and opts.embedder == "ollama" and not opts.graph_only:
         env["CKV_REQUIRE_COMPLETE_EMBEDDINGS"] = "1"
     return env
 
@@ -264,7 +311,8 @@ class Pipeline:
             if (self.opts.out / self.version).exists():
                 raise StepFailed(f"version {self.version} already exists under {self.opts.out}")
             step.detail = f"version {self.version}"
-        argv = setup_argv(self.opts, self.version, self.pack, self._build_sources(step))
+        build_sources = None if self.opts.is_v2 else self._build_sources(step)
+        argv = setup_argv(self.opts, self.version, self.pack, build_sources)
         code = self._exec(argv, lambda l: events.apply(self.run, step, events.parse(l)) if l.strip() else None,
                           env=setup_env(self.opts), merge_stderr=False)
         failed = [s for s in step.substeps if s.status == Status.FAILED]
@@ -276,7 +324,7 @@ class Pipeline:
         for s in step.substeps:
             if s.status == Status.RUNNING:
                 s.finish(Status.DONE)
-        if not self.opts.graph_only:
+        if not self.opts.graph_only and not self.opts.is_v2:
             self._check_go_scope(step)
         where = f"{self.opts.out}/{self.version}" if self.version else str(self.opts.out)
         step.finish(Status.WARNING if any(s.status == Status.WARNING for s in step.substeps) else Status.DONE, where)
@@ -343,6 +391,22 @@ class Pipeline:
             sub.finish(Status.DONE, "every graph Go file is in the vector index")
 
     def do_serve(self, step: Step) -> None:
+        if self.opts.is_v2:
+            argv = v2_mcp_argv(self.opts)
+            payload = {
+                "mcpServers": {
+                    self.opts.name: {
+                        "command": argv[0],
+                        "args": argv[1:],
+                    }
+                }
+            }
+            target = self.opts.v2_mcp_config
+            fresh = target.with_name(target.name + ".new")
+            fresh.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            os.replace(fresh, target)
+            step.finish(Status.DONE, target.name)
+            return
         target = self.opts.server_config
         fresh = target.with_name(target.name + ".new")
         if fresh.exists():
@@ -359,6 +423,43 @@ class Pipeline:
     def do_verify(self, step: Step) -> None:
         if not self.opts.verify:
             step.finish(Status.SKIPPED, "--no-verify")
+            return
+        if self.opts.is_v2:
+            argv = v2_mcp_argv(self.opts)
+            h = mcp_check.v2_health(self.opts.binary("cks"), argv)
+            self._log(f"v2 health: {h}")
+            step.substep("v2-workspace", "Workspace (graph_v2.db)").finish(
+                Status.DONE if h["serviceable"] else Status.FAILED,
+                f"view_gen={h['view_gen']}, {h['symbols']} symbols, {h['vector_chunks']} chunks, {h['chunk_symbol_links']} links",
+            )
+            if not h["serviceable"]:
+                raise StepFailed("v2 graph_v2.db workspace is not serviceable")
+            if not self.opts.graph_only and h["vector_chunks"] <= 0:
+                raise StepFailed("v2 graph_v2.db has 0 vector chunks")
+            self.health = h
+            symbol = mcp_check.v2_busiest_symbol(self.opts.v2_db)
+            smoke = mcp_check.v2_smoke_queries(self.opts.binary("cks"), argv, symbol)
+            self.health["queries"] = smoke
+            failed = []
+            loc = smoke.get("code_locate")
+            if loc:
+                step.substep("code_locate", "Query: code_locate").finish(
+                    Status.DONE if loc["ok"] else Status.FAILED,
+                    f"{loc['symbol']}: {loc['matches']} matches, {loc['ms']} ms",
+                )
+                if not loc["ok"]:
+                    failed.append("code_locate")
+            ctx_q = smoke.get("code_context")
+            if ctx_q:
+                step.substep("code_context", "Query: code_context").finish(
+                    Status.DONE if ctx_q["ok"] else Status.FAILED,
+                    f"{ctx_q['symbol']}: {ctx_q['core_symbols']} symbols, {ctx_q['used_tokens']} tokens, {ctx_q['ms']} ms",
+                )
+                if not ctx_q["ok"]:
+                    failed.append("code_context")
+            if failed:
+                raise StepFailed("the v2 server answered workspace but not " + ", ".join(failed))
+            step.finish(Status.DONE, f"{h['tools']} v2 MCP tools, view_gen {h['view_gen']}")
             return
         h = mcp_check.health(self.opts.binary("cks"), self.opts.stdio_config)
         self._log(f"health: {h}")
@@ -419,6 +520,7 @@ class Pipeline:
             self.run.compare_label = str(self.opts.compare_with)
         report = {
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "engine": self.opts.engine,
             "source": str(self.opts.src), "source_commit": self.commit, "dataset": str(self.opts.out),
             "version": self.version, "pack": str(self.opts.pack_dir) if self.opts.pack_dir else None,
             "pack_inputs": sorted(self.pack.inputs) if self.pack else [],
@@ -438,10 +540,16 @@ class Pipeline:
     def _summarize(self) -> None:
         o = self.opts
         lines = [f"Dataset:        {o.serving_dir}" + (f"  (version {self.version})" if self.version else "")]
-        lines.append(f"Server config:  {o.server_config}  (HTTP, 127.0.0.1:{o.port})")
-        lines.append(f"Stdio config:   {o.stdio_config}")
-        lines.append(f"Serve:          {o.binary('cks')} mcp --config {o.server_config}")
-        lines.append(f"Client entry:   {o.binary('cks')} mcp client-config --config {o.server_config}")
+        if o.is_v2:
+            lines.append(f"Unified DB:     {o.v2_db}")
+            lines.append(f"MCP client cfg: {o.v2_mcp_config}")
+            lines.append(f"Serve (stdio):  {' '.join(v2_mcp_argv(o))}")
+            lines.append(f"Reindex (inc):  {o.binary('cks')} reindex --v2 --src {o.src} --db {o.v2_db}")
+        else:
+            lines.append(f"Server config:  {o.server_config}  (HTTP, 127.0.0.1:{o.port})")
+            lines.append(f"Stdio config:   {o.stdio_config}")
+            lines.append(f"Serve:          {o.binary('cks')} mcp --config {o.server_config}")
+            lines.append(f"Client entry:   {o.binary('cks')} mcp client-config --config {o.server_config}")
         if self.version:
             kept = profile.retained_versions(o.out)
             lines.append(f"Versions:       {kept['count']} retained, {kept['bytes'] / 2**30:.1f} GiB; review a cleanup with "

@@ -1,0 +1,226 @@
+"""CKS v2 single-DB lifecycle tests for plugins/knowledge-manager.
+
+Exercises real bin/cks and bin/ckg binaries end-to-end:
+- v2 registration (schema v1 registration.json preserved, --vector-bin optional)
+- v2-status before/after sync (read-only SQLite inspection, zero WAL/SHM creation)
+- v2-sync cold build and incremental reindex preserving quarantined
+  pending_decisions and approved human_verified decision chunks
+- doctor --connect verifying all 7 CKS v2 tools + code_workspace over stdio
+- refusal on v1 registrations (v2_engine_required) and foreign dataset owners
+- post_commit_hook.sh manager registration path (log-only, no ckg/cks in PATH)
+"""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+MANAGER = ROOT / 'plugins/knowledge-manager/scripts/manager.py'
+HOOK = ROOT / 'plugins/knowledge-manager/scripts/post_commit_hook.sh'
+CKS_BIN = ROOT / 'bin/cks'
+CKG_BIN = ROOT / 'bin/ckg'
+
+
+def run_git(repo, *args):
+    proc = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+def run_manager(*args, expect_ok=True):
+    proc = subprocess.run([sys.executable, str(MANAGER), *args], capture_output=True, text=True, timeout=180)
+    if expect_ok:
+        if proc.returncode != 0:
+            raise AssertionError(f'manager {args} failed ({proc.returncode}): stdout={proc.stdout} stderr={proc.stderr}')
+        return json.loads(proc.stdout)
+    return proc
+
+
+class KnowledgeManagerV2Tests(unittest.TestCase):
+    def setUp(self):
+        if not CKS_BIN.is_file() or not CKG_BIN.is_file():
+            self.skipTest('bin/cks and bin/ckg required (run make build-bins)')
+        temp = tempfile.TemporaryDirectory(prefix='ks-manager-v2-', dir=str(Path(tempfile.gettempdir()).resolve()))
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.source = self.root / 'repo'
+        self.source.mkdir()
+        (self.source / 'go.mod').write_text('module example.com/demo\n\ngo 1.22\n')
+        (self.source / 'calc.go').write_text(
+            'package demo\n\n// Compute calculates a deterministic score.\nfunc Compute(x int) int { return x * 2 }\n'
+        )
+        run_git(self.source, 'init', '-q')
+        run_git(self.source, 'add', '-A')
+        run_git(self.source, '-c', 'user.email=test@example.com', '-c', 'user.name=Test',
+                '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'feat: add Compute')
+        self.dataset = self.root / 'dataset'
+        self.state = self.root / 'state'
+
+    def _register_v2(self, project_id=None, dataset=None, state=None):
+        cmd = [
+            'register',
+            '--engine', 'v2',
+            '--source', str(self.source),
+            '--dataset', str(dataset or self.dataset),
+            '--state-dir', str(state or self.state),
+            '--source-mode', 'committed',
+            '--embedder', 'hash',
+            '--model-name', 'local-hash-v1',
+            '--cks-bin', str(CKS_BIN),
+            '--graph-bin', str(CKG_BIN),
+            # --vector-bin intentionally omitted to verify optional v2 behavior.
+        ]
+        if project_id:
+            cmd += ['--project-id', project_id]
+        return run_manager(*cmd)
+
+    def test_v2_full_lifecycle_preserves_governance_and_connects_mcp(self):
+        # 1. Register v2 without creating dataset or mutating source.
+        source_before = {p.name: p.read_bytes() for p in self.source.iterdir() if p.is_file()}
+        reg = self._register_v2(project_id='demo-v2')
+        reg_file = reg['registration_file']
+        self.assertEqual(reg['stage'], 'registered_not_built')
+        self.assertEqual(reg['engine'], 'v2')
+        self.assertFalse(self.dataset.exists())
+        self.assertEqual(source_before, {p.name: p.read_bytes() for p in self.source.iterdir() if p.is_file()})
+
+        setup_cfg = json.loads((self.state / 'setup.json').read_text())
+        self.assertEqual(setup_cfg['engine'], 'v2')
+        self.assertEqual(setup_cfg['embedder'], 'hash')
+
+        # 2. Doctor and v2-status before build.
+        doc_before = run_manager('doctor', '--registration', reg_file)
+        self.assertEqual(doc_before['engine'], 'v2')
+        self.assertFalse(doc_before['v2_db_exists'])
+
+        status_before = run_manager('v2-status', '--registration', reg_file)
+        self.assertEqual(status_before['stage'], 'v2_registered_not_built')
+        self.assertFalse(status_before['exists'])
+
+        # 3. Cold v2-sync creates graph_v2.db and stamps .maintenance-project.json ownership.
+        sync1 = run_manager('v2-sync', '--registration', reg_file)
+        self.assertEqual(sync1['stage'], 'v2_synced')
+        self.assertEqual(sync1['engine'], 'v2')
+        self.assertFalse(sync1['auto_promoted_decisions'])
+        self.assertFalse(sync1['source_modified'])
+        db_path = Path(sync1['db_path'])
+        self.assertTrue(db_path.is_file())
+        owner = json.loads((self.dataset / '.maintenance-project.json').read_text())
+        self.assertEqual(owner['project_id'], 'demo-v2')
+
+        # 4. v2-status reports ready stats and creates no WAL/SHM sidecars.
+        status1 = run_manager('v2-status', '--registration', reg_file)
+        self.assertEqual(status1['stage'], 'v2_ready')
+        self.assertGreaterEqual(status1['view_gen'], 1)
+        self.assertGreaterEqual(status1['files'], 1)
+        self.assertGreaterEqual(status1['symbols'], 1)
+        self.assertGreaterEqual(status1['vector_chunks'], 1)
+        self.assertEqual(status1['embed_model'], 'local-hash-256')
+        self.assertEqual(status1['embed_dim'], 256)
+        self.assertFalse(any(p.name.endswith(('-wal', '-shm')) for p in self.dataset.iterdir()))
+
+        # 5. Seed a quarantined pending decision + an approved human_verified decision,
+        # commit a code change, and run incremental v2-sync to prove governance preservation.
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT INTO pending_decisions (decision_id, title, body_text, status, created_at) "
+            "VALUES ('dec-pending-1', 'Pending cap', 'Do not exceed 100', 'pending', 1000)"
+        )
+        conn.execute(
+            "INSERT INTO vector_chunks (chunk_id, source_kind, language, title, body_text, verified, created_at, "
+            "embed_model, dims, vec_f32, valid_from, recorded_at, author_type, drift_status) "
+            "VALUES ('decision:approved-1', 'decision', 'go', 'Approved rule', 'Keep Compute pure', 1, 1000, "
+            "'local-hash-256', 256, zeroblob(1024), 1000, 1000, 'human_verified', 'fresh')"
+        )
+        conn.commit()
+        conn.close()
+
+        (self.source / 'calc.go').write_text(
+            'package demo\n\n// Compute calculates a deterministic score.\n'
+            'func Compute(x int) int { return x * 3 }\n\n'
+            '// Extra adds a second helper.\nfunc Extra(x int) int { return Compute(x) + 1 }\n'
+        )
+        run_git(self.source, 'add', 'calc.go')
+        run_git(self.source, '-c', 'user.email=test@example.com', '-c', 'user.name=Test',
+                '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'feat: add Extra')
+
+        sync2 = run_manager('v2-sync', '--registration', reg_file)
+        self.assertTrue(sync2['incremental'])
+        self.assertFalse(sync2['auto_promoted_decisions'])
+
+        status2 = run_manager('v2-status', '--registration', reg_file)
+        self.assertGreater(status2['view_gen'], status1['view_gen'])
+        self.assertEqual(status2['pending_decisions'], 1)
+        self.assertEqual(status2['approved_decisions'], 1)
+
+        # 6. doctor --connect starts pinned `cks mcp --engine=v2` and verifies all 7 v2 tools + code_workspace.
+        doc_conn = run_manager('doctor', '--registration', reg_file, '--connect')
+        self.assertTrue(doc_conn['v2_db_exists'])
+        conn_info = doc_conn['connection']
+        self.assertEqual(conn_info['engine'], 'v2')
+        self.assertEqual(conn_info['EOF_exit_code'], 0)
+        self.assertEqual(conn_info['view_gen'], status2['view_gen'])
+        self.assertTrue({
+            'code_locate', 'code_context', 'code_flow', 'code_impact',
+            'code_verify_logic', 'code_rationale', 'code_workspace',
+        }.issubset(set(conn_info['v2_tools'])))
+
+        # 7. post_commit_hook.sh with CKS_MANAGER_REGISTRATION works even when ckg/cks are not in PATH.
+        hook_log = self.state / 'post-commit.log'
+        env = {
+            'PATH': '/usr/bin:/bin',
+            'CKS_MANAGER_REGISTRATION': reg_file,
+            'CKS_AUTO_REINDEX': '0',
+            'CKS_HOOK_LOG': str(hook_log),
+        }
+        hook_proc = subprocess.run(['sh', str(HOOK)], cwd=str(self.source), env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(hook_proc.returncode, 0, hook_proc.stderr)
+        self.assertTrue(hook_log.is_file())
+        self.assertIn('calc.go', hook_log.read_text())
+
+    def test_v2_refuses_v1_registration_and_foreign_dataset(self):
+        # Register a v1 project and confirm v2-sync / v2-status refuse it.
+        v1_state = self.root / 'v1-state'
+        v1_ds = self.root / 'v1-dataset'
+        v1_reg = run_manager(
+            'register',
+            '--source', str(self.source),
+            '--dataset', str(v1_ds),
+            '--state-dir', str(v1_state),
+            '--source-mode', 'committed',
+            '--embedder', 'mock',
+            '--model-name', 'mock',
+            '--cks-bin', str(CKS_BIN),
+            '--graph-bin', str(CKG_BIN),
+            '--vector-bin', str(CKG_BIN),
+        )
+        for op in ('v2-sync', 'v2-status'):
+            proc = run_manager(op, '--registration', v1_reg['registration_file'], expect_ok=False)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(json.loads(proc.stderr)['code'], 'v2_engine_required')
+
+        # Foreign dataset owner cannot be adopted by v2 registration.
+        foreign_ds = self.root / 'foreign-ds'
+        foreign_ds.mkdir()
+        (foreign_ds / '.maintenance-project.json').write_text(json.dumps({'schema_version': 1, 'project_id': 'other-owner'}))
+        proc = run_manager(
+            'register', '--engine', 'v2',
+            '--source', str(self.source),
+            '--dataset', str(foreign_ds),
+            '--state-dir', str(self.root / 'foreign-state'),
+            '--project-id', 'my-v2',
+            '--source-mode', 'committed',
+            '--embedder', 'hash',
+            '--cks-bin', str(CKS_BIN),
+            '--graph-bin', str(CKG_BIN),
+            expect_ok=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(json.loads(proc.stderr)['code'], 'project_mismatch')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -73,3 +73,83 @@ func TestInitNonGitDefaultsToSnapshotOnly(t *testing.T) {
 		t.Fatalf("non-Git config lost mode: %+v %v", loaded, err)
 	}
 }
+
+func TestInitV2WritesLoadableEngineConfig(t *testing.T) {
+	root, _ := doctorRepo(t)
+	other := t.TempDir()
+
+	// 1. Offline hash mode (and mock alias accepted in v2).
+	hashCfg := filepath.Join(other, "v2-hash.yaml")
+	resHash, err := InitWithOptions(InitOptions{
+		Src:        root,
+		Dataset:    filepath.Join(other, "ds-v2-hash"),
+		ConfigPath: hashCfg,
+		Engine:     "v2",
+		Embedder:   "hash",
+	})
+	if err != nil {
+		t.Fatalf("InitWithOptions v2 hash: %v", err)
+	}
+	if resHash.Engine != "v2" {
+		t.Fatalf("resHash.Engine = %q, want v2", resHash.Engine)
+	}
+	loaded, err := setup.LoadConfigStrict(hashCfg)
+	if err != nil {
+		t.Fatalf("LoadConfigStrict v2 hash: %v", err)
+	}
+	if !loaded.IsV2() || loaded.Embedder != "hash" {
+		t.Fatalf("unexpected v2 hash config: %+v", loaded)
+	}
+	mockCfg := filepath.Join(other, "v2-mock.yaml")
+	if _, err := InitWithOptions(InitOptions{
+		Src:        root,
+		Dataset:    filepath.Join(other, "ds-v2-mock"),
+		ConfigPath: mockCfg,
+		Engine:     "v2",
+		Embedder:   "mock",
+	}); err != nil {
+		t.Fatalf("InitWithOptions v2 mock alias: %v", err)
+	}
+
+	// 2. High-precision Ollama MRL 512d mode.
+	ollamaCfg := filepath.Join(other, "v2-ollama.yaml")
+	resOllama, err := InitWithOptions(InitOptions{
+		Src:        root,
+		Dataset:    filepath.Join(other, "ds-v2-ollama"),
+		ConfigPath: ollamaCfg,
+		Engine:     "v2",
+		Embedder:   "ollama",
+		ModelName:  "qwen3-embedding:4b",
+		EmbedDim:   512,
+	})
+	if err != nil {
+		t.Fatalf("InitWithOptions v2 ollama: %v", err)
+	}
+	loaded, err = setup.LoadConfigStrict(resOllama.ConfigPath)
+	if err != nil {
+		t.Fatalf("LoadConfigStrict v2 ollama: %v", err)
+	}
+	if !loaded.IsV2() || loaded.Embedder != "ollama" || loaded.ModelName != "qwen3-embedding:4b" || loaded.EmbedDim != 512 {
+		t.Fatalf("unexpected v2 ollama config: %+v", loaded)
+	}
+
+	// 3. Reject invalid engine, negative embed_dim, and unsupported v2 embedder.
+	if _, err := InitWithOptions(InitOptions{
+		Src: root, Dataset: filepath.Join(other, "ds-bad-eng"), ConfigPath: filepath.Join(other, "bad-eng.yaml"),
+		Engine: "v9", Embedder: "hash",
+	}); err == nil {
+		t.Fatal("expected invalid engine to fail")
+	}
+	if _, err := InitWithOptions(InitOptions{
+		Src: root, Dataset: filepath.Join(other, "ds-bad-dim"), ConfigPath: filepath.Join(other, "bad-dim.yaml"),
+		Engine: "v2", Embedder: "hash", EmbedDim: -1,
+	}); err == nil {
+		t.Fatal("expected negative embed_dim to fail")
+	}
+	if _, err := InitWithOptions(InitOptions{
+		Src: root, Dataset: filepath.Join(other, "ds-bad-emb"), ConfigPath: filepath.Join(other, "bad-emb.yaml"),
+		Engine: "v2", Embedder: "openai", ModelName: "text-embedding-3-small",
+	}); err == nil {
+		t.Fatal("expected unsupported v2 embedder openai to fail")
+	}
+}

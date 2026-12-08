@@ -115,8 +115,25 @@ def register(args):
     profile = 'profile-' + hashlib.sha256(project.encode()).hexdigest()[:32]
     require(ID.fullmatch(project) and ID.fullmatch(profile), 'project_id_invalid')
     dataset_owner(dataset, project)
-    binaries = {role:executable(getattr(args, role+'_bin')) for role in ('cks','graph','vector')}
-    require(args.embedder in ('ollama','mock') and args.model_name, 'embedding_invalid')
+    engine = getattr(args, 'engine', 'v1') or 'v1'
+    require(engine in ('v1', 'v2'), 'engine_invalid')
+    embed_dim = getattr(args, 'embed_dim', 0) or 0
+    require(type(embed_dim) is int and embed_dim >= 0, 'embedding_invalid')
+    ollama_url = getattr(args, 'ollama_url', '') or ''
+    vector_bin_arg = getattr(args, 'vector_bin', None)
+    if not vector_bin_arg and engine == 'v2':
+        vector_bin_arg = args.cks_bin
+    require(bool(vector_bin_arg), 'binary_unavailable')
+    binaries = {
+        'cks': executable(args.cks_bin),
+        'graph': executable(args.graph_bin),
+        'vector': executable(vector_bin_arg),
+    }
+    if engine == 'v2':
+        require(args.embedder in ('ollama', 'hash', 'mock'), 'embedding_invalid')
+        require(args.embedder != 'ollama' or bool(args.model_name), 'embedding_invalid')
+    else:
+        require(args.embedder in ('ollama', 'mock') and args.model_name, 'embedding_invalid')
     token = uuid.uuid4().hex
     # State is a new owned bundle. A failed initialization is diagnosed as
     # incomplete; do not delete/adopt a pre-existing directory on retry.
@@ -125,7 +142,14 @@ def register(args):
     write_new(state/'owner.json', {'schema_version':1,'project_id':project,'token':token})
     setup = {'project_id':project,'source_mode':args.source_mode,'src':str(source),'out':str(dataset),
              'cks_bin':str(binaries['cks']),'graph_bin':str(binaries['graph']),'vector_bin':str(binaries['vector']),
-             'embedder':args.embedder,'model_name':args.model_name,'build_timeout':'1h'}
+             'embedder':('hash' if engine == 'v2' and args.embedder == 'mock' else args.embedder),
+             'model_name':args.model_name,'build_timeout':'1h'}
+    if engine == 'v2':
+        setup['engine'] = 'v2'
+        if embed_dim > 0:
+            setup['embed_dim'] = embed_dim
+        if ollama_url:
+            setup['ollama_url'] = ollama_url
     config = {'version':1,'name':'cks','listen':{'transport':'stdio','mcp_stdio':True},'logging':{'level':'error','mode':'prod'},'sanitize':{'rules_path':str(state/'sanitization_rules.yaml')},
               'maintenance':{'profiles':[{'id':profile,'project_id':project,'setup_config':str(state/'setup.json'),
                                         'allowed_activation':['hold_for_review','activate_after_gate'],'timeout_seconds':3600}]}}
@@ -143,8 +167,11 @@ def register(args):
     write_new(state/'registration.json',{'registration':payload,'checksum':digest(payload)})
     sync_dir(state)
     sync_dir(state.parent)
-    return {'schema_version':1,'stage':'registered_not_built','project_id':project,'profile_id':profile,
-            'registration_file':str(state/'registration.json'),'dataset_created':False,'source_modified':False,'paid_model_calls':0}
+    result = {'schema_version':1,'stage':'registered_not_built','project_id':project,'profile_id':profile,
+              'registration_file':str(state/'registration.json'),'dataset_created':False,'source_modified':False,'paid_model_calls':0}
+    if engine == 'v2':
+        result['engine'] = 'v2'
+    return result
 
 
 def load_registration(path,check_dataset=True):
@@ -240,12 +267,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='operation',required=True)
     reg = commands.add_parser('register')
-    for name in ('source','dataset','state-dir','cks-bin','graph-bin','vector-bin'):
+    for name in ('source','dataset','state-dir','cks-bin','graph-bin'):
         reg.add_argument('--'+name,required=True)
+    reg.add_argument('--vector-bin')
+    reg.add_argument('--engine',choices=('v1','v2'),default='v1')
     reg.add_argument('--project-id')
     reg.add_argument('--source-mode',choices=('snapshot-only','committed','working-tree'),default='snapshot-only')
-    reg.add_argument('--embedder',choices=('ollama','mock'),default='ollama')
+    reg.add_argument('--embedder',choices=('ollama','hash','mock'),default='ollama')
     reg.add_argument('--model-name',default='qwen3-embedding:0.6b')
+    reg.add_argument('--embed-dim',type=int,default=0)
+    reg.add_argument('--ollama-url',default='')
+    v2_sync_cmd = commands.add_parser('v2-sync')
+    v2_sync_cmd.add_argument('--registration',required=True)
+    v2_sync_cmd.add_argument('--force',action='store_true')
+    v2_sync_cmd.add_argument('--max-git-commits',type=int,default=200)
+    v2_sync_cmd.add_argument('--no-knowledge',action='store_true')
+    v2_status_cmd = commands.add_parser('v2-status')
+    v2_status_cmd.add_argument('--registration',required=True)
+    v2_serve_cmd = commands.add_parser('v2-serve')
+    v2_serve_cmd.add_argument('--registration',default=os.environ.get('CKS_MANAGER_REGISTRATION'))
+    v2_serve_cmd.add_argument('--compat-v1-tools',action='store_true')
+    v2_serve_cmd.add_argument('--enable-governance-tools',action='store_true')
     doctor = commands.add_parser('doctor')
     doctor.add_argument('--registration',required=True)
     doctor.add_argument('--connect',action='store_true')
@@ -325,12 +367,22 @@ def main():
             # pending-recovery exception before any DB admission. Reviewed mode
             # and ordinary writes retain the default dataset owner assertion.
             r=load_registration(args.registration,check_dataset=args.operation not in('verify-update-source','run-updates','serve-updates')and mode!='updates')
-            if args.operation in('serve','serve-updates'):
+            if args.operation=='v2-serve':
+                from v2_lifecycle import v2_serve
+                v2_serve(r,compat_v1_tools=args.compat_v1_tools,enable_governance_tools=args.enable_governance_tools)
+                return 0
+            if args.operation=='v2-sync':
+                from v2_lifecycle import v2_sync
+                result=v2_sync(r,force=args.force,max_git_commits=args.max_git_commits,with_knowledge=not args.no_knowledge)
+            elif args.operation=='v2-status':
+                from v2_lifecycle import v2_status
+                result=v2_status(r)
+            elif args.operation in('serve','serve-updates'):
                 if mode=='updates':from update_host import serve
                 else:from broker import serve
                 serve(args.registration)
                 return 0
-            if args.operation=='run-updates':
+            elif args.operation=='run-updates':
                 from update_worker import run
                 result=run(args.registration,args.trigger,args.max_iterations,args.max_seconds,args.poll_seconds,args.stop_on_stdin_eof)
             elif args.operation in ('configure-updates','update-status'):
@@ -377,9 +429,19 @@ def main():
                     directory,receipt,state = active_adoption(r,args.adoption_id)
                     result = {'schema_version':1,'stage':'current_reviewed_input_not_DB_publication','input_project':str(directory/'project'),'receipt':receipt,'workflow':state}
             else:
+                setup_cfg = strict_read(Path(r['state_root'])/'setup.json')
                 result = {'schema_version':1,'stage':'registration_verified_not_built','project_id':r['project_id'],'profile_id':r['profile_id'],
                           'draft_collection':True,'review_workflow':True,'managed_reader_broker':True,'scheduling':False,'explicit_foreground_updates':True,'updates_MCP_mode':True,'model_readiness':'not_measured'}
-                if args.connect:
+                if setup_cfg.get('engine') == 'v2':
+                    from v2_lifecycle import _resolve_readable_v2_db, v2_connect
+                    result['engine'] = 'v2'
+                    result['v2_db_exists'] = _resolve_readable_v2_db(r) is not None
+                    if args.connect:
+                        if result['v2_db_exists']:
+                            result['connection'] = v2_connect(r)
+                        else:
+                            result['connection'] = connect(r)
+                elif args.connect:
                     result['connection'] = connect(r)
         print(json.dumps(result,ensure_ascii=False))
         return 0

@@ -22,6 +22,12 @@ import (
 
 // Options parameterizes one knowledge-setup plan.
 type Options struct {
+	// Engine selects the dataset storage/retrieval architecture: "" or "v1"
+	// (default: separate graph/ + vector/ directories) or "v2" (unified
+	// single-DB graph_v2.db with embedded knowledge + Git DAG).
+	Engine string
+	// MaxGitCommits bounds Git history DAG ingestion in v2 mode (0 = engine default, 200).
+	MaxGitCommits int
 	// ExternalOrigins are selected local pack roots retained under distinct
 	// origin IDs. They never enter the engine's source tree.
 	ExternalOrigins []CaptureOrigin
@@ -168,6 +174,12 @@ type KnowledgeInput struct {
 	Path string
 }
 
+// IsV2 reports whether the setup plan targets the unified CKS v2 single-DB engine.
+func (o Options) IsV2() bool { return strings.EqualFold(strings.TrimSpace(o.Engine), "v2") }
+
+// V2DBPath returns the unified CKS v2 SQLite database path (<Out>/graph_v2.db).
+func (o Options) V2DBPath() string { return filepath.Join(o.Out, V2DBFilename) }
+
 // GraphDir / VectorDir are the per-engine data directories under Out.
 func (o Options) GraphDir() string  { return filepath.Join(o.Out, "graph") }
 func (o Options) VectorDir() string { return filepath.Join(o.Out, "vector") }
@@ -231,6 +243,9 @@ func BuildPlan(o Options) (Plan, error) {
 }
 
 func buildPlan(o Options, captured *CapturedSource) (Plan, error) {
+	if _, err := NormalizeEngine(o.Engine); err != nil {
+		return Plan{}, err
+	}
 	if o.Src == "" {
 		return Plan{}, fmt.Errorf("setup: Src is required")
 	}
@@ -243,6 +258,9 @@ func buildPlan(o Options, captured *CapturedSource) (Plan, error) {
 	}
 	if err := checkTarget(); err != nil {
 		return Plan{}, err
+	}
+	if o.IsV2() {
+		return buildPlanV2(o, checkTarget)
 	}
 	if o.SemanticCorpus != "" && o.SkipVector {
 		return Plan{}, fmt.Errorf("setup: semantic corpus requires vector build")
@@ -452,5 +470,91 @@ func buildPlan(o Options, captured *CapturedSource) (Plan, error) {
 			})
 		}
 	}
+	return Plan{Steps: steps, checkTarget: checkTarget}, nil
+}
+
+// buildPlanV2 assembles the unified CKS v2 single-DB setup sequence:
+//
+//  1. build-scope      (optional, when FilelistConfig is set)
+//  2. vector-preflight (optional, when !SkipVector and embedder is ollama)
+//  3. v2-build         — <graph-bin> build --v2 --src SRC --out OUT [--with-knowledge ...]
+//  4. verify-v2        — checkpoint & verify OUT/graph_v2.db and write OUT/v2-manifest.json
+func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
+	graphBin := o.GraphBin
+	if graphBin == "" {
+		graphBin = "ckg"
+	}
+
+	var steps []Step
+	if o.FilelistConfig != "" {
+		steps = append(steps, Step{
+			ID:    "build-scope",
+			Title: "Extract the build scope",
+			Cmd: append([]string{graphBin, "scope",
+				"--src", o.Src,
+				"--profile", o.FilelistConfig,
+				"--out", o.ScopePath()}, o.BuildOptions.scopeArgs()...),
+		})
+	} else if o.BuildOptions.set() || len(o.BuildOptions.Binaries) > 0 {
+		return Plan{}, fmt.Errorf("setup: build options need a build profile (filelist)")
+	}
+
+	v2Cmd := []string{graphBin, "build", "--v2", "--src", o.Src, "--out", o.Out}
+	if o.FilelistConfig != "" {
+		v2Cmd = append(v2Cmd, "--scope", o.ScopePath())
+	}
+	if !o.SkipVector {
+		backend, err := NormalizeV2Embedder(o.Embedder)
+		if err != nil {
+			return Plan{}, err
+		}
+		if backend == "ollama" {
+			url := o.OllamaURL
+			model := strings.TrimSpace(o.ModelName)
+			if model == "" {
+				model = DefaultV2OllamaModel
+			}
+			steps = append(steps, Step{
+				ID:    "vector-preflight",
+				Title: "Preflight the Ollama embedder",
+				Verify: func(emit func(Event)) error {
+					return PreflightOllama(url, model, emit)
+				},
+			})
+		}
+		v2Cmd = append(v2Cmd, "--with-knowledge", "--embedder="+backend)
+		if strings.TrimSpace(o.ModelName) != "" && backend == "ollama" {
+			v2Cmd = append(v2Cmd, "--embed-model="+strings.TrimSpace(o.ModelName))
+		}
+		if o.EmbedDim > 0 {
+			v2Cmd = append(v2Cmd, fmt.Sprintf("--embed-dim=%d", o.EmbedDim))
+		}
+		if strings.TrimSpace(o.OllamaURL) != "" && backend == "ollama" {
+			v2Cmd = append(v2Cmd, "--ollama-url="+strings.TrimSpace(o.OllamaURL))
+		}
+		if o.MaxGitCommits > 0 {
+			v2Cmd = append(v2Cmd, fmt.Sprintf("--max-git-commits=%d", o.MaxGitCommits))
+		}
+	}
+
+	steps = append(steps, Step{
+		ID:    "v2-build",
+		Title: "Build unified CKS v2 database (graph_v2.db)",
+		Cmd:   v2Cmd,
+	})
+
+	opts := o
+	steps = append(steps, Step{
+		ID:    "verify-v2",
+		Title: "Verify unified CKS v2 database and write manifest",
+		Verify: func(emit func(Event)) error {
+			_, err := VerifyAndWriteV2Manifest(context.Background(), opts, emit)
+			return err
+		},
+		VerifyContext: func(ctx context.Context, emit func(Event)) error {
+			_, err := VerifyAndWriteV2Manifest(ctx, opts, emit)
+			return err
+		},
+	})
 	return Plan{Steps: steps, checkTarget: checkTarget}, nil
 }
