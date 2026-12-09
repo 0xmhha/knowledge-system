@@ -1,0 +1,1182 @@
+{
+  "repo": "knowledge-system@0514d997",
+  "db_path": "<dataset>/graph_v2.db",
+  "db_size_mib": 702.27,
+  "tokenizer": "chars_div_4_plus_subword",
+  "mcp_startup_ms": 1675.454,
+  "workspace_ms": 1620.284,
+  "cold_first_exact_locate_ms": 0.499,
+  "workspace": {
+    "ckx1": "CKX1 tool=code_workspace mode=info layer=all config=cks used_tokens=233 state=active view_gen=1\n# ACTIVE_WORKSPACE_STATS\nCKX1 section=workspace fields=metric,value\nview_gen\t1\nstate\tactive\ncommit_sha\t0514d997075429aea3f8d2b147db7b87f808bb82\nfile_blobs\t3311\nsymbols_total\t42016\nsymbols_production\t30895\nsymbols_test\t9539\nsymbols_generated\t0\nsymbols_outside\t1582\nedges\t267785\nstmt_facts\t321271\nreach_entries\t30895\nsafety_findings\t870\nvector_chunks\t40437\nchunk_symbol_links\t372824\nchange_requests\t200\nunresolved_refs\t8034\n# UNKNOWNS: 8034 total unresolved_refs in workspace\n",
+    "card": {
+      "Header": {
+        "Tool": "code_workspace",
+        "Mode": "info",
+        "Layer": "all",
+        "Config": "cks",
+        "BudgetTokens": 0,
+        "UsedTokens": 233,
+        "Hash": "",
+        "Extra": {
+          "state": "active",
+          "view_gen": "1"
+        }
+      },
+      "Core": null,
+      "Bodies": null,
+      "Relations": null,
+      "Alerts": null,
+      "Constraints": null,
+      "RelatedTests": null,
+      "Unknowns": [
+        "8034 total unresolved_refs in workspace"
+      ],
+      "Compact": false
+    },
+    "view_gen": 1,
+    "generation": {
+      "ViewGen": 1,
+      "ParentGen": null,
+      "CommitSHA": "0514d997075429aea3f8d2b147db7b87f808bb82",
+      "State": "active",
+      "IsIncremental": false,
+      "CreatedAt": 1796732249
+    },
+    "stats": {
+      "ViewGen": 1,
+      "FileBlobs": 3311,
+      "FileDeps": 69492,
+      "FileTrigrams": 136374,
+      "Symbols": 42016,
+      "SymbolsByLayer": {
+        "outside": 1582,
+        "production": 30895,
+        "test": 9539
+      },
+      "Edges": 267785,
+      "StmtFacts": 321271,
+      "UnresolvedRefs": 8034,
+      "ReachEntries": 30895,
+      "ChangeRequests": 200,
+      "SymbolChanges": 32216,
+      "VectorChunks": 40437,
+      "ChunkSymbolLinks": 372824,
+      "SafetyFindings": 870
+    },
+    "used_tokens": 233
+  },
+  "overall": {
+    "count": 12,
+    "cks_hit_rate": "11/12",
+    "git_grep_hit_rate": "11/12",
+    "cks_ckx1_median_p50_ms": 148.559,
+    "git_grep_median_p50_ms": 739.508,
+    "posix_grep_median_p50_ms": 5398.913,
+    "speedup_vs_git_grep_median": 4.98,
+    "speedup_vs_posix_grep_median": 36.34,
+    "cks_ckx1_total_tokens": 7832,
+    "cks_json_total_tokens": 65050,
+    "git_grep_total_tokens": 230973,
+    "posix_grep_total_tokens": 231651,
+    "agent_gg_read_total_tokens": 233973,
+    "token_reduction_vs_git_grep_pct": 96.61,
+    "token_reduction_vs_posix_grep_pct": 96.62,
+    "token_reduction_vs_agent_gg_read_pct": 96.65,
+    "ckx1_vs_json_reduction_pct": 87.96
+  },
+  "by_category": {
+    "A_exact_locate": {
+      "count": 3,
+      "cks_hit_rate": "3/3",
+      "git_grep_hit_rate": "3/3",
+      "cks_ckx1_median_p50_ms": 0.071,
+      "git_grep_median_p50_ms": 688.901,
+      "posix_grep_median_p50_ms": 5412.761,
+      "speedup_vs_git_grep_median": 9702.83,
+      "speedup_vs_posix_grep_median": 76236.07,
+      "cks_ckx1_total_tokens": 164,
+      "cks_json_total_tokens": 1983,
+      "git_grep_total_tokens": 188587,
+      "posix_grep_total_tokens": 188998,
+      "agent_gg_read_total_tokens": 188587,
+      "token_reduction_vs_git_grep_pct": 99.91,
+      "token_reduction_vs_posix_grep_pct": 99.91,
+      "token_reduction_vs_agent_gg_read_pct": 99.91,
+      "ckx1_vs_json_reduction_pct": 91.73
+    },
+    "B_regex_search": {
+      "count": 2,
+      "cks_hit_rate": "1/2",
+      "git_grep_hit_rate": "1/2",
+      "cks_ckx1_median_p50_ms": 119.32,
+      "git_grep_median_p50_ms": 1687.83,
+      "posix_grep_median_p50_ms": 5670.847,
+      "speedup_vs_git_grep_median": 14.15,
+      "speedup_vs_posix_grep_median": 47.53,
+      "cks_ckx1_total_tokens": 1208,
+      "cks_json_total_tokens": 7400,
+      "git_grep_total_tokens": 1134,
+      "posix_grep_total_tokens": 1147,
+      "agent_gg_read_total_tokens": 1134,
+      "token_reduction_vs_git_grep_pct": -6.53,
+      "token_reduction_vs_posix_grep_pct": -5.32,
+      "token_reduction_vs_agent_gg_read_pct": -6.53,
+      "ckx1_vs_json_reduction_pct": 83.68
+    },
+    "C_full_context": {
+      "count": 3,
+      "cks_hit_rate": "3/3",
+      "git_grep_hit_rate": "3/3",
+      "cks_ckx1_median_p50_ms": 230.202,
+      "git_grep_median_p50_ms": 716.614,
+      "posix_grep_median_p50_ms": 5263.446,
+      "speedup_vs_git_grep_median": 3.11,
+      "speedup_vs_posix_grep_median": 22.86,
+      "cks_ckx1_total_tokens": 2890,
+      "cks_json_total_tokens": 20496,
+      "git_grep_total_tokens": 15023,
+      "posix_grep_total_tokens": 15183,
+      "agent_gg_read_total_tokens": 16313,
+      "token_reduction_vs_git_grep_pct": 80.76,
+      "token_reduction_vs_posix_grep_pct": 80.97,
+      "token_reduction_vs_agent_gg_read_pct": 82.28,
+      "ckx1_vs_json_reduction_pct": 85.9
+    },
+    "D_impact_flow": {
+      "count": 2,
+      "cks_hit_rate": "2/2",
+      "git_grep_hit_rate": "2/2",
+      "cks_ckx1_median_p50_ms": 116.346,
+      "git_grep_median_p50_ms": 775.633,
+      "posix_grep_median_p50_ms": 5261.882,
+      "speedup_vs_git_grep_median": 6.67,
+      "speedup_vs_posix_grep_median": 45.23,
+      "cks_ckx1_total_tokens": 2372,
+      "cks_json_total_tokens": 24542,
+      "git_grep_total_tokens": 20710,
+      "posix_grep_total_tokens": 20820,
+      "agent_gg_read_total_tokens": 21613,
+      "token_reduction_vs_git_grep_pct": 88.55,
+      "token_reduction_vs_posix_grep_pct": 88.61,
+      "token_reduction_vs_agent_gg_read_pct": 89.03,
+      "ckx1_vs_json_reduction_pct": 90.33
+    },
+    "E_semantic_nl": {
+      "count": 2,
+      "cks_hit_rate": "2/2",
+      "git_grep_hit_rate": "2/2",
+      "cks_ckx1_median_p50_ms": 528.886,
+      "git_grep_median_p50_ms": 4402.012,
+      "posix_grep_median_p50_ms": 15194.078,
+      "speedup_vs_git_grep_median": 8.32,
+      "speedup_vs_posix_grep_median": 28.73,
+      "cks_ckx1_total_tokens": 1198,
+      "cks_json_total_tokens": 10629,
+      "git_grep_total_tokens": 5519,
+      "posix_grep_total_tokens": 5503,
+      "agent_gg_read_total_tokens": 6326,
+      "token_reduction_vs_git_grep_pct": 78.29,
+      "token_reduction_vs_posix_grep_pct": 78.23,
+      "token_reduction_vs_agent_gg_read_pct": 81.06,
+      "ckx1_vs_json_reduction_pct": 88.73
+    }
+  },
+  "tasks": [
+    {
+      "id": "A1_locate_exact_verify_v2",
+      "category": "A_exact_locate",
+      "desc": "Locate symbol VerifyAndWriteV2Manifest",
+      "tool": "code_locate",
+      "expected_file": "internal/setup/verify_v2.go",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 0.093,
+        "latency": {
+          "min_ms": 0.041,
+          "p50_ms": 0.055,
+          "p95_ms": 0.09,
+          "mean_ms": 0.057
+        },
+        "tokens": {
+          "bytes": 181,
+          "chars": 181,
+          "tokens_chars4": 46,
+          "tokens_subword": 53
+        },
+        "lines": 3,
+        "preview": "CKX1 tool=code_locate mode=exact config=cks\nCKX1 @core\ngo:github.com/0xmhha/knowledge-system/internal/setup:VerifyAndWriteV2Manifest\tcallable\t=.\tinternal/setup/verify_v2.go\t216-346\n"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 0.054,
+          "p50_ms": 0.056,
+          "p95_ms": 0.061,
+          "mean_ms": 0.057
+        },
+        "tokens": {
+          "bytes": 2099,
+          "chars": 2099,
+          "tokens_chars4": 525,
+          "tokens_subword": 782
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 891.522,
+          "p50_ms": 966.165,
+          "p95_ms": 1015.793,
+          "mean_ms": 962.124
+        },
+        "tokens": {
+          "bytes": 810,
+          "chars": 810,
+          "tokens_chars4": 203,
+          "tokens_subword": 264
+        },
+        "matches": 8
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 7410.689,
+          "p50_ms": 7410.689,
+          "p95_ms": 7410.689,
+          "mean_ms": 7410.689
+        },
+        "tokens": {
+          "bytes": 826,
+          "chars": 826,
+          "tokens_chars4": 207,
+          "tokens_subword": 280
+        },
+        "matches": 8
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 810,
+          "chars": 810,
+          "tokens_chars4": 203,
+          "tokens_subword": 264
+        },
+        "p50_ms": 966.165
+      }
+    },
+    {
+      "id": "A2_locate_exact_search_hybrid",
+      "category": "A_exact_locate",
+      "desc": "Locate symbol SearchHybrid (production)",
+      "tool": "code_locate",
+      "expected_file": "internal/storage/vector/bridge.go",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 0.699,
+        "latency": {
+          "min_ms": 0.039,
+          "p50_ms": 0.071,
+          "p95_ms": 0.097,
+          "mean_ms": 0.067
+        },
+        "tokens": {
+          "bytes": 194,
+          "chars": 194,
+          "tokens_chars4": 49,
+          "tokens_subword": 56
+        },
+        "lines": 3,
+        "preview": "CKX1 tool=code_locate mode=exact config=cks\nCKX1 @core\ngo:github.com/0xmhha/knowledge-system/internal/storage/vector:(*Bridge).SearchHybrid\tcallable\t=.\tinternal/storage/vector/bridge.go\t688-980\n"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 0.057,
+          "p50_ms": 0.06,
+          "p95_ms": 0.079,
+          "mean_ms": 0.064
+        },
+        "tokens": {
+          "bytes": 2191,
+          "chars": 2191,
+          "tokens_chars4": 548,
+          "tokens_subword": 781
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 664.734,
+          "p50_ms": 686.798,
+          "p95_ms": 957.417,
+          "mean_ms": 751.814
+        },
+        "tokens": {
+          "bytes": 9284,
+          "chars": 9248,
+          "tokens_chars4": 2312,
+          "tokens_subword": 2691
+        },
+        "matches": 78
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 5412.761,
+          "p50_ms": 5412.761,
+          "p95_ms": 5412.761,
+          "mean_ms": 5412.761
+        },
+        "tokens": {
+          "bytes": 9440,
+          "chars": 9404,
+          "tokens_chars4": 2351,
+          "tokens_subword": 2847
+        },
+        "matches": 78
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 9284,
+          "chars": 9248,
+          "tokens_chars4": 2312,
+          "tokens_subword": 2691
+        },
+        "p50_ms": 686.798
+      }
+    },
+    {
+      "id": "A3_locate_exact_promote",
+      "category": "A_exact_locate",
+      "desc": "Locate common symbol Promote (high grep noise)",
+      "tool": "code_locate",
+      "expected_file": "internal/setup/reindex.go",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 0.993,
+        "latency": {
+          "min_ms": 0.064,
+          "p50_ms": 0.111,
+          "p95_ms": 0.148,
+          "mean_ms": 0.105
+        },
+        "tokens": {
+          "bytes": 275,
+          "chars": 275,
+          "tokens_chars4": 69,
+          "tokens_subword": 80
+        },
+        "lines": 4,
+        "preview": "CKX1 tool=code_locate mode=exact config=cks mod=github.com/0xmhha/knowledge-system/internal/ ambiguous=true candidates=2\nCKX1 @core\ngo:~/system/patch:Promote\tcallable\t=.\tinternal/system/patch/review.go\t268-345\ngo:~/setup:Promote\tcallable\t=.\tinternal/setup/reindex.go\t131-133\n"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 0.076,
+          "p50_ms": 0.091,
+          "p95_ms": 0.106,
+          "mean_ms": 0.089
+        },
+        "tokens": {
+          "bytes": 3637,
+          "chars": 3637,
+          "tokens_chars4": 910,
+          "tokens_subword": 1299
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 668.907,
+          "p50_ms": 688.901,
+          "p95_ms": 779.078,
+          "mean_ms": 711.687
+        },
+        "tokens": {
+          "bytes": 809072,
+          "chars": 744285,
+          "tokens_chars4": 186072,
+          "tokens_subword": 311507
+        },
+        "matches": 785
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 5011.927,
+          "p50_ms": 5011.927,
+          "p95_ms": 5011.927,
+          "mean_ms": 5011.927
+        },
+        "tokens": {
+          "bytes": 810547,
+          "chars": 745760,
+          "tokens_chars4": 186440,
+          "tokens_subword": 313047
+        },
+        "matches": 784
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 809072,
+          "chars": 744285,
+          "tokens_chars4": 186072,
+          "tokens_subword": 311507
+        },
+        "p50_ms": 688.901
+      }
+    },
+    {
+      "id": "B1_regex_wal_checkpoint",
+      "category": "B_regex_search",
+      "desc": "Regex search for wal_checkpoint(TRUNCATE)",
+      "tool": "code_locate",
+      "expected_file": "internal/setup/durability.go",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 1485.277,
+        "latency": {
+          "min_ms": 80.772,
+          "p50_ms": 84.741,
+          "p95_ms": 93.608,
+          "mean_ms": 86.521
+        },
+        "tokens": {
+          "bytes": 3466,
+          "chars": 3464,
+          "tokens_chars4": 866,
+          "tokens_subword": 1118
+        },
+        "lines": 33,
+        "preview": "CKX1 tool=code_locate mode=regex layer=production config=cks budget_tokens=2800 used_tokens=1576 hash=sha256:4f31f0 mod=github.com/0xmhha/knowledge-system/internal/\n# CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)\nCKX1 section=core fields=id,kind,qname,f"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 73.923,
+          "p50_ms": 81.524,
+          "p95_ms": 86.978,
+          "mean_ms": 79.943
+        },
+        "tokens": {
+          "bytes": 18770,
+          "chars": 18768,
+          "tokens_chars4": 4692,
+          "tokens_subword": 7213
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 2517.339,
+          "p50_ms": 2674.829,
+          "p95_ms": 2787.934,
+          "mean_ms": 2651.026
+        },
+        "tokens": {
+          "bytes": 3637,
+          "chars": 3637,
+          "tokens_chars4": 910,
+          "tokens_subword": 1182
+        },
+        "matches": 21
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 5987.887,
+          "p50_ms": 5987.887,
+          "p95_ms": 5987.887,
+          "mean_ms": 5987.887
+        },
+        "tokens": {
+          "bytes": 3679,
+          "chars": 3679,
+          "tokens_chars4": 920,
+          "tokens_subword": 1224
+        },
+        "matches": 21
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 3637,
+          "chars": 3637,
+          "tokens_chars4": 910,
+          "tokens_subword": 1182
+        },
+        "p50_ms": 2674.829
+      }
+    },
+    {
+      "id": "B2_regex_pending_decisions",
+      "category": "B_regex_search",
+      "desc": "Regex search for pending_decisions SQL references",
+      "tool": "code_locate",
+      "expected_file": "internal/storage/sqlite/",
+      "cks_ckx1": {
+        "hit": false,
+        "is_error": false,
+        "first_ms": 1528.288,
+        "latency": {
+          "min_ms": 147.817,
+          "p50_ms": 153.898,
+          "p95_ms": 169.545,
+          "mean_ms": 155.398
+        },
+        "tokens": {
+          "bytes": 1367,
+          "chars": 1365,
+          "tokens_chars4": 342,
+          "tokens_subword": 398
+        },
+        "lines": 15,
+        "preview": "CKX1 tool=code_locate mode=regex layer=production config=cks budget_tokens=2800 used_tokens=607 hash=sha256:ab4c85 mod=github.com/0xmhha/knowledge-system/internal/\n# CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)\nCKX1 section=core fields=id,kind,qname,fi"
+      },
+      "cks_json": {
+        "hit": false,
+        "is_error": false,
+        "latency": {
+          "min_ms": 140.849,
+          "p50_ms": 144.397,
+          "p95_ms": 170.524,
+          "mean_ms": 151.056
+        },
+        "tokens": {
+          "bytes": 10832,
+          "chars": 10830,
+          "tokens_chars4": 2708,
+          "tokens_subword": 3791
+        }
+      },
+      "git_grep": {
+        "hit": false,
+        "latency": {
+          "min_ms": 676.822,
+          "p50_ms": 700.831,
+          "p95_ms": 821.918,
+          "mean_ms": 722.69
+        },
+        "tokens": {
+          "bytes": 894,
+          "chars": 894,
+          "tokens_chars4": 224,
+          "tokens_subword": 247
+        },
+        "matches": 7
+      },
+      "posix_grep": {
+        "hit": false,
+        "latency": {
+          "min_ms": 5353.808,
+          "p50_ms": 5353.808,
+          "p95_ms": 5353.808,
+          "mean_ms": 5353.808
+        },
+        "tokens": {
+          "bytes": 908,
+          "chars": 908,
+          "tokens_chars4": 227,
+          "tokens_subword": 261
+        },
+        "matches": 7
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 894,
+          "chars": 894,
+          "tokens_chars4": 224,
+          "tokens_subword": 247
+        },
+        "p50_ms": 700.831
+      }
+    },
+    {
+      "id": "C1_context_verify_v2",
+      "category": "C_full_context",
+      "desc": "Single-turn context for VerifyAndWriteV2Manifest",
+      "tool": "code_context",
+      "expected_file": "internal/setup/verify_v2.go",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 1150.049,
+        "latency": {
+          "min_ms": 328.172,
+          "p50_ms": 341.863,
+          "p95_ms": 400.696,
+          "mean_ms": 348.438
+        },
+        "tokens": {
+          "bytes": 3755,
+          "chars": 3749,
+          "tokens_chars4": 938,
+          "tokens_subword": 1098
+        },
+        "lines": 63,
+        "preview": "CKX1 tool=code_context mode=exact layer=production config=cks budget_tokens=1800 used_tokens=1757 hash=sha256:3f4c97 mod=github.com/0xmhha/knowledge-system/internal/\n# CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)\nCKX1 section=core fields=id,kind,qname,"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 327.703,
+          "p50_ms": 330.088,
+          "p95_ms": 484.949,
+          "mean_ms": 355.949
+        },
+        "tokens": {
+          "bytes": 28953,
+          "chars": 28939,
+          "tokens_chars4": 7235,
+          "tokens_subword": 10138
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 656.467,
+          "p50_ms": 716.614,
+          "p95_ms": 868.846,
+          "mean_ms": 725.814
+        },
+        "tokens": {
+          "bytes": 810,
+          "chars": 810,
+          "tokens_chars4": 203,
+          "tokens_subword": 264
+        },
+        "matches": 8
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 4832.632,
+          "p50_ms": 4832.632,
+          "p95_ms": 4832.632,
+          "mean_ms": 4832.632
+        },
+        "tokens": {
+          "bytes": 826,
+          "chars": 826,
+          "tokens_chars4": 207,
+          "tokens_subword": 280
+        },
+        "matches": 8
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 2595,
+          "chars": 2595,
+          "tokens_chars4": 649,
+          "tokens_subword": 853
+        },
+        "p50_ms": 717.319
+      }
+    },
+    {
+      "id": "C2_context_open_readonly",
+      "category": "C_full_context",
+      "desc": "Single-turn context for OpenReadOnly (widely called)",
+      "tool": "code_context",
+      "expected_file": "internal/storage/sqlite/store.go",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 411.277,
+        "latency": {
+          "min_ms": 225.423,
+          "p50_ms": 230.202,
+          "p95_ms": 238.405,
+          "mean_ms": 230.335
+        },
+        "tokens": {
+          "bytes": 3804,
+          "chars": 3798,
+          "tokens_chars4": 950,
+          "tokens_subword": 1029
+        },
+        "lines": 27,
+        "preview": "CKX1 tool=code_context mode=exact layer=production config=cks budget_tokens=1800 used_tokens=1644 hash=sha256:906422 mod=github.com/0xmhha/knowledge-system/\n# CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)\nCKX1 section=core fields=id,kind,qname,file,span"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 226.017,
+          "p50_ms": 233.623,
+          "p95_ms": 244.975,
+          "mean_ms": 234.735
+        },
+        "tokens": {
+          "bytes": 23620,
+          "chars": 23614,
+          "tokens_chars4": 5904,
+          "tokens_subword": 8098
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 669.985,
+          "p50_ms": 757.411,
+          "p95_ms": 858.509,
+          "mean_ms": 766.911
+        },
+        "tokens": {
+          "bytes": 53097,
+          "chars": 52773,
+          "tokens_chars4": 13194,
+          "tokens_subword": 18543
+        },
+        "matches": 301
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 5263.446,
+          "p50_ms": 5263.446,
+          "p95_ms": 5263.446,
+          "mean_ms": 5263.446
+        },
+        "tokens": {
+          "bytes": 53604,
+          "chars": 53280,
+          "tokens_chars4": 13320,
+          "tokens_subword": 19115
+        },
+        "matches": 300
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 54900,
+          "chars": 54576,
+          "tokens_chars4": 13644,
+          "tokens_subword": 19137
+        },
+        "p50_ms": 757.79
+      }
+    },
+    {
+      "id": "C3_context_build_incremental",
+      "category": "C_full_context",
+      "desc": "Single-turn context for BuildIncremental",
+      "tool": "code_context",
+      "expected_file": "internal/",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 250.381,
+        "latency": {
+          "min_ms": 136.357,
+          "p50_ms": 143.22,
+          "p95_ms": 156.922,
+          "mean_ms": 144.12
+        },
+        "tokens": {
+          "bytes": 4012,
+          "chars": 4008,
+          "tokens_chars4": 1002,
+          "tokens_subword": 1177
+        },
+        "lines": 63,
+        "preview": "CKX1 tool=code_context mode=exact layer=production config=cks budget_tokens=1800 used_tokens=1770 hash=sha256:1c690b mod=github.com/0xmhha/knowledge-system/\n# CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)\nCKX1 section=core fields=id,kind,qname,file,span"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 135.618,
+          "p50_ms": 142.012,
+          "p95_ms": 143.897,
+          "mean_ms": 139.967
+        },
+        "tokens": {
+          "bytes": 29431,
+          "chars": 29427,
+          "tokens_chars4": 7357,
+          "tokens_subword": 10420
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 674.141,
+          "p50_ms": 696.861,
+          "p95_ms": 755.513,
+          "mean_ms": 704.565
+        },
+        "tokens": {
+          "bytes": 6558,
+          "chars": 6503,
+          "tokens_chars4": 1626,
+          "tokens_subword": 2076
+        },
+        "matches": 59
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 5385.064,
+          "p50_ms": 5385.064,
+          "p95_ms": 5385.064,
+          "mean_ms": 5385.064
+        },
+        "tokens": {
+          "bytes": 6676,
+          "chars": 6621,
+          "tokens_chars4": 1656,
+          "tokens_subword": 2194
+        },
+        "matches": 59
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 8134,
+          "chars": 8079,
+          "tokens_chars4": 2020,
+          "tokens_subword": 2425
+        },
+        "p50_ms": 697.151
+      }
+    },
+    {
+      "id": "D1_impact_publish_viewgen",
+      "category": "D_impact_flow",
+      "desc": "Blast radius impact of PublishViewGen (depth 2)",
+      "tool": "code_impact",
+      "expected_file": "internal/",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 2.578,
+        "latency": {
+          "min_ms": 0.163,
+          "p50_ms": 0.188,
+          "p95_ms": 0.242,
+          "mean_ms": 0.195
+        },
+        "tokens": {
+          "bytes": 3250,
+          "chars": 3244,
+          "tokens_chars4": 811,
+          "tokens_subword": 932
+        },
+        "lines": 25,
+        "preview": "CKX1 tool=code_impact mode=d2 layer=production config=cks budget_tokens=2800 used_tokens=1375 hash=sha256:8ff82e mod=github.com/0xmhha/knowledge-system/ d1=3 d2=5 d3=7\n# CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)\nCKX1 section=core fields=id,kind,qnam"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 0.305,
+          "p50_ms": 0.335,
+          "p95_ms": 0.432,
+          "mean_ms": 0.351
+        },
+        "tokens": {
+          "bytes": 20365,
+          "chars": 20359,
+          "tokens_chars4": 5090,
+          "tokens_subword": 7291
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 684.366,
+          "p50_ms": 721.605,
+          "p95_ms": 754.522,
+          "mean_ms": 722.72
+        },
+        "tokens": {
+          "bytes": 6920,
+          "chars": 6726,
+          "tokens_chars4": 1682,
+          "tokens_subword": 2390
+        },
+        "matches": 61
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 5502.684,
+          "p50_ms": 5502.684,
+          "p95_ms": 5502.684,
+          "mean_ms": 5502.684
+        },
+        "tokens": {
+          "bytes": 7042,
+          "chars": 6848,
+          "tokens_chars4": 1712,
+          "tokens_subword": 2512
+        },
+        "matches": 61
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 8795,
+          "chars": 8601,
+          "tokens_chars4": 2151,
+          "tokens_subword": 2922
+        },
+        "p50_ms": 721.981
+      }
+    },
+    {
+      "id": "D2_flow_build_plan",
+      "category": "D_impact_flow",
+      "desc": "Call flow from BuildPlan (forward depth 2)",
+      "tool": "code_flow",
+      "expected_file": "internal/setup/plan.go",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 296.591,
+        "latency": {
+          "min_ms": 219.243,
+          "p50_ms": 232.504,
+          "p95_ms": 272.761,
+          "mean_ms": 237.007
+        },
+        "tokens": {
+          "bytes": 6248,
+          "chars": 6242,
+          "tokens_chars4": 1561,
+          "tokens_subword": 1870
+        },
+        "lines": 83,
+        "preview": "CKX1 tool=code_flow mode=forward layer=production config=cks budget_tokens=2800 used_tokens=2770 hash=sha256:774b0c mod=github.com/0xmhha/knowledge-system/internal/\n# CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)\nCKX1 section=core fields=id,kind,qname,f"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 214.857,
+          "p50_ms": 243.844,
+          "p95_ms": 363.847,
+          "mean_ms": 251.627
+        },
+        "tokens": {
+          "bytes": 77812,
+          "chars": 77806,
+          "tokens_chars4": 19452,
+          "tokens_subword": 29883
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 756.576,
+          "p50_ms": 829.661,
+          "p95_ms": 964.782,
+          "mean_ms": 835.983
+        },
+        "tokens": {
+          "bytes": 76161,
+          "chars": 76109,
+          "tokens_chars4": 19028,
+          "tokens_subword": 30577
+        },
+        "matches": 160
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 5021.08,
+          "p50_ms": 5021.08,
+          "p95_ms": 5021.08,
+          "mean_ms": 5021.08
+        },
+        "tokens": {
+          "bytes": 76481,
+          "chars": 76429,
+          "tokens_chars4": 19108,
+          "tokens_subword": 30897
+        },
+        "matches": 160
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 77905,
+          "chars": 77847,
+          "tokens_chars4": 19462,
+          "tokens_subword": 31082
+        },
+        "p50_ms": 830.028
+      }
+    },
+    {
+      "id": "E1_nl_drift_quarantine",
+      "category": "E_semantic_nl",
+      "desc": "NL query: incremental reindex drift and quarantined pending decisions",
+      "tool": "code_locate",
+      "expected_file": "internal/",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 688.599,
+        "latency": {
+          "min_ms": 301.494,
+          "p50_ms": 308.705,
+          "p95_ms": 335.001,
+          "mean_ms": 312.798
+        },
+        "tokens": {
+          "bytes": 801,
+          "chars": 801,
+          "tokens_chars4": 201,
+          "tokens_subword": 220
+        },
+        "lines": 10,
+        "preview": "CKX1 tool=code_locate mode=nl config=cks mod=github.com/0xmhha/knowledge-system/internal/\nCKX1 @core\ngo:~/v2build:Run\tcallable\t=.\tinternal/v2build/build.go\t103-259\ngo:~/knowledge:SyncDriftAndZombies\tcallable\t=.\tinternal/knowledge/drift.go\t28-101\ngo:~/knowledge:IncrementalSyncRepo"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 298.476,
+          "p50_ms": 301.667,
+          "p95_ms": 308.376,
+          "mean_ms": 301.931
+        },
+        "tokens": {
+          "bytes": 11965,
+          "chars": 11965,
+          "tokens_chars4": 2992,
+          "tokens_subword": 4232
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 3587.671,
+          "p50_ms": 3652.642,
+          "p95_ms": 4068.98,
+          "mean_ms": 3699.753
+        },
+        "tokens": {
+          "bytes": 12190,
+          "chars": 12190,
+          "tokens_chars4": 3048,
+          "tokens_subword": 3441
+        },
+        "matches": 102
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 12240.647,
+          "p50_ms": 12240.647,
+          "p95_ms": 12240.647,
+          "mean_ms": 12240.647
+        },
+        "tokens": {
+          "bytes": 12394,
+          "chars": 12394,
+          "tokens_chars4": 3099,
+          "tokens_subword": 3645
+        },
+        "matches": 102
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 14029,
+          "chars": 14029,
+          "tokens_chars4": 3508,
+          "tokens_subword": 3808
+        },
+        "p50_ms": 3653.034
+      }
+    },
+    {
+      "id": "E2_nl_int8_slab_rescore",
+      "category": "E_semantic_nl",
+      "desc": "NL query: INT8 quantized vector slab stage-1 rescoring",
+      "tool": "code_context",
+      "expected_file": "internal/storage/vector/",
+      "cks_ckx1": {
+        "hit": true,
+        "is_error": false,
+        "first_ms": 2935.814,
+        "latency": {
+          "min_ms": 719.139,
+          "p50_ms": 749.068,
+          "p95_ms": 762.796,
+          "mean_ms": 742.977
+        },
+        "tokens": {
+          "bytes": 3993,
+          "chars": 3987,
+          "tokens_chars4": 997,
+          "tokens_subword": 1104
+        },
+        "lines": 68,
+        "preview": "CKX1 tool=code_context mode=nl layer=production config=cks budget_tokens=1800 used_tokens=1742 hash=sha256:abf178 mod=github.com/0xmhha/knowledge-system/internal/storage/\n# CORE_SYMBOLS (Line-Anchored Full Bodies — cite exact file:line verbatim)\nCKX1 section=core fields=id,kind,q"
+      },
+      "cks_json": {
+        "hit": true,
+        "is_error": false,
+        "latency": {
+          "min_ms": 716.945,
+          "p50_ms": 727.306,
+          "p95_ms": 753.812,
+          "mean_ms": 729.16
+        },
+        "tokens": {
+          "bytes": 30555,
+          "chars": 30547,
+          "tokens_chars4": 7637,
+          "tokens_subword": 10659
+        }
+      },
+      "git_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 5120.451,
+          "p50_ms": 5151.381,
+          "p95_ms": 5262.16,
+          "mean_ms": 5162.038
+        },
+        "tokens": {
+          "bytes": 9883,
+          "chars": 9883,
+          "tokens_chars4": 2471,
+          "tokens_subword": 3097
+        },
+        "matches": 100
+      },
+      "posix_grep": {
+        "hit": true,
+        "latency": {
+          "min_ms": 18147.509,
+          "p50_ms": 18147.509,
+          "p95_ms": 18147.509,
+          "mean_ms": 18147.509
+        },
+        "tokens": {
+          "bytes": 9616,
+          "chars": 9616,
+          "tokens_chars4": 2404,
+          "tokens_subword": 3149
+        },
+        "matches": 96
+      },
+      "agent_git_grep_plus_read": {
+        "tokens": {
+          "bytes": 11271,
+          "chars": 11271,
+          "tokens_chars4": 2818,
+          "tokens_subword": 3448
+        },
+        "p50_ms": 5152.123
+      }
+    }
+  ]
+}
