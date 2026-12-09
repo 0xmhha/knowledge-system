@@ -10,9 +10,9 @@ import (
 
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
-	"github.com/0xmhha/knowledge-system/internal/mcp/wire"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/wire"
 )
 
 const defaultBudgetTokens = 2800

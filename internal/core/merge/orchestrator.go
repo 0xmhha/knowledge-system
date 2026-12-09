@@ -4,7 +4,7 @@
 // FTS5, and dependency-tracked incremental shadow-generation rebuilds.
 //
 // This package depends ONLY on internal/core/*, internal/storage/sqlite,
-// internal/retrieval/trigram, and Go stdlib. It MUST NEVER import any
+// pkg/trigram, and Go stdlib. It MUST NEVER import any
 // language-specific frontend or scope package.
 package merge
 
@@ -26,8 +26,8 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
-	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
 
 const defaultChurnThreshold = 0.40

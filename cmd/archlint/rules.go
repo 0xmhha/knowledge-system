@@ -340,6 +340,7 @@ var layerDefs = []struct {
 			"pkg/model",
 			"pkg/identity",
 			"pkg/spi",
+			"pkg/trigram",
 			"pkg/security/*",
 			"pkg/wire",
 			"pkg/bm25",
@@ -611,7 +612,12 @@ func checkImportCyclesTarjan(modPath string, pkgs []loadedPkg) []Violation {
 func checkAF03(rootDir string) ([]Violation, error) {
 	pureGoPatterns := []string{
 		"pkg/security/*",
-		"pkg/store/sqlite",
+		"pkg/graph",
+		"pkg/vector",
+		"pkg/store/*",
+		"pkg/analysis/*",
+		"pkg/scope/golang",
+		"pkg/frontend/golang",
 		"pkg/cks/*",
 		"pkg/ontology/*",
 		"pkg/governance/*",
@@ -920,7 +926,9 @@ func checkAF07(rootDir string, fset *token.FileSet, pkgs []loadedPkg, packNames 
 func checkAF08(pkgs []loadedPkg) []Violation {
 	targetPatterns := []string{
 		"pkg/security/*",
-		"pkg/store/sqlite",
+		"pkg/graph",
+		"pkg/vector",
+		"pkg/store/*",
 		"internal/storage/sqlite",
 		"internal/core/*",
 		"internal/knowledge",

@@ -15,6 +15,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/graph/detect"
+	"github.com/0xmhha/knowledge-system/internal/legacyv1bridge"
 	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
@@ -253,7 +254,7 @@ func newMigrateV2Cmd() *cobra.Command {
 			}
 
 			start := time.Now()
-			stats, err := v2sqlite.ImportFromLegacyDB(inPath, outPath)
+			stats, err := legacyv1bridge.ImportFromLegacyDB(inPath, outPath)
 			if err != nil {
 				return fmt.Errorf("migrate v1->v2: %w", err)
 			}

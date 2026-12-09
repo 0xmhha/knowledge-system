@@ -1,80 +1,54 @@
-// Package cfg provides on-demand intraprocedural control-flow graphs,
-// reaching-definitions dataflow analysis, and postdominator queries for Go
-// and structural multi-language source snippets.
+// Package cfg re-exports intraprocedural control-flow graph, reaching-definitions
+// dataflow, and postdominator helpers from
+// github.com/0xmhha/knowledge-system/pkg/analysis/cfg for backward
+// compatibility with internal callers.
 package cfg
 
-// StmtInfo captures lightweight static facts for a single statement or
-// condition expression inside a basic block.
-type StmtInfo struct {
-	Line      int
-	Kind      string
-	Text      string
-	Defs      []string
-	Uses      []string
-	Calls     []string
-	HasDefer  bool
-	IsLockAcq bool
-	IsLockRel bool
-	IsReturn  bool
+import (
+	"go/ast"
+	"go/token"
+
+	pkgcfg "github.com/0xmhha/knowledge-system/pkg/analysis/cfg"
+)
+
+// Type aliases re-exported from pkg/analysis/cfg.
+type (
+	StmtInfo     = pkgcfg.StmtInfo
+	Block        = pkgcfg.Block
+	CFG          = pkgcfg.CFG
+	Def          = pkgcfg.Def
+	Use          = pkgcfg.Use
+	DefUseChain  = pkgcfg.DefUseChain
+	DefUseResult = pkgcfg.DefUseResult
+)
+
+// BuildGoCFG builds an intraprocedural CFG for a parsed Go function declaration.
+func BuildGoCFG(fset *token.FileSet, fn *ast.FuncDecl) *CFG {
+	return pkgcfg.BuildGoCFG(fset, fn)
 }
 
-// Block represents a single basic block in an intraprocedural CFG.
-type Block struct {
-	ID        int
-	StartLine int
-	EndLine   int
-	Stmts     []StmtInfo
-	Succs     []int
-	Preds     []int
-	Returns   bool
-	Live      bool
-	IsExit    bool
+// BuildGoCFGFromSource parses Go source code and builds an intraprocedural CFG.
+func BuildGoCFGFromSource(src []byte, startLine int) (*CFG, error) {
+	return pkgcfg.BuildGoCFGFromSource(src, startLine)
 }
 
-// CFG is an intraprocedural control-flow graph with explicit Entry and Exit
-// block IDs. Block IDs correspond to indices in Blocks.
-type CFG struct {
-	Language string
-	FuncName string
-	Blocks   []*Block
-	Entry    int
-	Exit     int
+// BuildStructuralCFG builds a structural intraprocedural CFG for non-Go source snippets.
+func BuildStructuralCFG(lang string, src []byte, startLine int) (*CFG, error) {
+	return pkgcfg.BuildStructuralCFG(lang, src, startLine)
 }
 
-// BlockByID returns the block with the given ID, or nil if out of range.
-func (c *CFG) BlockByID(id int) *Block {
-	if c == nil || id < 0 || id >= len(c.Blocks) {
-		return nil
-	}
-	return c.Blocks[id]
+// ReachingDefs computes classic iterative worklist reaching-definitions analysis.
+func ReachingDefs(c *CFG) *DefUseResult {
+	return pkgcfg.ReachingDefs(c)
 }
 
-// LiveBlocks returns all blocks marked Live in block ID order.
-func (c *CFG) LiveBlocks() []*Block {
-	if c == nil {
-		return nil
-	}
-	out := make([]*Block, 0, len(c.Blocks))
-	for _, b := range c.Blocks {
-		if b != nil && b.Live {
-			out = append(out, b)
-		}
-	}
-	return out
+// Postdominators computes postdominator sets for all live blocks of c.
+func Postdominators(c *CFG) map[int]map[int]bool {
+	return pkgcfg.Postdominators(c)
 }
 
-// addEdge adds a directed CFG edge from -> to while avoiding duplicates.
-func (c *CFG) addEdge(from, to int) {
-	fb := c.BlockByID(from)
-	tb := c.BlockByID(to)
-	if fb == nil || tb == nil {
-		return
-	}
-	for _, s := range fb.Succs {
-		if s == to {
-			return
-		}
-	}
-	fb.Succs = append(fb.Succs, to)
-	tb.Preds = append(tb.Preds, from)
+// HasPathWithout reports whether there is a directed path from fromBlock to a
+// block satisfying target without passing through any block satisfying mustAvoid.
+func HasPathWithout(c *CFG, fromBlock int, mustAvoid func(*Block) bool, target func(*Block) bool) bool {
+	return pkgcfg.HasPathWithout(c, fromBlock, mustAvoid, target)
 }

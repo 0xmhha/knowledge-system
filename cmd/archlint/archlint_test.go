@@ -200,6 +200,54 @@ func TestAF02_StrictFiveLayerDAG(t *testing.T) {
 		}
 		assertHasRule(t, repStrict, "AF-02")
 	})
+
+	burnedDownCases := []struct {
+		name  string
+		files map[string]string
+	}{
+		{
+			name: "storage/vector -> core/model rejected in default and strict modes",
+			files: map[string]string{
+				"go.mod":                       "module example.com/testmod\n\ngo 1.25.0\n",
+				"internal/core/model/m.go":     "package model\n",
+				"internal/storage/vector/v.go": "package vector\n\nimport _ \"example.com/testmod/internal/core/model\"\n",
+			},
+		},
+		{
+			name: "core/merge -> retrieval/trigram rejected in default and strict modes",
+			files: map[string]string{
+				"go.mod":                          "module example.com/testmod\n\ngo 1.25.0\n",
+				"internal/retrieval/trigram/t.go": "package trigram\n",
+				"internal/core/merge/m.go":        "package merge\n\nimport _ \"example.com/testmod/internal/retrieval/trigram\"\n",
+			},
+		},
+		{
+			name: "retrieval/composer -> mcp/wire rejected in default and strict modes",
+			files: map[string]string{
+				"go.mod":                           "module example.com/testmod\n\ngo 1.25.0\n",
+				"internal/mcp/wire/w.go":           "package wire\n",
+				"internal/retrieval/composer/c.go": "package composer\n\nimport _ \"example.com/testmod/internal/mcp/wire\"\n",
+			},
+		},
+	}
+
+	for _, tc := range burnedDownCases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeModuleFiles(t, root, tc.files)
+			repDefault, err := Run(Config{RootDir: root})
+			if err != nil {
+				t.Fatalf("Run default: %v", err)
+			}
+			assertHasRule(t, repDefault, "AF-02")
+
+			repStrict, err := Run(Config{RootDir: root, EnforceNoTransitional: true})
+			if err != nil {
+				t.Fatalf("Run strict: %v", err)
+			}
+			assertHasRule(t, repStrict, "AF-02")
+		})
+	}
 }
 
 func TestAF03_PureGoCoreNoCGO(t *testing.T) {
@@ -260,24 +308,54 @@ func TestAF04_V2MustNotImportLegacyV1(t *testing.T) {
 		assertHasRule(t, rep, "AF-04")
 	})
 
-	t.Run("transitional storage/sqlite -> graph/persist respects EnforceNoTransitional", func(t *testing.T) {
-		root := t.TempDir()
-		writeModuleFiles(t, root, map[string]string{
-			"go.mod":                       "module example.com/testmod\n\ngo 1.25.0\n",
-			"internal/graph/persist/p.go":  "package persist\n",
-			"internal/storage/sqlite/s.go": "package sqlite\n\nimport _ \"example.com/testmod/internal/graph/persist\"\n",
-		})
-		repDefault, err := Run(Config{RootDir: root})
-		if err != nil {
-			t.Fatalf("Run default: %v", err)
+	t.Run("v2 importing legacy v1 rejected in default and strict modes", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			files map[string]string
+		}{
+			{
+				name: "storage/sqlite -> graph/persist",
+				files: map[string]string{
+					"go.mod":                       "module example.com/testmod\n\ngo 1.25.0\n",
+					"internal/graph/persist/p.go":  "package persist\n",
+					"internal/storage/sqlite/s.go": "package sqlite\n\nimport _ \"example.com/testmod/internal/graph/persist\"\n",
+				},
+			},
+			{
+				name: "storage/vector -> vector/query",
+				files: map[string]string{
+					"go.mod":                       "module example.com/testmod\n\ngo 1.25.0\n",
+					"internal/vector/query/q.go":   "package query\n",
+					"internal/storage/vector/v.go": "package vector\n\nimport _ \"example.com/testmod/internal/vector/query\"\n",
+				},
+			},
+			{
+				name: "core/merge -> system/cfg",
+				files: map[string]string{
+					"go.mod":                     "module example.com/testmod\n\ngo 1.25.0\n",
+					"internal/system/cfg/cfg.go": "package cfg\n",
+					"internal/core/merge/m.go":   "package merge\n\nimport _ \"example.com/testmod/internal/system/cfg\"\n",
+				},
+			},
 		}
-		assertNoRule(t, repDefault, "AF-04")
 
-		repStrict, err := Run(Config{RootDir: root, EnforceNoTransitional: true})
-		if err != nil {
-			t.Fatalf("Run strict: %v", err)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				writeModuleFiles(t, root, tc.files)
+				repDefault, err := Run(Config{RootDir: root})
+				if err != nil {
+					t.Fatalf("Run default: %v", err)
+				}
+				assertHasRule(t, repDefault, "AF-04")
+
+				repStrict, err := Run(Config{RootDir: root, EnforceNoTransitional: true})
+				if err != nil {
+					t.Fatalf("Run strict: %v", err)
+				}
+				assertHasRule(t, repStrict, "AF-04")
+			})
 		}
-		assertHasRule(t, repStrict, "AF-04")
 	})
 }
 
@@ -566,6 +644,6 @@ func TestLiveRepository(t *testing.T) {
 	}
 	assertHasRule(t, strictRep, "AF-01")
 	assertHasRule(t, strictRep, "AF-02")
-	assertHasRule(t, strictRep, "AF-04")
+	assertNoRule(t, strictRep, "AF-04")
 	assertHasRule(t, strictRep, "AF-06")
 }

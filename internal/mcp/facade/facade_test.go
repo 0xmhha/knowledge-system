@@ -24,6 +24,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/graph/buildpipe"
 	"github.com/0xmhha/knowledge-system/internal/graph/verify"
+	"github.com/0xmhha/knowledge-system/internal/legacyv1bridge"
 	"github.com/0xmhha/knowledge-system/internal/mcp/facade"
 	"github.com/0xmhha/knowledge-system/internal/mcp/wire"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
@@ -450,7 +451,7 @@ func TestGoStep1MilestoneGate(t *testing.T) {
 	v1Path := filepath.Join(tmpDir, "graph.db")
 	v2Path := filepath.Join(tmpDir, "graph_v2.db")
 
-	impStats, err := sqlite.ImportFromLegacyDB(v1Path, v2Path)
+	impStats, err := legacyv1bridge.ImportFromLegacyDB(v1Path, v2Path)
 	if err != nil {
 		t.Fatalf("ImportFromLegacyDB: %v", err)
 	}
@@ -466,7 +467,7 @@ func TestGoStep1MilestoneGate(t *testing.T) {
 	vg := impStats.ViewGen
 
 	// Verify graph truth via LegacyReaderAdapter.
-	legacyReader := store.AsLegacyReaderForGen(vg)
+	legacyReader := legacyv1bridge.NewReaderForGen(store, vg)
 	vRep, err := verify.RunGo(fixtureRoot, legacyReader, verify.Options{})
 	if err != nil {
 		t.Fatalf("verify.RunGo: %v", err)

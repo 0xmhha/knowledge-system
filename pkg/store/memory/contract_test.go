@@ -1,0 +1,20 @@
+package memory
+
+import (
+	"testing"
+
+	"github.com/0xmhha/knowledge-system/pkg/store/storetest"
+)
+
+func TestStore_ContractSuite_TS04(t *testing.T) {
+	storetest.RunContractSuite(t, func(t *testing.T) storetest.StoreBundle {
+		t.Helper()
+		st := New()
+		return storetest.StoreBundle{
+			Graph:      st.Graph(),
+			Vector:     st.Vector(),
+			Governance: st.Governance(),
+			Close:      st.Close,
+		}
+	})
+}
