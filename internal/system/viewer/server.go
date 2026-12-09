@@ -6,6 +6,8 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
 )
 
 // Handler serves the embedded dashboard at `/` and reverse-proxies every
@@ -23,8 +25,12 @@ func Handler(apiBase *url.URL, devDir string) (http.Handler, error) {
 	mux.Handle("/api/", proxy)
 
 	if devDir != "" {
-		mux.Handle("/", http.FileServerFS(os.DirFS(devDir)))
-		return loopbackHostOnly(mux), nil
+		root, err := os.OpenRoot(devDir)
+		if err != nil {
+			return nil, fmt.Errorf("viewer open devDir %q: %w", devDir, err)
+		}
+		mux.Handle("/", http.FileServerFS(root.FS()))
+		return httpguard.WrapLocalServer(mux), nil
 	}
 	sub, err := embeddedAssets()
 	if err != nil {
@@ -33,5 +39,5 @@ func Handler(apiBase *url.URL, devDir string) (http.Handler, error) {
 		return nil, fmt.Errorf("viewer FS missing web_assets/: %w", err)
 	}
 	mux.Handle("/", http.FileServerFS(sub))
-	return loopbackHostOnly(mux), nil
+	return httpguard.WrapLocalServer(mux), nil
 }

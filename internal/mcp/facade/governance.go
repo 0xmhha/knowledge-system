@@ -2,14 +2,17 @@ package facade
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"strings"
+	"sync/atomic"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	server "github.com/mark3labs/mcp-go/server"
 
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 )
+
+const defaultMaxSessionPending = 20
 
 // Opt-in governance and rationale capture MCP tool names.
 // These tools are registered ONLY when RegisterGovernanceTools is explicitly
@@ -60,6 +63,8 @@ type checkIntentConflictResponse struct {
 
 // BuildGovernanceTools constructs the 3 opt-in governance ServerTool entries.
 func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
+	var sessionStaged atomic.Int64
+
 	roOpts := []mcp.ToolOption{
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
@@ -108,6 +113,15 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 				if gov == nil {
 					return mcp.NewToolResultError(GovToolRecordDecision + ": governance engine is not initialized"), nil
 				}
+				for {
+					cur := sessionStaged.Load()
+					if cur >= defaultMaxSessionPending {
+						return toolErrorResult(GovToolRecordDecision, errors.New("governance: session pending decision rate limit exceeded")), nil
+					}
+					if sessionStaged.CompareAndSwap(cur, cur+1) {
+						break
+					}
+				}
 				symbolIDs := extractStringSliceArg(req, "symbol_ids")
 				res, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
 					Title:                req.GetString("title", ""),
@@ -123,7 +137,8 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 					Proposer:             req.GetString("proposer", ""),
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("%s: %v", GovToolRecordDecision, err)), nil
+					sessionStaged.Add(-1)
+					return toolErrorResult(GovToolRecordDecision, err), nil
 				}
 				warnings := res.ConflictWarnings
 				if warnings == nil {
@@ -154,7 +169,7 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 				proposed := strings.TrimSpace(req.GetString("proposed_summary", ""))
 				warnings, err := gov.CheckIntentConflict(ctx, symbolIDs, proposed)
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("%s: %v", GovToolCheckIntentConflict, err)), nil
+					return toolErrorResult(GovToolCheckIntentConflict, err), nil
 				}
 				if warnings == nil {
 					warnings = []knowledge.ConflictWarning{}
@@ -179,7 +194,7 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 				}
 				brief, err := gov.PrepareCommitRationale(ctx, symbolIDs, changedFiles)
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("%s: %v", GovToolPrepareCommitRationale, err)), nil
+					return toolErrorResult(GovToolPrepareCommitRationale, err), nil
 				}
 				return marshalJSONResult(brief)
 			},

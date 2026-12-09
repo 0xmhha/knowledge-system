@@ -1,0 +1,153 @@
+package viewercli
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/0xmhha/knowledge-system/internal/system/viewer"
+	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
+)
+
+func TestViewerCLI_RejectsSSRFApiURLs(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want error
+	}{
+		{
+			name: "cloud metadata SSRF rejected by default",
+			args: []string{"--api-url", "http://169.254.169.254/latest/meta-data/"},
+			want: httpguard.ErrNonLoopbackURL,
+		},
+		{
+			name: "private network SSRF rejected by default",
+			args: []string{"--api-url", "http://10.0.0.1:8081/"},
+			want: httpguard.ErrNonLoopbackURL,
+		},
+		{
+			name: "file scheme rejected by default",
+			args: []string{"--api-url", "file:///etc/passwd"},
+		},
+		{
+			name: "file scheme still rejected with --allow-remote-api",
+			args: []string{"--api-url", "file:///etc/passwd", "--allow-remote-api"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := NewCmd()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(tc.args)
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected error for args %v, got nil", tc.args)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("expected error wrapping %v, got %v", tc.want, err)
+			}
+		})
+	}
+
+	// Verify --allow-remote-api flag exists and defaults to false.
+	flag := NewCmd().Flags().Lookup("allow-remote-api")
+	if flag == nil {
+		t.Fatal("expected --allow-remote-api flag on viewer command")
+	}
+	if flag.DefValue != "false" {
+		t.Fatalf("--allow-remote-api default = %q, want %q", flag.DefValue, "false")
+	}
+
+	// Verify runViewerWithOptions rejects SSRF before launching anything.
+	err := runViewerWithOptions(context.Background(), "", "http://169.254.169.254/latest/meta-data/", 0, false, false, io.Discard)
+	if !errors.Is(err, httpguard.ErrNonLoopbackURL) {
+		t.Fatalf("runViewerWithOptions non-loopback error = %v, want %v", err, httpguard.ErrNonLoopbackURL)
+	}
+}
+
+func TestViewerHandler_HostOriginAndSecurityHeaders(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer backend.Close()
+
+	baseURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	h, err := viewer.Handler(baseURL, "")
+	if err != nil {
+		t.Fatalf("viewer.Handler: %v", err)
+	}
+
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	// 1. Reject non-loopback Host header (DNS rebinding protection).
+	reqEvilHost, err := http.NewRequest(http.MethodGet, ts.URL+"/api/manifest", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqEvilHost.Host = "evil.attacker.com"
+	respEvilHost, err := http.DefaultClient.Do(reqEvilHost)
+	if err != nil {
+		t.Fatalf("evil Host request failed: %v", err)
+	}
+	_ = respEvilHost.Body.Close()
+	if respEvilHost.StatusCode != http.StatusForbidden {
+		t.Fatalf("Host evil.attacker.com status = %d, want %d", respEvilHost.StatusCode, http.StatusForbidden)
+	}
+
+	// 2. Reject cross-origin Origin header.
+	reqEvilOrigin, err := http.NewRequest(http.MethodGet, ts.URL+"/api/manifest", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqEvilOrigin.Host = "127.0.0.1:8080"
+	reqEvilOrigin.Header.Set("Origin", "https://evil.com")
+	respEvilOrigin, err := http.DefaultClient.Do(reqEvilOrigin)
+	if err != nil {
+		t.Fatalf("evil Origin request failed: %v", err)
+	}
+	_ = respEvilOrigin.Body.Close()
+	if respEvilOrigin.StatusCode != http.StatusForbidden {
+		t.Fatalf("Origin https://evil.com status = %d, want %d", respEvilOrigin.StatusCode, http.StatusForbidden)
+	}
+
+	// 3. Valid loopback request succeeds and carries strict security headers.
+	for _, path := range []string{"/", "/api/manifest"} {
+		reqOK, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqOK.Host = "127.0.0.1:8080"
+		respOK, err := http.DefaultClient.Do(reqOK)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", path, err)
+		}
+		_ = respOK.Body.Close()
+		if respOK.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want %d", path, respOK.StatusCode, http.StatusOK)
+		}
+		if csp := respOK.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
+			t.Fatalf("GET %s missing/weak Content-Security-Policy: %q", path, csp)
+		}
+		if got := respOK.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("GET %s X-Content-Type-Options = %q, want nosniff", path, got)
+		}
+		if got := respOK.Header.Get("X-Frame-Options"); got != "DENY" {
+			t.Fatalf("GET %s X-Frame-Options = %q, want DENY", path, got)
+		}
+		if got := respOK.Header.Get("Referrer-Policy"); got != "no-referrer" {
+			t.Fatalf("GET %s Referrer-Policy = %q, want no-referrer", path, got)
+		}
+	}
+}

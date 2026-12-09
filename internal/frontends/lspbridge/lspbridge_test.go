@@ -9,6 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -330,4 +333,117 @@ func TestLiveClangd_InitializeAndDocumentSymbolSmoke(t *testing.T) {
 		t.Fatalf("clangd Definition: %v", err)
 	}
 	t.Logf("live clangd definition(main->helper): %+v", defs)
+}
+
+func TestSanitizedLSPEnv_StripsSecretsAndPreservesToolchain(t *testing.T) {
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "super-secret-aws-key")
+	t.Setenv("GITHUB_TOKEN", "ghp_secret_github_token_1234567890")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-secret-1234567890")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret-1234567890")
+	t.Setenv("LD_PRELOAD", "/tmp/evil.so")
+	t.Setenv("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib")
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("GOPATH", "/tmp/gopath-test")
+
+	env := sanitizedLSPEnv()
+	envMap := make(map[string]string, len(env))
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", entry)
+		}
+		envMap[k] = v
+	}
+
+	for _, stripped := range []string{
+		"AWS_SECRET_ACCESS_KEY",
+		"GITHUB_TOKEN",
+		"OPENAI_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"LD_PRELOAD",
+		"DYLD_INSERT_LIBRARIES",
+	} {
+		if val, exists := envMap[stripped]; exists {
+			t.Fatalf("sanitizedLSPEnv leaked %s=%q", stripped, val)
+		}
+	}
+
+	if got := envMap["PATH"]; got != "/usr/local/bin:/usr/bin:/bin" {
+		t.Fatalf("sanitizedLSPEnv PATH = %q, want %q", got, "/usr/local/bin:/usr/bin:/bin")
+	}
+	if got := envMap["GOPATH"]; got != "/tmp/gopath-test" {
+		t.Fatalf("sanitizedLSPEnv GOPATH = %q, want %q", got, "/tmp/gopath-test")
+	}
+}
+
+func TestStartProcessClient_ReapsProcessGroupOnCloseAndCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix process groups not applicable on Windows")
+	}
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skipf("sh unavailable: %v", err)
+	}
+
+	spawnWithChild := func(t *testing.T, ctx context.Context) (*Client, int) {
+		t.Helper()
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "child.pid")
+		script := `sleep 60 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60`
+		client, err := StartProcessClient(ctx, shPath, []string{"-c", script, "sh", pidFile}, dir, nil)
+		if err != nil {
+			t.Fatalf("StartProcessClient: %v", err)
+		}
+
+		deadline := time.Now().Add(3 * time.Second)
+		var childPID int
+		for time.Now().Before(deadline) {
+			data, readErr := os.ReadFile(pidFile)
+			if readErr == nil {
+				if p, convErr := strconv.Atoi(strings.TrimSpace(string(data))); convErr == nil && p > 0 {
+					childPID = p
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if childPID <= 0 {
+			_ = client.Close()
+			t.Fatalf("timed out waiting for grandchild PID file %s", pidFile)
+		}
+		t.Cleanup(func() {
+			_ = exec.Command("kill", "-9", strconv.Itoa(childPID)).Run()
+		})
+		if err := exec.Command("kill", "-0", strconv.Itoa(childPID)).Run(); err != nil {
+			_ = client.Close()
+			t.Fatalf("expected grandchild PID %d to be alive before teardown: %v", childPID, err)
+		}
+		return client, childPID
+	}
+
+	waitProcessGone := func(t *testing.T, pid int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := exec.Command("kill", "-0", strconv.Itoa(pid)).Run(); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("grandchild PID %d still alive after process group teardown", pid)
+	}
+
+	t.Run("close_reaps_process_group", func(t *testing.T) {
+		client, childPID := spawnWithChild(t, context.Background())
+		_ = client.Close()
+		waitProcessGone(t, childPID)
+	})
+
+	t.Run("context_cancel_reaps_process_group", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client, childPID := spawnWithChild(t, ctx)
+		cancel()
+		waitProcessGone(t, childPID)
+		_ = client.Close()
+	})
 }

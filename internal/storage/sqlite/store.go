@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -176,62 +175,12 @@ func (s *Store) DB() *sql.DB {
 	return s.db
 }
 
-var vectorChunkV25Columns = []struct {
-	name string
-	ddl  string
-}{
-	{"context_prefix", "TEXT NOT NULL DEFAULT ''"},
-	{"search_tokens", "TEXT NOT NULL DEFAULT ''"},
-	{"source_path", "TEXT NOT NULL DEFAULT ''"},
-	{"commit_sha", "TEXT NOT NULL DEFAULT ''"},
-	{"pr_number", "INTEGER"},
-	{"valid_from", "INTEGER NOT NULL DEFAULT 0"},
-	{"valid_until", "INTEGER"},
-	{"superseded_by", "TEXT"},
-	{"recorded_at", "INTEGER NOT NULL DEFAULT 0"},
-	{"author_type", "TEXT NOT NULL DEFAULT 'deterministic'"},
-	{"rationale_slot", "TEXT NOT NULL DEFAULT ''"},
-	{"linked_code_hash", "TEXT NOT NULL DEFAULT ''"},
-	{"drift_status", "TEXT NOT NULL DEFAULT 'fresh'"},
-	{"vec_int8", "BLOB"},
-	{"vec_scale", "REAL NOT NULL DEFAULT 0.0"},
-}
-
-// Migrate applies the full SQLite v2.0/v2.5 DDL idempotently, upgrading
-// existing v2.0 graph_v2.db files with bi-temporal vector_chunks columns,
-// vector_chunks_fts, and governance tables without losing data.
+// Migrate applies all versioned schema migrations atomically and idempotently,
+// upgrading existing v2.0/v2.5 graph_v2.db files with bi-temporal
+// vector_chunks columns, vector_chunks_fts, quarantine constraints, governance
+// tables, and hash-chained audit columns without losing data.
 func (s *Store) Migrate() error {
-	vcExisted, err := s.tableExists("vector_chunks")
-	if err != nil {
-		return fmt.Errorf("check vector_chunks existence: %w", err)
-	}
-	if vcExisted {
-		if err := s.ensureVectorChunksV25Columns(); err != nil {
-			return err
-		}
-		if err := s.upgradeVectorCheckConstraints(); err != nil {
-			return err
-		}
-	}
-
-	ftsExisted, err := s.tableExists("vector_chunks_fts")
-	if err != nil {
-		return fmt.Errorf("check vector_chunks_fts existence: %w", err)
-	}
-
-	if _, err := s.db.Exec(schemaV2SQL); err != nil {
-		return fmt.Errorf("apply schema v2: %w", err)
-	}
-
-	if !ftsExisted {
-		if _, err := s.db.Exec(`INSERT INTO vector_chunks_fts (chunk_id, source_kind, title, context_prefix, search_tokens)
-			SELECT chunk_id, source_kind, title, context_prefix, search_tokens
-			FROM vector_chunks
-			WHERE chunk_id NOT IN (SELECT chunk_id FROM vector_chunks_fts)`); err != nil {
-			return fmt.Errorf("backfill vector_chunks_fts: %w", err)
-		}
-	}
-	return nil
+	return s.migrateWithHook(nil)
 }
 
 func (s *Store) tableExists(name string) (bool, error) {
@@ -244,157 +193,6 @@ func (s *Store) tableExists(name string) (bool, error) {
 		return false, err
 	}
 	return found != "", nil
-}
-
-func (s *Store) tableSQL(name string) (string, bool, error) {
-	var ddl sql.NullString
-	err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&ddl)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	return ddl.String, true, nil
-}
-
-func (s *Store) ensureVectorChunksV25Columns() error {
-	rows, err := s.db.Query(`PRAGMA table_info(vector_chunks)`)
-	if err != nil {
-		return fmt.Errorf("pragma table_info(vector_chunks): %w", err)
-	}
-	existing := make(map[string]struct{})
-	for rows.Next() {
-		var cid int
-		var name, colType string
-		var notNull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan table_info(vector_chunks): %w", err)
-		}
-		existing[name] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("iterate table_info(vector_chunks): %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close table_info(vector_chunks): %w", err)
-	}
-
-	for _, col := range vectorChunkV25Columns {
-		if _, ok := existing[col.name]; ok {
-			continue
-		}
-		stmt := fmt.Sprintf(`ALTER TABLE vector_chunks ADD COLUMN %s %s`, col.name, col.ddl)
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("alter vector_chunks add column %s: %w", col.name, err)
-		}
-	}
-	return nil
-}
-
-func (s *Store) upgradeVectorCheckConstraints() error {
-	vcSQL, vcOK, err := s.tableSQL("vector_chunks")
-	if err != nil {
-		return fmt.Errorf("read vector_chunks DDL: %w", err)
-	}
-	cslSQL, cslOK, err := s.tableSQL("chunk_symbol_links")
-	if err != nil {
-		return fmt.Errorf("read chunk_symbol_links DDL: %w", err)
-	}
-
-	needVC := vcOK && !strings.Contains(vcSQL, "'incident'")
-	needCSL := cslOK && !strings.Contains(cslSQL, "'fixes_regression'")
-	if !needVC && !needCSL {
-		return nil
-	}
-
-	// Disable foreign_keys outside the transaction so dropping/recreating
-	// vector_chunks does not trigger ON DELETE CASCADE on chunk_symbol_links.
-	if _, err := s.db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
-		return fmt.Errorf("disable foreign_keys for schema upgrade: %w", err)
-	}
-	defer func() {
-		_, _ = s.db.Exec(`PRAGMA foreign_keys = ON`)
-	}()
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("begin check constraint upgrade: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if needVC {
-		const vcCols = `chunk_id, source_kind, language, title, body_text, verified, created_at, embed_model, dims, vec_f32,
-			context_prefix, search_tokens, source_path, commit_sha, pr_number, valid_from, valid_until, superseded_by,
-			recorded_at, author_type, rationale_slot, linked_code_hash, drift_status, vec_int8, vec_scale`
-		stmts := []string{
-			`CREATE TABLE vector_chunks_v25_new (
-				chunk_id         TEXT PRIMARY KEY,
-				source_kind      TEXT NOT NULL CHECK (source_kind IN ('code', 'summary', 'pr', 'commit', 'adr', 'doc', 'invariant', 'policy', 'incident', 'decision')),
-				language         TEXT NOT NULL DEFAULT '',
-				title            TEXT NOT NULL DEFAULT '',
-				body_text        TEXT NOT NULL,
-				verified         INTEGER NOT NULL DEFAULT 0,
-				created_at       INTEGER NOT NULL DEFAULT 0,
-				embed_model      TEXT NOT NULL,
-				dims             INTEGER NOT NULL,
-				vec_f32          BLOB NOT NULL,
-				context_prefix   TEXT NOT NULL DEFAULT '',
-				search_tokens    TEXT NOT NULL DEFAULT '',
-				source_path      TEXT NOT NULL DEFAULT '',
-				commit_sha       TEXT NOT NULL DEFAULT '',
-				pr_number        INTEGER,
-				valid_from       INTEGER NOT NULL DEFAULT 0,
-				valid_until      INTEGER,
-				superseded_by    TEXT,
-				recorded_at      INTEGER NOT NULL DEFAULT 0,
-				author_type      TEXT NOT NULL DEFAULT 'deterministic',
-				rationale_slot   TEXT NOT NULL DEFAULT '',
-				linked_code_hash TEXT NOT NULL DEFAULT '',
-				drift_status     TEXT NOT NULL DEFAULT 'fresh',
-				vec_int8         BLOB,
-				vec_scale        REAL NOT NULL DEFAULT 0.0
-			) WITHOUT ROWID`,
-			`INSERT INTO vector_chunks_v25_new (` + vcCols + `) SELECT ` + vcCols + ` FROM vector_chunks`,
-			`DROP TABLE vector_chunks`,
-			`ALTER TABLE vector_chunks_v25_new RENAME TO vector_chunks`,
-		}
-		for _, q := range stmts {
-			if _, err := tx.Exec(q); err != nil {
-				return fmt.Errorf("upgrade vector_chunks check constraint: %w", err)
-			}
-		}
-	}
-
-	if needCSL {
-		stmts := []string{
-			`CREATE TABLE chunk_symbol_links_v25_new (
-				chunk_id   TEXT NOT NULL REFERENCES vector_chunks(chunk_id) ON DELETE CASCADE,
-				symbol_id  TEXT NOT NULL,
-				role       TEXT NOT NULL CHECK (role IN ('defines', 'part_of', 'motivates', 'constrains', 'changes', 'describes', 'tests', 'fixes_regression', 'supersedes', 'warns_against')),
-				weight     REAL NOT NULL DEFAULT 1.0,
-				provenance TEXT NOT NULL DEFAULT 'deterministic',
-				PRIMARY KEY (chunk_id, symbol_id, role)
-			) WITHOUT ROWID`,
-			`INSERT INTO chunk_symbol_links_v25_new (chunk_id, symbol_id, role, weight, provenance)
-				SELECT chunk_id, symbol_id, role, weight, provenance FROM chunk_symbol_links`,
-			`DROP TABLE chunk_symbol_links`,
-			`ALTER TABLE chunk_symbol_links_v25_new RENAME TO chunk_symbol_links`,
-		}
-		for _, q := range stmts {
-			if _, err := tx.Exec(q); err != nil {
-				return fmt.Errorf("upgrade chunk_symbol_links check constraint: %w", err)
-			}
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit check constraint upgrade: %w", err)
-	}
-	return nil
 }
 
 // Vacuum checkpoints the WAL and compacts the SQLite file in place.

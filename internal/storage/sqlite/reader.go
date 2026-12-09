@@ -841,7 +841,7 @@ func (s *Store) GetLinkedChunksForSymbol(symbolID string, roles []string, limit 
 	b.WriteString(`SELECT csl.chunk_id, csl.symbol_id, csl.role, csl.weight, csl.provenance, ` + vectorChunkSelectCols + `
 		FROM chunk_symbol_links csl
 		JOIN vector_chunks vc ON vc.chunk_id = csl.chunk_id
-		WHERE csl.symbol_id = ?`)
+		WHERE csl.symbol_id = ? AND vc.drift_status <> 'quarantined_untrusted' AND vc.author_type <> 'quarantined_untrusted'`)
 	if len(roles) > 0 {
 		b.WriteString(` AND csl.role IN (` + placeholders(len(roles)) + `)`)
 		for _, r := range roles {
@@ -893,7 +893,7 @@ func (s *Store) SearchVectorChunksFTS(query string, f VectorChunkSearchFilter) (
 	b.WriteString(`SELECT f.chunk_id, -bm25(vector_chunks_fts) AS score
 		FROM vector_chunks_fts f
 		JOIN vector_chunks vc ON vc.chunk_id = f.chunk_id
-		WHERE vector_chunks_fts MATCH ?`)
+		WHERE vector_chunks_fts MATCH ? AND vc.drift_status <> 'quarantined_untrusted' AND vc.author_type <> 'quarantined_untrusted'`)
 	if len(f.SourceKinds) > 0 {
 		b.WriteString(` AND vc.source_kind IN (` + placeholders(len(f.SourceKinds)) + `)`)
 		for _, sk := range f.SourceKinds {
@@ -1027,6 +1027,7 @@ func (s *Store) ListVectorChunkSlabs() ([]VectorChunkSlab, error) {
 		chunk_id, source_kind, verified, valid_from, valid_until,
 		COALESCE(superseded_by, ''), drift_status, source_path, vec_int8, vec_scale, dims
 		FROM vector_chunks
+		WHERE drift_status <> 'quarantined_untrusted' AND author_type <> 'quarantined_untrusted'
 		ORDER BY chunk_id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list vector_chunk slabs: %w", err)

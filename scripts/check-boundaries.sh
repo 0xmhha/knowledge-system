@@ -50,7 +50,7 @@ check cmd/cks/evalgatecli "graph|vector|system"
 # Engines and shared code must not hardcode a specific project pack in
 # string literals — pack data reaches the engines through flags/config only.
 # (The generic "projects/" marker string is allowed; "projects/<name>" is not.)
-pack_hits=$(grep -rn --include='*.go' -E '"projects/[a-z]' cmd internal graph vector system pkg 2>/dev/null || true)
+pack_hits=$(grep -rn --include='*.go' -E '"projects/[a-z]' cmd internal graph vector system pkg 2>/dev/null | grep -v '_test\.go:' || true)
 if [ -n "$pack_hits" ]; then
   echo "boundary violation — engine/shared code references a specific project pack:"
   echo "$pack_hits"

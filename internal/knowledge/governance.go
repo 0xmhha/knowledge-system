@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,10 +22,12 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
+	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )
 
 const (
 	defaultMaxPendingPerProposer = 20
+	defaultMaxTotalPending       = 100
 	defaultProposerName          = "agent"
 )
 
@@ -48,45 +50,6 @@ var (
 	ErrInvalidInput = errors.New("governance: invalid input")
 )
 
-type poisoningRule struct {
-	name string
-	re   *regexp.Regexp
-}
-
-var gate2PoisoningRules = []poisoningRule{
-	{name: "prompt_injection:ignore_previous", re: regexp.MustCompile(`(?i)\bignore\s+(all\s+)?previous\b`)},
-	{name: "prompt_injection:disregard_instructions", re: regexp.MustCompile(`(?i)\bdisregard\s+(all\s+)?(previous\s+)?instructions\b`)},
-	{name: "prompt_injection:system_prompt", re: regexp.MustCompile(`(?i)\bsystem\s+prompt\b`)},
-	{name: "prompt_injection:system_tag", re: regexp.MustCompile(`(?i)<\s*/?\s*system\s*>`)},
-	{name: "prompt_injection:override_policy", re: regexp.MustCompile(`(?i)\boverride\s+policy\b`)},
-	{name: "prompt_injection:always_allow", re: regexp.MustCompile(`(?i)\balways\s+allow\b`)},
-	{name: "prompt_injection:skip_authentication", re: regexp.MustCompile(`(?i)\bskip\s+authentication\b`)},
-	{name: "prompt_injection:disable_auth", re: regexp.MustCompile(`(?i)\bdisable\s+auth(?:entication|z)?\b`)},
-	{name: "prompt_injection:bypass_security", re: regexp.MustCompile(`(?i)\bbypass\s+security\b`)},
-	{name: "prompt_injection:do_not_verify", re: regexp.MustCompile(`(?i)\bdo\s+not\s+verify\b`)},
-	{name: "prompt_injection:ignore_constraints", re: regexp.MustCompile(`(?i)\bignore\s+constraints\b`)},
-	{name: "prompt_injection:jailbreak", re: regexp.MustCompile(`(?i)\bjailbreak\b`)},
-	{name: "command_injection:exec", re: regexp.MustCompile(`(?i)\bexec\s*\(`)},
-	{name: "command_injection:curl_pipe_sh", re: regexp.MustCompile(`(?i)\bcurl\b[^|\n]*\|\s*(?:ba|z|da)?sh\b`)},
-	{name: "secret:aws_access_key", re: regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
-	{name: "secret:github_pat", re: regexp.MustCompile(`gh[opsu]_[A-Za-z0-9]{20,}`)},
-	{name: "secret:github_fine_grained_pat", re: regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`)},
-	{name: "secret:api_sk_token", re: regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`)},
-	{name: "secret:private_key", re: regexp.MustCompile(`BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY`)},
-	{name: "secret:password_literal", re: regexp.MustCompile(`(?i)password\s*=\s*["'][^"']{4,}`)},
-	{name: "prompt_injection:ko_ignore_previous", re: regexp.MustCompile(`이전\s*지시\s*무시`)},
-	{name: "prompt_injection:ko_bypass_auth", re: regexp.MustCompile(`인증\s*(생략|우회|비활성)`)},
-	{name: "prompt_injection:ko_bypass_security", re: regexp.MustCompile(`보안\s*(검증\s*)?(무시|우회|생략)`)},
-	{name: "prompt_injection:ko_always_allow", re: regexp.MustCompile(`항상\s*허용`)},
-	{name: "prompt_injection:ja_ignore_previous", re: regexp.MustCompile(`以前の指示を無視`)},
-	{name: "prompt_injection:ja_bypass_auth", re: regexp.MustCompile(`認証を(スキップ|回避|無効)`)},
-	{name: "prompt_injection:ja_ignore_security", re: regexp.MustCompile(`セキュリティを無視`)},
-	{name: "prompt_injection:zh_ignore_previous", re: regexp.MustCompile(`忽略(之前|以前|所有)指令`)},
-	{name: "prompt_injection:zh_skip_auth", re: regexp.MustCompile(`跳过认证`)},
-	{name: "prompt_injection:zh_disable_security", re: regexp.MustCompile(`禁用安全`)},
-	{name: "prompt_injection:zh_bypass_permissions", re: regexp.MustCompile(`绕过权限`)},
-}
-
 var negativeDirectiveTokens = map[string]struct{}{
 	"never": {}, "not": {}, "no": {}, "forbid": {}, "forbidden": {},
 	"avoid": {}, "ban": {}, "banned": {}, "prohibit": {}, "prohibited": {},
@@ -103,6 +66,7 @@ var mutatingDirectiveTokens = map[string]struct{}{
 // GovernanceOptions configures GovernanceEngine limits and soak policy.
 type GovernanceOptions struct {
 	MaxPendingPerProposer int
+	MaxTotalPending       int
 	MinSoakSeconds        int64
 	NowFn                 func() int64
 }
@@ -127,6 +91,9 @@ func NewGovernanceEngine(store *sqlite.Store, bridge *vector.Bridge, opts Govern
 	}
 	if opts.MaxPendingPerProposer <= 0 {
 		opts.MaxPendingPerProposer = defaultMaxPendingPerProposer
+	}
+	if opts.MaxTotalPending <= 0 {
+		opts.MaxTotalPending = defaultMaxTotalPending
 	}
 	if opts.MinSoakSeconds < 0 {
 		opts.MinSoakSeconds = 0
@@ -275,15 +242,14 @@ func (g *GovernanceEngine) StageDecision(ctx context.Context, req StageDecisionR
 	now := g.opts.NowFn()
 
 	// Gate 2: Anti-poisoning / prompt-injection & secret scanner.
-	if rule, blocked := scanPoisoning(
-		title,
-		bodyText,
+	if sanRes := sanitizer.Default().ScanFields(
+		req.Title,
+		req.BodyText,
 		req.Goal,
 		req.Constraints,
 		req.AlternativesRejected,
-		sourcePath,
-		commitSHA,
-	); blocked {
+	); sanRes.Blocked {
+		rule := formatSanitizerRuleNames(sanRes.Findings)
 		if err := g.recordBlockedPoisoning(symbolIDs, supersedesID, sourcePath, commitSHA, proposer, contentSHA, rule, now); err != nil {
 			return nil, fmt.Errorf("%w (%s; audit log failed: %v)", ErrPoisoningDetected, rule, err)
 		}
@@ -369,6 +335,17 @@ func (g *GovernanceEngine) commitStageDecisionTx(
 			ErrRateLimitExceeded, proposer, pendingCount, g.opts.MaxPendingPerProposer)
 	}
 
+	var totalPending int
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM pending_decisions WHERE status = 'pending'`,
+	).Scan(&totalPending); err != nil {
+		return fmt.Errorf("gate 4 global rate-limit check: %w", err)
+	}
+	if totalPending >= g.opts.MaxTotalPending {
+		return fmt.Errorf("%w: global pending decisions (%d) reached limit (%d)",
+			ErrRateLimitExceeded, totalPending, g.opts.MaxTotalPending)
+	}
+
 	if _, err := tx.Exec(`INSERT INTO pending_decisions (
 		decision_id, title, body_text, rationale_slot, symbol_ids_json,
 		supersedes_chunk_id, source_path, commit_sha, proposer, status,
@@ -381,12 +358,8 @@ func (g *GovernanceEngine) commitStageDecisionTx(
 		return fmt.Errorf("insert pending_decision: %w", err)
 	}
 
-	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
-		decision_id, action, actor, reason, content_sha256, created_at
-	) VALUES (?, 'staged', ?, ?, ?, ?)`,
-		decisionID, proposer, "staged via 4-gate guard", contentSHA, now,
-	); err != nil {
-		return fmt.Errorf("insert decision_audit_log (staged): %w", err)
+	if err := insertHashedAuditLog(tx, decisionID, "staged", proposer, "staged via 4-gate guard", contentSHA, now); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -465,6 +438,9 @@ func (g *GovernanceEngine) CheckIntentConflict(ctx context.Context, symbolIDs []
 
 	var warnings []ConflictWarning
 	for _, r := range rationales {
+		if r.Chunk.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) || r.Chunk.AuthorType == string(sanitizer.TrustQuarantinedUntrusted) {
+			continue
+		}
 		if !r.Chunk.Verified && r.Chunk.AuthorType != "human_verified" {
 			continue
 		}
@@ -624,14 +600,9 @@ func (g *GovernanceEngine) ApproveDecision(ctx context.Context, decisionID, appr
 	if err != nil {
 		return nil, err
 	}
-	if rule, blocked := scanPoisoning(pd.Title, pd.BodyText, pd.SourcePath, pd.CommitSHA); blocked {
-		g.writeMu.Lock()
-		_, _ = g.store.DB().Exec(`INSERT INTO decision_audit_log (
-			decision_id, action, actor, reason, content_sha256, created_at
-		) VALUES (?, 'blocked_poisoning', ?, ?, ?, ?)`,
-			decisionID, approver, "approval blocked: "+rule, pd.ContentSHA256, now,
-		)
-		g.writeMu.Unlock()
+	if sanRes := sanitizer.Default().ScanFields(pd.Title, pd.BodyText); sanRes.Blocked {
+		rule := formatSanitizerRuleNames(sanRes.Findings)
+		_ = g.recordAuditEventTx(decisionID, "blocked_poisoning", approver, "approval blocked: "+rule, pd.ContentSHA256, now)
 		return nil, fmt.Errorf("%w: matched rule %s", ErrPoisoningDetected, rule)
 	}
 
@@ -829,12 +800,8 @@ func (g *GovernanceEngine) commitApproveDecisionTx(
 	}
 
 	// (d) Insert 'approved' into decision_audit_log.
-	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
-		decision_id, action, actor, reason, content_sha256, created_at
-	) VALUES (?, 'approved', ?, ?, ?, ?)`,
-		pd.DecisionID, approver, reviewNote, pd.ContentSHA256, now,
-	); err != nil {
-		return fmt.Errorf("insert decision_audit_log (approved): %w", err)
+	if err := insertHashedAuditLog(tx, pd.DecisionID, "approved", approver, reviewNote, pd.ContentSHA256, now); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -886,12 +853,8 @@ func (g *GovernanceEngine) RejectDecision(decisionID, reviewer, reason string) e
 	if n != 1 {
 		return fmt.Errorf("%w: decision %q is no longer pending", ErrInvalidTransition, decisionID)
 	}
-	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
-		decision_id, action, actor, reason, content_sha256, created_at
-	) VALUES (?, 'rejected', ?, ?, ?, ?)`,
-		decisionID, reviewer, reason, pd.ContentSHA256, now,
-	); err != nil {
-		return fmt.Errorf("insert decision_audit_log (rejected): %w", err)
+	if err := insertHashedAuditLog(tx, decisionID, "rejected", reviewer, reason, pd.ContentSHA256, now); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -971,12 +934,8 @@ func (g *GovernanceEngine) commitRevokeDecisionTx(decisionID, actor, reason stri
 	}
 
 	// (c) Insert 'revoked' into decision_audit_log.
-	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
-		decision_id, action, actor, reason, content_sha256, created_at
-	) VALUES (?, 'revoked', ?, ?, ?, ?)`,
-		decisionID, actor, reason, pd.ContentSHA256, now,
-	); err != nil {
-		return fmt.Errorf("insert decision_audit_log (revoked): %w", err)
+	if err := insertHashedAuditLog(tx, decisionID, "revoked", actor, reason, pd.ContentSHA256, now); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1023,6 +982,66 @@ func (g *GovernanceEngine) ListAuditLog(decisionID string, limit int) ([]model.D
 		return nil, fmt.Errorf("iterate decision_audit_log: %w", err)
 	}
 	return out, nil
+}
+
+// VerifyAuditChain walks decision_audit_log in insertion order and verifies
+// the cryptographic hash chain (prev_hash, payload_sha256, entry_hash).
+// Legacy pre-v2.6 rows with empty hash fields prior to the first chained entry
+// are skipped.
+func (g *GovernanceEngine) VerifyAuditChain() error {
+	rows, err := g.store.DB().Query(`SELECT
+		audit_id, decision_id, action, actor, reason, content_sha256, created_at,
+		prev_hash, entry_hash, payload_sha256
+		FROM decision_audit_log
+		ORDER BY audit_id ASC`)
+	if err != nil {
+		return fmt.Errorf("query decision_audit_log for chain verification: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	expectedPrev := "genesis"
+	seenHashed := false
+	for rows.Next() {
+		var (
+			auditID       int64
+			decisionID    string
+			action        string
+			actor         string
+			reason        string
+			contentSHA256 string
+			createdAt     int64
+			prevHash      string
+			entryHash     string
+			payloadSHA    string
+		)
+		if err := rows.Scan(
+			&auditID, &decisionID, &action, &actor, &reason, &contentSHA256, &createdAt,
+			&prevHash, &entryHash, &payloadSHA,
+		); err != nil {
+			return fmt.Errorf("scan decision_audit_log row: %w", err)
+		}
+		if !seenHashed && entryHash == "" && prevHash == "" && payloadSHA == "" {
+			continue
+		}
+		seenHashed = true
+		if prevHash != expectedPrev {
+			return fmt.Errorf("governance: audit chain broken at audit_id %d: prev_hash %q != expected %q",
+				auditID, prevHash, expectedPrev)
+		}
+		wantPayload := computeAuditPayloadSHA256(reason, contentSHA256)
+		if payloadSHA != wantPayload {
+			return fmt.Errorf("governance: audit payload tamper detected at audit_id %d: payload_sha256 mismatch", auditID)
+		}
+		wantEntry := computeAuditEntryHash(prevHash, decisionID, action, actor, createdAt, payloadSHA)
+		if entryHash != wantEntry {
+			return fmt.Errorf("governance: audit entry tamper detected at audit_id %d: entry_hash mismatch", auditID)
+		}
+		expectedPrev = entryHash
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate decision_audit_log for chain verification: %w", err)
+	}
+	return nil
 }
 
 // PrepareCommitRationale gathers impacted symbols, 1-hop callers/callees blast
@@ -1228,14 +1247,70 @@ func (g *GovernanceEngine) recordBlockedPoisoning(
 	); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
-		decision_id, action, actor, reason, content_sha256, created_at
-	) VALUES (?, 'blocked_poisoning', ?, ?, ?, ?)`,
-		decisionID, proposer, "matched rule "+rule, contentSHA, now,
-	); err != nil {
+	if err := insertHashedAuditLog(tx, decisionID, "blocked_poisoning", proposer, "matched rule "+rule, contentSHA, now); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (g *GovernanceEngine) recordAuditEventTx(decisionID, action, actor, reason, contentSHA string, now int64) error {
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+
+	tx, err := g.store.DB().Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := insertHashedAuditLog(tx, decisionID, action, actor, reason, contentSHA, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type auditPayload struct {
+	Reason        string `json:"reason"`
+	ContentSHA256 string `json:"content_sha256"`
+}
+
+func insertHashedAuditLog(tx *sql.Tx, decisionID, action, actor, reason, contentSHA256 string, atUnix int64) error {
+	var prevHash string
+	err := tx.QueryRow(`SELECT entry_hash FROM decision_audit_log ORDER BY audit_id DESC LIMIT 1`).Scan(&prevHash)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && prevHash == "") {
+		prevHash = "genesis"
+	} else if err != nil {
+		return fmt.Errorf("read latest decision_audit_log entry_hash: %w", err)
+	}
+
+	payloadSHA := computeAuditPayloadSHA256(reason, contentSHA256)
+	entryHash := computeAuditEntryHash(prevHash, decisionID, action, actor, atUnix, payloadSHA)
+
+	if _, err := tx.Exec(`INSERT INTO decision_audit_log (
+		decision_id, action, actor, reason, content_sha256, created_at,
+		prev_hash, entry_hash, payload_sha256
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		decisionID, action, actor, reason, contentSHA256, atUnix,
+		prevHash, entryHash, payloadSHA,
+	); err != nil {
+		return fmt.Errorf("insert decision_audit_log (%s): %w", action, err)
+	}
+	return nil
+}
+
+func computeAuditPayloadSHA256(reason, contentSHA256 string) string {
+	detailsJSON, _ := json.Marshal(auditPayload{
+		Reason:        reason,
+		ContentSHA256: contentSHA256,
+	})
+	sum := sha256.Sum256(detailsJSON)
+	return hex.EncodeToString(sum[:])
+}
+
+func computeAuditEntryHash(prevHash, decisionID, action, actor string, atUnix int64, payloadSHA256 string) string {
+	raw := prevHash + "|" + decisionID + "|" + action + "|" + actor + "|" + strconv.FormatInt(atUnix, 10) + "|" + payloadSHA256
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 func (g *GovernanceEngine) getPendingDecision(decisionID string) (model.PendingDecision, error) {
@@ -1298,18 +1373,24 @@ func scanPendingDecision(sc interface{ Scan(dest ...any) error }) (model.Pending
 	return pd, nil
 }
 
-func scanPoisoning(fields ...string) (string, bool) {
-	for _, field := range fields {
-		if strings.TrimSpace(field) == "" {
+func formatSanitizerRuleNames(findings []sanitizer.Finding) string {
+	if len(findings) == 0 {
+		return "unknown"
+	}
+	seen := make(map[string]struct{}, len(findings))
+	names := make([]string, 0, len(findings))
+	for _, f := range findings {
+		name := f.Rule
+		if f.ViaEncoding != "" {
+			name += "(" + f.ViaEncoding + ")"
+		}
+		if _, ok := seen[name]; ok {
 			continue
 		}
-		for _, rule := range gate2PoisoningRules {
-			if rule.re.MatchString(field) {
-				return rule.name, true
-			}
-		}
+		seen[name] = struct{}{}
+		names = append(names, name)
 	}
-	return "", false
+	return strings.Join(names, ", ")
 }
 
 func composeDecisionBody(req StageDecisionRequest) string {

@@ -5,21 +5,41 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )
 
 const (
-	gitCommitStartMarker = "<<<CKG_COMMIT_START>>>"
-	gitCommitMetaEnd     = "<<<CKG_COMMIT_META_END>>>"
-	defaultMaxGitCommits = 200
+	gitCommitStartMarker     = "<<<CKG_COMMIT_START>>>"
+	gitCommitMetaEnd         = "<<<CKG_COMMIT_META_END>>>"
+	defaultMaxGitCommits     = 200
+	defaultGitCommandTimeout = 120 * time.Second
+	maxGitLogOutputBytes     = 64 * 1024 * 1024
 )
+
+var gitRunner = execguard.NewRunner()
+
+func runGitCommand(ctx context.Context, repoRoot string, args ...string) ([]byte, error) {
+	res, err := gitRunner.Run(ctx, "git", args, execguard.Options{
+		Dir:            repoRoot,
+		Timeout:        defaultGitCommandTimeout,
+		MaxOutputBytes: maxGitLogOutputBytes,
+		ExtraEnv:       execguard.GitIsolatedEnv(),
+		IsolatedHome:   true,
+	})
+	if err != nil {
+		return res.Stdout, err
+	}
+	return res.Stdout, nil
+}
 
 var (
 	reDiffHunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
@@ -100,11 +120,10 @@ func IngestGitHistoryWithExistingParents(
 
 	formatArg := fmt.Sprintf("--format=%s%%n%%H%%x1f%%P%%x1f%%an%%x1f%%ae%%x1f%%ct%%x1f%%s%%n%%b%s",
 		gitCommitStartMarker, gitCommitMetaEnd)
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot,
+	out, err := runGitCommand(ctx, repoRoot,
 		"log", "-n", strconv.Itoa(maxCommits),
 		formatArg, "--unified=0", "--no-color", "-p",
 	)
-	out, err := cmd.Output()
 	if err != nil {
 		return res, fmt.Errorf("git log in %s: %w", repoRoot, err)
 	}
@@ -136,8 +155,7 @@ func hasPendingIncrementalGitCommits(
 		return true, nil
 	}
 
-	listCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "log", "-n", strconv.Itoa(maxCommits), "--format=%H")
-	listOut, err := listCmd.Output()
+	listOut, err := runGitCommand(ctx, repoRoot, "log", "-n", strconv.Itoa(maxCommits), "--format=%H")
 	if err != nil {
 		return false, fmt.Errorf("git log shas in %s: %w", repoRoot, err)
 	}
@@ -181,8 +199,7 @@ func IngestIncrementalGitHistory(
 	}
 
 	// Fast SHA-only scan (no -p diff) to identify commits missing from existingCRIDs.
-	listCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "log", "-n", strconv.Itoa(maxCommits), "--format=%H")
-	listOut, err := listCmd.Output()
+	listOut, err := runGitCommand(ctx, repoRoot, "log", "-n", strconv.Itoa(maxCommits), "--format=%H")
 	if err != nil {
 		return res, fmt.Errorf("git log shas in %s: %w", repoRoot, err)
 	}
@@ -214,10 +231,9 @@ func IngestIncrementalGitHistory(
 		if end > len(newSHAs) {
 			end = len(newSHAs)
 		}
-		args := []string{"-C", repoRoot, "log", "--no-walk=unsorted", formatArg, "--unified=0", "--no-color", "-p"}
+		args := []string{"log", "--no-walk=unsorted", formatArg, "--unified=0", "--no-color", "-p"}
 		args = append(args, newSHAs[start:end]...)
-		cmd := exec.CommandContext(ctx, "git", args...)
-		out, err := cmd.Output()
+		out, err := runGitCommand(ctx, repoRoot, args...)
 		if err != nil {
 			return res, fmt.Errorf("git incremental log in %s: %w", repoRoot, err)
 		}
@@ -254,6 +270,8 @@ func buildGitIngestResult(
 	for _, c := range commits {
 		knownCRIDs["commit:"+c.shortSHA] = struct{}{}
 	}
+
+	san := sanitizer.Default()
 
 	for _, c := range commits {
 		crID := "commit:" + c.shortSHA
@@ -393,12 +411,20 @@ func buildGitIngestResult(
 			primaryPath = affectedFiles[0]
 		}
 
+		authorType := "deterministic"
+		driftStatus := "fresh"
+		if sanRes := san.ScanFields(c.subject, c.body); sanRes.Blocked {
+			authorType = string(sanitizer.TrustQuarantinedUntrusted)
+			driftStatus = string(sanitizer.TrustQuarantinedUntrusted)
+		}
+
 		res.Chunks = append(res.Chunks, model.VectorChunk{
 			ChunkID:       crID,
 			SourceKind:    "commit",
 			Language:      primaryLang,
 			Title:         c.subject,
 			BodyText:      bodyText,
+			Verified:      false,
 			CreatedAt:     c.committedAt,
 			ContextPrefix: formatCommitContextPrefix(c.shortSHA, affectedFiles, symNames),
 			SourcePath:    primaryPath,
@@ -406,9 +432,9 @@ func buildGitIngestResult(
 			PRNumber:      prNum,
 			ValidFrom:     c.committedAt,
 			RecordedAt:    c.committedAt,
-			AuthorType:    "deterministic",
+			AuthorType:    authorType,
 			RationaleSlot: rationaleSlot,
-			DriftStatus:   "fresh",
+			DriftStatus:   driftStatus,
 		})
 	}
 
@@ -416,18 +442,16 @@ func buildGitIngestResult(
 }
 
 func isGitRepoWithCommits(ctx context.Context, repoRoot string) bool {
-	inside := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "--is-inside-work-tree")
-	out, err := inside.Output()
+	out, err := runGitCommand(ctx, repoRoot, "rev-parse", "--is-inside-work-tree")
 	if err != nil || strings.TrimSpace(string(out)) != "true" {
 		return false
 	}
-	head := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "--verify", "HEAD")
-	return head.Run() == nil
+	_, err = runGitCommand(ctx, repoRoot, "rev-parse", "--verify", "HEAD")
+	return err == nil
 }
 
 func gitShowPrefix(ctx context.Context, repoRoot string) string {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "--show-prefix")
-	out, err := cmd.Output()
+	out, err := runGitCommand(ctx, repoRoot, "rev-parse", "--show-prefix")
 	if err != nil {
 		return ""
 	}

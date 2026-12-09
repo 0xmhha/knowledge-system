@@ -19,6 +19,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )
 
 // SupersedeEdge represents a supersession relation detected between an older
@@ -157,10 +158,16 @@ func ExtractMultilingualDocConstraints(filePath string, content []byte, symbols 
 		}
 	}
 
+	san := sanitizer.Default()
 	chunks := make([]model.VectorChunk, 0, len(chunkOrder))
 	for _, id := range chunkOrder {
 		ch := chunkMap[id]
 		ch.ContextPrefix = formatContextPrefix(cleanPath, ch.SourceKind, chunkSymbols[id])
+		if sanRes := san.Scan(ch.Title + "\n" + ch.BodyText); sanRes.Blocked {
+			ch.Verified = false
+			ch.AuthorType = string(sanitizer.TrustQuarantinedUntrusted)
+			ch.DriftStatus = string(sanitizer.TrustQuarantinedUntrusted)
+		}
 		chunks = append(chunks, *ch)
 	}
 	return chunks, links
@@ -573,6 +580,7 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 		atUnix     int64
 		rawRef     string
 	}
+	san := sanitizer.Default()
 	chunks := make([]model.VectorChunk, 0, len(docs))
 	var links []model.ChunkSymbolLink
 	var pendingSupersedes []pendingSupersede
@@ -620,6 +628,13 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 
 		ctxPrefix := formatContextPrefix(d.relPath, d.sourceKind, symLabels)
 		verified := d.sourceKind == "adr" || d.sourceKind == "policy" || d.sourceKind == "invariant" || d.sourceKind == "incident"
+		authorType := "deterministic"
+		driftStatus := "fresh"
+		if sanRes := san.Scan(d.title + "\n" + d.bodyText); sanRes.Blocked {
+			verified = false
+			authorType = string(sanitizer.TrustQuarantinedUntrusted)
+			driftStatus = string(sanitizer.TrustQuarantinedUntrusted)
+		}
 
 		chunks = append(chunks, model.VectorChunk{
 			ChunkID:       d.chunkID,
@@ -634,9 +649,9 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 			ValidFrom:     d.validFrom,
 			ValidUntil:    d.meta.validUntil,
 			RecordedAt:    d.createdAt,
-			AuthorType:    "deterministic",
+			AuthorType:    authorType,
 			RationaleSlot: markdownRationaleSlot(d.sourceKind),
-			DriftStatus:   "fresh",
+			DriftStatus:   driftStatus,
 		})
 
 		registerDocRefAliases(refIndex, d.chunkID, d.relPath, d.title)
@@ -1332,4 +1347,29 @@ func appendUniqueString(slice []string, item string) []string {
 		}
 	}
 	return append(slice, item)
+}
+
+// TrustTierForChunk maps a VectorChunk's provenance and quarantine metadata to
+// a security TrustTier.
+func TrustTierForChunk(ch model.VectorChunk) sanitizer.TrustTier {
+	if ch.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) {
+		return sanitizer.TrustQuarantinedUntrusted
+	}
+	switch ch.AuthorType {
+	case "human_verified":
+		return sanitizer.TrustHumanVerified
+	case "quarantined_untrusted":
+		return sanitizer.TrustQuarantinedUntrusted
+	case "llm_proposed", "llm_proposed_quarantined":
+		return sanitizer.TrustLLMProposedQuarantined
+	case "compiler_verified":
+		return sanitizer.TrustCompilerVerified
+	case "deterministic":
+		return sanitizer.TrustDeterministicUnreviewed
+	default:
+		if ch.Verified {
+			return sanitizer.TrustHumanVerified
+		}
+		return sanitizer.TrustDeterministicUnreviewed
+	}
 }

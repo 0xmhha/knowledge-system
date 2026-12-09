@@ -61,10 +61,11 @@ GOLANGCI_LINT ?= $(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lin
 golangci:
 	$(GOLANGCI_LINT) run --timeout 15m ./...
 
-# boundaries: cross-engine isolation is convention now that internals live at
-# internal/<engine> (see scripts/check-boundaries.sh for the rules).
+# boundaries: cross-engine isolation and 5-layer architecture fitness gates
+# (scripts/check-boundaries.sh + AST-based cmd/archlint enforcing AF-01..AF-09).
 boundaries:
 	@./scripts/check-boundaries.sh
+	@$(GO) run ./cmd/archlint --root . --strict-metrics
 
 # docs-check: the documentation must teach commands the binaries accept.
 # Ground truth is a --help walk of bin/{ckg,ckv,cks}, so the binaries have to

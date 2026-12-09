@@ -1,0 +1,176 @@
+package httpguard
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func assertSecurityHeaders(t *testing.T, resp *http.Response) {
+	t.Helper()
+	want := map[string]string{
+		"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+		"X-Content-Type-Options":  "nosniff",
+		"X-Frame-Options":         "DENY",
+		"Referrer-Policy":         "no-referrer",
+	}
+	for k, v := range want {
+		if got := resp.Header.Get(k); got != v {
+			t.Fatalf("header %s = %q, want %q", k, got, v)
+		}
+	}
+}
+
+func TestIsLoopbackHost(t *testing.T) {
+	cases := []struct {
+		hostport string
+		want     bool
+	}{
+		{"localhost", true},
+		{"localhost:8080", true},
+		{"LOCALHOST:3000", true},
+		{"127.0.0.1", true},
+		{"127.0.0.1:8080", true},
+		{"127.0.1.5:9000", true},
+		{"::1", true},
+		{"[::1]", true},
+		{"[::1]:8080", true},
+		{"evil.attacker.com", false},
+		{"evil.attacker.com:8080", false},
+		{"localhost.evil.com", false},
+		{"169.254.169.254", false},
+		{"10.0.0.1:8080", false},
+		{"192.168.1.1", false},
+		{"0.0.0.0:8080", false},
+		{"127.0.0.1:", false},
+		{"127.0.0.1:notaport", false},
+		{"", false},
+		{" 127.0.0.1", false},
+	}
+
+	for _, tc := range cases {
+		if got := IsLoopbackHost(tc.hostport); got != tc.want {
+			t.Errorf("IsLoopbackHost(%q) = %v, want %v", tc.hostport, got, tc.want)
+		}
+	}
+}
+
+func TestWrapLocalServer_HostOriginAndHeaders(t *testing.T) {
+	handler := WrapLocalServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+
+	allowedHosts := []string{
+		"127.0.0.1:8080",
+		"localhost:8080",
+		"[::1]:8080",
+	}
+	for _, host := range allowedHosts {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		resp := rec.Result()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("Host %q: status = %d, want 200", host, resp.StatusCode)
+		}
+		assertSecurityHeaders(t, resp)
+	}
+
+	// Non-loopback Host -> 403 + security headers still present.
+	reqEvilHost := httptest.NewRequest(http.MethodGet, "http://evil.attacker.com/", nil)
+	reqEvilHost.Host = "evil.attacker.com"
+	recEvilHost := httptest.NewRecorder()
+	handler.ServeHTTP(recEvilHost, reqEvilHost)
+	if recEvilHost.Code != http.StatusForbidden {
+		t.Fatalf("evil Host status = %d, want 403", recEvilHost.Code)
+	}
+	assertSecurityHeaders(t, recEvilHost.Result())
+
+	// Cross-origin Origin -> 403 + security headers still present.
+	reqEvilOrigin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api", nil)
+	reqEvilOrigin.Host = "127.0.0.1:8080"
+	reqEvilOrigin.Header.Set("Origin", "https://evil.com")
+	recEvilOrigin := httptest.NewRecorder()
+	handler.ServeHTTP(recEvilOrigin, reqEvilOrigin)
+	if recEvilOrigin.Code != http.StatusForbidden {
+		t.Fatalf("evil Origin status = %d, want 403", recEvilOrigin.Code)
+	}
+	assertSecurityHeaders(t, recEvilOrigin.Result())
+
+	// Null Origin -> 403.
+	reqNullOrigin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api", nil)
+	reqNullOrigin.Host = "127.0.0.1:8080"
+	reqNullOrigin.Header.Set("Origin", "null")
+	recNullOrigin := httptest.NewRecorder()
+	handler.ServeHTTP(recNullOrigin, reqNullOrigin)
+	if recNullOrigin.Code != http.StatusForbidden {
+		t.Fatalf("null Origin status = %d, want 403", recNullOrigin.Code)
+	}
+	assertSecurityHeaders(t, recNullOrigin.Result())
+
+	// Loopback Origin -> 200.
+	reqGoodOrigin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api", nil)
+	reqGoodOrigin.Host = "127.0.0.1:8080"
+	reqGoodOrigin.Header.Set("Origin", "http://localhost:3000")
+	recGoodOrigin := httptest.NewRecorder()
+	handler.ServeHTTP(recGoodOrigin, reqGoodOrigin)
+	if recGoodOrigin.Code != http.StatusOK {
+		t.Fatalf("loopback Origin status = %d, want 200", recGoodOrigin.Code)
+	}
+	assertSecurityHeaders(t, recGoodOrigin.Result())
+}
+
+func TestValidateLoopbackURL(t *testing.T) {
+	validLoopback := []string{
+		"http://127.0.0.1:8081",
+		"http://127.0.0.1:8081/v1/embeddings",
+		"http://localhost:11434/api/tags",
+		"https://[::1]:8443/health",
+	}
+	for _, raw := range validLoopback {
+		u, err := ValidateLoopbackURL(raw, false)
+		if err != nil {
+			t.Fatalf("ValidateLoopbackURL(%q, false) unexpected error: %v", raw, err)
+		}
+		if u == nil {
+			t.Fatalf("ValidateLoopbackURL(%q, false) returned nil URL", raw)
+		}
+	}
+
+	nonLoopbackRejected := []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1:8080/",
+		"http://192.168.1.10/",
+		"https://example.com/api",
+	}
+	for _, raw := range nonLoopbackRejected {
+		_, err := ValidateLoopbackURL(raw, false)
+		if !errors.Is(err, ErrNonLoopbackURL) {
+			t.Fatalf("ValidateLoopbackURL(%q, false) = %v, want ErrNonLoopbackURL", raw, err)
+		}
+	}
+
+	// Remote allowed only when allowRemote == true.
+	if _, err := ValidateLoopbackURL("https://api.example.com/v1", true); err != nil {
+		t.Fatalf("ValidateLoopbackURL remote allowed failed: %v", err)
+	}
+
+	alwaysRejected := []string{
+		"file:///etc/passwd",
+		"gopher://127.0.0.1:8080/",
+		"http://user:pass@127.0.0.1:8080",
+		"http:///nohost",
+		"",
+	}
+	for _, raw := range alwaysRejected {
+		if _, err := ValidateLoopbackURL(raw, false); err == nil {
+			t.Fatalf("ValidateLoopbackURL(%q, false) unexpectedly succeeded", raw)
+		}
+		if _, err := ValidateLoopbackURL(raw, true); err == nil {
+			t.Fatalf("ValidateLoopbackURL(%q, true) unexpectedly succeeded", raw)
+		}
+	}
+}
