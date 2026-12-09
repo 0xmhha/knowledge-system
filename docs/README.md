@@ -6,6 +6,7 @@ These entry points describe the current repository. Source files, registered too
 |---|---|
 | Use an extracted host package | [package installation](./INSTALLATION.md) |
 | Install and build a dataset | [repository quick start](../README.md), [guided setup](../tools/setup/README.md), [setup reference](../system/docs/SETUP.md) |
+| Understand CKS v2 single-DB architecture, eval & benchmarks | [CKS v2 index](./cks-v2/README.md), [architecture & schema](./cks-v2/ARCHITECTURE-AND-SCHEMA.md), [eval & verification](./cks-v2/EVALUATION-AND-VERIFICATION.md), [CKS v2 vs grep benchmark](./cks-v2/BENCHMARK-VS-GREP.md) |
 | Understand architecture and purpose | [architecture](./ARCHITECTURE.md), [purpose and scope](./spec-driven/PURPOSE-AND-SCOPE.md), [graph purpose](./graph/VISION.md) |
 | Read completed dataset comparison and shutdown evidence | [go-stablenet dataset comparison](./spec-driven/GO-STABLENET-DATASET-COMPARISON.md) |
 | Read the implementation-before audit | [upper work-item audit](./spec-driven/UPPER-WORK-ITEMS-AUDIT.md) |

@@ -15,7 +15,7 @@ first failure.
 ╭─ knowledge-system setup ──────────────────────────────────────────╮
 │ Source       /Users/me/work/my-project                           │
 │ Dataset      /Users/me/work/knowledge-data/my-project            │
-│ Index        graph + vector (ollama: bge-m3:latest, 1024d)       │
+│ Index        graph + vector (ollama: qwen3-embedding:0.6b, 1024d)│
 ╰───────────────────────────────────────────────────────────────────╯
 ╭─ Progress 3/6  ·  4m12s ──────────────────────────────────────────╮
 │ ✓  1. Check prerequisites                 0s  9 checks passed     │
@@ -36,7 +36,7 @@ first failure.
 | Running the tool | Python 3.9+, [`rich`](https://github.com/Textualize/rich) and PyYAML (installed automatically by `uv`) |
 | Building the binaries | Go and `make` (skip with `--no-build` or `--bin-dir`) |
 | Indexing | Git; the project must be a Git repository with at least one commit |
-| Vector index | [Ollama](https://ollama.com) with `bge-m3` pulled (`ollama pull bge-m3`); not needed with `--graph-only` |
+| Vector index | [Ollama](https://ollama.com) with `qwen3-embedding:0.6b` pulled (`ollama pull qwen3-embedding:0.6b`; recommended high-precision: `qwen3-embedding:4b` with `--embed-dim 512`); not needed with `--graph-only` |
 
 ## Usage
 
@@ -48,6 +48,11 @@ tools/setup/ks-setup
 
 # Non-interactive.
 tools/setup/ks-setup --src ~/work/my-project --out ~/work/knowledge-data/my-project --yes
+
+# Unified CKS v2 single-DB (graph_v2.db) with default qwen3-embedding:0.6b (or high-precision 4b MRL 512d).
+tools/setup/ks-setup --engine v2 --src ~/work/my-project --out ~/work/knowledge-data/my-project-v2 --yes
+tools/setup/ks-setup --engine v2 --src ~/work/my-project --out ~/work/knowledge-data/my-project-v2 \
+    --model qwen3-embedding:4b --embed-dim 512 --yes
 
 # Graph only (no Ollama), plain line output for logs or CI.
 tools/setup/ks-setup --src ~/work/my-project --out /tmp/kd/my-project --graph-only --plain
@@ -135,8 +140,9 @@ Next to the dataset directory `<out>`:
 |---|---|
 | `<out>/` | the dataset: versions `v<date>-<time>-<commit8>/` and the `current` link to the served one |
 | `<out>-setup.yaml` | project setup config from `cks init` (keeps the project ID across rebuilds) |
-| `<out>-cks.yaml` | MCP server config, HTTP on `127.0.0.1:<port>` |
-| `<out>-cks-stdio.yaml` | the same config for stdio clients |
+| `<out>-cks.yaml` | MCP server config, HTTP on `127.0.0.1:<port>` (v1) |
+| `<out>-cks-stdio.yaml` | the same config for stdio clients (v1) |
+| `<out>-cks-v2-mcp.json` | ready-to-paste stdio MCP client entry for `cks mcp --engine=v2` (v2) |
 | `<out>-setup-logs/` | one full log per run, including every command line |
 | `<out>-setup-report.json` | step timings, health, the build-source list and Go scope gap, dataset profile and the comparison, if any |
 | `<out>-derived/` | the pack's rendered domain corpus (with `--pack` and domain knowledge) and `vector-build-sources.json` |
@@ -159,10 +165,12 @@ they opened, so restart them after a rebuild.
 | `--src` | asked | Git repository to index |
 | `--out` | `../knowledge-data/<name>` beside the source | dataset directory |
 | `--name` | source directory name | MCP instance name |
-| `--port` | 8930 | HTTP port in the server config |
+| `--engine` | `v1` | `v1` (separate `<out>/graph/graph.db` + `<out>/vector/vector.db`) or `v2` (unified `<out>/graph_v2.db` with bidirectional `chunk_symbol_links`, `v2-manifest.json`, and 7-tool stdio MCP verification) |
+| `--port` | 8930 | HTTP port in the server config (v1) |
 | `--graph-only` | off | graph index only; unversioned layout; no Ollama |
-| `--embedder` | `ollama` | `mock` builds without embeddings, to try the flow; such a dataset cannot answer semantic queries |
-| `--model`, `--embed-dim`, `--ollama-url` | `bge-m3:latest`, 1024, `http://127.0.0.1:11434` | embedding settings |
+| `--embedder` | `ollama` | `mock` (v1/v2) or `hash` (v2) builds deterministic offline embeddings for wiring tests; such a dataset cannot answer semantic queries |
+| `--model`, `--embed-dim`, `--ollama-url` | `qwen3-embedding:0.6b`, 1024, `http://127.0.0.1:11434` | embedding settings (recommended high-precision: `--model qwen3-embedding:4b --embed-dim 512`) |
+| `--max-git-commits` | 200 | maximum recent Git commits ingested into the v2 knowledge DAG (`--engine v2`) |
 | `--source-mode` | `committed` | `working-tree` captures uncommitted edits into its own snapshot; it does not claim a clean committed tree |
 | `--version` | `v<date>-<time>-<commit8>` | version label |
 | `--no-build`, `--bin-dir` | build | reuse existing binaries |

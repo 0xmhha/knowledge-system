@@ -10,11 +10,11 @@ Extract into a directory you control. Keep ckg, ckv and cks beside one another s
 
 ## Build and serve a dataset
 
-From the extracted package directory, use absolute source/dataset/config paths outside this archive and keep the dataset outside the source tree. The following example uses BGE-M3 through Ollama:
+From the extracted package directory, use absolute source/dataset/config paths outside this archive and keep the dataset outside the source tree. The following example uses the default `qwen3-embedding:0.6b` model through Ollama (for recommended high-precision retrieval, use `--model-name qwen3-embedding:4b` with `--embed-dim 512`):
 
 ```sh
 ./cks init --src /absolute/source --dataset /absolute/dataset \
-  --config-out /absolute/setup.yaml --embedder ollama --model-name bge-m3
+  --config-out /absolute/setup.yaml --embedder ollama --model-name qwen3-embedding:0.6b
 ./cks setup --config /absolute/setup.yaml --version preview-001
 ./cks mcp gen-config --dataset-dir /absolute/dataset --source-root /absolute/source \
   --out /absolute/cks.yaml --sanitize-rules ./policies/sanitization_rules.yaml

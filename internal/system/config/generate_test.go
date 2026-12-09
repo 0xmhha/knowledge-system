@@ -60,6 +60,9 @@ func TestGenerate_Defaults(t *testing.T) {
 	if c.Listen.AllowRemote {
 		t.Error("AllowRemote should default to false for a loopback addr")
 	}
+	if c.Backends.CKV.EmbedModel != "qwen3-embedding:0.6b" {
+		t.Errorf("EmbedModel = %q, want qwen3-embedding:0.6b", c.Backends.CKV.EmbedModel)
+	}
 	if c.Backends.CKV.OllamaURL != "http://localhost:11434" {
 		t.Errorf("OllamaURL = %q, want http://localhost:11434", c.Backends.CKV.OllamaURL)
 	}

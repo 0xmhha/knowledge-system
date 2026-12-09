@@ -72,15 +72,20 @@ python3 --version
 # if absent: brew install python@3.12   (or: sudo apt install python3)
 ```
 
-### Ollama with the bge-m3 model
+### Ollama with the qwen3-embedding model
 
 Embeddings for the vector index. Skip this if you only build graph
 indexes (`cks setup --skip-vector`).
 
+- **Default**: `qwen3-embedding:0.6b` (native `1024d`, 32K context, ~639MB)
+- **Recommended high-precision**: `qwen3-embedding:4b` with Matryoshka `512d` (`--embed-dim 512`, ~2.5GB)
+
 ```sh
 brew install --cask ollama          # see the caveat below
 ollama serve &                      # if not already running
-ollama pull bge-m3
+ollama pull qwen3-embedding:0.6b    # default
+# optional high-precision tier (use with --model-name qwen3-embedding:4b --embed-dim 512):
+# ollama pull qwen3-embedding:4b
 ```
 
 Use a complete Ollama installation that serves the embedding API. Verify the endpoint and model response below rather than inferring capability from the package name.
@@ -89,7 +94,7 @@ Check it answers and returns the expected 1024 dimensions:
 
 ```sh
 curl -fsS localhost:11434/api/version
-curl -fsS localhost:11434/api/embed -d '{"model":"bge-m3","input":"x"}' \
+curl -fsS localhost:11434/api/embed -d '{"model":"qwen3-embedding:0.6b","input":"x"}' \
   | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["embeddings"][0]))'
 # 1024
 ```
@@ -179,8 +184,10 @@ same command serves first-time setup and refresh.
 
 | Flag | Effect |
 |---|---|
+| `--engine v1\|v2` | dataset engine: `v1` (default separate graph + vector) or `v2` (unified single-DB `<out>/graph_v2.db` with bidirectional symbol↔chunk links and Git history DAG) |
 | `--skip-vector` | graph only — skips the embed pass when you want a fast check; unversioned only (refused with `--version`) |
 | `--version <name>`, `--version auto` | blue-green: build into `<out>/<version>`, gate it, then swap `<out>/current` atomically |
+| `--max-git-commits <n>` | maximum recent Git commits ingested into the v2 knowledge DAG (default 200) |
 | `--progress json` | one JSON event per line, for orchestrators |
 
 A `current` swap is not visible to an already-running server, which holds
@@ -193,6 +200,28 @@ that the committed policy/glossary renderings still match the domain
 entries they derive from. A build that would silently ship a smaller index
 fails instead of exiting zero.
 
+### Unified CKS v2 single-DB workflow (`graph_v2.db`)
+
+Use `--engine v2` to build graph, vector chunks, bidirectional `chunk_symbol_links`,
+and Git change history into a single SQLite database (`<out>/graph_v2.db`) with
+blue-green promotion (`v2-manifest.json`), in-place incremental refresh, and the
+7-tool compact v2 MCP facade:
+
+```sh
+# Guided v2 build (default Ollama qwen3-embedding:0.6b, or add --model qwen3-embedding:4b --embed-dim 512)
+tools/setup/ks-setup --engine v2 --src "$CKS_CODE_ROOT" --out /abs/path/for/the/v2-dataset
+
+# Or directly with cks (offline deterministic hash mode uses --embedder hash)
+bin/cks setup --engine v2 --src "$CKS_CODE_ROOT" --out "$DATASET" --version auto \
+    --embedder ollama --model-name qwen3-embedding:0.6b
+
+# In-place incremental refresh (preserves quarantined pending_decisions and human-approved decisions)
+bin/cks reindex --v2 --src "$CKS_CODE_ROOT" --db "$DATASET/graph_v2.db"
+
+# Serve over stdio MCP (auto-detects stored embedding model and dimensions)
+bin/cks mcp --engine v2 --dataset "$DATASET" --embedder auto
+```
+
 ## Development
 
 ```sh
@@ -203,7 +232,7 @@ Retrieval changes are judged by the evaluation suite rather than by
 inspection:
 
 ```sh
-make -C system dogfood-eval USE_CKV=1 CKV_EMBEDDER=ollama CKV_MODEL=bge-m3 \
+make -C system dogfood-eval USE_CKV=1 CKV_EMBEDDER=ollama CKV_MODEL=qwen3-embedding:0.6b \
      CKG=$PWD/bin/ckg CKV=$PWD/bin/ckv
 ```
 

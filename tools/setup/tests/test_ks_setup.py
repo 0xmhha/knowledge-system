@@ -294,7 +294,7 @@ class PreflightTests(unittest.TestCase):
 
     def test_ollama(self):
         o = Options(src=Path("/s"), out=Path("/d"), name="x")
-        tags = {"models": [{"name": "bge-m3:latest"}]}
+        tags = {"models": [{"name": "qwen3-embedding:0.6b"}]}
         fake = lambda url: {"version": "0.9"} if url.endswith("/api/version") else tags  # noqa: E731
         self.assertTrue(all(c.ok for c in preflight.check_ollama(o, fake)))
         tags["models"] = []
@@ -364,6 +364,154 @@ class EndToEndTests(unittest.TestCase):
             proc = subprocess.run(cmd, cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=600)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(len(json.loads((out / "rollback-targets.json").read_text())["versions"]), 1)
+
+    def test_v2_hash_dataset_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = git_repo(Path(d), {"pkg/mathx/add.go": "package mathx\n\n// Add sums two integers.\nfunc Add(a, b int) int { return a + b }\n"})
+            out = Path(d) / "kd" / "demov2"
+            cmd = [
+                sys.executable, "-m", "ks_setup",
+                "--engine", "v2",
+                "--name", "demov2",
+                "--src", str(src),
+                "--out", str(out),
+                "--embedder", "hash",
+                "--no-build",
+                "--plain",
+                "--yes",
+            ]
+            proc = subprocess.run(cmd, cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=600)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Dataset ready.", proc.stdout)
+            self.assertTrue((out / "current" / "graph_v2.db").is_file())
+            self.assertTrue((out / "current" / "v2-manifest.json").is_file())
+            mcp_cfg = json.loads((out.parent / "demov2-cks-v2-mcp.json").read_text())
+            self.assertIn("demov2", mcp_cfg["mcpServers"])
+            self.assertIn("--engine=v2", mcp_cfg["mcpServers"]["demov2"]["args"])
+            report = json.loads((out.parent / "demov2-setup-report.json").read_text())
+            self.assertEqual(report["engine"], "v2")
+            self.assertGreaterEqual((report["health"] or {}).get("view_gen", 0), 1)
+            self.assertGreaterEqual((report["profile"].get("v2") or {}).get("vector_chunks", 0), 1)
+            queries = (report["health"] or {}).get("queries") or {}
+            self.assertTrue((queries.get("code_locate") or {}).get("ok"))
+            self.assertTrue((queries.get("code_context") or {}).get("ok"))
+            # Second run reuses project config and promotes a new blue-green v2 version.
+            proc2 = subprocess.run(cmd, cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=600)
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertEqual(len(json.loads((out / "rollback-targets.json").read_text())["versions"]), 1)
+
+
+class V2SetupTests(unittest.TestCase):
+    def test_v2_cli_options_and_validation(self):
+        from ks_setup import cli, events, ui
+
+        ns = cli.parser().parse_args(["--engine", "v2", "--src", "/s/app", "--out", "/d/app", "--embedder", "hash", "--max-git-commits", "75"])
+        o = cli.build_options(ns, interactive=False)
+        self.assertTrue(o.is_v2)
+        self.assertEqual(o.engine, "v2")
+        self.assertEqual(o.embedder, "hash")
+        self.assertEqual(o.max_git_commits, 75)
+        o.validate_semantic()
+
+        with self.assertRaises(ValueError):
+            Options(src=Path("/s"), out=Path("/d"), name="x", engine="v9").validate_semantic()
+        with self.assertRaises(ValueError):
+            Options(src=Path("/s"), out=Path("/d"), name="x", engine="v2", embedder="bgeonnx").validate_semantic()
+        with self.assertRaises(ValueError):
+            Options(src=Path("/s"), out=Path("/d"), name="x", engine="v2", max_git_commits=-1).validate_semantic()
+
+        # Verify v2 argv generation, events stage titles, and UI header rows.
+        init_cmd = pipeline.init_argv(o)
+        self.assertIn("--engine", init_cmd)
+        self.assertEqual(init_cmd[init_cmd.index("--engine") + 1], "v2")
+        setup_cmd = pipeline.setup_argv(o, "v1")
+        self.assertEqual(setup_cmd[setup_cmd.index("--engine") + 1], "v2")
+        self.assertEqual(setup_cmd[setup_cmd.index("--max-git-commits") + 1], "75")
+        mcp_cmd = pipeline.v2_mcp_argv(o)
+        self.assertIn("--engine=v2", mcp_cmd)
+        self.assertIn("--dataset", mcp_cmd)
+        self.assertEqual(events.STAGE_TITLES["v2-build"], "Unified v2 database (graph_v2.db)")
+        self.assertEqual(events.STAGE_TITLES["verify-v2"], "Verify unified v2 database")
+        rows = dict(ui.header_rows(o))
+        self.assertIn("v2", rows["Engine"])
+
+    def test_v2_preflight_requires_only_ckg_and_cks(self):
+        with tempfile.TemporaryDirectory() as d:
+            bin_dir = Path(d) / "bin"
+            bin_dir.mkdir()
+            for name in ("ckg", "cks"):
+                p = bin_dir / name
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+            o_v2 = Options(src=Path(d) / "src", out=Path(d) / "ds", name="demo", engine="v2", build=False, bin_dir=bin_dir)
+            self.assertTrue(preflight.check_binaries(o_v2).ok)
+            o_v1 = Options(src=Path(d) / "src", out=Path(d) / "ds", name="demo", engine="v1", build=False, bin_dir=bin_dir)
+            c_v1 = preflight.check_binaries(o_v1)
+            self.assertFalse(c_v1.ok)
+            self.assertIn("ckv", c_v1.detail)
+
+            # Unversioned graph_v2.db in out directory is flagged.
+            o_v2.out.mkdir(parents=True)
+            (o_v2.out / "graph_v2.db").write_bytes(b"sqlite")
+            out_checks = preflight.check_output(o_v2)
+            self.assertTrue(any((not c.ok) and "unversioned" in c.detail for c in out_checks))
+
+    def test_v2_profile_and_compare(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "v2-manifest.json").write_text(json.dumps({
+                "schema_version": "2.0",
+                "engine": "v2",
+                "src_commit": "abc123",
+                "view_gen": 2,
+                "files": 5,
+                "symbols": 20,
+                "edges": 35,
+                "vector_chunks": 18,
+                "chunk_symbol_links": 14,
+                "change_requests": 3,
+                "safety_findings": 1,
+                "embedder": "ollama",
+                "embed_model": "qwen3-embedding:4b",
+                "embed_dim": 512,
+            }))
+            conn = sqlite3.connect(root / "graph_v2.db")
+            conn.executescript(
+                "CREATE TABLE view_generations(view_gen INTEGER PRIMARY KEY, state TEXT, commit_sha TEXT);"
+                "INSERT INTO view_generations VALUES (2, 'active', 'abc123');"
+                "CREATE TABLE file_blobs(file_id INTEGER, view_gen INTEGER, language TEXT);"
+                "INSERT INTO file_blobs VALUES (1, 2, 'go'), (2, 2, 'go'), (3, 2, 'python');"
+                "CREATE TABLE symbols(sym_pk INTEGER, view_gen INTEGER, kind TEXT);"
+                "INSERT INTO symbols VALUES (1, 2, 'callable'), (2, 2, 'type'), (3, 2, 'callable');"
+                "CREATE TABLE edges(edge_id INTEGER, view_gen INTEGER);"
+                "INSERT INTO edges VALUES (1, 2), (2, 2);"
+                "CREATE TABLE safety_findings(finding_id INTEGER, view_gen INTEGER);"
+                "INSERT INTO safety_findings VALUES (1, 2);"
+                "CREATE TABLE vector_chunks(chunk_id TEXT, source_kind TEXT, embed_model TEXT, dims INTEGER);"
+                "INSERT INTO vector_chunks VALUES ('c1', 'code', 'qwen3-embedding:4b', 512), ('c2', 'doc', 'qwen3-embedding:4b', 512);"
+                "CREATE TABLE chunk_symbol_links(link_id INTEGER);"
+                "INSERT INTO chunk_symbol_links VALUES (1), (2);"
+                "CREATE TABLE change_requests(cr_id TEXT);"
+                "INSERT INTO change_requests VALUES ('cr-1');"
+            )
+            conn.commit()
+            conn.close()
+
+            p = profile.dataset_profile(root)
+            self.assertEqual(p["engine"], "v2")
+            self.assertEqual(p["v2"]["view_gen"], 2)
+            self.assertEqual(p["v2"]["symbols"], 3)
+            self.assertEqual(p["v2"]["callables"], 2)
+            self.assertEqual(p["v2"]["vector_chunks"], 2)
+            self.assertEqual(p["v2"]["languages"], {"go": 2, "python": 1})
+            self.assertEqual(p["v2"]["chunk_kinds"], {"code": 1, "doc": 1})
+            self.assertFalse(any(f.name.endswith(("-wal", "-shm")) for f in root.rglob("*")))
+            lines = profile.summary_lines(p)
+            self.assertTrue(any("v2 DB" in line for line in lines))
+            rows = dict((m, (a, b)) for m, a, b in profile.compare(p, {"engine": "v2", "v2": {"symbols": 15, "vector_chunks": 10}}))
+            self.assertEqual(rows["v2 symbols"], (3, 15))
+            self.assertEqual(rows["v2 vector chunks"], (2, 10))
 
 
 if __name__ == "__main__":

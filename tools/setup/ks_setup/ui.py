@@ -41,6 +41,16 @@ def fmt_value(value) -> str:
 
 
 def header_rows(opts: Options) -> List[tuple]:
+    if opts.is_v2:
+        emb_label = "hash (offline)" if opts.embedder in ("hash", "mock") else f"{opts.embedder}: {opts.model}, {opts.embed_dim}d"
+        mode = "v2 graph only (graph_v2.db)" if opts.graph_only else f"v2 unified graph + vector + knowledge ({emb_label})"
+        rows = [("Engine", "v2 (graph_v2.db)"), ("Source", str(opts.src)), ("Dataset", str(opts.out)),
+                ("Index", mode), ("Source mode", opts.source_mode)]
+        if opts.pack_dir:
+            skipped = f" (without {', '.join(opts.skip_pack_inputs)})" if opts.skip_pack_inputs else ""
+            rows.append(("Project pack", f"{opts.pack_dir}{skipped}"))
+        rows.append(("Server", f"{opts.name} (stdio, cks mcp --engine=v2)"))
+        return rows
     mode = "graph only" if opts.graph_only else f"graph + vector ({opts.embedder}: {opts.model}, {opts.embed_dim}d)"
     rows = [("Source", str(opts.src)), ("Dataset", str(opts.out)), ("Index", mode),
             ("Source mode", opts.source_mode)]

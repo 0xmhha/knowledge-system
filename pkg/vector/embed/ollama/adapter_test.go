@@ -3,12 +3,14 @@ package ollama
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestResolveMaxInput_RegistryAware(t *testing.T) {
@@ -303,5 +305,136 @@ func TestOpen_RejectsMissingDigestAndAmbiguousAlias(t *testing.T) {
 	defer missing.Close()
 	if _, err := Open(Options{Endpoint: missing.URL, ModelName: "bge-m3"}); err == nil || !strings.Contains(err.Error(), "valid SHA-256 digest") {
 		t.Fatalf("missing digest should fail, got %v", err)
+	}
+}
+
+func TestQwen3ChunkBudgetAndSafeTruncation(t *testing.T) {
+	for _, model := range []string{"qwen3-embedding:0.6b", "qwen3-embedding:4b", "qwen3-embedding:8b"} {
+		a := &Adapter{modelName: model, maxInput: 32768}
+		if got := a.Identity().ChunkBudgetBytes; got != qwen3ChunkBudgetBytes {
+			t.Errorf("%s ChunkBudgetBytes = %d, want %d", model, got, qwen3ChunkBudgetBytes)
+		}
+	}
+
+	var receivedInput []string
+	var receivedTruncate bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req embedRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		receivedInput = req.Input
+		receivedTruncate = req.Truncate
+		_ = json.NewEncoder(w).Encode(embedResponse{
+			Embeddings: [][]float32{{0.1, 0.2, 0.3}},
+		})
+	}))
+	defer server.Close()
+
+	a := &Adapter{
+		endpoint:    server.URL,
+		modelName:   "qwen3-embedding:0.6b",
+		dim:         3,
+		maxInput:    32768,
+		chunkBudget: 10, // small explicit budget to exercise UTF-8 boundary guard
+	}
+	// 4 Korean chars = 12 UTF-8 bytes; budget 10 must trim cleanly to 9 bytes (3 runes).
+	oversized := "가나다라"
+	if _, err := a.Embed(context.Background(), []string{oversized}); err != nil {
+		t.Fatalf("Embed oversized: %v", err)
+	}
+	if !receivedTruncate {
+		t.Error("expected Truncate=true when input exceeds chunk budget")
+	}
+	if len(receivedInput) != 1 || receivedInput[0] != "가나다" || !utf8.ValidString(receivedInput[0]) {
+		t.Errorf("oversized input = %q (valid utf8=%v), want %q", receivedInput[0], utf8.ValidString(receivedInput[0]), "가나다")
+	}
+
+	// Normal within-budget input must still keep Truncate=false.
+	if _, err := a.Embed(context.Background(), []string{"ok"}); err != nil {
+		t.Fatalf("Embed normal: %v", err)
+	}
+	if receivedTruncate {
+		t.Error("expected Truncate=false for within-budget input")
+	}
+}
+
+func TestOpen_VerifyTTL_EliminatesPerEmbedTagsCalls(t *testing.T) {
+	var tagsCalls atomic.Int32
+	var embedCalls atomic.Int32
+	var changed atomic.Bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			tagsCalls.Add(1)
+			digest := strings.Repeat("a", 64)
+			if changed.Load() {
+				digest = strings.Repeat("b", 64)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]string{{
+				"name":   "bge-m3:latest",
+				"digest": digest,
+			}}})
+		case "/api/embed":
+			embedCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(embedResponse{
+				Model:      "bge-m3:latest",
+				Embeddings: [][]float32{{0.1, 0.2, 0.3}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	a, err := Open(Options{
+		Endpoint:  server.URL,
+		ModelName: "bge-m3",
+		VerifyTTL: 5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if got := tagsCalls.Load(); got > 2 {
+		t.Fatalf("Open triggered %d /api/tags calls, want <= 2", got)
+	}
+
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		vecs, err := a.Embed(ctx, []string{fmt.Sprintf("distinct uncached passage %d", i)})
+		if err != nil {
+			t.Fatalf("Embed #%d: %v", i, err)
+		}
+		if len(vecs) != 1 || len(vecs[0]) != 3 {
+			t.Fatalf("Embed #%d unexpected shape: %v", i, vecs)
+		}
+	}
+
+	if got := tagsCalls.Load(); got > 2 {
+		t.Fatalf("total /api/tags calls after Open + 5 distinct Embeds = %d, want <= 2 (0 per-embed overhead)", got)
+	}
+	if got := embedCalls.Load(); got != 6 {
+		t.Fatalf("embed calls = %d, want 6 (1 probe + 5 distinct Embeds)", got)
+	}
+
+	// Explicit VerifyIdentity must always bypass VerifyTTL and perform a live /api/tags check.
+	tagsBeforeExplicit := tagsCalls.Load()
+	if err := a.VerifyIdentity(ctx); err != nil {
+		t.Fatalf("explicit VerifyIdentity: %v", err)
+	}
+	if tagsCalls.Load() != tagsBeforeExplicit+1 {
+		t.Fatalf("explicit VerifyIdentity did not hit /api/tags live: before=%d after=%d", tagsBeforeExplicit, tagsCalls.Load())
+	}
+
+	// Simulate TTL expiration + model replacement; Embed must detect model_changed.
+	now := time.Now()
+	a.verifyMu.Lock()
+	a.now = func() time.Time { return now.Add(6 * time.Minute) }
+	a.verifyMu.Unlock()
+	changed.Store(true)
+
+	if _, err := a.Embed(ctx, []string{"after ttl expiry"}); err == nil || !strings.Contains(err.Error(), "model_changed") {
+		t.Fatalf("expected model_changed after VerifyTTL expiry, got %v", err)
 	}
 }

@@ -1,0 +1,126 @@
+package typescript
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/internal/core/spi"
+)
+
+func TestExtractor_DetectTSConfigExclusionsAndLayers(t *testing.T) {
+	root := t.TempDir()
+
+	tsconfig := `{
+  // JSONC comment should parse cleanly
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@api/*": ["src/api/*"],
+    },
+    "outDir": "dist",
+  },
+  "include": ["src/**/*", "tests/**/*"],
+  "exclude": ["node_modules", "dist"],
+}`
+	writeTestFile(t, filepath.Join(root, "tsconfig.json"), tsconfig)
+	writeTestFile(t, filepath.Join(root, "package.json"), `{"name":"web","main":"src/index.ts","dependencies":{"lodash":"^4.17.21"}}`)
+	writeTestFile(t, filepath.Join(root, "src/index.ts"), `export { fetchUser } from "@api/index";`)
+	writeTestFile(t, filepath.Join(root, "src/api/user.ts"), `export async function fetchUser(id: string) { return { id }; }`)
+	writeTestFile(t, filepath.Join(root, "src/api/types.d.ts"), `export declare interface User { id: string; }`)
+	writeTestFile(t, filepath.Join(root, "src/api/client.gen.ts"), `export const API_VER = 1;`)
+	writeTestFile(t, filepath.Join(root, "src/api/openapi.ts"), "// @generated\nexport const GEN = true;\n")
+	writeTestFile(t, filepath.Join(root, "src/vendor.min.js"), `var x=1;`)
+	writeTestFile(t, filepath.Join(root, "src/app.bundle.js"), `console.log(1);`)
+	writeTestFile(t, filepath.Join(root, "src/packed.js"), `var s="`+strings.Repeat("a", 5000)+`";`)
+	writeTestFile(t, filepath.Join(root, "tests/user.test.ts"), `import { fetchUser } from "@api/index";`)
+	writeTestFile(t, filepath.Join(root, "node_modules/pkg/index.ts"), `export const bad = 1;`)
+	writeTestFile(t, filepath.Join(root, "dist/index.js"), `exports.x = 1;`)
+
+	ext := NewExtractor()
+	if ext.BuildSystem() != "tsc" {
+		t.Fatalf("BuildSystem() = %q, want tsc", ext.BuildSystem())
+	}
+	if !ext.Detect(root) {
+		t.Fatalf("Detect(%q) = false, want true", root)
+	}
+	if ext.Detect(t.TempDir()) {
+		t.Fatalf("Detect(empty) = true, want false")
+	}
+
+	cfg, err := ParseTSConfig(root)
+	if err != nil {
+		t.Fatalf("ParseTSConfig: %v", err)
+	}
+	if cfg.CompilerOptions.BaseURL != "." || len(cfg.CompilerOptions.Paths["@api/*"]) != 1 {
+		t.Fatalf("unexpected parsed tsconfig: %+v", cfg)
+	}
+
+	scope, err := ext.Extract(context.Background(), root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+
+	byPath := make(map[string]spi.ScopedFile, len(scope.Files))
+	for _, f := range scope.Files {
+		byPath[f.Path] = f
+	}
+
+	// Production files present
+	for _, want := range []string{"src/index.ts", "src/api/user.ts"} {
+		sf, ok := byPath[want]
+		if !ok {
+			t.Fatalf("missing production file %q; got %v", want, byPath)
+		}
+		if sf.Layer != model.LayerProduction {
+			t.Fatalf("%s layer = %q, want production", want, sf.Layer)
+		}
+	}
+
+	// Generated files classified as LayerGenerated
+	for _, gen := range []string{"src/api/client.gen.ts", "src/api/openapi.ts"} {
+		sf, ok := byPath[gen]
+		if !ok {
+			t.Fatalf("missing generated file %q", gen)
+		}
+		if sf.Layer != model.LayerGenerated {
+			t.Fatalf("%s layer = %q, want generated", gen, sf.Layer)
+		}
+	}
+
+	// Test files classified as LayerTest
+	if sf, ok := byPath["tests/user.test.ts"]; !ok || sf.Layer != model.LayerTest {
+		t.Fatalf("tests/user.test.ts = %+v (ok=%v), want LayerTest", sf, ok)
+	}
+
+	// Bloat / minified / .d.ts / node_modules / dist excluded
+	for _, excluded := range []string{
+		"src/api/types.d.ts",
+		"src/vendor.min.js",
+		"src/app.bundle.js",
+		"src/packed.js",
+		"node_modules/pkg/index.ts",
+		"dist/index.js",
+	} {
+		if _, ok := byPath[excluded]; ok {
+			t.Fatalf("unexpectedly included excluded file %q", excluded)
+		}
+	}
+
+	if len(scope.OutsideModules) != 1 || scope.OutsideModules[0].Name != "lodash" {
+		t.Fatalf("OutsideModules = %+v, want [lodash]", scope.OutsideModules)
+	}
+}
+
+func writeTestFile(t *testing.T, p, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", p, err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", p, err)
+	}
+}

@@ -3,9 +3,11 @@ package persist
 import (
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
@@ -31,7 +33,85 @@ var schemaSQL string
 // All files are in the same `persist` package so they share the unexported
 // sqliteStore receiver.
 type sqliteStore struct {
-	db *sql.DB
+	db    *sql.DB
+	stmts stmtCache
+}
+
+// stmtCache is a thread-safe pool of prepared *sql.Stmt instances keyed by SQL
+// query string. Prepared statements are compiled once per store and closed
+// cleanly in sqliteStore.Close().
+type stmtCache struct {
+	mu     sync.RWMutex
+	m      map[string]*sql.Stmt
+	closed bool
+}
+
+func (c *stmtCache) get(query string) (*sql.Stmt, bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return nil, false, sql.ErrConnDone
+	}
+	st, ok := c.m[query]
+	return st, ok, nil
+}
+
+func (c *stmtCache) putOrClose(db *sql.DB, query string) (*sql.Stmt, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, sql.ErrConnDone
+	}
+	if st, ok := c.m[query]; ok {
+		return st, nil
+	}
+	st, err := db.Prepare(query)
+	if err != nil {
+		return nil, err
+	}
+	if c.m == nil {
+		c.m = make(map[string]*sql.Stmt)
+	}
+	c.m[query] = st
+	return st, nil
+}
+
+func (c *stmtCache) closeAll() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	stmts := c.m
+	c.m = nil
+	c.mu.Unlock()
+
+	var errs []error
+	for _, st := range stmts {
+		if err := st.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (c *stmtCache) len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.m)
+}
+
+// prepareCached returns a cached prepared statement for query, preparing it
+// once on first use. Callers must NOT close the returned *sql.Stmt; it is
+// owned by sqliteStore and closed by Close().
+func (s *sqliteStore) prepareCached(query string) (*sql.Stmt, error) {
+	if st, ok, err := s.stmts.get(query); err != nil {
+		return nil, err
+	} else if ok {
+		return st, nil
+	}
+	return s.stmts.putOrClose(s.db, query)
 }
 
 // Open opens (or creates) a SQLite file at path.
@@ -54,7 +134,7 @@ func Open(path string) (*sqliteStore, error) {
 		return nil, fmt.Errorf("open sqlite at %s: %w", path, err)
 	}
 	uri := url.URL{Scheme: "file", Path: abs,
-		RawQuery: "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"}
+		RawQuery: "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=mmap_size(268435456)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)"}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite at %s: %w", path, err)
@@ -75,7 +155,7 @@ func OpenReadOnly(path string) (*sqliteStore, error) {
 		return nil, fmt.Errorf("open sqlite ro at %s: %w", path, err)
 	}
 	uri := url.URL{Scheme: "file", Path: abs,
-		RawQuery: "mode=ro&immutable=1&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"}
+		RawQuery: "mode=ro&immutable=1&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=mmap_size(268435456)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)"}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite ro at %s: %w", path, err)
@@ -83,5 +163,9 @@ func OpenReadOnly(path string) (*sqliteStore, error) {
 	return &sqliteStore{db: db}, nil
 }
 
-// Close releases the underlying database handle.
-func (s *sqliteStore) Close() error { return s.db.Close() }
+// Close releases cached prepared statements and the underlying database handle.
+func (s *sqliteStore) Close() error {
+	stmtErr := s.stmts.closeAll()
+	dbErr := s.db.Close()
+	return errors.Join(stmtErr, dbErr)
+}

@@ -170,3 +170,49 @@ func TestVersionedSetupRefusesSkipVectorBeforeCapture(t *testing.T) {
 		t.Fatalf("refused setup left %s behind: %v", out, err)
 	}
 }
+
+func TestSetupV2FlagsAndValidation(t *testing.T) {
+	src, _ := gitRepo(t)
+	out := filepath.Join(t.TempDir(), "v2-ds")
+
+	// Invalid --engine is rejected before touching out.
+	if err := runSetup([]string{
+		"--engine", "v99",
+		"--src", src,
+		"--out", out,
+	}); err == nil || !strings.Contains(err.Error(), "invalid engine") {
+		t.Fatalf("expected invalid engine error, got %v", err)
+	}
+	if _, err := os.Lstat(out); !os.IsNotExist(err) {
+		t.Fatalf("invalid engine should not create %s", out)
+	}
+
+	// Negative --max-git-commits is rejected.
+	if err := runSetup([]string{
+		"--engine", "v2",
+		"--max-git-commits", "-5",
+		"--src", src,
+		"--out", out,
+	}); err == nil || !strings.Contains(err.Error(), "max-git-commits") {
+		t.Fatalf("expected negative max-git-commits error, got %v", err)
+	}
+
+	// Config file with invalid engine fails closed.
+	badCfg := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(badCfg, []byte("engine: v99\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSetup([]string{"--config", badCfg}); err == nil || !strings.Contains(err.Error(), "invalid engine") {
+		t.Fatalf("expected invalid engine config error, got %v", err)
+	}
+
+	// Valid v2 config with versioned --skip-vector is refused before capture.
+	cfgPath := filepath.Join(t.TempDir(), "setup.yaml")
+	cfgYAML := "engine: v2\nsrc: " + src + "\nout: " + out + "\nembedder: hash\nmax_git_commits: 25\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSetup([]string{"--config", cfgPath, "--version", "v1", "--skip-vector"}); err == nil || !strings.Contains(err.Error(), "skip_vector_unversioned") {
+		t.Fatalf("expected skip_vector_unversioned for v2 config, got %v", err)
+	}
+}

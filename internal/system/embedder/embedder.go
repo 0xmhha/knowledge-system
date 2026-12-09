@@ -50,7 +50,11 @@ func OpenWithCache(provider, model, endpoint string, targetDim int, queryPrefixP
 // dimensioned model under a known name). Unknown models skip the check and
 // rely on ckv.Open's manifest identity match. Extend this map when adding a
 // model whose dimension should be asserted.
-var knownDims = map[string]int{"bge-m3": 1024}
+var knownDims = map[string]int{
+	"bge-m3":               1024,
+	"qwen3-embedding:0.6b": 1024,
+	"qwen3-embedding:4b":   2560,
+}
 
 // Open constructs an embedder for the given provider (default "ollama"),
 // returning the live embedder plus a Capability describing it. On failure it
@@ -82,7 +86,7 @@ func OpenWithOptions(provider, model, endpoint string, targetDim int, queryPrefi
 		return adapter, cap, nil
 	case "ollama":
 		if model == "" {
-			model = "bge-m3"
+			model = ollama.DefaultModel
 			cap.Model = model
 		}
 		var observer ollama.HTTPObserver

@@ -1,0 +1,282 @@
+// Package facade exposes the 7-Tool Compact Read-Only MCP Facade for CKS v2,
+// returning single-copy CKX1 TextContent by default (with format="json" opt-in)
+// and keeping total tool schema overhead <= 3,500 bytes.
+package facade
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	mcp "github.com/mark3labs/mcp-go/mcp"
+	server "github.com/mark3labs/mcp-go/server"
+
+	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
+)
+
+// Canonical tool names exposed by the 7-tool compact read-only facade.
+const (
+	ToolLocate      = "code_locate"
+	ToolContext     = "code_context"
+	ToolFlow        = "code_flow"
+	ToolImpact      = "code_impact"
+	ToolVerifyLogic = "code_verify_logic"
+	ToolRationale   = "code_rationale"
+	ToolWorkspace   = "code_workspace"
+)
+
+// Options configures the 7-tool MCP Facade.
+type Options struct {
+	DefaultFormat       string // "ckx1" (default) | "json"
+	DefaultBudgetTokens int    // default 2800
+}
+
+// ToolNames returns the exact 7 read-only tool names registered by Register.
+func ToolNames() []string {
+	return []string{
+		ToolLocate,
+		ToolContext,
+		ToolFlow,
+		ToolImpact,
+		ToolVerifyLogic,
+		ToolRationale,
+		ToolWorkspace,
+	}
+}
+
+// Register attaches the 7 read-only compact tools to srv backed by engine.
+func Register(srv *server.MCPServer, engine *composer.Engine, opts Options) {
+	if srv == nil || engine == nil {
+		return
+	}
+	for _, st := range BuildTools(engine, opts) {
+		srv.AddTool(st.Tool, st.Handler)
+	}
+}
+
+// BuildTools constructs the 7 ServerTool definitions and handlers.
+func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
+	defFormat := strings.ToLower(strings.TrimSpace(opts.DefaultFormat))
+	if defFormat == "" {
+		defFormat = "ckx1"
+	}
+	defBudget := opts.DefaultBudgetTokens
+	if defBudget <= 0 {
+		defBudget = 2800
+	}
+
+	roOpts := []mcp.ToolOption{
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
+	}
+
+	locateTool := mcp.NewTool(ToolLocate, append([]mcp.ToolOption{
+		mcp.WithDescription("Find symbols/code via exact, regex/trigram, FTS5, and vector."),
+		mcp.WithString("query", mcp.Required(), mcp.Description("Symbol, regex, or query")),
+		mcp.WithString("kind", mcp.Description("auto|exact|regex|fts|semantic")),
+		mcp.WithString("layer", mcp.Description("production|test|generated")),
+		mcp.WithNumber("limit"),
+		mcp.WithBoolean("include_body"),
+		mcp.WithString("format", mcp.Description("ckx1|json")),
+	}, roOpts...)...)
+
+	contextTool := mcp.NewTool(ToolContext, append([]mcp.ToolOption{
+		mcp.WithDescription("Single-turn anchored code, graph, safety alerts, and rationale."),
+		mcp.WithString("query", mcp.Required(), mcp.Description("Question or symbol")),
+		mcp.WithString("mode", mcp.Description("auto|exact|regex|nl|multi_hop|root_cause|security|rationale")),
+		mcp.WithNumber("budget"),
+		mcp.WithString("format", mcp.Description("ckx1|json")),
+	}, roOpts...)...)
+
+	flowTool := mcp.NewTool(ToolFlow, append([]mcp.ToolOption{
+		mcp.WithDescription("Trace execution, dispatch, channel, or ALT shortest path."),
+		mcp.WithString("from", mcp.Required(), mcp.Description("Source symbol")),
+		mcp.WithString("to", mcp.Description("Optional target symbol")),
+		mcp.WithString("direction", mcp.Description("forward|backward|both")),
+		mcp.WithNumber("depth"),
+		mcp.WithString("format", mcp.Description("ckx1|json")),
+	}, roOpts...)...)
+
+	impactTool := mcp.NewTool(ToolImpact, append([]mcp.ToolOption{
+		mcp.WithDescription("Sub-ms blast radius (D1/D2/D3) from precomputed reach_index."),
+		mcp.WithString("target", mcp.Required(), mcp.Description("Target symbol")),
+		mcp.WithNumber("depth"),
+		mcp.WithBoolean("include_tests"),
+		mcp.WithNumber("offset"),
+		mcp.WithNumber("limit"),
+		mcp.WithNumber("budget"),
+		mcp.WithString("format", mcp.Description("ckx1|json")),
+	}, roOpts...)...)
+
+	verifyTool := mcp.NewTool(ToolVerifyLogic, append([]mcp.ToolOption{
+		mcp.WithDescription("Check safety, liveness, logic, and security findings."),
+		mcp.WithString("query", mcp.Required(), mcp.Description("Symbol or symptom")),
+		mcp.WithString("category", mcp.Description("safety|liveness|security|logic|resource")),
+		mcp.WithString("format", mcp.Description("ckx1|json")),
+	}, roOpts...)...)
+
+	rationaleTool := mcp.NewTool(ToolRationale, append([]mcp.ToolOption{
+		mcp.WithDescription("Fetch verified design constraints, policies, and PR history."),
+		mcp.WithString("target", mcp.Required(), mcp.Description("Target symbol or topic")),
+		mcp.WithNumber("before_unix"),
+		mcp.WithBoolean("include_history"),
+		mcp.WithString("format", mcp.Description("ckx1|json")),
+	}, roOpts...)...)
+
+	workspaceTool := mcp.NewTool(ToolWorkspace, append([]mcp.ToolOption{
+		mcp.WithDescription("Report active view_gen, layer counts, and freshness."),
+		mcp.WithString("format", mcp.Description("ckx1|json")),
+	}, roOpts...)...)
+
+	return []server.ServerTool{
+		{
+			Tool: locateTool,
+			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				q := strings.TrimSpace(req.GetString("query", ""))
+				if q == "" {
+					return mcp.NewToolResultError("code_locate: query is required"), nil
+				}
+				res, err := engine.Locate(ctx, composer.LocateRequest{
+					Query:        q,
+					Kind:         req.GetString("kind", ""),
+					Layer:        req.GetString("layer", ""),
+					Limit:        int(req.GetFloat("limit", 20)),
+					IncludeBody:  req.GetBool("include_body", false),
+					BudgetTokens: defBudget,
+				})
+				if err != nil {
+					return mcp.NewToolResultError(fmt.Sprintf("code_locate: %v", err)), nil
+				}
+				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+			},
+		},
+		{
+			Tool: contextTool,
+			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				q := strings.TrimSpace(req.GetString("query", ""))
+				if q == "" {
+					return mcp.NewToolResultError("code_context: query is required"), nil
+				}
+				budget := int(req.GetFloat("budget", float64(defBudget)))
+				if budget <= 0 {
+					budget = defBudget
+				}
+				res, err := engine.ComposeContext(ctx, composer.ContextRequest{
+					Query:        q,
+					Mode:         req.GetString("mode", "auto"),
+					BudgetTokens: budget,
+				})
+				if err != nil {
+					return mcp.NewToolResultError(fmt.Sprintf("code_context: %v", err)), nil
+				}
+				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+			},
+		},
+		{
+			Tool: flowTool,
+			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				from := strings.TrimSpace(req.GetString("from", ""))
+				if from == "" {
+					return mcp.NewToolResultError("code_flow: from is required"), nil
+				}
+				res, err := engine.TraceFlow(ctx, composer.FlowRequest{
+					From:         from,
+					To:           req.GetString("to", ""),
+					Direction:    req.GetString("direction", "both"),
+					Depth:        int(req.GetFloat("depth", 3)),
+					BudgetTokens: defBudget,
+				})
+				if err != nil {
+					return mcp.NewToolResultError(fmt.Sprintf("code_flow: %v", err)), nil
+				}
+				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+			},
+		},
+		{
+			Tool: impactTool,
+			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				target := strings.TrimSpace(req.GetString("target", ""))
+				if target == "" {
+					return mcp.NewToolResultError("code_impact: target is required"), nil
+				}
+				budget := int(req.GetFloat("budget", float64(defBudget)))
+				if budget <= 0 {
+					budget = defBudget
+				}
+				res, err := engine.ComputeImpact(ctx, composer.ImpactRequest{
+					Target:       target,
+					Depth:        int(req.GetFloat("depth", 3)),
+					IncludeTests: req.GetBool("include_tests", true),
+					Offset:       int(req.GetFloat("offset", 0)),
+					Limit:        int(req.GetFloat("limit", 0)),
+					BudgetTokens: budget,
+				})
+				if err != nil {
+					return mcp.NewToolResultError(fmt.Sprintf("code_impact: %v", err)), nil
+				}
+				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+			},
+		},
+		{
+			Tool: verifyTool,
+			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				q := strings.TrimSpace(req.GetString("query", ""))
+				if q == "" {
+					return mcp.NewToolResultError("code_verify_logic: query is required"), nil
+				}
+				res, err := engine.VerifyLogic(ctx, composer.VerifyLogicRequest{
+					Query:        q,
+					Category:     req.GetString("category", ""),
+					BudgetTokens: defBudget,
+				})
+				if err != nil {
+					return mcp.NewToolResultError(fmt.Sprintf("code_verify_logic: %v", err)), nil
+				}
+				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+			},
+		},
+		{
+			Tool: rationaleTool,
+			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				target := strings.TrimSpace(req.GetString("target", ""))
+				if target == "" {
+					return mcp.NewToolResultError("code_rationale: target is required"), nil
+				}
+				res, err := engine.GetRationale(ctx, composer.RationaleRequest{
+					Target:         target,
+					BeforeUnix:     int64(req.GetFloat("before_unix", 0)),
+					IncludeHistory: req.GetBool("include_history", true),
+					BudgetTokens:   defBudget,
+				})
+				if err != nil {
+					return mcp.NewToolResultError(fmt.Sprintf("code_rationale: %v", err)), nil
+				}
+				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+			},
+		},
+		{
+			Tool: workspaceTool,
+			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				res, err := engine.WorkspaceInfo(ctx)
+				if err != nil {
+					return mcp.NewToolResultError(fmt.Sprintf("code_workspace: %v", err)), nil
+				}
+				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+			},
+		},
+	}
+}
+
+func formatResult(format, ckx1 string, payload any) *mcp.CallToolResult {
+	if strings.EqualFold(strings.TrimSpace(format), "json") {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("encode json: %v", err))
+		}
+		return mcp.NewToolResultText(string(raw))
+	}
+	return mcp.NewToolResultText(ckx1)
+}

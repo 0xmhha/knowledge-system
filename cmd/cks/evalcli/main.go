@@ -65,7 +65,7 @@ func NewCmd() *cobra.Command {
 	cmd.Flags().StringVar(&verifyAnchors, "verify-anchors", "", "source root for anchor verification: fail before running when any scenario's expected span no longer contains its declared anchor (guards against line drift)")
 	cmd.Flags().StringVar(&commitRepo, "commit-repo", "", "Git repository holding expected_commit: score a citation with an older commit when its file did not change between that commit and expected_commit (empty = strict commit match)")
 	cmd.Flags().BoolVar(&recordResponses, "record-responses", false, "retain every MCP tool response and per-call timing in the report")
-	cmd.AddCommand(newCaptureCmd(), newMatrixCmd())
+	cmd.AddCommand(newCaptureCmd(), newMatrixCmd(), newGoldenCmd(), newCKVCompareCmd())
 	return cmd
 }
 

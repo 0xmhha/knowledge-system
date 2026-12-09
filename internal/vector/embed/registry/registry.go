@@ -137,8 +137,25 @@ func (c ModelConfig) DefaultModelDir() (string, error) {
 	return filepath.Join(home, ".cache", "ckv", "models", c.Name), nil
 }
 
-// DefaultModelName is used when no model is explicitly specified.
+// DefaultModelName is the default ONNX/bgeonnx model when no model is explicitly
+// specified (qwen3-embedding entries are Ollama-only without an ONNX export).
 const DefaultModelName = "bge-m3"
+
+// DefaultOllamaModel is the default embedding model for Ollama-backed vector-db
+// indexing and retrieval (native 1024d, 32K context window).
+const DefaultOllamaModel = "qwen3-embedding:0.6b"
+
+// RecommendedDefaultModel is an alias of DefaultOllamaModel retained for callers
+// querying the default Ollama recommendation.
+const RecommendedDefaultModel = DefaultOllamaModel
+
+// RecommendedHighPrecisionModel is the recommended high-precision Ollama model,
+// paired with RecommendedHighPrecisionDim (MRL 512d truncation).
+const RecommendedHighPrecisionModel = "qwen3-embedding:4b"
+
+// RecommendedHighPrecisionDim is the recommended MRL dimension for
+// RecommendedHighPrecisionModel.
+const RecommendedHighPrecisionDim = 512
 
 // models is the global model catalog.
 var models = map[string]ModelConfig{
@@ -234,6 +251,23 @@ var models = map[string]ModelConfig{
 		QueryInstruct: qwen3CodeInstruct,
 		KnownDims:     []int{512, 1024, 2560},
 	},
+	"qwen3-embedding:8b": {
+		Name:          "qwen3-embedding:8b",
+		Dim:           4096,
+		MaxInput:      32768,
+		Normalize:     "l2",
+		Pooling:       PoolingLastToken,
+		QueryInstruct: qwen3CodeInstruct,
+		KnownDims:     []int{512, 1024, 2048, 4096},
+	},
+	"snowflake-arctic-embed2": {
+		Name:      "snowflake-arctic-embed2",
+		Dim:       1024,
+		MaxInput:  8192,
+		Normalize: "l2",
+		Pooling:   PoolingCLS,
+		KnownDims: []int{256, 1024},
+	},
 }
 
 // KnownDims returns a model's standard MRL truncation dimensions (ascending,
@@ -249,8 +283,8 @@ func KnownDims(modelName string) []int {
 // qwen3CodeInstruct is the query-side task description for Qwen3-Embedding on a
 // code corpus. Qwen3 prepends "Instruct: {task}\nQuery: {q}" to queries only;
 // passages are embedded raw. The task nudges the query embedding toward
-// code-retrieval intent.
-const qwen3CodeInstruct = "Given a natural-language question about a codebase, retrieve the most relevant code."
+// code, design rationale, ADR, incident, and git history retrieval intent.
+const qwen3CodeInstruct = "Given a software engineering question in any language (Korean, Japanese, Chinese, or English), retrieve the most relevant source code symbols, design rationales, ADRs, incident causes, and git history."
 
 // QueryInstruct returns a model's query-side task instruction, or "" when the
 // model embeds queries and passages symmetrically (no query prefix). Unknown

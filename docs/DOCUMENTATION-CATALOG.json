@@ -99,6 +99,44 @@
         "pkg/system"
       ]
     },
+    "docs/cks-v2/ARCHITECTURE-AND-SCHEMA.md": {
+      "role": "reference",
+      "source_paths": [
+        "internal/core",
+        "internal/storage",
+        "internal/retrieval",
+        "internal/knowledge",
+        "internal/mcp"
+      ]
+    },
+    "docs/cks-v2/BENCHMARK-VS-GREP.md": {
+      "role": "reference",
+      "source_paths": [
+        "cmd/cks",
+        "internal/retrieval",
+        "internal/mcp",
+        "internal/v2build"
+      ]
+    },
+    "docs/cks-v2/EVALUATION-AND-VERIFICATION.md": {
+      "role": "reference",
+      "source_paths": [
+        "eval/golden",
+        "eval/ckvgolden",
+        "internal/knowledge",
+        "internal/storage/vector"
+      ]
+    },
+    "docs/cks-v2/README.md": {
+      "role": "reference",
+      "source_paths": [
+        "cmd/cks",
+        "internal/setup",
+        "internal/v2build",
+        "tools/setup",
+        "plugins/knowledge-manager"
+      ]
+    },
     "docs/downstream-sync.md": {
       "role": "reference",
       "source_paths": [
@@ -1889,6 +1927,75 @@
         "pkg/graph/mcphandlers/instructions.go",
         "cmd/graph/mcp.go"
       ]
+    },
+    "docs/wiki/00-index.md": {
+      "role": "reference",
+      "source_paths": [
+        "internal/core",
+        "internal/frontends",
+        "internal/mcp",
+        "internal/retrieval",
+        "internal/storage",
+        "eval/golden"
+      ]
+    },
+    "docs/wiki/01-prior-deliverables-guide.md": {
+      "role": "reference",
+      "source_paths": [
+        "internal/core",
+        "internal/storage",
+        "internal/retrieval"
+      ]
+    },
+    "docs/wiki/02-storage-and-sqlite-v2.md": {
+      "role": "reference",
+      "source_paths": [
+        "internal/storage/sqlite",
+        "internal/storage/vector"
+      ]
+    },
+    "docs/wiki/03-graph-ranking-and-retrieval.md": {
+      "role": "reference",
+      "source_paths": [
+        "internal/core/score",
+        "internal/retrieval"
+      ]
+    },
+    "docs/wiki/04-compiler-spi-and-multilang.md": {
+      "role": "reference",
+      "source_paths": [
+        "internal/core/spi",
+        "internal/frontends"
+      ]
+    },
+    "docs/wiki/05-safety-liveness-antislop-and-llm-ux.md": {
+      "role": "reference",
+      "source_paths": [
+        "internal/analysis",
+        "internal/mcp"
+      ]
+    },
+    "docs/wiki/06-golden-dataset-and-evaluation.md": {
+      "role": "reference",
+      "source_paths": [
+        "eval/golden"
+      ]
+    },
+    "docs/wiki/07-implemented-codebase-walkthrough.md": {
+      "role": "reference",
+      "source_paths": [
+        "internal/core",
+        "internal/frontends",
+        "internal/mcp",
+        "internal/retrieval",
+        "internal/storage"
+      ]
+    },
+    "eval/golden/fixtures/crosslang/hybrid_ko/docs/adr/ADR-019-clock-skew.md": {
+      "role": "fixture"
+    },
+    "eval/golden/fixtures/crosslang/hybrid_ko/docs/ko/wbft-quorum-incident.md": {
+      "role": "fixture"
     }
   }
 }

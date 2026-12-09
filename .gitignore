@@ -11,14 +11,16 @@ __pycache__/
 /.claude/
 /logs/
 
-# Accidentally-built binaries at the repo root (cmd names). NOTE: /graph and
-# /vector are NOT listed — those patterns would also ignore the engine
-# directories; build with -o bin/ instead.
+# Accidentally-built binaries at the repo root (cmd names). NOTE: /graph,
+# /vector, and /eval are NOT listed — those patterns would also ignore the
+# engine and golden evaluation directories; build with -o bin/ instead.
 /knowledge-setup
 /system-mcp
 /graph-mcp
 /vector-mcp
-/eval
+eval/**/*.db
+eval/**/*.db-wal
+eval/**/*.db-shm
 
 # Derived pack outputs (domain-export corpus, generated filelists)
 projects/*/generated/

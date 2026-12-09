@@ -14,6 +14,7 @@ package chunk
 
 import (
 	"fmt"
+	"path"
 	"strings"
 	"unicode/utf8"
 
@@ -109,6 +110,12 @@ func (c *Chunker) Chunk(in Input) []types.Chunk {
 	}
 
 	for _, sp := range in.Spans {
+		// Long multi-line functions/methods use structure-aware overlap splitting
+		// even when MaxTextBytes is active.
+		if c.shouldSplit(sp) && strings.Contains(sp.Text, "\n") {
+			out = append(out, c.splitLongSpan(in, sp)...)
+			continue
+		}
 		// A model-specific byte budget must preserve every source byte, even
 		// for long type declarations or a function written on one line.
 		if c.opts.MaxTextBytes > 0 && len(sp.Text) > c.maxBytes() {
@@ -128,7 +135,8 @@ func (c *Chunker) Chunk(in Input) []types.Chunk {
 			out = append(out, c.splitLongDocSpan(in, sp)...)
 			continue
 		}
-		// Long functions use their existing source-window strategy.
+		// Long single-line functions when only MaxInputTokens is set fall back
+		// to splitLongSpan (which truncates degenerate 1-line spans).
 		if c.shouldSplit(sp) {
 			out = append(out, c.splitLongSpan(in, sp)...)
 			continue
@@ -323,11 +331,11 @@ func (c *Chunker) fileFullChunk(in Input) *types.Chunk {
 // short to benefit, and markdown sections don't have signatures to
 // preserve.
 func (c *Chunker) shouldSplit(sp parse.SymbolSpan) bool {
-	if c.opts.MaxInputTokens <= 0 {
+	if c.opts.MaxInputTokens <= 0 && c.opts.MaxTextBytes <= 0 {
 		return false
 	}
 	maxChars := c.maxBytes()
-	if len(sp.Text) <= maxChars {
+	if maxChars <= 0 || len(sp.Text) <= maxChars {
 		return false
 	}
 	switch sp.Kind {
@@ -338,8 +346,9 @@ func (c *Chunker) shouldSplit(sp parse.SymbolSpan) bool {
 	}
 }
 
-// splitLongSpan slices the span body into multiple ChunkFunctionSplit
-// chunks. Each chunk carries:
+// splitLongSpan slices the span body into multiple ChunkFunctionSplit chunks
+// using structure-aware line-boundary splitting with ~12% line overlap and a
+// contextual signature header on part 2+. Each chunk carries:
 //
 //   - SymbolName = "<original>:chunk:<n>" (1-indexed) so callers can
 //     reassemble the order.
@@ -347,18 +356,8 @@ func (c *Chunker) shouldSplit(sp parse.SymbolSpan) bool {
 //     visually badge split results.
 //   - StartLine/EndLine = the window's actual lines in the source
 //     file. Citation lookups land on the right slice.
-//
-// The signature is *not* duplicated into each split's Text — the
-// rule-based contextual prefix (BuildEmbedText) already prepends
-// "symbol: X.Y" at embed time so the embedder still sees the symbol
-// identity for every split. Snippet display reads Text directly, so
-// the user sees the actual window content (signature shows only on
-// chunk 1, which contains the function's opening line).
-//
-// Window math: divide len(sp.Text) by maxChars to get N (with one
-// extra chunk for the remainder), then split sp.Text by line count
-// evenly. No overlap — adding it is a future refinement when
-// measurement shows recall improvement.
+//   - ParentID/ParentStartLine/ParentEndLine/PartOrdinal linking back to
+//     the parent symbol span.
 func (c *Chunker) splitLongSpan(in Input, sp parse.SymbolSpan) []types.Chunk {
 	maxChars := c.maxBytes()
 	lines := strings.Split(sp.Text, "\n")
@@ -366,40 +365,336 @@ func (c *Chunker) splitLongSpan(in Input, sp parse.SymbolSpan) []types.Chunk {
 		// Degenerate one-line giant — truncate as before.
 		return []types.Chunk{c.symbolChunk(in, sp, c.maybeTruncate(sp.Text))}
 	}
+	if maxChars <= 0 {
+		return []types.Chunk{c.symbolChunk(in, sp, sp.Text)}
+	}
 
-	// Aim each window for ~maxChars of content. avg chars per line of
-	// this span gives us a windowSize that respects the cap.
+	parentID := types.ChunkID(in.File, sp.StartLine, sp.EndLine, types.ContentSHA256(sp.Text))
+	sig := extractSignature(sp, lines)
+	headerReserve := len(fitContextHeader(in.Language, in.File, sig, len(lines), len(lines), maxChars))
+
+	// Precompute cumulative line byte offsets (including '\n' separators) so
+	// joined slice byte lengths are O(1): joinedBytes(a, b) = prefix[b] - prefix[a] - 1.
+	prefixBytes := make([]int, len(lines)+1)
+	for idx, l := range lines {
+		prefixBytes[idx+1] = prefixBytes[idx] + len(l) + 1
+	}
+	joinedBytes := func(start, end int) int {
+		if end <= start {
+			return 0
+		}
+		return prefixBytes[end] - prefixBytes[start] - 1
+	}
+
 	avgCharsPerLine := max(1, (len(sp.Text)+len(lines)-1)/len(lines))
-	windowLines := max(1, maxChars/avgCharsPerLine)
+	type lineWindow struct{ start, end int }
+	var windows []lineWindow
 
-	chunks := make([]types.Chunk, 0, (len(lines)+windowLines-1)/windowLines)
-	for i, idx := 0, 0; i < len(lines); i += windowLines {
-		end := min(i+windowLines, len(lines))
-		windowText := strings.Join(lines[i:end], "\n")
-		// File-relative line range: span starts at sp.StartLine, so the
-		// window starts at sp.StartLine + i. Inclusive on both ends.
-		startLine := sp.StartLine + i
-		endLine := sp.StartLine + end - 1
-		idx++
+	for i := 0; i < len(lines); {
+		availBytes := maxChars
+		if len(windows) > 0 && headerReserve > 0 {
+			if headerReserve < maxChars {
+				availBytes = maxChars - headerReserve
+			} else {
+				availBytes = max(1, maxChars/2)
+			}
+		}
 
+		windowLines := max(1, availBytes/avgCharsPerLine)
+		overlapLines := 0
+		if windowLines >= 8 {
+			overlapLines = max(2, min(12, windowLines/8))
+		}
+
+		maxFitEnd := fitWindowEnd(lines, i, availBytes, joinedBytes)
+		if maxFitEnd == len(lines) {
+			windows = append(windows, lineWindow{start: i, end: len(lines)})
+			break
+		}
+
+		targetEnd := min(len(lines), i+windowLines)
+		if targetEnd > maxFitEnd {
+			targetEnd = maxFitEnd
+		}
+		if targetEnd <= i {
+			targetEnd = i + 1
+		}
+
+		end := chooseStructuralBoundary(lines, i, targetEnd, availBytes, joinedBytes)
+		if end <= i {
+			end = i + 1
+		}
+		windows = append(windows, lineWindow{start: i, end: end})
+		if end >= len(lines) {
+			break
+		}
+
+		next := end - overlapLines
+		if next <= i {
+			next = i + 1
+		}
+		i = next
+	}
+
+	total := len(windows)
+	chunks := make([]types.Chunk, 0, total)
+	isTest := types.IsTestPath(in.File, in.Language)
+	for idx, w := range windows {
+		partNum := idx + 1
+		header := ""
+		if idx > 0 {
+			header = fitContextHeader(in.Language, in.File, sig, partNum, total, maxChars)
+		}
+
+		endIdx := w.end
+		body := strings.Join(lines[w.start:endIdx], "\n")
+		windowText := header + body
+		if len(windowText) > maxChars {
+			for endIdx > w.start+1 && len(header)+joinedBytes(w.start, endIdx) > maxChars {
+				endIdx--
+			}
+			body = strings.Join(lines[w.start:endIdx], "\n")
+			windowText = header + body
+			if len(windowText) > maxChars {
+				bodyBudget := maxChars - len(header)
+				if bodyBudget > 0 {
+					windowText = header + utf8Prefix(body, bodyBudget)
+				} else {
+					windowText = utf8Prefix(windowText, maxChars)
+				}
+			}
+		}
+
+		startLine := sp.StartLine + w.start
+		endLine := sp.StartLine + endIdx - 1
 		contentHash := types.ContentSHA256(windowText)
 		id := types.ChunkID(in.File, startLine, endLine, contentHash)
 		chunks = append(chunks, types.Chunk{
-			ID:            id,
-			File:          in.File,
-			StartLine:     startLine,
-			EndLine:       endLine,
-			Language:      in.Language,
-			IsTest:        types.IsTestPath(in.File, in.Language),
-			SymbolName:    fmt.Sprintf("%s:chunk:%d", sp.Name, idx),
-			SymbolKind:    sp.Kind,
-			ChunkKind:     types.ChunkFunctionSplit,
-			CommitHash:    in.CommitHash,
-			ContentSHA256: contentHash,
-			Text:          windowText,
+			ID:              id,
+			File:            in.File,
+			StartLine:       startLine,
+			EndLine:         endLine,
+			Language:        in.Language,
+			IsTest:          isTest,
+			SymbolName:      fmt.Sprintf("%s:chunk:%d", sp.Name, partNum),
+			SymbolKind:      sp.Kind,
+			ChunkKind:       types.ChunkFunctionSplit,
+			CommitHash:      in.CommitHash,
+			ContentSHA256:   contentHash,
+			ParentID:        parentID,
+			ParentStartLine: sp.StartLine,
+			ParentEndLine:   sp.EndLine,
+			PartOrdinal:     partNum,
+			Text:            windowText,
 		})
 	}
 	return chunks
+}
+
+func fitWindowEnd(lines []string, start, availBytes int, joinedBytes func(int, int) int) int {
+	if start >= len(lines) {
+		return len(lines)
+	}
+	end := start + 1
+	for end < len(lines) {
+		if joinedBytes(start, end+1) > availBytes {
+			break
+		}
+		end++
+	}
+	return end
+}
+
+// chooseStructuralBoundary searches within +/-20% of targetEnd for a block
+// boundary (closing brace, blank line, or declaration/control keyword) whose
+// window still fits within availBytes. Falls back to targetEnd if none match.
+func chooseStructuralBoundary(lines []string, start, targetEnd, availBytes int, joinedBytes func(int, int) int) int {
+	winLen := targetEnd - start
+	delta := max(1, winLen/5)
+	lo := max(start+1, targetEnd-delta)
+	hi := min(len(lines), targetEnd+delta)
+
+	bestCand := targetEnd
+	bestTier := 0
+	bestDist := 0
+
+	for cand := lo; cand <= hi; cand++ {
+		if joinedBytes(start, cand) > availBytes {
+			continue
+		}
+		tier := boundaryTier(lines, cand)
+		if tier == 0 {
+			continue
+		}
+		dist := targetEnd - cand
+		if dist < 0 {
+			dist = -dist
+		}
+		if tier > bestTier ||
+			(tier == bestTier && dist < bestDist) ||
+			(tier == bestTier && dist == bestDist && cand > bestCand) {
+			bestCand = cand
+			bestTier = tier
+			bestDist = dist
+		}
+	}
+	return bestCand
+}
+
+func boundaryTier(lines []string, cand int) int {
+	if cand <= 0 || cand > len(lines) {
+		return 0
+	}
+	prevTrim := strings.TrimSpace(lines[cand-1])
+	if prevTrim == "" || prevTrim == "}" || prevTrim == "};" || prevTrim == "})" || prevTrim == "}," || prevTrim == "});" {
+		return 3
+	}
+	if cand < len(lines) {
+		nextTrim := strings.TrimSpace(lines[cand])
+		for _, kw := range []string{"func ", "def ", "class ", "fn ", "pub "} {
+			if strings.HasPrefix(nextTrim, kw) {
+				return 2
+			}
+		}
+		for _, kw := range []string{"if ", "switch ", "match "} {
+			if strings.HasPrefix(nextTrim, kw) {
+				return 1
+			}
+		}
+	}
+	return 0
+}
+
+func extractSignature(sp parse.SymbolSpan, lines []string) string {
+	inBlockComment := false
+	sigStart := -1
+	for idx, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if inBlockComment {
+			if endIdx := strings.Index(trimmed, "*/"); endIdx >= 0 {
+				inBlockComment = false
+				rest := strings.TrimSpace(trimmed[endIdx+2:])
+				if rest != "" {
+					sigStart = idx
+					break
+				}
+			}
+			continue
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "/*") {
+			if endIdx := strings.Index(trimmed[2:], "*/"); endIdx >= 0 {
+				rest := strings.TrimSpace(trimmed[4+endIdx:])
+				if rest != "" {
+					sigStart = idx
+					break
+				}
+				continue
+			}
+			inBlockComment = true
+			continue
+		}
+		if strings.HasPrefix(trimmed, "@") && idx+1 < len(lines) {
+			continue
+		}
+		sigStart = idx
+		break
+	}
+	if sigStart < 0 {
+		return sp.Name
+	}
+
+	parenDepth := 0
+	var parts []string
+	for j := sigStart; j < len(lines) && j < sigStart+4; j++ {
+		t := strings.TrimSpace(lines[j])
+		if t == "" {
+			break
+		}
+		cutIdx := -1
+		for k := 0; k < len(t); k++ {
+			switch t[k] {
+			case '(':
+				parenDepth++
+			case ')':
+				if parenDepth > 0 {
+					parenDepth--
+				}
+			case '{':
+				if parenDepth == 0 {
+					cutIdx = k
+				}
+			}
+			if cutIdx >= 0 {
+				break
+			}
+		}
+		if cutIdx >= 0 {
+			head := strings.TrimSpace(t[:cutIdx])
+			if head != "" {
+				parts = append(parts, head)
+			}
+			break
+		}
+		parts = append(parts, t)
+		if strings.HasSuffix(t, ":") && (strings.HasPrefix(t, "def ") || strings.HasPrefix(t, "async def ") || strings.HasPrefix(t, "class ")) {
+			break
+		}
+	}
+	sig := strings.Join(strings.Fields(strings.Join(parts, " ")), " ")
+	if sig == "" {
+		return sp.Name
+	}
+	const maxSigBytes = 120
+	return truncateWithEllipsis(sig, maxSigBytes)
+}
+
+func truncateWithEllipsis(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		return utf8Prefix(s, maxBytes)
+	}
+	return utf8Prefix(s, maxBytes-3) + "..."
+}
+
+func commentPrefixForLanguage(lang string) string {
+	switch strings.ToLower(lang) {
+	case "python", "py":
+		return "# "
+	default:
+		return "// "
+	}
+}
+
+func fitContextHeader(lang, file, sig string, partNum, totalParts, maxChars int) string {
+	prefix := commentPrefixForLanguage(lang)
+	full := fmt.Sprintf("%s[context: %s | %s | part %d/%d]\n", prefix, file, sig, partNum, totalParts)
+	if maxChars <= 0 || len(full) <= maxChars/2 {
+		return full
+	}
+	maxHeader := maxChars / 2
+	fixed := fmt.Sprintf("%s[context: %s |  | part %d/%d]\n", prefix, file, partNum, totalParts)
+	if availSig := maxHeader - len(fixed); availSig >= 8 {
+		return fmt.Sprintf("%s[context: %s | %s | part %d/%d]\n", prefix, file, truncateWithEllipsis(sig, availSig), partNum, totalParts)
+	}
+	base := path.Base(file)
+	fixedBase := fmt.Sprintf("%s[context: %s |  | part %d/%d]\n", prefix, base, partNum, totalParts)
+	if availSig := maxHeader - len(fixedBase); availSig >= 8 {
+		return fmt.Sprintf("%s[context: %s | %s | part %d/%d]\n", prefix, base, truncateWithEllipsis(sig, availSig), partNum, totalParts)
+	}
+	noSig := fmt.Sprintf("%s[context: %s | part %d/%d]\n", prefix, base, partNum, totalParts)
+	if len(noSig) <= maxHeader {
+		return noSig
+	}
+	minimal := fmt.Sprintf("%s[context: part %d/%d]\n", prefix, partNum, totalParts)
+	if len(minimal) <= maxHeader {
+		return minimal
+	}
+	return ""
 }
 
 // sourceLineCount counts physical lines without inventing a line after EOF.

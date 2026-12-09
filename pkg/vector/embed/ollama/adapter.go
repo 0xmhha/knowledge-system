@@ -3,11 +3,13 @@
 // blocked) or when the user prefers Ollama's model management.
 //
 // Prerequisites: Ollama running locally (ollama serve) with the
-// desired model pulled (ollama pull bge-m3).
+// desired model pulled (ollama pull qwen3-embedding:0.6b).
 //
 // Usage:
 //
-//	ckv build --embedder=ollama --model-name=bge-m3 --src ./project
+//	ckv build --embedder=ollama --model-name=qwen3-embedding:0.6b --src ./project
+//	# Recommended high-precision tier (MRL 512d):
+//	ckv build --embedder=ollama --model-name=qwen3-embedding:4b --embed-dim=512 --src ./project
 package ollama
 
 import (
@@ -25,7 +27,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/0xmhha/knowledge-system/internal/vector/embed/registry"
 	"github.com/0xmhha/knowledge-system/pkg/vector/types"
@@ -34,6 +38,19 @@ import (
 // DefaultEndpoint is the default Ollama API base URL.
 // Override with CKV_OLLAMA_ENDPOINT environment variable.
 const DefaultEndpoint = "http://localhost:11434"
+
+// DefaultModel is the project-wide default Ollama embedding model for vector-db
+// indexing and retrieval (native 1024d, 32K context, ~639MB).
+const DefaultModel = "qwen3-embedding:0.6b"
+
+// RecommendedHighPrecisionModel is the recommended high-precision Ollama
+// embedding model, intended to be paired with RecommendedHighPrecisionDim
+// (Matryoshka 512d truncation).
+const RecommendedHighPrecisionModel = "qwen3-embedding:4b"
+
+// RecommendedHighPrecisionDim is the recommended MRL output dimension for
+// RecommendedHighPrecisionModel.
+const RecommendedHighPrecisionDim = 512
 
 // DefaultTimeout bounds every request to the Ollama daemon. Without it a
 // wedged daemon (model loading, stuck GPU) that accepts the connection but
@@ -52,6 +69,10 @@ const DefaultMaxInputTokens = 8192
 // conservative: a token cannot consume less than one UTF-8 input byte.
 const bgeM3ChunkBudgetBytes = 6144
 
+// qwen3ChunkBudgetBytes leaves headroom for the contextual prefix, asymmetric
+// query instruction, and tokenizer overhead within Qwen3-Embedding's 32768-token window.
+const qwen3ChunkBudgetBytes = 24576
+
 // Adapter implements types.Embedder via Ollama's /api/embed endpoint.
 type Adapter struct {
 	endpoint       string
@@ -65,6 +86,12 @@ type Adapter struct {
 	chunkBudget    int // >0 overrides the model's default chunk budget
 	runtimeOptions *embedRuntimeOptions
 	client         *http.Client
+
+	verifyTTL    time.Duration
+	verifyMu     sync.Mutex
+	verified     bool
+	lastVerified time.Time
+	now          func() time.Time
 }
 
 // Options configures the Ollama adapter.
@@ -72,8 +99,13 @@ type Options struct {
 	// ObserveHTTP is optional telemetry, excluded from embedding identity.
 	ObserveHTTP HTTPObserver
 	Endpoint    string        // Ollama API URL (default: http://localhost:11434)
-	ModelName   string        // model name as known to Ollama (e.g. "bge-m3")
+	ModelName   string        // model name as known to Ollama (e.g. "qwen3-embedding:0.6b", high-precision: "qwen3-embedding:4b" with TargetDim=512)
 	Timeout     time.Duration // per-request timeout (default: DefaultTimeout); <=0 uses the default
+	// VerifyTTL, when >0, caches successful internal model identity checks
+	// performed around Embed calls for this duration, avoiding per-call /api/tags
+	// round-trips. Default 0 preserves strict pre- and post-embed verification on
+	// every call. Explicit Adapter.VerifyIdentity calls always query /api/tags live.
+	VerifyTTL time.Duration
 	// TargetDim, when >0 and smaller than the model's native dimension,
 	// truncates every embedding to its first TargetDim components and
 	// re-normalizes to unit length (Matryoshka Representation Learning). Used
@@ -84,9 +116,9 @@ type Options struct {
 	// CKV_DISABLE_QUERY_PREFIX variable is read once only when unset.
 	QueryPrefixPolicy string
 	// ChunkBudgetBytes, when >0, replaces the model's default raw chunk
-	// budget (bge-m3: 6144, others: none). It is part of the embedding
-	// identity, so the build and the query side must agree. When 0, the
-	// CKV_CHUNK_BUDGET_BYTES variable is read once.
+	// budget (bge-m3: 6144, qwen3-embedding:*: 24576, others: none). It is part of
+	// the embedding identity, so the build and the query side must agree. When 0,
+	// the CKV_CHUNK_BUDGET_BYTES variable is read once.
 	ChunkBudgetBytes int
 }
 
@@ -144,6 +176,8 @@ func Open(opts Options) (*Adapter, error) {
 		chunkBudget:    chunkBudget,
 		runtimeOptions: resolveRuntimeOptions(opts.ModelName),
 		client:         &http.Client{Timeout: timeout},
+		verifyTTL:      opts.VerifyTTL,
+		now:            time.Now,
 	}
 	if opts.ObserveHTTP != nil {
 		a.client.Transport = &observedTransport{base: http.DefaultTransport, observe: opts.ObserveHTTP}
@@ -159,6 +193,12 @@ func Open(opts Options) (*Adapter, error) {
 		return nil, fmt.Errorf("ollama: model identity: %w", err)
 	}
 	a.modelName, a.modelDigest = canonicalName, digest
+	if a.verifyTTL > 0 {
+		a.verifyMu.Lock()
+		a.verified = true
+		a.lastVerified = a.now()
+		a.verifyMu.Unlock()
+	}
 	vecs, err := a.Embed(ctx, []string{"dimension probe"})
 	if err != nil {
 		return nil, fmt.Errorf("ollama: connectivity check failed: %w", err)
@@ -251,7 +291,7 @@ func (a *Adapter) Identity() types.EmbeddingIdentity {
 		DimensionMethod:      method,
 		PassageTransform:     "raw:v1",
 		QueryTransform:       queryTransform,
-		TruncatePolicy:       "reject:v1",
+		TruncatePolicy:       "budget-truncate:v1",
 		RuntimeContextTokens: a.runtimeContextTokens(),
 		RuntimeBatchTokens:   a.runtimeBatchTokens(),
 		ChunkBudgetBytes:     a.chunkBudgetBytes(),
@@ -262,10 +302,57 @@ func (a *Adapter) chunkBudgetBytes() int {
 	if a.chunkBudget > 0 {
 		return a.chunkBudget
 	}
-	if strings.SplitN(a.modelName, ":", 2)[0] == "bge-m3" {
+	switch strings.SplitN(a.modelName, ":", 2)[0] {
+	case "bge-m3":
 		return bgeM3ChunkBudgetBytes
+	case "qwen3-embedding":
+		return qwen3ChunkBudgetBytes
+	default:
+		return 0
 	}
-	return 0
+}
+
+func (a *Adapter) safeInputByteLimit() int {
+	if budget := a.chunkBudgetBytes(); budget > 0 {
+		return budget
+	}
+	return a.MaxInputTokens() * 3 / 4
+}
+
+func (a *Adapter) prepareBatch(batch []string) ([]string, bool) {
+	limit := a.safeInputByteLimit()
+	if limit <= 0 {
+		return batch, false
+	}
+	var guarded []string
+	for i, text := range batch {
+		if len(text) <= limit {
+			continue
+		}
+		if guarded == nil {
+			guarded = make([]string, len(batch))
+			copy(guarded, batch)
+		}
+		guarded[i] = truncateUTF8(text, limit)
+	}
+	if guarded == nil {
+		return batch, false
+	}
+	return guarded, true
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func (a *Adapter) runtimeContextTokens() int {
@@ -289,15 +376,16 @@ func (a *Adapter) Embed(ctx context.Context, batch []string) ([][]float32, error
 		return nil, nil
 	}
 	if a.modelDigest != "" {
-		if err := a.VerifyIdentity(ctx); err != nil {
+		if err := a.verifyIdentityForEmbed(ctx); err != nil {
 			return nil, err
 		}
 	}
 
+	guardedBatch, allowTruncate := a.prepareBatch(batch)
 	reqBody := embedRequest{
 		Model:    a.modelName,
-		Input:    batch,
-		Truncate: false,
+		Input:    guardedBatch,
+		Truncate: allowTruncate,
 		Options:  a.runtimeOptions,
 	}
 	body, err := json.Marshal(reqBody)
@@ -354,7 +442,7 @@ func (a *Adapter) Embed(ctx context.Context, batch []string) ([][]float32, error
 		}
 	}
 	if a.modelDigest != "" {
-		if err := a.VerifyIdentity(ctx); err != nil {
+		if err := a.verifyIdentityForEmbed(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -488,16 +576,47 @@ func (a *Adapter) resolveModel(ctx context.Context) (string, string, error) {
 
 // VerifyIdentity rejects model removal or tag replacement before and after
 // embedding. Ollama does not offer an atomic model pin across these calls.
+// Explicit calls always perform an uncached live /api/tags check.
 func (a *Adapter) VerifyIdentity(ctx context.Context) error {
+	return a.verifyIdentity(ctx, true)
+}
+
+func (a *Adapter) verifyIdentityForEmbed(ctx context.Context) error {
+	return a.verifyIdentity(ctx, a.verifyTTL <= 0)
+}
+
+func (a *Adapter) verifyIdentity(ctx context.Context, bypassTTL bool) error {
 	if a.modelDigest == "" {
 		return fmt.Errorf("ollama: model digest is unavailable")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	a.verifyMu.Lock()
+	defer a.verifyMu.Unlock()
+
+	nowFn := a.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if !bypassTTL && a.verifyTTL > 0 && a.verified && nowFn().Sub(a.lastVerified) < a.verifyTTL {
+		return nil
+	}
+
 	name, digest, err := a.resolveModel(ctx)
 	if err != nil {
+		a.verified = false
 		return fmt.Errorf("ollama: verify model identity: %w", err)
 	}
 	if name != a.modelName || digest != a.modelDigest {
+		a.verified = false
 		return fmt.Errorf("ollama: model_changed: model digest changed; reindex required")
 	}
+	a.verified = true
+	a.lastVerified = nowFn()
 	return nil
 }

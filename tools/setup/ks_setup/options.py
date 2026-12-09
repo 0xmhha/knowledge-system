@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-DEFAULT_MODEL = "bge-m3:latest"
+DEFAULT_MODEL = "qwen3-embedding:0.6b"
 DEFAULT_DIM = 1024
+HIGH_PRECISION_MODEL = "qwen3-embedding:4b"
+HIGH_PRECISION_DIM = 512
 DEFAULT_OLLAMA = "http://127.0.0.1:11434"
 DEFAULT_PORT = 8930
 
@@ -30,6 +32,7 @@ class Options:
     src: Path
     out: Path
     name: str
+    engine: str = "v1"                  # v1 (separate graph+vector) | v2 (unified graph_v2.db)
     project_id: Optional[str] = None    # explicit identity for project ontology/spec inputs
     semantic_store: Optional[Path] = None
     ontology_mode: str = "off"
@@ -37,10 +40,11 @@ class Options:
     ontology: Optional[str] = None       # source-relative YAML, captured in the candidate
     spec: Optional[str] = None
     semantic_candidate_dir: Optional[Path] = None  # held candidate; never the current pointer
-    embedder: str = "ollama"            # ollama | mock (mock is for trying the flow only)
+    embedder: str = "ollama"            # ollama | mock | hash (v2)
     model: str = DEFAULT_MODEL
     embed_dim: int = DEFAULT_DIM
     ollama_url: str = DEFAULT_OLLAMA
+    max_git_commits: int = 200          # v2 Git history DAG ingestion cap
     port: int = DEFAULT_PORT
     version: Optional[str] = None       # None: derived from time and source commit
     graph_only: bool = False
@@ -103,6 +107,18 @@ class Options:
         return not self.graph_only
 
     @property
+    def is_v2(self) -> bool:
+        return self.engine == "v2"
+
+    @property
+    def v2_db(self) -> Path:
+        return self.serving_dir / "graph_v2.db"
+
+    @property
+    def v2_mcp_config(self) -> Path:
+        return self.out.parent / f"{self.out.name}-cks-v2-mcp.json"
+
+    @property
     def serving_dir(self) -> Path:
         """The directory the server reads: <out>/current for versioned builds."""
         return self.semantic_candidate_dir or (self.out / "current" if self.versioned else self.out)
@@ -120,6 +136,16 @@ class Options:
         return None
 
     def validate_semantic(self) -> None:
+        if self.engine not in {"v1", "v2"}:
+            raise ValueError("unsupported engine")
+        if self.engine == "v1" and self.embedder == "hash":
+            raise ValueError("--embedder hash requires --engine v2")
+        if self.engine == "v2" and self.embedder not in {"ollama", "hash", "mock"}:
+            raise ValueError(f"unsupported v2 embedder: {self.embedder}")
+        if self.max_git_commits < 0:
+            raise ValueError("--max-git-commits must be nonnegative")
+        if self.engine == "v2" and (self.prepares_semantic or self.meaning_store or self.ontology_mode not in {"off", "baseline"}):
+            raise ValueError("v1 external semantic store/ontology flags are not supported with --engine v2")
         if self.ontology_mode not in {"off", "baseline", "concept_text", "relations", "combined"}:
             raise ValueError("unsupported ontology mode")
         if not 1 <= self.ontology_budget_ms <= 5000:

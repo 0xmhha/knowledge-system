@@ -4,7 +4,10 @@
 // scripts that used to encode this sequence.
 //
 //	knowledge-setup --src /path/to/repo --out /path/to/dataset \
-//	    --embedder ollama --model-name bge-m3
+//	    --embedder ollama --model-name qwen3-embedding:0.6b
+//	# Recommended high-precision tier (MRL 512d):
+//	knowledge-setup --src /path/to/repo --out /path/to/dataset \
+//	    --embedder ollama --model-name qwen3-embedding:4b --embed-dim 512
 //
 // The graph build is cold every time (it parses every file), so the same
 // command serves both first-time setup and refresh runs.
@@ -201,6 +204,7 @@ func runSetup(args []string) (result error) {
 	var o setup.Options
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	config := fs.String("config", "", "setup config file (e.g. projects/<name>/setup.yaml); explicit flags override its values")
+	fs.StringVar(&o.Engine, "engine", "", "dataset engine: v1 (default separate graph+vector) | v2 (unified graph_v2.db)")
 	fs.StringVar(&o.ProjectID, "project-id", "", "stable project identity from cks init")
 	sourceMode := fs.String("source-mode", "committed", "source capture: committed | working-tree | snapshot-only (latter two require --version and --project-id)")
 	fs.StringVar(&o.Src, "src", "", "source tree to index (required)")
@@ -215,10 +219,11 @@ func runSetup(args []string) (result error) {
 	fs.StringVar(&o.VectorBin, "vector-bin", "", "vector engine CLI (default: ckv beside this binary, else PATH)")
 	fs.StringVar(&o.PolicyFile, "policy-file", "", "governance policy YAML for graph enrichment")
 	fs.StringVar(&o.SecurityPatternFile, "security-pattern-file", "", "security-pattern YAML for graph enrichment")
-	fs.StringVar(&o.Embedder, "embedder", "", "vector embedding backend (mock, bgeonnx, ollama)")
+	fs.StringVar(&o.Embedder, "embedder", "", "vector embedding backend (v1: mock, bgeonnx, ollama; v2: ollama, hash, mock)")
 	fs.StringVar(&o.ModelName, "model-name", "", "vector embedding model name")
 	fs.IntVar(&o.EmbedDim, "embed-dim", 0, "vector embedding dimension")
 	fs.StringVar(&o.OllamaURL, "ollama-url", "", "ollama endpoint (exported as CKV_OLLAMA_ENDPOINT)")
+	fs.IntVar(&o.MaxGitCommits, "max-git-commits", 0, "maximum recent git commits to ingest into v2 knowledge DAG (0 = engine default 200)")
 	fs.StringVar(&o.QueryPrefixPolicy, "query-prefix-policy", "", "Ollama query transformation: registry | none")
 	fs.StringVar(&o.VectorBuildSources, "vector-build-sources", "", "JSON with exact Go source paths permitted through CKV's build/ default ignore")
 	fs.StringVar(&o.VectorPolicy, "vector-policy", "", "vector chunk-categorization policy YAML")
@@ -283,6 +288,7 @@ func runSetup(args []string) (result error) {
 			}
 		}
 		merge("src", &o.Src, base.Src)
+		merge("engine", &o.Engine, base.Engine)
 		merge("project-id", &o.ProjectID, base.ProjectID)
 		if !set["source-mode"] && base.SourceMode != "" {
 			*sourceMode = base.SourceMode
@@ -327,9 +333,18 @@ func runSetup(args []string) (result error) {
 		if !set["embed-dim"] {
 			o.EmbedDim = base.EmbedDim
 		}
+		if !set["max-git-commits"] {
+			o.MaxGitCommits = base.MaxGitCommits
+		}
 		if !set["skip-vector"] {
 			o.SkipVector = base.SkipVector
 		}
+	}
+	if _, err := setup.NormalizeEngine(o.Engine); err != nil {
+		return err
+	}
+	if o.MaxGitCommits < 0 {
+		return fmt.Errorf("--max-git-commits must be nonnegative")
 	}
 	// A versioned candidate is gated on graph/vector alignment and pins an
 	// embedding identity, so it cannot be graph-only. Refuse before any source
@@ -519,7 +534,11 @@ func runSetup(args []string) (result error) {
 		var graph struct {
 			SrcCommit string `json:"src_commit"`
 		}
-		manifestBytes, err := os.ReadFile(filepath.Join(o.Out, "graph", "manifest.json"))
+		manifestPath := filepath.Join(o.Out, "graph", "manifest.json")
+		if o.IsV2() {
+			manifestPath = filepath.Join(o.Out, setup.V2ManifestFilename)
+		}
+		manifestBytes, err := os.ReadFile(manifestPath)
 		if err != nil {
 			return fmt.Errorf("read built graph source coordinate: %w", err)
 		}

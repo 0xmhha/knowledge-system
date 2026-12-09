@@ -13,7 +13,7 @@ def data_role(path):
         return 'frozen_evidence'
     if path.startswith('projects/') and '/domain-knowledge/' in path:
         return 'domain_data'
-    if '/testdata/' in path or path.startswith('testdata/') or '/corpus/' in path:
+    if '/testdata/' in path or path.startswith('testdata/') or '/corpus/' in path or '/fixtures/' in path:
         return 'fixture'
     return None
 

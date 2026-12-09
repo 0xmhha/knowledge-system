@@ -10,7 +10,9 @@ import (
 	core "github.com/0xmhha/knowledge-system/pkg/bm25"
 
 	"fmt"
+	"math"
 	"sort"
+	"unicode/utf8"
 
 	"github.com/0xmhha/knowledge-system/pkg/vector/types"
 )
@@ -21,11 +23,23 @@ import (
 // and the value Elasticsearch / OpenSearch default to.
 const DefaultRRFK = 60
 
+// MaxCorpusBytes bounds how many bytes BuildCorpusText includes per
+// candidate so long function bodies / ADRs contribute to BM25 reranking
+// without unbounded tokenization cost.
+const MaxCorpusBytes = 4096
+
+const (
+	// minLexicalFloor keeps strong lexical matches safely above the
+	// default threshold (0.4) when their raw dense vector score is low.
+	minLexicalFloor  = 0.45
+	lexicalFloorSpan = 0.05
+	lowDenseCutoff   = 0.50
+)
+
 // Candidate pairs a vector-retrieved Hit with the BM25 corpus text for
-// that candidate. CKV's caller (engine.Search) builds Corpus from
-// chunk.SymbolName + signature first line. Whole chunk.Text is not used
-// because tokenizing 30 long bodies dominates the rerank latency and
-// the noise overwhelms the symbol-level signal.
+// that candidate. CKV's caller (engine.Search) builds Corpus via
+// BuildCorpusText (chunk.SymbolName + full chunk.Text capped at
+// MaxCorpusBytes) so function bodies, comments, and ADRs participate.
 type Candidate struct {
 	Hit    types.Hit
 	Corpus string
@@ -171,6 +185,14 @@ func Rerank(candidates []Candidate, intent string) ([]Result, Stats) {
 		}
 	}
 
+	maxBM25 := 0.0
+	if n > 0 {
+		maxBM25 = bm25Sorted[0].bm25
+	}
+	if maxBM25 > 0 {
+		applyLexicalScoreFloor(reordered, bm25RankByIdx, maxBM25)
+	}
+
 	stats.RankChanges = rankChanges
 	if n > 0 {
 		stats.Top1ChunkID = firstChunkIDPrefix(reordered[0].Hit)
@@ -179,37 +201,71 @@ func Rerank(candidates []Candidate, intent string) ([]Result, Stats) {
 	return reordered, stats
 }
 
-// BuildCorpusText is the canonical BM25 corpus shape: symbol_name +
-// the first non-empty line of the chunk text (typically the signature).
-// Centralized so engine.Search and tests don't drift on the spec.
-//
-// When the chunk has no symbol name (rare for code chunks, common for
-// doc / header chunks), the first text line stands in for symbol.
-func BuildCorpusText(h types.Hit) string {
-	sym := h.Chunk.SymbolName
-	firstLine := firstNonEmptyLine(h.Chunk.Text)
-	switch {
-	case sym != "" && firstLine != "":
-		return sym + " " + firstLine
-	case sym != "":
-		return sym
-	default:
-		return firstLine
+// applyLexicalScoreFloor ensures strong lexical matches with a low raw
+// dense score (< lowDenseCutoff) are floored above the default vector
+// threshold while preserving descending Score.Normalized ordering across
+// promoted winners and following hits. Hits whose dense score is already
+// high (>= lowDenseCutoff) are left untouched.
+func applyLexicalScoreFloor(reordered []Result, bm25RankByIdx []int, maxBM25 float64) {
+	n := len(reordered)
+	if n == 0 || maxBM25 <= 0 {
+		return
+	}
+	maxFollowing := 0.0
+	for i := n - 1; i >= 0; i-- {
+		bm25Score := reordered[i].BM25Score
+		origIdx := reordered[i].OriginalIdx
+		bm25Rank := bm25RankByIdx[origIdx]
+		promoted := i < origIdx
+		ratio := bm25Score / maxBM25
+		strongLexical := bm25Score > 0 && (bm25Rank == 1 || promoted || ratio >= 0.5)
+
+		if strongLexical && reordered[i].Hit.Score.Normalized < lowDenseCutoff {
+			floor := minLexicalFloor + lexicalFloorSpan*ratio
+			if reordered[i].Hit.Score.Normalized < floor {
+				reordered[i].Hit.Score.Normalized = floor
+			}
+			if i < n-1 && reordered[i].Hit.Score.Normalized <= maxFollowing {
+				reordered[i].Hit.Score.Normalized = math.Min(1.0, maxFollowing+1e-4)
+			}
+		}
+		if reordered[i].Hit.Score.Normalized > maxFollowing {
+			maxFollowing = reordered[i].Hit.Score.Normalized
+		}
 	}
 }
 
-func firstNonEmptyLine(s string) string {
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\n' {
-			line := s[:i]
-			if line = trimSpace(line); line != "" {
-				return line
-			}
-			s = s[i+1:]
-			i = -1
-		}
+// BuildCorpusText is the canonical BM25 corpus shape: symbol_name +
+// full chunk text (capped at MaxCorpusBytes on a UTF-8 rune boundary).
+// Centralized so engine.Search and tests don't drift on the spec.
+func BuildCorpusText(h types.Hit) string {
+	sym := trimSpace(h.Chunk.SymbolName)
+	text := trimSpace(h.Chunk.Text)
+	if text == "" {
+		return sym
 	}
-	return trimSpace(s)
+	if sym == "" {
+		return truncateUTF8(text, MaxCorpusBytes)
+	}
+	budget := MaxCorpusBytes - len(sym) - 1
+	if budget <= 0 {
+		return truncateUTF8(sym, MaxCorpusBytes)
+	}
+	return sym + " " + truncateUTF8(text, budget)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func trimSpace(s string) string {

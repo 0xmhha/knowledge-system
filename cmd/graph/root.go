@@ -34,6 +34,6 @@ func newRootCmd() *cobra.Command {
 		newQueryCmd(), newEvalRetrievalCmd(), newAuditCmd(),
 		newValidateCmd(), newEvidenceCmd(), newBenchServerCmd(),
 		newBenchMCPCmd(), newBenchMCPStdioCmd(), newBenchIndexCmd(), newVerifyCmd(), newScopeCmd(), newObserveCmd(),
-		newFlowCmd())
+		newFlowCmd(), newMigrateV2Cmd())
 	return root
 }

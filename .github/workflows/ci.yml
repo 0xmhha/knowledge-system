@@ -26,6 +26,8 @@ jobs:
         run: make test
       - name: Knowledge manager (actual stdio, mock lifecycle, no Claude/model dependency)
         run: make manager-test
+      - name: Guided setup tool (v1 and v2 unit + end-to-end tests)
+        run: make setup-tool-test
       - name: Retained Go dependence through real stdio MCP
         run: python3 scripts/eval-value-dependencies.py --binary "$GITHUB_WORKSPACE/bin/ckg" --out "$RUNNER_TEMP/value-dependence-evidence"
       - name: Opt-in Go rules through graph and composer MCP
@@ -76,6 +78,7 @@ jobs:
   # build-and-test — the two are independent signals.
   eval-gate-graph:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
@@ -88,6 +91,14 @@ jobs:
           # Self-indexing also loads retained source modules captured with Go 1.26.
           go-version: '1.26.11'
       - name: make eval (self-index + 4 probes)
+        env:
+          # Ubuntu 26.04 mounts /tmp as RAM-backed tmpfs (50% of RAM); direct Go
+          # build/packages temp files to runner.temp (SSD) and bound Go's soft heap
+          # limit so self-indexing 6K+ packages / 288K SSA functions does not OOM
+          # or wedge the runner VM.
+          TMPDIR: ${{ runner.temp }}
+          GOTMPDIR: ${{ runner.temp }}
+          GOMEMLIMIT: 11GiB
         run: make -C graph eval
       - name: eval-gate (compare against committed baseline)
         run: go run ./cmd/cks eval-gate --baseline graph/eval/baseline --latest graph/eval/results/latest

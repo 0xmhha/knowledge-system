@@ -82,6 +82,10 @@ func isMetaNodeType(t types.NodeType) bool {
 	return t == types.NodeCommit || t == types.NodeHunk
 }
 
+func isParticipantNode(nd types.Node) bool {
+	return !isMetaNodeType(nd.Type) && nd.Type != types.NodeExternal && !nd.Type.IsStatement()
+}
+
 // pageRank implements the standard iterative algorithm. Meta nodes
 // (Commit, Hunk) are excluded from the participant set; their pr stays
 // at zero-init (see Compute doc-comment).
@@ -101,7 +105,7 @@ func pageRank(g *graph.Graph, damping float64, iters int) {
 		// a rank is a declaration's, and a function's body nodes (its
 		// sites, its returns' jumps_to back to it) moved it by how many
 		// statements it has, not by who depends on it.
-		if isMetaNodeType(nd.Type) || nd.Type == types.NodeExternal || nd.Type.IsStatement() {
+		if !isParticipantNode(nd) {
 			continue
 		}
 		idx[nd.ID] = len(participants)

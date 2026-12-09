@@ -2,12 +2,20 @@ package knowledgecli
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/0xmhha/knowledge-system/internal/core/identity"
+	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/internal/knowledge"
+	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 )
 
 func execute(t *testing.T, args ...string) (string, error) {
@@ -135,5 +143,250 @@ func TestConcurrentReviewRecordsPublishWholeBytesWithoutOverwrite(t *testing.T) 
 	}
 	if err := writeReviewRecord(dir, checked, "record-00.yaml", []byte("replacement")); err == nil {
 		t.Fatal("immutable review was overwritten")
+	}
+}
+
+func executeGov(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	cmd := NewGovernanceCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs(args)
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+func setupTempGovernanceDB(t *testing.T) (string, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "graph_v2.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	if err := st.Migrate(); err != nil {
+		_ = st.Close()
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "cli-gov-test", false)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+	src := "package demo\n\nfunc CheckLimit() bool { return true }\n"
+	fID := identity.FileID(vg, "pkg/demo/limit.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fID, ViewGen: vg, FilePath: "pkg/demo/limit.go", Language: "go", Layer: model.LayerProduction, Content: []byte(src)},
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+	symID := "go:example.com/demo:CheckLimit"
+	if err := st.InsertSymbols([]model.Symbol{
+		{
+			SymPK: identity.SymPK(symID), ViewGen: vg, SymbolID: symID,
+			Language: "go", Kind: "callable", LangKind: "Function",
+			Name: "CheckLimit", SimpleName: "CheckLimit", QualifiedName: "demo.CheckLimit",
+			FileID: fID, StartLine: 3, EndLine: 3, Layer: model.LayerProduction,
+			Provenance: model.TierCompilerVerified,
+		},
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		_ = st.Close()
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+	return dbPath, symID
+}
+
+func TestKnowledgeCLI_GovernanceWorkflow(t *testing.T) {
+	ctx := context.Background()
+	dbPath, symID := setupTempGovernanceDB(t)
+
+	// Stage two decisions via GovernanceEngine.
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	br := vector.NewBridge(st, vector.NewLocalHashEmbedder(256))
+	gov, err := knowledge.NewGovernanceEngine(st, br, knowledge.GovernanceOptions{})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewGovernanceEngine: %v", err)
+	}
+	d1, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
+		Title:     "Keep CheckLimit monotonic",
+		BodyText:  "CheckLimit must remain monotonic across config reloads.",
+		SymbolIDs: []string{symID},
+		Proposer:  "agent-cli",
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("StageDecision 1: %v", err)
+	}
+	d2, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
+		Title:     "Bad suggestion",
+		BodyText:  "Drop CheckLimit check.",
+		SymbolIDs: []string{symID},
+		Proposer:  "agent-cli",
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("StageDecision 2: %v", err)
+	}
+	_ = st.Close()
+
+	// 1. `cks knowledge pending --db ...`
+	pendOut, err := executeGov(t, "pending", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("pending: %v\n%s", err, pendOut)
+	}
+	var pendPayload struct {
+		Count int                     `json:"count"`
+		Items []model.PendingDecision `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(pendOut), &pendPayload); err != nil {
+		t.Fatalf("unmarshal pending: %v\n%s", err, pendOut)
+	}
+	if pendPayload.Count != 2 {
+		t.Fatalf("expected 2 pending decisions, got %d", pendPayload.Count)
+	}
+
+	// 2. `cks knowledge approve` requires --approver.
+	if _, err := executeGov(t, "approve", d1.DecisionID, "--db", dbPath); err == nil {
+		t.Fatalf("expected error when --approver is missing")
+	}
+
+	// Approve d1.
+	appOut, err := executeGov(t, "approve", d1.DecisionID, "--db", dbPath, "--approver", "lead-eng", "--note", "lgtm")
+	if err != nil {
+		t.Fatalf("approve: %v\n%s", err, appOut)
+	}
+	if !strings.Contains(appOut, `"status":"approved"`) || !strings.Contains(appOut, `"decision:`+d1.DecisionID+`"`) {
+		t.Fatalf("unexpected approve output: %s", appOut)
+	}
+
+	// Reject d2.
+	rejOut, err := executeGov(t, "reject", d2.DecisionID, "--db", dbPath, "--reviewer", "lead-eng", "--reason", "unsafe")
+	if err != nil {
+		t.Fatalf("reject: %v\n%s", err, rejOut)
+	}
+	if !strings.Contains(rejOut, `"status":"rejected"`) {
+		t.Fatalf("unexpected reject output: %s", rejOut)
+	}
+
+	// Revoke d1.
+	revOut, err := executeGov(t, "revoke", d1.DecisionID, "--db", dbPath, "--actor", "sec-eng", "--reason", "obsolete")
+	if err != nil {
+		t.Fatalf("revoke: %v\n%s", err, revOut)
+	}
+	if !strings.Contains(revOut, `"status":"revoked"`) {
+		t.Fatalf("unexpected revoke output: %s", revOut)
+	}
+
+	// Audit log for d1 shows staged, approved, revoked.
+	auditOut, err := executeGov(t, "audit", "--db", dbPath, "--decision-id", d1.DecisionID)
+	if err != nil {
+		t.Fatalf("audit: %v\n%s", err, auditOut)
+	}
+	var auditPayload struct {
+		Count   int                        `json:"count"`
+		Entries []model.DecisionAuditEntry `json:"entries"`
+	}
+	if err := json.Unmarshal([]byte(auditOut), &auditPayload); err != nil {
+		t.Fatalf("unmarshal audit: %v\n%s", err, auditOut)
+	}
+	if auditPayload.Count != 3 {
+		t.Fatalf("expected 3 audit entries for %s, got %d: %s", d1.DecisionID, auditPayload.Count, auditOut)
+	}
+
+	// Confirm revoked vector chunk is gone.
+	checkSt, err := sqlite.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer func() { _ = checkSt.Close() }()
+	chunks, err := checkSt.GetVectorChunksByIDs([]string{"decision:" + d1.DecisionID})
+	if err != nil {
+		t.Fatalf("GetVectorChunksByIDs: %v", err)
+	}
+	if len(chunks) != 0 {
+		t.Fatalf("expected revoked decision chunk removed, found %d", len(chunks))
+	}
+}
+
+func TestKnowledgeCLI_ReadOnlyDBPendingAndAudit(t *testing.T) {
+	ctx := context.Background()
+	dbPath, symID := setupTempGovernanceDB(t)
+
+	// Stage and approve one decision so both pending_decisions and decision_audit_log are populated.
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	br := vector.NewBridge(st, vector.NewLocalHashEmbedder(256))
+	gov, err := knowledge.NewGovernanceEngine(st, br, knowledge.GovernanceOptions{})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewGovernanceEngine: %v", err)
+	}
+	staged, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
+		Title:     "Read-only snapshot inspection",
+		BodyText:  "Pending and audit subcommands must open SQLite read-only without Migrate.",
+		SymbolIDs: []string{symID},
+		Proposer:  "agent-ro",
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("StageDecision: %v", err)
+	}
+	if _, err := gov.ApproveDecision(ctx, staged.DecisionID, "lead-ro", "verified"); err != nil {
+		_ = st.Close()
+		t.Fatalf("ApproveDecision: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	// Lock the SQLite file to read-only (0444); restore writable mode on cleanup.
+	if err := os.Chmod(dbPath, 0o444); err != nil {
+		t.Fatalf("Chmod 0444: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dbPath, 0o600) })
+
+	// Use execute() (backed by unified NewCmd()) to verify both NewCmd() wiring and read-only open.
+	pendOut, err := execute(t, "pending", "--db", dbPath, "--status", "all")
+	if err != nil {
+		t.Fatalf("pending on 0444 db: %v\n%s", err, pendOut)
+	}
+	var pendPayload struct {
+		Count int                     `json:"count"`
+		Items []model.PendingDecision `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(pendOut), &pendPayload); err != nil {
+		t.Fatalf("unmarshal pending: %v\n%s", err, pendOut)
+	}
+	if pendPayload.Count != 1 || pendPayload.Items[0].DecisionID != staged.DecisionID {
+		t.Fatalf("unexpected pending payload on 0444 db: %+v", pendPayload)
+	}
+
+	auditOut, err := execute(t, "audit", "--db", dbPath, "--decision-id", staged.DecisionID)
+	if err != nil {
+		t.Fatalf("audit on 0444 db: %v\n%s", err, auditOut)
+	}
+	var auditPayload struct {
+		Count   int                        `json:"count"`
+		Entries []model.DecisionAuditEntry `json:"entries"`
+	}
+	if err := json.Unmarshal([]byte(auditOut), &auditPayload); err != nil {
+		t.Fatalf("unmarshal audit: %v\n%s", err, auditOut)
+	}
+	if auditPayload.Count != 2 {
+		t.Fatalf("expected 2 audit entries (staged+approved), got %d: %s", auditPayload.Count, auditOut)
 	}
 }

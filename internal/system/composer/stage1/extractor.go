@@ -76,18 +76,16 @@ type Config struct {
 	// AugmentTopN is how many top-reranked keywords to splice into the
 	// augmented query for the next round.
 	AugmentTopN int
-	// KeepHitKeywords keeps keywords mined from ckv hits (hit symbols and
-	// file basenames) in the Keywords handed to Stage 2. Off by default:
-	// those names only repeat what the semantic search already ranked, and
-	// Stage 2 fused them back as if they were independent evidence, so a
-	// hit whose own name made the keyword cap outranked a better hit whose
-	// name did not. Measured 2026-10-26 with every other factor fixed:
-	// dropping them raised grpc-go CKS MRR 0.206 -> 0.232 (qwen3-embedding)
-	// and 0.243 -> 0.271 (bge-m3), where 83% of the final keywords came from
-	// hits (Korean prompts carry no identifiers), and left the go-stablenet
-	// PR set unchanged, where every final keyword came from the prompt.
+	// KeepHitKeywords forces keywords mined from ckv hits (hit symbols and
+	// file basenames) to remain in the Keywords handed to Stage 2 for all
+	// prompts. When false (default), hit-mined keywords are dropped ONLY for
+	// English-only prompts that already yield >= 2 ASCII identifiers and at
+	// least one surviving prompt keyword; prompts containing non-ASCII/CJK
+	// text, fewer than 2 ASCII identifiers, or zero surviving prompt keywords
+	// automatically preserve hit-mined keywords into Stage 2 so Korean/JA/ZH
+	// and sparse prompts retain CKV hit symbols.
 	// Hit keywords still feed the recall-round query augmentation and the
-	// confidence gate; only the Stage 2 hand-off drops them.
+	// confidence gate in all cases.
 	KeepHitKeywords bool
 }
 
@@ -355,9 +353,11 @@ func (e *Extractor) Extract(ctx context.Context, prompt string, intent contract.
 		}
 	}
 
-	// Drop hit-mined keywords before the cap, so the cap keeps the prompt's
-	// own keywords instead of spending slots on them.
-	if !e.config.KeepHitKeywords {
+	// Drop hit-mined keywords before the cap when the prompt is English-only
+	// with sufficient surviving prompt identifiers; preserve them when the
+	// prompt has non-ASCII/CJK text, few ASCII identifiers, or no surviving
+	// prompt keywords.
+	if !e.config.KeepHitKeywords && !shouldPreserveHitKeywords(prompt, out.Keywords, origin) {
 		kept := make([]string, 0, len(out.Keywords))
 		var removed []string
 		for _, k := range out.Keywords {
@@ -407,6 +407,35 @@ func (e *Extractor) emitFootprint(ctx context.Context, intent contract.Intent, o
 		zap.Bool("vocab_expanded", out.VocabExpanded),
 		zap.Strings("vocab_keywords", out.VocabKeywords),
 	)
+}
+
+// shouldPreserveHitKeywords returns true when CKV hit-mined symbols/files
+// should be kept in the Stage 2 hand-off even when KeepHitKeywords is false:
+// non-ASCII/CJK prompts, prompts with < 2 ASCII identifiers, or cases where
+// zero prompt-derived keywords survived BM25 reranking.
+func shouldPreserveHitKeywords(prompt string, keywords []string, origin map[string]string) bool {
+	if containsNonASCII(prompt) {
+		return true
+	}
+	if len(extractIdentifiers(prompt)) < 2 {
+		return true
+	}
+	for _, k := range keywords {
+		o := origin[k]
+		if o != originHitSymbol && o != originHitFile {
+			return false
+		}
+	}
+	return true
+}
+
+func containsNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 // gateDecision names the confidence gate's outcome for the debug trace.

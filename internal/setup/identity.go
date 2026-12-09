@@ -403,9 +403,21 @@ func ConfiguredInputDigest(o Options) (string, error) {
 		sum := sha256.Sum256([]byte(canon))
 		entries = append(entries, inputFile{Role: "build-options", SHA256: hex.EncodeToString(sum[:])})
 	}
-	for _, bin := range []struct{ role, path string }{
+	if o.IsV2() {
+		v2Canon := fmt.Sprintf("engine=v2 max_git_commits=%d", o.MaxGitCommits)
+		sum := sha256.Sum256([]byte(v2Canon))
+		entries = append(entries, inputFile{Role: "engine-v2", SHA256: hex.EncodeToString(sum[:])})
+	}
+	bins := []struct{ role, path string }{
 		{"engine-ckg", o.GraphBin}, {"engine-ckv", o.VectorBin}, {"orchestrator-cks", o.CksBin},
-	} {
+	}
+	if o.IsV2() {
+		// CKS v2 builds graph+vector inside graph_v2.db via ckg/cks without ckv.
+		bins = []struct{ role, path string }{
+			{"engine-ckg", o.GraphBin}, {"orchestrator-cks", o.CksBin},
+		}
+	}
+	for _, bin := range bins {
 		if bin.path == "" {
 			continue
 		}
@@ -452,6 +464,9 @@ func ConfiguredInputDigest(o Options) (string, error) {
 // compare it again before promotion. A partial write leaves the candidate
 // unpromotable because VerifyCandidateIdentity checks every copy.
 func PublishCandidateIdentity(versionDir string, source SourceIdentity, inputDigest string) (DatasetIdentity, error) {
+	if IsV2VersionDir(versionDir) {
+		return PublishCandidateIdentityV2(versionDir, source, inputDigest)
+	}
 	vectorPath := filepath.Join(versionDir, "vector", "manifest.json")
 	var vector map[string]json.RawMessage
 	if err := readJSON(vectorPath, &vector); err != nil {
@@ -566,6 +581,9 @@ func VerifyCandidateIdentity(versionDir string, expected SourceIdentity, inputDi
 }
 
 func verifyCandidateIdentityContext(ctx context.Context, versionDir string, expected SourceIdentity, inputDigest string) error {
+	if IsV2VersionDir(versionDir) {
+		return verifyCandidateIdentityV2Context(ctx, versionDir, expected, inputDigest)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -654,13 +672,19 @@ func verifyVersionIdentityContext(ctx context.Context, versionDir string) (*Data
 		if err := readJSON(filepath.Join(versionDir, "graph", "manifest.json"), &graph); err == nil && graph.ProjectID != "" {
 			return nil, fmt.Errorf("pinned graph has no dataset identity record")
 		}
+		var v2m V2Manifest
+		if err := readJSON(filepath.Join(versionDir, V2ManifestFilename), &v2m); err == nil && v2m.ProjectID != "" {
+			return nil, fmt.Errorf("pinned v2 dataset has no dataset identity record")
+		}
 		return nil, nil // legacy version
 	}
 	if err := verifyCandidateIdentityContext(ctx, versionDir, identity.Source, identity.InputDigest); err != nil {
 		return nil, err
 	}
-	if err := VerifyAlignment(filepath.Join(versionDir, "graph"), filepath.Join(versionDir, "vector"), nil); err != nil {
-		return nil, err
+	if !IsV2VersionDir(versionDir) {
+		if err := VerifyAlignment(filepath.Join(versionDir, "graph"), filepath.Join(versionDir, "vector"), nil); err != nil {
+			return nil, err
+		}
 	}
 	if cacheable {
 		rememberVersionIdentity(abs, fingerprint, identity)

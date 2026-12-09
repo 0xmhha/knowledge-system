@@ -15,6 +15,9 @@ func TestExtractKeywords(t *testing.T) {
 		{"the gas validation", []string{"gas", "validation"}}, // "the" filtered
 		{"a b cd", []string{}},                                // short tokens filtered
 		{"", nil},
+		{"TxPool에서 합의 검증", []string{"txpool", "pool", "에서", "합의", "검증"}},
+		{"policyEvaluatorのロール", []string{"policyevaluator", "policy", "evaluator", "ロール", "ロー", "ール"}},
+		{"検証設定", []string{"検証設定", "検証", "証設", "設定"}},
 	}
 	for _, tt := range tests {
 		got := extractKeywords(tt.intent)
@@ -163,6 +166,31 @@ func TestBoostService_Run_StableSort(t *testing.T) {
 	result := s.Run(hits, "intent", opts)
 	if result[0].Chunk.SymbolName != "A" || result[1].Chunk.SymbolName != "B" {
 		t.Errorf("stable sort broken: got %s, %s", result[0].Chunk.SymbolName, result[1].Chunk.SymbolName)
+	}
+}
+
+func TestBoostService_Run_CodeSwitchingAndKoreanDoc(t *testing.T) {
+	hits := []types.Hit{
+		{
+			Chunk: types.Chunk{SymbolName: "Other", Text: "// unrelated comment\nfunc Other() {}"},
+			Score: types.HitScore{Normalized: 0.6},
+		},
+		{
+			Chunk: types.Chunk{SymbolName: "TxPool", Text: "// 트랜잭션 풀 검증\nfunc (p *TxPool) Validate() {}"},
+			Score: types.HitScore{Normalized: 0.5},
+		},
+	}
+	s := &BoostService{}
+	opts := DefaultBoostOptions()
+	opts.SignatureMatch = true
+	opts.DocMatch = true
+	result := s.Run(hits, "TxPool에서 검증하는", opts)
+	if result[0].Chunk.SymbolName != "TxPool" {
+		t.Fatalf("expected TxPool first after code-switching boost, got %q", result[0].Chunk.SymbolName)
+	}
+	expected := 0.5 * 1.5 * 1.3
+	if abs(result[0].Score.Normalized-expected) > 1e-6 {
+		t.Errorf("score = %f, want %f", result[0].Score.Normalized, expected)
 	}
 }
 

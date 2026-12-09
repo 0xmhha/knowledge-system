@@ -12,6 +12,10 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/0xmhha/knowledge-system/internal/graph/persist"
+	"github.com/0xmhha/knowledge-system/internal/mcp/facade"
+	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
+	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/graph/mcphandlers"
 	kmcp "github.com/0xmhha/knowledge-system/pkg/mcp"
 )
@@ -23,11 +27,10 @@ const mcpServerVersion = "0.1.0"
 // default, <root>.context.<name> when a namespace root is injected via
 // --namespace, KNOWLEDGE_MCP_NAMESPACE, or -ldflags.
 // contentFlagHelp is the help of ckg mcp --content.
-const contentFlagHelp = "which blocks a tool result carries: both (a text block and structuredContent, the same answer twice), " +
-	"text (the text block only) or structured (structuredContent only, with an empty content list). " +
-	"The default is both because the MCP specification says a tool that returns structured content SHOULD also return " +
-	"functionally equivalent unstructured content, and a client that reads only text content sees nothing otherwise; " +
-	"the cost is a response about twice as large. The text of a JSON answer is its JSON; investigate and investigate_open " +
+const contentFlagHelp = "which blocks a tool result carries: text (the text block only), " +
+	"both (a text block and structuredContent, the same answer twice), or structured (structuredContent only, with an empty content list). " +
+	"The default is text (a single text block, ~50% smaller wire responses); pass --content both when a client requires " +
+	"functionally equivalent structuredContent alongside text. The text of a JSON answer is its JSON; investigate and investigate_open " +
 	"answer in prose, which is the text, and their structuredContent is {\"text\": <the prose>}. " +
 	"--page-bytes bounds all blocks together; the investigate budget argument bounds the characters of the prose, " +
 	"which under both is sent in each block"
@@ -39,8 +42,10 @@ func newMCPCmd() *cobra.Command {
 	var maxResultChars int
 	var noInstructions bool
 	var toolTextFile string
-	var nameAsBoth, reasonTail bool
+	var nameAsBoth, reasonTail, facadeV2 bool
 	var content string
+	var embedder, embedModel, ollamaURL string
+	var embedDim int
 	cmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "Run the MCP stdio server",
@@ -51,12 +56,41 @@ func newMCPCmd() *cobra.Command {
 			}
 			defer cleanup()
 
-			db := filepath.Join(graph, "graph.db")
-			store, err := persist.OpenReadOnly(db)
-			if err != nil {
-				return fmt.Errorf("open graph: %w", err)
+			var db string
+			var store persist.Store
+			var v2Store *v2sqlite.Store
+			var v2Engine *composer.Engine
+
+			if facadeV2 {
+				db = filepath.Join(graph, "graph_v2.db")
+				if _, statErr := os.Stat(db); statErr != nil {
+					db = filepath.Join(graph, "graph.db")
+				}
+				v2Store, err = v2sqlite.OpenReadOnly(db)
+				if err != nil {
+					return fmt.Errorf("open graph v2: %w", err)
+				}
+				defer func() { _ = v2Store.Close() }()
+				emb, closeEmb, err := newV2Embedder(embedder, embedModel, embedDim, ollamaURL)
+				if err != nil {
+					return fmt.Errorf("init v2 embedder: %w", err)
+				}
+				if closeEmb != nil {
+					defer func() { _ = closeEmb() }()
+				}
+				bridge := vector.NewBridge(v2Store, emb)
+				v2Engine, err = composer.NewEngine(v2Store, bridge, composer.Options{})
+				if err != nil {
+					return fmt.Errorf("init composer engine: %w", err)
+				}
+			} else {
+				db = filepath.Join(graph, "graph.db")
+				store, err = persist.OpenReadOnly(db)
+				if err != nil {
+					return fmt.Errorf("open graph: %w", err)
+				}
+				defer func() { _ = store.Close() }()
 			}
-			defer func() { _ = store.Close() }()
 
 			mode, err := mcphandlers.ParseContentMode(content)
 			if err != nil {
@@ -90,9 +124,13 @@ func newMCPCmd() *cobra.Command {
 				return err
 			}
 			if !noInstructions {
-				instructions := mcphandlers.Instructions()
+				var instructions string
 				if text != nil {
 					instructions = text.Instructions
+				} else if facadeV2 {
+					instructions = "CKS v2 7-tool compact read-only facade (CKX1 wire format by default; pass format=\"json\" for JSON)."
+				} else {
+					instructions = mcphandlers.Instructions()
 				}
 				opts = append(opts, server.WithInstructions(instructions))
 			}
@@ -110,7 +148,11 @@ func newMCPCmd() *cobra.Command {
 				opts = append(opts, server.WithToolHandlerMiddleware(mcphandlers.TraceToolCalls(f)))
 			}
 			s := server.NewMCPServer(name, mcpServerVersion, opts...)
-			mcphandlers.RegisterAll(s, store)
+			if facadeV2 {
+				facade.Register(s, v2Engine, facade.Options{})
+			} else {
+				mcphandlers.RegisterAll(s, store)
+			}
 			applyToolText(s, text)
 
 			log.With("area", "mcp").Info("mcp server started", "graph", db)
@@ -134,6 +176,11 @@ func newMCPCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&nameAsBoth, "name-as-both", false, "answer search_code in=name with in=both: name matches first, then body matches")
 	cmd.Flags().BoolVar(&reasonTail, "reason-tail", false, "give search_code a reasons argument; graph neighbours of the hits that hold a reason word are listed after the hits under related")
 	cmd.Flags().StringVar(&toolTextFile, "tool-text", "", "JSON file with the server guide and tool definitions another ckg build sent (instructions, tools by name); the server sends those texts instead of its own and hides tools the file does not list. For measuring what tool text changes, with behaviour held the same")
+	cmd.Flags().BoolVar(&facadeV2, "facade-v2", false, "serve the 7-tool compact CKX1 CKS v2 facade backed by SQLite v2 instead of legacy graph tools")
+	cmd.Flags().StringVar(&embedder, "embedder", "hash", "embedding backend for --facade-v2: hash|ollama")
+	cmd.Flags().StringVar(&embedModel, "embed-model", "qwen3-embedding:0.6b", "embedding model name for --facade-v2 when --embedder=ollama (default: qwen3-embedding:0.6b; recommended high-precision: qwen3-embedding:4b with --embed-dim 512)")
+	cmd.Flags().IntVar(&embedDim, "embed-dim", 0, "embedding vector dimension for --facade-v2 (0 = backend default; recommended high-precision: 512 with qwen3-embedding:4b)")
+	cmd.Flags().StringVar(&ollamaURL, "ollama-url", "http://127.0.0.1:11434", "Ollama HTTP API base URL for --facade-v2 when --embedder=ollama")
 	_ = cmd.MarkFlagRequired("graph")
 	return cmd
 }

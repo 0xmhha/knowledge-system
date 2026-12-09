@@ -53,12 +53,24 @@ func TestRuleCandidatesPublicSchemaAndManualAnnotationCoexistence(t *testing.T) 
 	var wire struct {
 		Error  any `json:"error"`
 		Result struct {
-			IsError    bool                  `json:"isError"`
+			IsError bool `json:"isError"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
 			Structured valueflow.QueryResult `json:"structuredContent"`
 		} `json:"result"`
 	}
-	if e = json.Unmarshal(response, &wire); e != nil || wire.Error != nil || wire.Result.IsError || wire.Result.Structured.Analysis == nil {
+	if e = json.Unmarshal(response, &wire); e != nil || wire.Error != nil || wire.Result.IsError {
 		t.Fatal(string(response), e)
+	}
+	if wire.Result.Structured.Analysis == nil && len(wire.Result.Content) > 0 {
+		if err := json.Unmarshal([]byte(wire.Result.Content[0].Text), &wire.Result.Structured); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if wire.Result.Structured.Analysis == nil {
+		t.Fatal(string(response))
 	}
 	rules := wire.Result.Structured.Analysis.Rules
 	if rules == nil || len(rules.Candidates) != 1 || rules.Candidates[0].Origin != "automatic" {
@@ -75,7 +87,7 @@ func TestRuleCandidatesPublicSchemaAndManualAnnotationCoexistence(t *testing.T) 
 	if e != nil {
 		t.Fatal(e)
 	}
-	raw, _ := json.Marshal(reply.StructuredContent)
+	raw := resultJSONBytes(t, reply)
 	var base valueflow.QueryResult
 	_ = json.Unmarshal(raw, &base)
 	if base.Analysis == nil || base.Analysis.Rules != nil {
@@ -105,7 +117,7 @@ func TestRuleOutputValidatorRejectsFalseCandidateType(t *testing.T) {
 		if e != nil {
 			return nil, e
 		}
-		raw, _ := json.Marshal(reply.StructuredContent)
+		raw := resultJSONBytes(t, reply)
 		var value map[string]any
 		_ = json.Unmarshal(raw, &value)
 		value["analysis"].(map[string]any)["rules"].(map[string]any)["candidates"] = 42

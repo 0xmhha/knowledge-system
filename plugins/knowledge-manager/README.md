@@ -40,7 +40,8 @@ python3 plugins/knowledge-manager/scripts/manager.py doctor \
   --registration /workspace/manager/acme/registration.json --connect
 ```
 
-The default embedding is local Ollama `bge-m3`; it must actually be available
+The default embedding is local Ollama `qwen3-embedding:0.6b` (native 1024d;
+recommended high-precision tier: `qwen3-embedding:4b` with `--embed-dim 512`); it must actually be available
 before a build can run. `--embedder mock --model-name mock` is only for owned
 lifecycle tests. No paid-model verification is performed by registration or
 metadata discovery. Output/source/state paths must be disjoint. A nonempty
@@ -379,3 +380,44 @@ writes. A long-lived process refuses new work if manager Python bytes change;
 restart with the same registration to reconcile existing intent. No OS scheduler
 is installed, and session-owned polling ends with that session. Automatic source
 observations remain semantically unreviewed and do not invent human rationale.
+
+
+## CKS v2 single-DB lifecycle (`--engine v2`)
+
+Projects using the unified SQLite v2 database (`graph_v2.db`) keep the same
+schema-v1 `registration.json` ownership/checksum envelope while storing
+`"engine": "v2"` in `setup.json` (`--vector-bin` is optional in v2):
+
+```sh
+python3 plugins/knowledge-manager/scripts/manager.py register \
+  --engine v2 \
+  --source /workspace/source/acme \
+  --dataset /workspace/data/acme-v2 \
+  --state-dir /workspace/manager/acme-v2 \
+  --embedder ollama --model-name qwen3-embedding:0.6b \
+  --cks-bin /workspace/knowledge-system/bin/cks \
+  --graph-bin /workspace/knowledge-system/bin/ckg
+
+python3 plugins/knowledge-manager/scripts/manager.py v2-sync \
+  --registration /workspace/manager/acme-v2/registration.json
+python3 plugins/knowledge-manager/scripts/manager.py v2-status \
+  --registration /workspace/manager/acme-v2/registration.json
+python3 plugins/knowledge-manager/scripts/manager.py doctor \
+  --registration /workspace/manager/acme-v2/registration.json --connect
+python3 plugins/knowledge-manager/scripts/manager.py v2-serve \
+  --registration /workspace/manager/acme-v2/registration.json
+```
+
+- `v2-sync` runs the pinned `cks reindex --v2 --json` against `<dataset>/graph_v2.db`
+  after asserting `.maintenance-project.json` ownership. Incremental runs preserve
+  quarantined `pending_decisions` and approved `human_verified` decisions without
+  auto-promoting unreviewed entries.
+- `v2-status` inspects `graph_v2.db` read-only (`mode=ro&immutable=1` when clean,
+  WAL-aware when `-wal` is non-empty) and reports `view_gen`, graph/vector counts,
+  `pending_decisions`, `approved_decisions`, and `suspect_drift_chunks`.
+- `doctor --connect` and `v2-serve` launch the pinned `cks mcp --engine=v2` over
+  stdio and verify all 7 CKS v2 tools plus `code_workspace` (both direct
+  `graph_v2.db` and versioned `current/graph_v2.db` layouts are readable).
+- Optional non-blocking Git hook template: `plugins/knowledge-manager/scripts/post_commit_hook.sh`
+  supports `CKS_MANAGER_REGISTRATION` (log-only by default; opt in with
+  `CKS_AUTO_REINDEX=1`).

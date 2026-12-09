@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/vector/embed/mock"
@@ -128,6 +130,12 @@ func exactOracle(ctx context.Context, path string, query []float32, filter types
 		return oracleResult{}, err
 	}
 	defer func() { _ = db.Close() }() // read-only (mode=ro) handle
+	var distanceMetric string
+	err = db.QueryRowContext(ctx, `SELECT value FROM manifest WHERE key = 'distance_metric'`).Scan(&distanceMetric)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return oracleResult{}, err
+	}
+	useCosine := strings.TrimSpace(distanceMetric) == "cosine"
 	rows, err := db.QueryContext(ctx, `SELECT c.id,c.file,c.start_line,c.end_line,c.language,c.is_test,
 	 COALESCE(c.symbol_kind,''),c.chunk_kind,c.commit_hash,v.embedding
 	 FROM chunks c LEFT JOIN chunk_vec v ON v.chunk_id=c.id`)
@@ -150,17 +158,42 @@ func exactOracle(ctx context.Context, path string, query []float32, filter types
 		if len(blob) != 4*len(query) {
 			return result, fmt.Errorf("oracle missing or wrong-dimension vector for %s", chunk.ID)
 		}
-		var sum float64
+		var dot, normA, normB, sum float64
 		for i, value := range query {
 			stored := math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4:]))
 			if math.IsNaN(float64(stored)) || math.IsInf(float64(stored), 0) {
 				return result, fmt.Errorf("oracle nonfinite vector")
 			}
-			d := float64(value) - float64(stored)
-			sum += d * d
+			fa := float64(value)
+			fb := float64(stored)
+			if useCosine {
+				dot += fa * fb
+				normA += fa * fa
+				normB += fb * fb
+			} else {
+				d := fa - fb
+				sum += d * d
+			}
+		}
+		var dist float64
+		if useCosine {
+			denom := math.Sqrt(normA) * math.Sqrt(normB)
+			if denom == 0 {
+				dist = 1.0
+			} else {
+				cos := dot / denom
+				if cos > 1 {
+					cos = 1
+				} else if cos < -1 {
+					cos = -1
+				}
+				dist = 1.0 - cos
+			}
+		} else {
+			dist = math.Sqrt(sum)
 		}
 		result.EligibleCount++
-		result.Hits = append(result.Hits, oracleHit{ID: chunk.ID, File: chunk.File, StartLine: chunk.StartLine, EndLine: chunk.EndLine, Distance: math.Sqrt(sum)})
+		result.Hits = append(result.Hits, oracleHit{ID: chunk.ID, File: chunk.File, StartLine: chunk.StartLine, EndLine: chunk.EndLine, Distance: dist})
 	}
 	if err := rows.Err(); err != nil {
 		return result, err

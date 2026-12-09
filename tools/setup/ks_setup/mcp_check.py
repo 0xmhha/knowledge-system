@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 
 def stdio_variant(http_config: str) -> str:
@@ -25,9 +25,11 @@ def stdio_variant(http_config: str) -> str:
 
 
 class StdioClient:
-    def __init__(self, cks: Path, config: Path, timeout: float = 120.0) -> None:
+    def __init__(self, cks: Path, config: Optional[Path] = None, timeout: float = 120.0,
+                 argv: Optional[List[str]] = None) -> None:
         self.timeout = timeout
-        self.proc = subprocess.Popen([str(cks), "mcp", "--config", str(config)], stdin=subprocess.PIPE,
+        cmd = list(argv) if argv is not None else [str(cks), "mcp", "--config", str(config)]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.lines: "queue.Queue[Optional[str]]" = queue.Queue()
         self.stderr: list = []
@@ -178,3 +180,104 @@ def semantic_status(cks: Path, config: Path) -> Dict[str, Any]:
         return client.call("cks.semantic.status", {})
     finally:
         client.close()
+
+
+def _parse_text_json(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse JSON returned inside MCP TextContent (v2 facade format='json')."""
+    for item in result.get("content") or []:
+        text = item.get("text") if isinstance(item, dict) else None
+        if text:
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                continue
+    return {}
+
+
+def v2_busiest_symbol(v2_db: Path) -> Optional[str]:
+    """Pick the production callable with the highest in_degree in graph_v2.db."""
+    import sqlite3
+    try:
+        conn = sqlite3.connect(f"file:{v2_db}?mode=ro&immutable=1", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT simple_name FROM symbols "
+                "WHERE view_gen = (SELECT view_gen FROM view_generations WHERE state = 'active' ORDER BY view_gen DESC LIMIT 1) "
+                "AND layer = 'production' AND kind = 'callable' "
+                "ORDER BY in_degree DESC, sym_pk ASC LIMIT 1"
+            ).fetchone()
+            if not row:
+                row = conn.execute(
+                    "SELECT simple_name FROM symbols "
+                    "WHERE view_gen = (SELECT view_gen FROM view_generations WHERE state = 'active' ORDER BY view_gen DESC LIMIT 1) "
+                    "ORDER BY in_degree DESC, sym_pk ASC LIMIT 1"
+                ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return row[0] if row else None
+
+
+def v2_health(cks: Path, argv: List[str]) -> Dict[str, Any]:
+    """Start `cks mcp --engine=v2` over stdio and query tools/list + code_workspace."""
+    client = StdioClient(cks, argv=argv)
+    try:
+        client.initialize()
+        tools = client.list_tools()
+        raw = client.call_raw("code_workspace", {"format": "json"})
+        if raw.get("isError"):
+            raise RuntimeError("code_workspace returned error")
+        ws = _parse_text_json(raw)
+    finally:
+        client.close()
+    stats = ws.get("stats") or {}
+    gen = ws.get("generation") or {}
+    view_gen = ws.get("view_gen") or 0
+    return {
+        "engine": "v2",
+        "status": "ok" if view_gen > 0 else "degraded",
+        "serviceable": bool(view_gen > 0),
+        "tools": len(tools),
+        "tool_names": tools,
+        "view_gen": view_gen,
+        "indexed_head": gen.get("CommitSHA") or gen.get("commit_sha") or "",
+        "files": stats.get("FileBlobs") or 0,
+        "symbols": stats.get("Symbols") or 0,
+        "edges": stats.get("Edges") or 0,
+        "vector_chunks": stats.get("VectorChunks") or 0,
+        "chunk_symbol_links": stats.get("ChunkSymbolLinks") or 0,
+    }
+
+
+def v2_smoke_queries(cks: Path, argv: List[str], symbol: Optional[str]) -> Dict[str, Any]:
+    """Run compact v2 smoke queries (code_locate + code_context) over stdio."""
+    out: Dict[str, Any] = {}
+    client = StdioClient(cks, argv=argv)
+    try:
+        client.initialize()
+        if symbol:
+            started = time.monotonic()
+            r = client.call_raw("code_locate", {"query": symbol, "format": "json"})
+            payload = _parse_text_json(r)
+            out["code_locate"] = {
+                "symbol": symbol,
+                "ok": not r.get("isError") and not payload.get("abstained"),
+                "ms": round((time.monotonic() - started) * 1000),
+                "matches": len(payload.get("matches") or []),
+            }
+            started = time.monotonic()
+            r = client.call_raw("code_context", {"query": symbol, "format": "json"})
+            payload = _parse_text_json(r)
+            out["code_context"] = {
+                "symbol": symbol,
+                "ok": not r.get("isError") and not payload.get("abstained"),
+                "ms": round((time.monotonic() - started) * 1000),
+                "core_symbols": len(payload.get("core_symbols") or []),
+                "used_tokens": payload.get("used_tokens") or 0,
+            }
+    finally:
+        client.close()
+    return out

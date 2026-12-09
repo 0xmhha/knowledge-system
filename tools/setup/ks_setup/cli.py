@@ -13,7 +13,17 @@ from pathlib import Path
 from typing import List, Optional
 
 from .pack import PATH_FLAGS
-from .options import DEFAULT_DIM, DEFAULT_MODEL, DEFAULT_OLLAMA, DEFAULT_PORT, Options, expand, slug
+from .options import (
+    DEFAULT_DIM,
+    DEFAULT_MODEL,
+    DEFAULT_OLLAMA,
+    DEFAULT_PORT,
+    HIGH_PRECISION_DIM,
+    HIGH_PRECISION_MODEL,
+    Options,
+    expand,
+    slug,
+)
 from .pipeline import Pipeline, new_run
 from .ui import PlainView, header_rows
 
@@ -25,6 +35,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--src", help="Git repository to index (asked for when omitted)")
     p.add_argument("--out", help="dataset directory, outside the source tree (default: ../knowledge-data/<name> beside the source)")
     p.add_argument("--name", help="MCP instance name (default: source directory name)")
+    p.add_argument("--engine", choices=["v1", "v2"], default="v1",
+                   help="storage/retrieval engine: v1 (separate graph+vector) or v2 (unified graph_v2.db) (default v1)")
     p.add_argument("--project-id", help="stable ID matching ontology/spec project_id (kept on rebuild)")
     p.add_argument("--semantic-store", help="aligned semantic SQLite store; never activated by this tool")
     p.add_argument("--ontology-mode", choices=["off", "baseline", "concept_text", "relations", "combined"], default="off")
@@ -33,11 +45,15 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--spec", help="source-relative spec YAML; requires the same project_id as the dataset")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"HTTP port written into the server config (default {DEFAULT_PORT})")
     p.add_argument("--graph-only", action="store_true", help="build only the graph index; no Ollama needed")
-    p.add_argument("--embedder", choices=["ollama", "mock"], default="ollama",
-                   help="embedding backend; mock produces a dataset that cannot answer semantic queries (default ollama)")
-    p.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama embedding model (default {DEFAULT_MODEL})")
-    p.add_argument("--embed-dim", type=int, default=DEFAULT_DIM, help=f"embedding dimension (default {DEFAULT_DIM})")
+    p.add_argument("--embedder", choices=["ollama", "mock", "hash"], default="ollama",
+                   help="embedding backend; mock/hash produce deterministic offline embeddings for testing (default ollama)")
+    p.add_argument("--model", default=DEFAULT_MODEL,
+                   help=f"Ollama embedding model (default {DEFAULT_MODEL}; recommended high-precision: {HIGH_PRECISION_MODEL} with --embed-dim {HIGH_PRECISION_DIM})")
+    p.add_argument("--embed-dim", type=int, default=DEFAULT_DIM,
+                   help=f"embedding dimension (default {DEFAULT_DIM}; recommended high-precision: {HIGH_PRECISION_DIM} with {HIGH_PRECISION_MODEL})")
     p.add_argument("--ollama-url", default=DEFAULT_OLLAMA, help=f"Ollama endpoint (default {DEFAULT_OLLAMA})")
+    p.add_argument("--max-git-commits", type=int, default=200,
+                   help="maximum recent git commits to ingest into v2 knowledge DAG (default 200)")
     p.add_argument("--source-mode", choices=["committed", "working-tree"], default="committed",
                    help="index the committed HEAD (reproducible) or include uncommitted edits (default committed)")
     p.add_argument("--version", dest="version_label", help="version label (default v<date>-<time>-<commit8>)")
@@ -81,10 +97,10 @@ def build_options(ns: argparse.Namespace, interactive: bool) -> Options:
     if not out_arg:
         out_arg = _ask("Dataset directory", default_out) if interactive else default_out
     bin_dir = expand(ns.bin_dir) if ns.bin_dir else None
-    return Options(src=src, out=expand(out_arg), name=name,
+    return Options(src=src, out=expand(out_arg), name=name, engine=ns.engine,
                    project_id=ns.project_id, semantic_store=expand(ns.semantic_store) if ns.semantic_store else None,
                    ontology_mode=ns.ontology_mode, ontology_budget_ms=ns.ontology_budget_ms, ontology=ns.ontology, spec=ns.spec, embedder=ns.embedder, model=ns.model,
-                   embed_dim=ns.embed_dim, ollama_url=ns.ollama_url, port=ns.port, version=ns.version_label,
+                   embed_dim=ns.embed_dim, ollama_url=ns.ollama_url, max_git_commits=ns.max_git_commits, port=ns.port, version=ns.version_label,
                    graph_only=ns.graph_only, source_mode=ns.source_mode, build=not (ns.no_build or bin_dir),
                    bin_dir=bin_dir, verify=not ns.no_verify, build_timeout=ns.build_timeout,
                    strict_embeddings=not ns.allow_missing_embeddings,

@@ -1,0 +1,1902 @@
+// Package typescript implements the TypeScript/JavaScript SPI LanguageFrontend,
+// OnDemandAnalyzer, and LanguageVerifier using go-tree-sitter (via
+// treesitter.Pool), tsconfig.json path alias & barrel re-export resolution,
+// deterministic safety/security rules, and optional SCIP/LSP Tier-B enrichment.
+package typescript
+
+import (
+	"context"
+	"fmt"
+	"iter"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	sitter "github.com/tree-sitter/go-tree-sitter"
+
+	"github.com/0xmhha/knowledge-system/internal/analysis/cfg"
+	"github.com/0xmhha/knowledge-system/internal/core/identity"
+	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/internal/core/spi"
+	"github.com/0xmhha/knowledge-system/internal/frontends/lspbridge"
+	"github.com/0xmhha/knowledge-system/internal/frontends/scipbridge"
+	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
+	tsscope "github.com/0xmhha/knowledge-system/internal/scope/typescript"
+)
+
+// Frontend implements spi.LanguageFrontend and spi.OnDemandAnalyzer for TS/JS.
+type Frontend struct {
+	pool      *treesitter.Pool
+	lspRouter *lspbridge.Router
+}
+
+// NewFrontend constructs a TypeScript/JavaScript Frontend backed by a shared
+// crash-isolated treesitter.Pool and lazy LRU LSP router.
+func NewFrontend() *Frontend {
+	return &Frontend{
+		pool:      treesitter.NewPool(treesitter.DefaultPoolOptions()),
+		lspRouter: lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions}),
+	}
+}
+
+// Close releases pooled Tree-sitter parsers and any active LSP sessions.
+func (f *Frontend) Close() {
+	if f == nil {
+		return
+	}
+	if f.pool != nil {
+		f.pool.Close()
+	}
+	if f.lspRouter != nil {
+		_ = f.lspRouter.Close()
+	}
+}
+
+// Language returns "ts".
+func (*Frontend) Language() string {
+	return identity.LangTS
+}
+
+// Extensions returns supported TypeScript and JavaScript extensions.
+func (*Frontend) Extensions() []string {
+	return []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+}
+
+// ExtractFast extracts Tier-A structural declarations (with full body spans),
+// direct calls, imports, barrel re-exports, and StmtFacts from a single file.
+func (f *Frontend) ExtractFast(ctx context.Context, file spi.ScopedFile, content []byte) (spi.FastUnit, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return spi.FastUnit{}, err
+	}
+	if file.Path == "" {
+		return spi.FastUnit{}, fmt.Errorf("frontends/typescript: empty file path")
+	}
+	if treesitter.IsMinifiedOrGenerated(file.Path, content) && isMinifiedOnly(file.Path, content) {
+		return spi.FastUnit{File: file, Package: file.Package}, nil
+	}
+
+	pf, err := f.parseOneFile(ctx, file, content)
+	if err != nil {
+		return spi.FastUnit{}, err
+	}
+	defer pf.close()
+
+	unit := spi.FastUnit{
+		File:           file,
+		Package:        pf.file.Package,
+		Imports:        pf.rawImports,
+		Symbols:        pf.symbols,
+		StmtFacts:      pf.stmtFacts,
+		UnresolvedRefs: pf.unresolved,
+	}
+
+	// Intra-file edges and structural import edges.
+	localIndex := map[string]*parsedFile{pf.file.Path: pf}
+	edges := resolveFileEdges(pf, localIndex, tsscope.TSConfig{}, nil)
+	unit.Edges = edges
+	return unit, nil
+}
+
+// Dependencies returns file -> imported/re-exported dependency file paths in scope.
+func (f *Frontend) Dependencies(ctx context.Context, scope spi.BuildScope) (map[string][]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tsCfg, _ := tsscope.ParseTSConfig(scope.Root)
+	inScope := make(map[string]spi.ScopedFile, len(scope.Files))
+	for _, sf := range scope.Files {
+		inScope[filepath.ToSlash(sf.Path)] = sf
+	}
+
+	deps := make(map[string][]string, len(scope.Files))
+	for _, sf := range scope.Files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rel := filepath.ToSlash(sf.Path)
+		content, err := readScopedContent(scope.Root, sf)
+		if err != nil {
+			continue
+		}
+		pf, err := f.parseOneFile(ctx, sf, content)
+		if err != nil {
+			continue
+		}
+		var fileDeps []string
+		seen := make(map[string]bool)
+		for _, imp := range pf.imports {
+			if resolved := resolveImportPath(rel, imp.source, tsCfg, inScope); resolved != "" && resolved != rel && !seen[resolved] {
+				seen[resolved] = true
+				fileDeps = append(fileDeps, resolved)
+			}
+		}
+		for _, re := range pf.reexports {
+			if resolved := resolveImportPath(rel, re.source, tsCfg, inScope); resolved != "" && resolved != rel && !seen[resolved] {
+				seen[resolved] = true
+				fileDeps = append(fileDeps, resolved)
+			}
+		}
+		pf.close()
+		sort.Strings(fileDeps)
+		deps[rel] = fileDeps
+	}
+	return deps, nil
+}
+
+// EnrichSemantic performs project-wide tsconfig alias resolution, barrel
+// re-export chaining, cross-file call/heritage resolution, deterministic rules
+// (UNAWAITED_PROMISE_RACE, TAINT_PROTOTYPE_POLLUTION_XSS), and optional
+// SCIP/LSP Tier-B enrichment.
+func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, changedFiles []string) (spi.SemanticUnit, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return spi.SemanticUnit{}, err
+	}
+
+	tsCfg, _ := tsscope.ParseTSConfig(scope.Root)
+	inScope := make(map[string]spi.ScopedFile, len(scope.Files))
+	for _, sf := range scope.Files {
+		inScope[filepath.ToSlash(sf.Path)] = sf
+	}
+
+	parsedList := make([]*parsedFile, 0, len(scope.Files))
+	defer func() {
+		for _, pf := range parsedList {
+			pf.close()
+		}
+	}()
+	parsedByPath := make(map[string]*parsedFile, len(scope.Files))
+	for _, sf := range scope.Files {
+		if err := ctx.Err(); err != nil {
+			return spi.SemanticUnit{}, err
+		}
+		content, err := readScopedContent(scope.Root, sf)
+		if err != nil {
+			return spi.SemanticUnit{}, fmt.Errorf("frontends/typescript: read %s: %w", sf.Path, err)
+		}
+		if treesitter.IsMinifiedOrGenerated(sf.Path, content) && isMinifiedOnly(sf.Path, content) {
+			continue
+		}
+		pf, err := f.parseOneFile(ctx, sf, content)
+		if err != nil {
+			return spi.SemanticUnit{}, err
+		}
+		parsedList = append(parsedList, pf)
+		parsedByPath[pf.file.Path] = pf
+	}
+
+	var changedSet map[string]bool
+	if len(changedFiles) > 0 {
+		changedSet = make(map[string]bool, len(changedFiles))
+		for _, cf := range changedFiles {
+			changedSet[filepath.ToSlash(cf)] = true
+		}
+	}
+
+	// Build project-wide async function index for UNAWAITED_PROMISE_RACE.
+	asyncIdx := buildAsyncIndex(parsedList)
+
+	// Optional Tier-B SCIP overlay if <root>/index.scip exists.
+	var scipUnit *spi.SemanticUnit
+	scipPath := filepath.Join(scope.Root, "index.scip")
+	if info, err := os.Stat(scipPath); err == nil && !info.IsDir() {
+		if u, err := scipbridge.ImportSCIPFile(scipPath, scope); err == nil {
+			scipUnit = &u
+		}
+	}
+
+	unit := spi.SemanticUnit{
+		Language:     identity.LangTS,
+		ConfigID:     scope.ConfigID,
+		Dependencies: make(map[string][]string),
+	}
+
+	pkgSet := make(map[string]bool)
+	outsideSyms := make(map[string]model.Symbol)
+	symSet := make(map[string]model.Symbol)
+	var allEdges []spi.EdgeSpec
+
+	for _, pf := range parsedList {
+		if pf.file.Package != "" {
+			pkgSet[pf.file.Package] = true
+		}
+		if len(changedSet) > 0 && !changedSet[pf.file.Path] {
+			continue
+		}
+		for _, s := range pf.symbols {
+			symSet[s.SymbolID] = s
+		}
+		edges := resolveFileEdges(pf, parsedByPath, tsCfg, outsideSyms)
+		allEdges = append(allEdges, edges...)
+		unit.StmtFacts = append(unit.StmtFacts, pf.stmtFacts...)
+		unit.UnresolvedRefs = append(unit.UnresolvedRefs, pf.unresolved...)
+	}
+
+	// Optional SCIP Tier-B enrichment overlay.
+	if scipUnit != nil {
+		scipSymsByID := make(map[string]model.Symbol, len(scipUnit.Symbols))
+		for _, s := range scipUnit.Symbols {
+			scipSymsByID[s.SymbolID] = s
+		}
+		for id, sym := range symSet {
+			if ss, ok := scipSymsByID[id]; ok {
+				sym.Provenance = spi.TierCompilerVerified
+				if sym.Signature == "" && ss.Signature != "" {
+					sym.Signature = ss.Signature
+				}
+				symSet[id] = sym
+			}
+		}
+		for _, e := range scipUnit.Edges {
+			if len(changedSet) > 0 {
+				if srcSym, ok := symSet[e.SrcSymbolID]; !ok || !changedSet[srcSym.FilePath] {
+					continue
+				}
+			}
+			allEdges = append(allEdges, e)
+		}
+	}
+
+	// Deterministic static rules.
+	unit.Findings = runTypeScriptRules(parsedList, changedSet, asyncIdx)
+
+	for _, s := range symSet {
+		unit.Symbols = append(unit.Symbols, s)
+	}
+	for id, osym := range outsideSyms {
+		if _, exists := symSet[id]; !exists {
+			unit.Symbols = append(unit.Symbols, osym)
+		}
+	}
+	sort.Slice(unit.Symbols, func(i, j int) bool {
+		return unit.Symbols[i].SymbolID < unit.Symbols[j].SymbolID
+	})
+
+	unit.Edges = dedupSortEdges(allEdges)
+	for p := range pkgSet {
+		unit.Packages = append(unit.Packages, p)
+	}
+	sort.Strings(unit.Packages)
+
+	depsMap, err := f.Dependencies(ctx, scope)
+	if err == nil {
+		unit.Dependencies = depsMap
+	}
+	return unit, nil
+}
+
+// --- OnDemandAnalyzer ---
+
+// BuildCFG constructs an intraprocedural CFG for a TypeScript/JavaScript snippet.
+func (*Frontend) BuildCFG(src []byte, startLine int) (*spi.CFG, error) {
+	return cfg.BuildStructuralCFG("ts", src, startLine)
+}
+
+// ReachingDefs computes intraprocedural reaching definitions on c.
+func (*Frontend) ReachingDefs(c *spi.CFG) (*spi.DefUseResult, error) {
+	return cfg.ReachingDefs(c), nil
+}
+
+// AnalyzeSafetyLiveness runs deterministic TypeScript safety/liveness/security
+// rules on src and returns matching DiagnosticFindings.
+func (f *Frontend) AnalyzeSafetyLiveness(ctx context.Context, sym spi.SymbolRef, src []byte, _ []spi.StmtFact) ([]spi.DiagnosticFinding, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sf := spi.ScopedFile{
+		Path:     sym.FilePath,
+		Language: identity.LangTS,
+		Layer:    model.LayerProduction,
+	}
+	if sf.Path == "" {
+		sf.Path = "snippet.ts"
+	}
+	pf, err := f.parseOneFile(ctx, sf, src)
+	if err != nil {
+		return nil, err
+	}
+	defer pf.close()
+	asyncIdx := buildAsyncIndex([]*parsedFile{pf})
+	findings := runTypeScriptRules([]*parsedFile{pf}, nil, asyncIdx)
+	if sym.StartLine > 1 {
+		for i := range findings {
+			findings[i].FileLine += sym.StartLine - 1
+		}
+	}
+	return findings, nil
+}
+
+// --- LanguageVerifier ---
+
+// Verifier implements spi.LanguageVerifier independently for TypeScript/JS.
+type Verifier struct {
+	fe *Frontend
+}
+
+// NewVerifier returns a TypeScript LanguageVerifier.
+func NewVerifier() *Verifier {
+	return &Verifier{fe: NewFrontend()}
+}
+
+// Language returns "ts".
+func (*Verifier) Language() string {
+	return identity.LangTS
+}
+
+// ComputeTruth independently parses scope and yields TruthFacts for all
+// declarations and resolved static/cross-file calls.
+func (v *Verifier) ComputeTruth(ctx context.Context, scope spi.BuildScope) (iter.Seq[spi.TruthFact], error) {
+	unit, err := v.fe.EnrichSemantic(ctx, scope, nil)
+	if err != nil {
+		return nil, err
+	}
+	var facts []spi.TruthFact
+	for _, s := range unit.Symbols {
+		if s.Layer == model.LayerOutside || s.Kind == "module" {
+			continue
+		}
+		facts = append(facts, spi.TruthFact{
+			Kind:     spi.TruthFactDecl,
+			SymbolID: s.SymbolID,
+			DeclKind: s.Kind,
+			FilePath: s.FilePath,
+			Line:     s.StartLine,
+			EndLine:  s.EndLine,
+			Layer:    s.Layer,
+		})
+	}
+	symByID := make(map[string]model.Symbol, len(unit.Symbols))
+	for _, s := range unit.Symbols {
+		symByID[s.SymbolID] = s
+	}
+	for _, e := range unit.Edges {
+		if e.KindID != model.EdgeCalls {
+			continue
+		}
+		srcSym := symByID[e.SrcSymbolID]
+		dstSym := symByID[e.DstSymbolID]
+		kind := spi.TruthFactStaticCall
+		if dstSym.Layer == model.LayerOutside {
+			kind = spi.TruthFactOutsideCall
+		}
+		facts = append(facts, spi.TruthFact{
+			Kind:     kind,
+			SymbolID: e.SrcSymbolID,
+			TargetID: e.DstSymbolID,
+			FilePath: srcSym.FilePath,
+			Line:     e.Line,
+			Layer:    srcSym.Layer,
+			EdgeKind: e.KindID,
+		})
+	}
+	return func(yield func(spi.TruthFact) bool) {
+		for _, f := range facts {
+			if !yield(f) {
+				return
+			}
+		}
+	}, nil
+}
+
+// --- Internal CST representation & parser ---
+
+type importSpec struct {
+	source    string
+	defaultAs string
+	nsAs      string
+	named     map[string]string // localName -> exportedName
+}
+
+type reexportSpec struct {
+	source string
+	star   bool
+	named  map[string]string // exportedName -> originalNameInSource
+}
+
+type callSite struct {
+	callee string
+	line   int
+}
+
+type heritageRef struct {
+	kind       model.EdgeKindID // EdgeExtends or EdgeImplements
+	targetName string
+	line       int
+}
+
+type parsedFunc struct {
+	sym                      model.Symbol
+	isAsync                  bool
+	returnsPromise           bool
+	params                   []string
+	bodyNode                 *sitter.Node
+	calls                    []callSite
+	varTypes                 map[string]string // varName -> ClassName
+	fieldWrites              []callSite        // callee field = fieldName
+	callTargetsByLineAndName map[string]string // "line|callee" -> resolved Target SymbolID
+}
+
+type parsedFile struct {
+	file          spi.ScopedFile
+	langPrefix    string // "ts" or "js"
+	src           []byte
+	tree          *sitter.Tree // closed immediately after parsing? No, rules walk bodyNode, so keep until EnrichSemantic finishes OR parse synchronously in Callback!
+	root          *sitter.Node
+	moduleSymID   string
+	symbols       []model.Symbol
+	declByName    map[string]model.Symbol
+	exports       map[string]string // exportedName -> localName
+	defaultExp    string
+	imports       []importSpec
+	rawImports    []string
+	reexports     []reexportSpec
+	functions     []*parsedFunc
+	classHeritage map[string][]heritageRef // classSymID -> heritage
+	stmtFacts     []spi.StmtFactSpec
+	unresolved    []spi.UnresolvedRefSpec
+}
+
+func (f *Frontend) parseOneFile(ctx context.Context, sf spi.ScopedFile, content []byte) (*parsedFile, error) {
+	rel := filepath.ToSlash(sf.Path)
+	sf.Path = rel
+	if sf.Layer == "" {
+		sf.Layer = model.LayerProduction
+	}
+
+	grammar, langPrefix := grammarForPath(rel)
+	// Note: parseOneFile keeps tree alive ONLY if caller needs rules, wait — better:
+	// we can run rules inside ParseWith OR close trees after EnrichSemantic!
+	// Wait: to guarantee zero C-memory leaks even on errors, let's copy tree-less data
+	// for ExtractFast/Dependencies, OR let parsedFile hold tree with a helper Close()
+	// called via defer inside EnrichSemantic! Let's check: ParseWith is safer for ExtractFast,
+	// and for EnrichSemantic we only keep trees when running rules? Even simpler:
+	// run checkUnawaitedPromises / checkTaint inside ParseWith for each file AFTER
+	// collecting project-wide asyncIdx, OR parse via pool.Parse + defer tree.Close()!
+	// Wait: let's look at ExtractFast & Dependencies: they don't need tree after return.
+	// Using pool.Parse + defer tree.Close() inside ExtractFast/Dependencies and inside
+	// EnrichSemantic (closing all trees via defer) is completely leak-free AND panics are
+	// isolated in pool! Wait: what if `tree` is returned from `pool.Parse`? `pool.Parse`
+	// isolates C parsing panics! And `EnrichSemantic` defers `pf.close()`.
+	tree, err := f.pool.Parse(ctx, grammar, content)
+	if err != nil {
+		return nil, err
+	}
+
+	pf := &parsedFile{
+		file:          sf,
+		langPrefix:    langPrefix,
+		src:           content,
+		tree:          tree,
+		root:          tree.RootNode(),
+		declByName:    make(map[string]model.Symbol),
+		exports:       make(map[string]string),
+		classHeritage: make(map[string][]heritageRef),
+	}
+
+	// Module symbol spanning the whole file.
+	totalLines := countLines(content)
+	pf.moduleSymID = identity.Format(identity.Parts{
+		Lang:       langPrefix,
+		ModuleID:   rel,
+		SymbolPath: "<module>",
+	})
+	modSym := model.Symbol{
+		SymbolID:      pf.moduleSymID,
+		Language:      langPrefix,
+		Kind:          "module",
+		LangKind:      "Module",
+		Name:          filepath.Base(rel),
+		SimpleName:    filepath.Base(rel),
+		QualifiedName: rel,
+		FilePath:      rel,
+		StartLine:     1,
+		EndLine:       totalLines,
+		StartByte:     0,
+		EndByte:       len(content),
+		Layer:         sf.Layer,
+		Provenance:    spi.TierASTStructural,
+		IsReachable:   true,
+	}
+	pf.symbols = append(pf.symbols, modSym)
+
+	pf.extractProgram()
+	return pf, nil
+}
+
+func (pf *parsedFile) close() {
+	if pf != nil && pf.tree != nil {
+		pf.tree.Close()
+		pf.tree = nil
+		pf.root = nil
+	}
+}
+
+func (pf *parsedFile) extractProgram() {
+	if pf.root == nil {
+		return
+	}
+	seenSym := map[string]bool{pf.moduleSymID: true}
+	addSym := func(s model.Symbol) {
+		if seenSym[s.SymbolID] {
+			return
+		}
+		seenSym[s.SymbolID] = true
+		pf.symbols = append(pf.symbols, s)
+		pf.declByName[s.SimpleName] = s
+	}
+
+	for i := uint(0); i < pf.root.ChildCount(); i++ {
+		ch := pf.root.Child(i)
+		if ch == nil {
+			continue
+		}
+		pf.extractTopLevelNode(ch, false, ch, addSym)
+	}
+}
+
+func (pf *parsedFile) extractTopLevelNode(
+	node *sitter.Node,
+	exported bool,
+	spanNode *sitter.Node,
+	addSym func(model.Symbol),
+) {
+	switch node.Kind() {
+	case "import_statement":
+		pf.parseImportStatement(node)
+
+	case "export_statement":
+		pf.parseExportStatement(node, addSym)
+
+	case "function_declaration", "generator_function_declaration":
+		nameNode := node.ChildByFieldName("name")
+		if nameNode == nil {
+			return
+		}
+		name := nodeSlice(nameNode, pf.src)
+		if exported {
+			pf.exports[name] = name
+		}
+		pf.addCallableSymbol(name, "", node, spanNode, exported, addSym)
+
+	case "class_declaration", "abstract_class_declaration":
+		nameNode := node.ChildByFieldName("name")
+		if nameNode == nil {
+			return
+		}
+		clsName := nodeSlice(nameNode, pf.src)
+		if exported {
+			pf.exports[clsName] = clsName
+		}
+		clsID := pf.makeSymbolID(clsName)
+		sl, el, sb, eb := spanOf(spanNode)
+		addSym(model.Symbol{
+			SymbolID:      clsID,
+			Language:      pf.langPrefix,
+			Kind:          "type",
+			LangKind:      "Class",
+			Name:          clsName,
+			SimpleName:    clsName,
+			QualifiedName: pf.file.Path + ":" + clsName,
+			FilePath:      pf.file.Path,
+			StartLine:     sl,
+			EndLine:       el,
+			StartByte:     sb,
+			EndByte:       eb,
+			Layer:         pf.file.Layer,
+			Visibility:    visibilityStr(exported),
+			Signature:     firstLineSig(node, pf.src),
+			Provenance:    spi.TierASTStructural,
+			IsReachable:   true,
+		})
+		pf.extractClassHeritage(clsID, node)
+		if body := node.ChildByFieldName("body"); body != nil {
+			pf.extractClassMembers(clsName, clsID, body, addSym)
+		}
+
+	case "interface_declaration":
+		nameNode := node.ChildByFieldName("name")
+		if nameNode == nil {
+			return
+		}
+		name := nodeSlice(nameNode, pf.src)
+		if exported {
+			pf.exports[name] = name
+		}
+		sl, el, sb, eb := spanOf(spanNode)
+		ifaceID := pf.makeSymbolID(name)
+		addSym(model.Symbol{
+			SymbolID:      ifaceID,
+			Language:      pf.langPrefix,
+			Kind:          "interface",
+			LangKind:      "Interface",
+			Name:          name,
+			SimpleName:    name,
+			QualifiedName: pf.file.Path + ":" + name,
+			FilePath:      pf.file.Path,
+			StartLine:     sl,
+			EndLine:       el,
+			StartByte:     sb,
+			EndByte:       eb,
+			Layer:         pf.file.Layer,
+			Visibility:    visibilityStr(exported),
+			Signature:     firstLineSig(node, pf.src),
+			Provenance:    spi.TierASTStructural,
+			IsReachable:   true,
+		})
+		if body := node.ChildByFieldName("body"); body != nil {
+			pf.extractInterfaceMembers(name, body, addSym)
+		}
+
+	case "type_alias_declaration":
+		nameNode := node.ChildByFieldName("name")
+		if nameNode == nil {
+			return
+		}
+		name := nodeSlice(nameNode, pf.src)
+		if exported {
+			pf.exports[name] = name
+		}
+		sl, el, sb, eb := spanOf(spanNode)
+		addSym(model.Symbol{
+			SymbolID:      pf.makeSymbolID(name),
+			Language:      pf.langPrefix,
+			Kind:          "type",
+			LangKind:      "TypeAlias",
+			Name:          name,
+			SimpleName:    name,
+			QualifiedName: pf.file.Path + ":" + name,
+			FilePath:      pf.file.Path,
+			StartLine:     sl,
+			EndLine:       el,
+			StartByte:     sb,
+			EndByte:       eb,
+			Layer:         pf.file.Layer,
+			Visibility:    visibilityStr(exported),
+			Signature:     firstLineSig(node, pf.src),
+			Provenance:    spi.TierASTStructural,
+			IsReachable:   true,
+		})
+
+	case "enum_declaration":
+		nameNode := node.ChildByFieldName("name")
+		if nameNode == nil {
+			return
+		}
+		name := nodeSlice(nameNode, pf.src)
+		if exported {
+			pf.exports[name] = name
+		}
+		sl, el, sb, eb := spanOf(spanNode)
+		addSym(model.Symbol{
+			SymbolID:      pf.makeSymbolID(name),
+			Language:      pf.langPrefix,
+			Kind:          "type",
+			LangKind:      "Enum",
+			Name:          name,
+			SimpleName:    name,
+			QualifiedName: pf.file.Path + ":" + name,
+			FilePath:      pf.file.Path,
+			StartLine:     sl,
+			EndLine:       el,
+			StartByte:     sb,
+			EndByte:       eb,
+			Layer:         pf.file.Layer,
+			Visibility:    visibilityStr(exported),
+			Signature:     firstLineSig(node, pf.src),
+			Provenance:    spi.TierASTStructural,
+			IsReachable:   true,
+		})
+
+	case "lexical_declaration", "variable_declaration":
+		for i := uint(0); i < node.ChildCount(); i++ {
+			decl := node.Child(i)
+			if decl == nil || decl.Kind() != "variable_declarator" {
+				continue
+			}
+			nameNode := decl.ChildByFieldName("name")
+			valNode := decl.ChildByFieldName("value")
+			if nameNode == nil || nameNode.Kind() != "identifier" {
+				continue
+			}
+			name := nodeSlice(nameNode, pf.src)
+			if exported {
+				pf.exports[name] = name
+			}
+			if valNode != nil && (valNode.Kind() == "arrow_function" || valNode.Kind() == "function_expression") {
+				pf.addCallableSymbol(name, "", valNode, spanNode, exported, addSym)
+			} else {
+				sl, el, sb, eb := spanOf(spanNode)
+				addSym(model.Symbol{
+					SymbolID:      pf.makeSymbolID(name),
+					Language:      pf.langPrefix,
+					Kind:          "constant",
+					LangKind:      "Variable",
+					Name:          name,
+					SimpleName:    name,
+					QualifiedName: pf.file.Path + ":" + name,
+					FilePath:      pf.file.Path,
+					StartLine:     sl,
+					EndLine:       el,
+					StartByte:     sb,
+					EndByte:       eb,
+					Layer:         pf.file.Layer,
+					Visibility:    visibilityStr(exported),
+					Signature:     firstLineSig(node, pf.src),
+					Provenance:    spi.TierASTStructural,
+					IsReachable:   true,
+				})
+			}
+		}
+	}
+}
+
+func (pf *parsedFile) addCallableSymbol(
+	name string,
+	className string,
+	fnNode *sitter.Node,
+	spanNode *sitter.Node,
+	exported bool,
+	addSym func(model.Symbol),
+) {
+	symPath := name
+	langKind := "Function"
+	if className != "" {
+		symPath = className + "." + name
+		langKind = "Method"
+	}
+	symID := pf.makeSymbolID(symPath)
+	sl, el, sb, eb := spanOf(spanNode)
+	isAsync := hasAsyncModifier(fnNode, pf.src)
+	retType := ""
+	if rt := fnNode.ChildByFieldName("return_type"); rt != nil {
+		retType = nodeSlice(rt, pf.src)
+	}
+	returnsPromise := isAsync || strings.Contains(retType, "Promise<") || strings.Contains(retType, "Promise ")
+
+	sym := model.Symbol{
+		SymbolID:      symID,
+		Language:      pf.langPrefix,
+		Kind:          "callable",
+		LangKind:      langKind,
+		Name:          name,
+		SimpleName:    name,
+		QualifiedName: pf.file.Path + ":" + symPath,
+		FilePath:      pf.file.Path,
+		StartLine:     sl,
+		EndLine:       el,
+		StartByte:     sb,
+		EndByte:       eb,
+		Layer:         pf.file.Layer,
+		Visibility:    visibilityStr(exported),
+		Signature:     firstLineSig(spanNode, pf.src),
+		SearchTokens:  strings.ReplaceAll(symPath, ".", " "),
+		Provenance:    spi.TierASTStructural,
+		IsReachable:   true,
+	}
+	addSym(sym)
+	if className != "" {
+		pf.declByName[symPath] = sym
+	}
+
+	bodyNode := fnNode.ChildByFieldName("body")
+	params, paramTypes := extractParamsAndTypes(fnNode, pf.src)
+	pfunc := &parsedFunc{
+		sym:                      sym,
+		isAsync:                  isAsync,
+		returnsPromise:           returnsPromise,
+		params:                   params,
+		bodyNode:                 bodyNode,
+		varTypes:                 paramTypes,
+		callTargetsByLineAndName: make(map[string]string),
+	}
+	if bodyNode != nil {
+		pf.scanFuncBody(pfunc, bodyNode)
+	}
+	pf.functions = append(pf.functions, pfunc)
+}
+
+func (pf *parsedFile) scanFuncBody(pfunc *parsedFunc, body *sitter.Node) {
+	ord := 0
+	var walk func(n *sitter.Node, parentOrd int, flags uint32)
+	walk = func(n *sitter.Node, parentOrd int, flags uint32) {
+		if n == nil {
+			return
+		}
+		if n != body && isFunctionNodeKind(n.Kind()) {
+			return
+		}
+		curOrd := parentOrd
+		curFlags := flags
+		line := int(n.StartPosition().Row) + 1
+		endLine := int(n.EndPosition().Row) + 1
+
+		switch n.Kind() {
+		case "if_statement":
+			ord++
+			curOrd = ord
+			pf.stmtFacts = append(pf.stmtFacts, spi.StmtFactSpec{
+				OwnerSymbolID: pfunc.sym.SymbolID,
+				StmtOrd:       curOrd,
+				ParentOrd:     parentOrd,
+				FactKind:      model.FactIf,
+				StartLine:     line,
+				EndLine:       endLine,
+				Flags:         flags,
+			})
+		case "for_statement", "for_in_statement", "while_statement", "do_statement":
+			ord++
+			curOrd = ord
+			curFlags |= model.FactFlagInLoop
+			pf.stmtFacts = append(pf.stmtFacts, spi.StmtFactSpec{
+				OwnerSymbolID: pfunc.sym.SymbolID,
+				StmtOrd:       curOrd,
+				ParentOrd:     parentOrd,
+				FactKind:      model.FactLoop,
+				StartLine:     line,
+				EndLine:       endLine,
+				Flags:         curFlags,
+			})
+		case "return_statement":
+			ord++
+			pf.stmtFacts = append(pf.stmtFacts, spi.StmtFactSpec{
+				OwnerSymbolID: pfunc.sym.SymbolID,
+				StmtOrd:       ord,
+				ParentOrd:     parentOrd,
+				FactKind:      model.FactJumpReturn,
+				StartLine:     line,
+				EndLine:       endLine,
+				Flags:         flags,
+			})
+		case "variable_declarator":
+			nameNode := n.ChildByFieldName("name")
+			valNode := n.ChildByFieldName("value")
+			if nameNode != nil && nameNode.Kind() == "identifier" && valNode != nil {
+				vname := nodeSlice(nameNode, pf.src)
+				if valNode.Kind() == "new_expression" {
+					if ctor := valNode.ChildByFieldName("constructor"); ctor != nil {
+						pfunc.varTypes[vname] = nodeSlice(ctor, pf.src)
+					}
+				}
+			}
+		case "assignment_expression":
+			left := n.ChildByFieldName("left")
+			if left != nil && left.Kind() == "member_expression" {
+				obj := left.ChildByFieldName("object")
+				prop := left.ChildByFieldName("property")
+				if obj != nil && prop != nil {
+					objName := nodeSlice(obj, pf.src)
+					propName := nodeSlice(prop, pf.src)
+					pfunc.fieldWrites = append(pfunc.fieldWrites, callSite{
+						callee: objName + "." + propName,
+						line:   line,
+					})
+					ord++
+					pf.stmtFacts = append(pf.stmtFacts, spi.StmtFactSpec{
+						OwnerSymbolID: pfunc.sym.SymbolID,
+						StmtOrd:       ord,
+						ParentOrd:     parentOrd,
+						FactKind:      model.FactFieldWrite,
+						StartLine:     line,
+						EndLine:       endLine,
+						Flags:         flags,
+						MetaTag:       propName,
+					})
+				}
+			}
+		case "call_expression":
+			callee := extractCalleeText(n.ChildByFieldName("function"), pf.src)
+			if callee != "" {
+				pfunc.calls = append(pfunc.calls, callSite{callee: callee, line: line})
+				ord++
+				pf.stmtFacts = append(pf.stmtFacts, spi.StmtFactSpec{
+					OwnerSymbolID: pfunc.sym.SymbolID,
+					StmtOrd:       ord,
+					ParentOrd:     parentOrd,
+					FactKind:      model.FactCallSite,
+					StartLine:     line,
+					EndLine:       endLine,
+					Flags:         flags,
+					MetaTag:       callee,
+				})
+			}
+		}
+
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i), curOrd, curFlags)
+		}
+	}
+	walk(body, 0, 0)
+}
+
+func (pf *parsedFile) extractClassHeritage(clsID string, clsNode *sitter.Node) {
+	line := int(clsNode.StartPosition().Row) + 1
+	for i := uint(0); i < clsNode.ChildCount(); i++ {
+		ch := clsNode.Child(i)
+		if ch == nil || ch.Kind() != "class_heritage" {
+			continue
+		}
+		for j := uint(0); j < ch.ChildCount(); j++ {
+			clause := ch.Child(j)
+			if clause == nil {
+				continue
+			}
+			switch clause.Kind() {
+			case "extends_clause":
+				if val := clause.ChildByFieldName("value"); val != nil {
+					pf.classHeritage[clsID] = append(pf.classHeritage[clsID], heritageRef{
+						kind:       model.EdgeExtends,
+						targetName: stripGenericArgs(nodeSlice(val, pf.src)),
+						line:       line,
+					})
+				} else {
+					for k := uint(0); k < clause.ChildCount(); k++ {
+						sub := clause.Child(k)
+						if sub != nil && (sub.Kind() == "identifier" || sub.Kind() == "type_identifier") {
+							pf.classHeritage[clsID] = append(pf.classHeritage[clsID], heritageRef{
+								kind:       model.EdgeExtends,
+								targetName: nodeSlice(sub, pf.src),
+								line:       line,
+							})
+						}
+					}
+				}
+			case "implements_clause":
+				for k := uint(0); k < clause.ChildCount(); k++ {
+					sub := clause.Child(k)
+					if sub != nil && (sub.Kind() == "type_identifier" || sub.Kind() == "identifier" || sub.Kind() == "generic_type") {
+						pf.classHeritage[clsID] = append(pf.classHeritage[clsID], heritageRef{
+							kind:       model.EdgeImplements,
+							targetName: stripGenericArgs(nodeSlice(sub, pf.src)),
+							line:       line,
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func (pf *parsedFile) extractClassMembers(clsName, clsID string, body *sitter.Node, addSym func(model.Symbol)) {
+	for i := uint(0); i < body.ChildCount(); i++ {
+		mem := body.Child(i)
+		if mem == nil {
+			continue
+		}
+		switch mem.Kind() {
+		case "method_definition":
+			nameNode := mem.ChildByFieldName("name")
+			if nameNode == nil {
+				continue
+			}
+			mName := nodeSlice(nameNode, pf.src)
+			pf.addCallableSymbol(mName, clsName, mem, mem, true, addSym)
+		case "public_field_definition", "field_definition", "property_signature":
+			nameNode := mem.ChildByFieldName("name")
+			if nameNode == nil {
+				continue
+			}
+			fName := nodeSlice(nameNode, pf.src)
+			sl, el, sb, eb := spanOf(mem)
+			fPath := clsName + "." + fName
+			sym := model.Symbol{
+				SymbolID:      pf.makeSymbolID(fPath),
+				Language:      pf.langPrefix,
+				Kind:          "field",
+				LangKind:      "Field",
+				Name:          fName,
+				SimpleName:    fName,
+				QualifiedName: pf.file.Path + ":" + fPath,
+				FilePath:      pf.file.Path,
+				StartLine:     sl,
+				EndLine:       el,
+				StartByte:     sb,
+				EndByte:       eb,
+				Layer:         pf.file.Layer,
+				Signature:     firstLineSig(mem, pf.src),
+				Provenance:    spi.TierASTStructural,
+				IsReachable:   true,
+			}
+			addSym(sym)
+			pf.declByName[fPath] = sym
+			_ = clsID
+		}
+	}
+}
+
+func (pf *parsedFile) extractInterfaceMembers(ifaceName string, body *sitter.Node, addSym func(model.Symbol)) {
+	for i := uint(0); i < body.ChildCount(); i++ {
+		mem := body.Child(i)
+		if mem == nil {
+			continue
+		}
+		if mem.Kind() == "property_signature" || mem.Kind() == "method_signature" {
+			nameNode := mem.ChildByFieldName("name")
+			if nameNode == nil {
+				continue
+			}
+			mName := nodeSlice(nameNode, pf.src)
+			sl, el, sb, eb := spanOf(mem)
+			mPath := ifaceName + "." + mName
+			kind := "field"
+			langKind := "Property"
+			if mem.Kind() == "method_signature" {
+				kind = "callable"
+				langKind = "MethodSignature"
+			}
+			sym := model.Symbol{
+				SymbolID:      pf.makeSymbolID(mPath),
+				Language:      pf.langPrefix,
+				Kind:          kind,
+				LangKind:      langKind,
+				Name:          mName,
+				SimpleName:    mName,
+				QualifiedName: pf.file.Path + ":" + mPath,
+				FilePath:      pf.file.Path,
+				StartLine:     sl,
+				EndLine:       el,
+				StartByte:     sb,
+				EndByte:       eb,
+				Layer:         pf.file.Layer,
+				Signature:     firstLineSig(mem, pf.src),
+				Provenance:    spi.TierASTStructural,
+				IsReachable:   true,
+			}
+			addSym(sym)
+			pf.declByName[mPath] = sym
+		}
+	}
+}
+
+func (pf *parsedFile) parseImportStatement(node *sitter.Node) {
+	srcNode := node.ChildByFieldName("source")
+	if srcNode == nil {
+		return
+	}
+	source := unquoteString(nodeSlice(srcNode, pf.src))
+	if source == "" {
+		return
+	}
+	pf.rawImports = append(pf.rawImports, source)
+	imp := importSpec{
+		source: source,
+		named:  make(map[string]string),
+	}
+	for i := uint(0); i < node.ChildCount(); i++ {
+		ch := node.Child(i)
+		if ch == nil || ch.Kind() != "import_clause" {
+			continue
+		}
+		for j := uint(0); j < ch.ChildCount(); j++ {
+			sub := ch.Child(j)
+			if sub == nil {
+				continue
+			}
+			switch sub.Kind() {
+			case "identifier":
+				imp.defaultAs = nodeSlice(sub, pf.src)
+			case "namespace_import":
+				for k := uint(0); k < sub.ChildCount(); k++ {
+					id := sub.Child(k)
+					if id != nil && id.Kind() == "identifier" {
+						imp.nsAs = nodeSlice(id, pf.src)
+					}
+				}
+			case "named_imports":
+				for k := uint(0); k < sub.ChildCount(); k++ {
+					spec := sub.Child(k)
+					if spec == nil || spec.Kind() != "import_specifier" {
+						continue
+					}
+					orig := spec.ChildByFieldName("name")
+					alias := spec.ChildByFieldName("alias")
+					if orig == nil {
+						continue
+					}
+					origName := nodeSlice(orig, pf.src)
+					localName := origName
+					if alias != nil {
+						localName = nodeSlice(alias, pf.src)
+					}
+					imp.named[localName] = origName
+				}
+			}
+		}
+	}
+	pf.imports = append(pf.imports, imp)
+}
+
+func (pf *parsedFile) parseExportStatement(node *sitter.Node, addSym func(model.Symbol)) {
+	if decl := node.ChildByFieldName("declaration"); decl != nil {
+		pf.extractTopLevelNode(decl, true, node, addSym)
+		return
+	}
+	srcNode := node.ChildByFieldName("source")
+	if srcNode != nil {
+		source := unquoteString(nodeSlice(srcNode, pf.src))
+		if source != "" {
+			pf.rawImports = append(pf.rawImports, source)
+			re := reexportSpec{
+				source: source,
+				named:  make(map[string]string),
+			}
+			hasStar := false
+			for i := uint(0); i < node.ChildCount(); i++ {
+				ch := node.Child(i)
+				if ch == nil {
+					continue
+				}
+				if ch.Kind() == "*" || nodeSlice(ch, pf.src) == "*" {
+					hasStar = true
+				}
+				if ch.Kind() == "export_clause" {
+					for j := uint(0); j < ch.ChildCount(); j++ {
+						spec := ch.Child(j)
+						if spec == nil || spec.Kind() != "export_specifier" {
+							continue
+						}
+						orig := spec.ChildByFieldName("name")
+						alias := spec.ChildByFieldName("alias")
+						if orig == nil {
+							continue
+						}
+						origName := nodeSlice(orig, pf.src)
+						expName := origName
+						if alias != nil {
+							expName = nodeSlice(alias, pf.src)
+						}
+						re.named[expName] = origName
+					}
+				}
+			}
+			re.star = hasStar
+			pf.reexports = append(pf.reexports, re)
+		}
+		return
+	}
+
+	// Local `export { foo, bar as baz }` or `export default foo`.
+	isDefault := strings.HasPrefix(strings.TrimSpace(nodeSlice(node, pf.src)), "export default")
+	for i := uint(0); i < node.ChildCount(); i++ {
+		ch := node.Child(i)
+		if ch == nil {
+			continue
+		}
+		if isDefault {
+			if ch.Kind() == "function_declaration" || ch.Kind() == "class_declaration" ||
+				ch.Kind() == "function_expression" || ch.Kind() == "arrow_function" {
+				pf.extractTopLevelNode(ch, true, node, addSym)
+				return
+			}
+			if ch.Kind() == "identifier" {
+				pf.defaultExp = nodeSlice(ch, pf.src)
+				return
+			}
+		}
+		if ch.Kind() == "export_clause" {
+			for j := uint(0); j < ch.ChildCount(); j++ {
+				spec := ch.Child(j)
+				if spec == nil || spec.Kind() != "export_specifier" {
+					continue
+				}
+				orig := spec.ChildByFieldName("name")
+				alias := spec.ChildByFieldName("alias")
+				if orig == nil {
+					continue
+				}
+				origName := nodeSlice(orig, pf.src)
+				expName := origName
+				if alias != nil {
+					expName = nodeSlice(alias, pf.src)
+				}
+				pf.exports[expName] = origName
+			}
+		}
+	}
+}
+
+func (pf *parsedFile) makeSymbolID(symPath string) string {
+	return identity.Format(identity.Parts{
+		Lang:       pf.langPrefix,
+		ModuleID:   pf.file.Path,
+		SymbolPath: symPath,
+	})
+}
+
+// --- Cross-file import, alias, barrel re-export, and call resolution ---
+
+func resolveFileEdges(
+	pf *parsedFile,
+	byPath map[string]*parsedFile,
+	tsCfg tsscope.TSConfig,
+	outsideSyms map[string]model.Symbol,
+) []spi.EdgeSpec {
+	var edges []spi.EdgeSpec
+
+	inScope := make(map[string]spi.ScopedFile, len(byPath))
+	for p, f := range byPath {
+		inScope[p] = f.file
+	}
+
+	// Map imported local identifier -> target SymbolID (following barrel re-exports).
+	importedSym := make(map[string]string)
+	importedNS := make(map[string]*parsedFile)
+
+	for _, imp := range pf.imports {
+		targetPath := resolveImportPath(pf.file.Path, imp.source, tsCfg, inScope)
+		if targetPath == "" {
+			if outsideSyms != nil {
+				extModSym := ensureOutsideModuleSym(imp.source, outsideSyms)
+				edges = append(edges, spi.EdgeSpec{
+					SrcSymbolID: pf.moduleSymID,
+					DstSymbolID: extModSym,
+					KindID:      model.EdgeImports,
+					Line:        1,
+					Provenance:  spi.TierASTStructural,
+				})
+			}
+			continue
+		}
+		targetPF := byPath[targetPath]
+		if targetPF == nil {
+			continue
+		}
+		edges = append(edges, spi.EdgeSpec{
+			SrcSymbolID: pf.moduleSymID,
+			DstSymbolID: targetPF.moduleSymID,
+			KindID:      model.EdgeImports,
+			Line:        1,
+			Provenance:  spi.TierASTStructural,
+		})
+		if imp.nsAs != "" {
+			importedNS[imp.nsAs] = targetPF
+		}
+		if imp.defaultAs != "" {
+			if defSym, ok := resolveExportedSymbol(targetPF, "default", byPath, tsCfg, inScope, map[string]bool{}); ok {
+				importedSym[imp.defaultAs] = defSym.SymbolID
+			}
+		}
+		for localName, origName := range imp.named {
+			if targetSym, ok := resolveExportedSymbol(targetPF, origName, byPath, tsCfg, inScope, map[string]bool{}); ok {
+				importedSym[localName] = targetSym.SymbolID
+			}
+		}
+	}
+
+	// Barrel re-exports: emit EdgeExports(DispatchKind="re_exports") + EdgeImports.
+	for _, re := range pf.reexports {
+		targetPath := resolveImportPath(pf.file.Path, re.source, tsCfg, inScope)
+		if targetPath == "" {
+			continue
+		}
+		targetPF := byPath[targetPath]
+		if targetPF == nil {
+			continue
+		}
+		edges = append(edges,
+			spi.EdgeSpec{
+				SrcSymbolID:  pf.moduleSymID,
+				DstSymbolID:  targetPF.moduleSymID,
+				KindID:       model.EdgeImports,
+				Line:         1,
+				Provenance:   spi.TierASTStructural,
+				DispatchKind: "re_exports",
+			},
+			spi.EdgeSpec{
+				SrcSymbolID:  pf.moduleSymID,
+				DstSymbolID:  targetPF.moduleSymID,
+				KindID:       model.EdgeExports,
+				Line:         1,
+				Provenance:   spi.TierASTStructural,
+				DispatchKind: "re_exports",
+			},
+		)
+		if !re.star {
+			for expName, origName := range re.named {
+				if targetSym, ok := resolveExportedSymbol(targetPF, origName, byPath, tsCfg, inScope, map[string]bool{}); ok {
+					edges = append(edges, spi.EdgeSpec{
+						SrcSymbolID:  pf.moduleSymID,
+						DstSymbolID:  targetSym.SymbolID,
+						KindID:       model.EdgeExports,
+						Line:         1,
+						Provenance:   spi.TierASTStructural,
+						DispatchKind: "re_exports:" + expName,
+					})
+				}
+			}
+		} else {
+			for expName := range targetPF.exports {
+				if targetSym, ok := resolveExportedSymbol(targetPF, expName, byPath, tsCfg, inScope, map[string]bool{}); ok {
+					edges = append(edges, spi.EdgeSpec{
+						SrcSymbolID:  pf.moduleSymID,
+						DstSymbolID:  targetSym.SymbolID,
+						KindID:       model.EdgeExports,
+						Line:         1,
+						Provenance:   spi.TierASTStructural,
+						DispatchKind: "re_exports:" + expName,
+					})
+				}
+			}
+		}
+	}
+
+	// Containment edges from module to top-level symbols.
+	for _, sym := range pf.symbols {
+		if sym.SymbolID == pf.moduleSymID {
+			continue
+		}
+		edges = append(edges, spi.EdgeSpec{
+			SrcSymbolID: pf.moduleSymID,
+			DstSymbolID: sym.SymbolID,
+			KindID:      model.EdgeContains,
+			Line:        sym.StartLine,
+			Provenance:  spi.TierASTStructural,
+		})
+	}
+
+	// Class heritage edges (extends / implements).
+	for clsID, refs := range pf.classHeritage {
+		for _, h := range refs {
+			dstID := ""
+			if localSym, ok := pf.declByName[h.targetName]; ok {
+				dstID = localSym.SymbolID
+			} else if impID, ok := importedSym[h.targetName]; ok {
+				dstID = impID
+			}
+			if dstID != "" {
+				edges = append(edges, spi.EdgeSpec{
+					SrcSymbolID: clsID,
+					DstSymbolID: dstID,
+					KindID:      h.kind,
+					Line:        h.line,
+					Provenance:  spi.TierASTStructural,
+				})
+			}
+		}
+	}
+
+	// Resolve calls and field writes inside functions/methods.
+	for _, fn := range pf.functions {
+		clsPrefix := ""
+		if idx := strings.IndexByte(fn.sym.QualifiedName, ':'); idx >= 0 {
+			symPath := fn.sym.QualifiedName[idx+1:]
+			if dot := strings.LastIndexByte(symPath, '.'); dot > 0 {
+				clsPrefix = symPath[:dot]
+			}
+		}
+
+		for _, fw := range fn.fieldWrites {
+			parts := strings.SplitN(fw.callee, ".", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			recv, field := parts[0], parts[1]
+			if recv == "this" && clsPrefix != "" {
+				if fieldSym, ok := pf.declByName[clsPrefix+"."+field]; ok {
+					edges = append(edges, spi.EdgeSpec{
+						SrcSymbolID: fn.sym.SymbolID,
+						DstSymbolID: fieldSym.SymbolID,
+						KindID:      model.EdgeWritesField,
+						Line:        fw.line,
+						Provenance:  spi.TierASTStructural,
+					})
+				}
+			} else if clsName, ok := fn.varTypes[recv]; ok {
+				if fieldSym, ok := findSymbolInFileOrImports(clsName+"."+field, pf, importedSym, byPath); ok {
+					edges = append(edges, spi.EdgeSpec{
+						SrcSymbolID: fn.sym.SymbolID,
+						DstSymbolID: fieldSym,
+						KindID:      model.EdgeWritesField,
+						Line:        fw.line,
+						Provenance:  spi.TierASTStructural,
+					})
+				}
+			}
+		}
+
+		for _, cs := range fn.calls {
+			dstID := resolveCallTarget(cs.callee, clsPrefix, fn, pf, importedSym, importedNS, byPath, tsCfg, inScope)
+			if dstID != "" {
+				fn.callTargetsByLineAndName[fmt.Sprintf("%d|%s", cs.line, cs.callee)] = dstID
+				edges = append(edges, spi.EdgeSpec{
+					SrcSymbolID: fn.sym.SymbolID,
+					DstSymbolID: dstID,
+					KindID:      model.EdgeCalls,
+					Line:        cs.line,
+					Provenance:  spi.TierASTStructural,
+				})
+			}
+		}
+	}
+
+	return dedupSortEdges(edges)
+}
+
+func resolveCallTarget(
+	callee string,
+	clsPrefix string,
+	fn *parsedFunc,
+	pf *parsedFile,
+	importedSym map[string]string,
+	importedNS map[string]*parsedFile,
+	byPath map[string]*parsedFile,
+	tsCfg tsscope.TSConfig,
+	inScope map[string]spi.ScopedFile,
+) string {
+	if !strings.Contains(callee, ".") {
+		if localSym, ok := pf.declByName[callee]; ok {
+			return localSym.SymbolID
+		}
+		if id, ok := importedSym[callee]; ok {
+			return id
+		}
+		return ""
+	}
+	parts := strings.SplitN(callee, ".", 2)
+	recv, meth := parts[0], parts[1]
+	if recv == "this" && clsPrefix != "" {
+		if s, ok := pf.declByName[clsPrefix+"."+meth]; ok {
+			return s.SymbolID
+		}
+	}
+	if nsPF, ok := importedNS[recv]; ok {
+		if sym, ok := resolveExportedSymbol(nsPF, meth, byPath, tsCfg, inScope, map[string]bool{}); ok {
+			return sym.SymbolID
+		}
+	}
+	if clsName, ok := fn.varTypes[recv]; ok {
+		if id, ok := findSymbolInFileOrImports(clsName+"."+meth, pf, importedSym, byPath); ok {
+			return id
+		}
+	}
+	return ""
+}
+
+func findSymbolInFileOrImports(
+	memberPath string,
+	pf *parsedFile,
+	importedSym map[string]string,
+	byPath map[string]*parsedFile,
+) (string, bool) {
+	if s, ok := pf.declByName[memberPath]; ok {
+		return s.SymbolID, true
+	}
+	dot := strings.IndexByte(memberPath, '.')
+	if dot <= 0 {
+		return "", false
+	}
+	clsName := memberPath[:dot]
+	methName := memberPath[dot+1:]
+	if clsID, ok := importedSym[clsName]; ok {
+		if parts, err := identity.Parse(clsID); err == nil {
+			if targetPF := byPath[parts.ModuleID]; targetPF != nil {
+				if s, ok := targetPF.declByName[clsName+"."+methName]; ok {
+					return s.SymbolID, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func resolveExportedSymbol(
+	pf *parsedFile,
+	exportName string,
+	byPath map[string]*parsedFile,
+	tsCfg tsscope.TSConfig,
+	inScope map[string]spi.ScopedFile,
+	visited map[string]bool,
+) (model.Symbol, bool) {
+	if pf == nil {
+		return model.Symbol{}, false
+	}
+	visitKey := pf.file.Path + ":" + exportName
+	if visited[visitKey] {
+		return model.Symbol{}, false
+	}
+	visited[visitKey] = true
+
+	if exportName == "default" && pf.defaultExp != "" {
+		if s, ok := pf.declByName[pf.defaultExp]; ok {
+			return s, true
+		}
+	}
+	if localName, ok := pf.exports[exportName]; ok {
+		if s, ok := pf.declByName[localName]; ok {
+			return s, true
+		}
+	}
+
+	for _, re := range pf.reexports {
+		targetPath := resolveImportPath(pf.file.Path, re.source, tsCfg, inScope)
+		if targetPath == "" {
+			continue
+		}
+		targetPF := byPath[targetPath]
+		if targetPF == nil {
+			continue
+		}
+		if !re.star {
+			if origName, ok := re.named[exportName]; ok {
+				if s, ok := resolveExportedSymbol(targetPF, origName, byPath, tsCfg, inScope, visited); ok {
+					return s, true
+				}
+			}
+		} else {
+			if s, ok := resolveExportedSymbol(targetPF, exportName, byPath, tsCfg, inScope, visited); ok {
+				return s, true
+			}
+		}
+	}
+	return model.Symbol{}, false
+}
+
+// resolveImportPath resolves relative imports (`./user`, `../client`) and
+// tsconfig.json `baseUrl` / `paths` aliases (`@api/user`) to a file path in scope.
+func resolveImportPath(
+	fromRel string,
+	specifier string,
+	tsCfg tsscope.TSConfig,
+	inScope map[string]spi.ScopedFile,
+) string {
+	specifier = strings.TrimSpace(specifier)
+	if specifier == "" {
+		return ""
+	}
+
+	var candidates []string
+	if strings.HasPrefix(specifier, "./") || strings.HasPrefix(specifier, "../") || specifier == "." || specifier == ".." {
+		base := filepath.ToSlash(filepath.Clean(filepath.Join(filepath.Dir(fromRel), specifier)))
+		candidates = append(candidates, base)
+	} else {
+		// Check tsconfig.json paths aliases (e.g. "@api/*" -> ["src/api/*"]).
+		baseDir := filepath.ToSlash(filepath.Clean(tsCfg.CompilerOptions.BaseURL))
+		if baseDir == "." {
+			baseDir = ""
+		}
+		for pattern, targets := range tsCfg.CompilerOptions.Paths {
+			if matched, starVal := matchAliasPattern(pattern, specifier); matched {
+				for _, tgt := range targets {
+					replaced := strings.ReplaceAll(tgt, "*", starVal)
+					if baseDir != "" && !strings.HasPrefix(replaced, baseDir+"/") {
+						replaced = filepath.ToSlash(filepath.Clean(filepath.Join(baseDir, replaced)))
+					} else {
+						replaced = filepath.ToSlash(filepath.Clean(replaced))
+					}
+					candidates = append(candidates, replaced)
+				}
+			}
+		}
+		if baseDir != "" {
+			candidates = append(candidates, filepath.ToSlash(filepath.Clean(filepath.Join(baseDir, specifier))))
+		}
+	}
+
+	exts := []string{"", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"}
+	for _, cand := range candidates {
+		cand = strings.TrimPrefix(cand, "./")
+		// Support ESM TS imports ending in .js pointing to .ts source.
+		if strings.HasSuffix(cand, ".js") {
+			tsCand := strings.TrimSuffix(cand, ".js") + ".ts"
+			if _, ok := inScope[tsCand]; ok {
+				return tsCand
+			}
+		}
+		for _, ext := range exts {
+			p := cand + ext
+			if _, ok := inScope[p]; ok {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func matchAliasPattern(pattern, specifier string) (bool, string) {
+	if idx := strings.IndexByte(pattern, '*'); idx >= 0 {
+		prefix := pattern[:idx]
+		suffix := pattern[idx+1:]
+		if strings.HasPrefix(specifier, prefix) && strings.HasSuffix(specifier, suffix) && len(specifier) >= len(prefix)+len(suffix) {
+			return true, specifier[len(prefix) : len(specifier)-len(suffix)]
+		}
+		return false, ""
+	}
+	return pattern == specifier, ""
+}
+
+func buildAsyncIndex(files []*parsedFile) asyncIndex {
+	idx := asyncIndex{
+		bySymbolID: make(map[string]bool),
+		bySimple:   make(map[string]bool),
+	}
+	for _, pf := range files {
+		for _, fn := range pf.functions {
+			if fn.isAsync || fn.returnsPromise {
+				idx.bySymbolID[fn.sym.SymbolID] = true
+				idx.bySimple[fn.sym.SimpleName] = true
+			}
+		}
+	}
+	return idx
+}
+
+func ensureOutsideModuleSym(pkg string, outside map[string]model.Symbol) string {
+	id := identity.Format(identity.Parts{
+		Lang:       identity.LangTS,
+		ModuleID:   strings.ReplaceAll(pkg, ":", "_"),
+		SymbolPath: "<external>",
+	})
+	if _, exists := outside[id]; !exists {
+		outside[id] = model.Symbol{
+			SymbolID:      id,
+			Language:      identity.LangTS,
+			Kind:          "module",
+			LangKind:      "ExternalPackage",
+			Name:          pkg,
+			SimpleName:    pkg,
+			QualifiedName: pkg,
+			Layer:         model.LayerOutside,
+			Provenance:    spi.TierASTStructural,
+			IsReachable:   true,
+		}
+	}
+	return id
+}
+
+// --- AST / CST helpers ---
+
+func grammarForPath(path string) (grammar, langPrefix string) {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".tsx":
+		return "tsx", identity.LangTS
+	case ".jsx":
+		return "jsx", identity.LangJS
+	case ".js", ".mjs", ".cjs":
+		return "js", identity.LangJS
+	default:
+		return "ts", identity.LangTS
+	}
+}
+
+func isMinifiedOnly(path string, content []byte) bool {
+	low := strings.ToLower(path)
+	if strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".bundle.js") || strings.HasSuffix(low, ".d.ts") {
+		return true
+	}
+	start := 0
+	for i := 0; i < len(content); i++ {
+		if content[i] == '\n' {
+			if i-start > treesitter.MinifiedLineBytes {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return len(content)-start > treesitter.MinifiedLineBytes
+}
+
+func isFunctionNodeKind(kind string) bool {
+	switch kind {
+	case "function_declaration", "generator_function_declaration", "arrow_function", "function_expression", "method_definition":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasAsyncModifier(fnNode *sitter.Node, src []byte) bool {
+	for i := uint(0); i < fnNode.ChildCount(); i++ {
+		ch := fnNode.Child(i)
+		if ch == nil {
+			continue
+		}
+		if ch.Kind() == "async" || (!ch.IsNamed() && nodeSlice(ch, src) == "async") {
+			return true
+		}
+		if ch.Kind() == "formal_parameters" || ch.Kind() == "statement_block" {
+			break
+		}
+	}
+	return false
+}
+
+func extractParamsAndTypes(fnNode *sitter.Node, src []byte) ([]string, map[string]string) {
+	var params []string
+	varTypes := make(map[string]string)
+	pnode := fnNode.ChildByFieldName("parameters")
+	if pnode == nil {
+		if p := fnNode.ChildByFieldName("parameter"); p != nil {
+			params = append(params, nodeSlice(p, src))
+		}
+		return params, varTypes
+	}
+	for i := uint(0); i < pnode.ChildCount(); i++ {
+		ch := pnode.Child(i)
+		if ch == nil {
+			continue
+		}
+		switch ch.Kind() {
+		case "required_parameter", "optional_parameter":
+			pat := ch.ChildByFieldName("pattern")
+			typ := ch.ChildByFieldName("type")
+			if pat != nil && pat.Kind() == "identifier" {
+				pname := nodeSlice(pat, src)
+				params = append(params, pname)
+				if typ != nil {
+					tname := strings.TrimSpace(strings.TrimPrefix(nodeSlice(typ, src), ":"))
+					tname = stripGenericArgs(tname)
+					if tname != "" {
+						varTypes[pname] = tname
+					}
+				}
+			}
+		case "identifier":
+			params = append(params, nodeSlice(ch, src))
+		}
+	}
+	return params, varTypes
+}
+
+func extractCalleeText(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	switch n.Kind() {
+	case "identifier", "this", "super":
+		return nodeSlice(n, src)
+	case "member_expression":
+		obj := extractCalleeText(n.ChildByFieldName("object"), src)
+		prop := n.ChildByFieldName("property")
+		if obj != "" && prop != nil {
+			return obj + "." + nodeSlice(prop, src)
+		}
+		if prop != nil {
+			return nodeSlice(prop, src)
+		}
+	}
+	return ""
+}
+
+func spanOf(n *sitter.Node) (startLine, endLine, startByte, endByte int) {
+	if n == nil {
+		return 1, 1, 0, 0
+	}
+	return int(n.StartPosition().Row) + 1, int(n.EndPosition().Row) + 1, int(n.StartByte()), int(n.EndByte())
+}
+
+func nodeSlice(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	a, b := int(n.StartByte()), int(n.EndByte())
+	if a < 0 || b > len(src) || a > b {
+		return ""
+	}
+	return string(src[a:b])
+}
+
+func firstLineSig(n *sitter.Node, src []byte) string {
+	txt := strings.TrimSpace(nodeSlice(n, src))
+	if nl := strings.IndexByte(txt, '\n'); nl >= 0 {
+		txt = strings.TrimSpace(txt[:nl])
+	}
+	return strings.TrimSpace(strings.TrimSuffix(txt, "{"))
+}
+
+func stripGenericArgs(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexByte(s, '<'); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+func unquoteString(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '`' && s[len(s)-1] == '`')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func visibilityStr(exported bool) string {
+	if exported {
+		return "public"
+	}
+	return "internal"
+}
+
+func countLines(b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	n := 1
+	for _, c := range b {
+		if c == '\n' {
+			n++
+		}
+	}
+	return n
+}
+
+func readScopedContent(root string, sf spi.ScopedFile) ([]byte, error) {
+	p := sf.AbsPath
+	if p == "" {
+		p = filepath.Join(root, filepath.FromSlash(sf.Path))
+	}
+	return os.ReadFile(p)
+}
+
+func dedupSortEdges(edges []spi.EdgeSpec) []spi.EdgeSpec {
+	seen := make(map[string]spi.EdgeSpec, len(edges))
+	for _, e := range edges {
+		if e.SrcSymbolID == "" || e.DstSymbolID == "" || e.SrcSymbolID == e.DstSymbolID {
+			continue
+		}
+		if e.Count <= 0 {
+			e.Count = 1
+		}
+		if e.Provenance == 0 {
+			e.Provenance = spi.TierASTStructural
+		}
+		key := fmt.Sprintf("%s|%d|%s|%d|%s", e.SrcSymbolID, e.KindID, e.DstSymbolID, e.Line, e.DispatchKind)
+		if prev, dup := seen[key]; dup {
+			if e.Provenance > prev.Provenance {
+				seen[key] = e
+			}
+			continue
+		}
+		seen[key] = e
+	}
+	out := make([]spi.EdgeSpec, 0, len(seen))
+	for _, e := range seen {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SrcSymbolID != out[j].SrcSymbolID {
+			return out[i].SrcSymbolID < out[j].SrcSymbolID
+		}
+		if out[i].KindID != out[j].KindID {
+			return out[i].KindID < out[j].KindID
+		}
+		if out[i].DstSymbolID != out[j].DstSymbolID {
+			return out[i].DstSymbolID < out[j].DstSymbolID
+		}
+		if out[i].Line != out[j].Line {
+			return out[i].Line < out[j].Line
+		}
+		return out[i].DispatchKind < out[j].DispatchKind
+	})
+	return out
+}

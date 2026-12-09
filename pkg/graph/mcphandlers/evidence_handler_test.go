@@ -2,6 +2,7 @@ package mcphandlers
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
@@ -79,14 +80,22 @@ func callEvidence(t *testing.T, handler server.ToolHandlerFunc, args map[string]
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}
-	if res == nil || res.StructuredContent == nil {
-		t.Fatalf("handler returned no StructuredContent (res=%v)", res)
+	if res == nil {
+		t.Fatal("handler returned nil CallToolResult")
 	}
-	pack, ok := res.StructuredContent.(*evidence.Pack)
-	if !ok {
-		t.Fatalf("StructuredContent type = %T, want *evidence.Pack", res.StructuredContent)
+	if res.StructuredContent != nil {
+		pack, ok := res.StructuredContent.(*evidence.Pack)
+		if !ok {
+			t.Fatalf("StructuredContent type = %T, want *evidence.Pack", res.StructuredContent)
+		}
+		return pack
 	}
-	return pack
+	raw := resultJSONBytes(t, res)
+	var pack evidence.Pack
+	if err := json.Unmarshal(raw, &pack); err != nil {
+		t.Fatalf("unmarshal evidence pack from text: %v", err)
+	}
+	return &pack
 }
 
 // emptyStore is the zero-method stub used by TestRegisterEvidenceForIntent_ToolListed —

@@ -350,3 +350,57 @@ func TestParseContentMode(t *testing.T) {
 		t.Error("ParseContentMode(json) should fail")
 	}
 }
+
+// TestDefaultContentMode_IsContentText verifies that DefaultContentMode is
+// ContentText, cutting wire duplication (~50% reduction vs ContentBoth) while
+// keeping StructuredContent nil and contentCopies() == 1.
+func TestDefaultContentMode_IsContentText(t *testing.T) {
+	if DefaultContentMode != ContentText {
+		t.Fatalf("DefaultContentMode = %q, want %q", DefaultContentMode, ContentText)
+	}
+	if contentMode != ContentText {
+		t.Fatalf("initial contentMode = %q, want %q", contentMode, ContentText)
+	}
+	if got := contentCopies(); got != 1 {
+		t.Fatalf("contentCopies() under DefaultContentMode = %d, want 1", got)
+	}
+
+	payload := map[string]any{
+		"symbol": "core.(*TxPool).PromoteExecutables",
+		"file":   "core/txpool/txpool.go",
+		"lines":  []int{812, 859},
+		"body":   strings.Repeat("pool.pending[addr].UpdateTipCache(tx)\n", 10),
+	}
+	res := textResult(payload)
+	if res.StructuredContent != nil {
+		t.Fatalf("StructuredContent under DefaultContentMode = %v, want nil", res.StructuredContent)
+	}
+	if text, blocks := resultText(res); blocks != 1 || text == "" {
+		t.Fatalf("resultText under DefaultContentMode: blocks=%d, len=%d", blocks, len(text))
+	}
+	prose := proseResult("single-turn card")
+	if prose.StructuredContent != nil {
+		t.Fatalf("proseResult StructuredContent under DefaultContentMode = %v, want nil", prose.StructuredContent)
+	}
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	textModeBytes := contentBytes(raw)
+	textWire := wireBytes(raw)
+
+	withContentMode(t, ContentBoth)
+	if got := contentCopies(); got != 2 {
+		t.Fatalf("contentCopies() under ContentBoth = %d, want 2", got)
+	}
+	bothModeBytes := contentBytes(raw)
+	bothWire := wireBytes(raw)
+
+	if textModeBytes*2 > bothModeBytes+bothModeBytes/10 {
+		t.Fatalf("expected ~50%% contentBytes reduction: text=%d, both=%d", textModeBytes, bothModeBytes)
+	}
+	if textWire*2 > bothWire+bothWire/10 {
+		t.Fatalf("expected ~50%% wireBytes reduction: text=%d, both=%d", textWire, bothWire)
+	}
+}

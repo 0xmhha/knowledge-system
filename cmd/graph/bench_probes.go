@@ -216,9 +216,23 @@ func answerIsReal(res *mcpgo.CallToolResult, key string) bool {
 	if key == anyAnswer {
 		return true
 	}
-	raw, err := json.Marshal(res.StructuredContent)
-	if err != nil {
-		return false
+	var raw []byte
+	if res.StructuredContent != nil {
+		b, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			return false
+		}
+		raw = b
+	} else {
+		for _, c := range res.Content {
+			if tc, ok := c.(mcpgo.TextContent); ok {
+				raw = []byte(tc.Text)
+				break
+			}
+		}
+		if len(raw) == 0 {
+			return false
+		}
 	}
 	var m map[string]json.RawMessage
 	if json.Unmarshal(raw, &m) != nil {

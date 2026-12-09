@@ -1,0 +1,9 @@
+[project]
+name = "py-golden"
+version = "0.1.0"
+description = "Track B Python golden fixtures for CKS v2"
+dependencies = [
+    "fastapi>=0.110.0",
+    "requests>=2.31.0",
+    "httpx>=0.27.0",
+]

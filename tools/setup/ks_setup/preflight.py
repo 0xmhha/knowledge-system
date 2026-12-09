@@ -45,7 +45,8 @@ def check_repo() -> Check:
 
 
 def check_binaries(opts: Options) -> Check:
-    missing = [n for n in ("ckg", "ckv", "cks") if not opts.binary(n).is_file()]
+    needed = ("ckg", "cks") if opts.is_v2 else ("ckg", "ckv", "cks")
+    missing = [n for n in needed if not opts.binary(n).is_file()]
     if missing:
         return Check("binaries", False, f"missing in {opts.bins}: {', '.join(missing)}")
     return Check("binaries", True, str(opts.bins))
@@ -93,6 +94,9 @@ def check_output(opts: Options) -> List[Check]:
     if opts.versioned and out.exists() and (out / "graph").is_dir() and not (out / "current").exists():
         checks.append(Check("dataset layout", False,
                             f"{out} holds an unversioned graph-only build; use another --out for a full build"))
+    if opts.versioned and opts.is_v2 and out.exists() and (out / "graph_v2.db").is_file() and not (out / "current").exists():
+        checks.append(Check("dataset layout", False,
+                            f"{out} holds an unversioned graph_v2.db build; use another --out for a versioned build"))
     return checks
 
 

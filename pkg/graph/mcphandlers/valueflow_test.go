@@ -66,10 +66,7 @@ func TestValueDependenciesRegisteredWithRuntimeContractAndReadonlyAnnotation(t *
 	if e != nil || reply == nil || reply.IsError {
 		t.Fatal(reply, e)
 	}
-	payload, e := json.Marshal(reply.StructuredContent)
-	if e != nil {
-		t.Fatal(e)
-	}
+	payload := resultJSONBytes(t, reply)
 	var out valueflow.QueryResult
 	if e = json.Unmarshal(payload, &out); e != nil {
 		t.Fatal(e)
@@ -109,7 +106,7 @@ func TestSameNameDifferentFileQueriesSelectExactRetainedIdentity(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	raw, _ := json.Marshal(reply.StructuredContent)
+	raw := resultJSONBytes(t, reply)
 	var out valueflow.QueryResult
 	if e = json.Unmarshal(raw, &out); e != nil {
 		t.Fatal(e)
@@ -124,27 +121,42 @@ func TestSameNameDifferentFileQueriesSelectExactRetainedIdentity(t *testing.T) {
 }
 
 func TestDeclaredValueOutputSchemaValidatesActualWireResults(t *testing.T) {
-	s := server.NewMCPServer("test", "0", server.WithOutputSchemaValidation())
-	RegisterValueDependencies(s, valueStore(t))
-	for _, args := range []map[string]any{{"node_id": "1111111111111111"}, {"node_id": "2222222222222222"}, {"node_id": "1111111111111111", "limits": map[string]any{"max_iterations": 1}}} {
-		request, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": ToolName("value_dependencies"), "arguments": args}})
-		reply := s.HandleMessage(context.Background(), request)
-		raw, e := json.Marshal(reply)
-		if e != nil {
-			t.Fatal(e)
-		}
-		var response struct {
-			Error  any `json:"error"`
-			Result struct {
-				IsError    bool `json:"isError"`
-				Structured any  `json:"structuredContent"`
-			} `json:"result"`
-		}
-		if e = json.Unmarshal(raw, &response); e != nil {
-			t.Fatal(e)
-		}
-		if response.Error != nil || response.Result.IsError || response.Result.Structured == nil {
-			t.Fatal("declared output rejected factual wire result", string(raw))
+	// Exercise WithOutputSchemaValidation under ContentBoth so structuredContent
+	// is emitted and validated against the declared output schema, and also
+	// verify ContentText emits valid JSON text.
+	for _, mode := range []ContentMode{ContentBoth, ContentText} {
+		withContentMode(t, mode)
+		s := server.NewMCPServer("test", "0", server.WithOutputSchemaValidation())
+		RegisterValueDependencies(s, valueStore(t))
+		for _, args := range []map[string]any{{"node_id": "1111111111111111"}, {"node_id": "2222222222222222"}, {"node_id": "1111111111111111", "limits": map[string]any{"max_iterations": 1}}} {
+			request, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": ToolName("value_dependencies"), "arguments": args}})
+			reply := s.HandleMessage(context.Background(), request)
+			raw, e := json.Marshal(reply)
+			if e != nil {
+				t.Fatal(e)
+			}
+			var response struct {
+				Error  any `json:"error"`
+				Result struct {
+					IsError bool `json:"isError"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+					Structured any `json:"structuredContent"`
+				} `json:"result"`
+			}
+			if e = json.Unmarshal(raw, &response); e != nil {
+				t.Fatal(e)
+			}
+			if response.Error != nil || response.Result.IsError {
+				t.Fatalf("%s: declared output rejected factual wire result: %s", mode, string(raw))
+			}
+			if mode == ContentBoth && response.Result.Structured == nil {
+				t.Fatalf("%s: expected structuredContent, got nil: %s", mode, string(raw))
+			}
+			if mode == ContentText && (len(response.Result.Content) == 0 || response.Result.Content[0].Text == "") {
+				t.Fatalf("%s: expected text content, got %s", mode, string(raw))
+			}
 		}
 	}
 }

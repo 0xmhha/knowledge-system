@@ -1,6 +1,9 @@
 package stage1
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 // TestMorphCandidates pins the noun→verb derivations that bridge prompt
 // vocabulary ("tool registration") to declared symbols ("Register") —
@@ -28,5 +31,49 @@ func TestMorphCandidates(t *testing.T) {
 	// Guard against over-short stems ("nation" would become "nate").
 	if got := morphCandidates([]string{"nation"}); len(got) != 0 {
 		t.Errorf("short token produced %v, want none", got)
+	}
+}
+
+func TestExtractIdentifiers_CodeSwitching(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{
+			name: "Korean postposition attached to camelCase",
+			in:   "pkceVerifier에서 토큰 검증",
+			want: []string{"pkceVerifier"},
+		},
+		{
+			name: "Korean postposition attached to PascalCase",
+			in:   "WaveDispatcher에서 메시지 처리",
+			want: []string{"WaveDispatcher"},
+		},
+		{
+			name: "Japanese particle attached to camelCase",
+			in:   "policyEvaluatorのロール",
+			want: []string{"policyEvaluator"},
+		},
+		{
+			name: "trailing underscore before Hangul trimmed",
+			in:   "foo_에서 호출",
+			want: []string{"foo"},
+		},
+		{
+			name: "leading Hangul before ASCII identifier",
+			in:   "한글pkceVerifier에서",
+			want: []string{"pkceVerifier"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := extractIdentifiers(tc.in)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("extractIdentifiers(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
 	}
 }

@@ -117,9 +117,22 @@ func dispatchProbe(s *server.MCPServer, p Probe) ([]string, error) {
 	if res.IsError {
 		return nil, fmt.Errorf("%s answered with an error: %v", p.Tool, res.Content)
 	}
-	raw, err := json.Marshal(res.StructuredContent)
-	if err != nil {
-		return nil, fmt.Errorf("%s: read the answer: %w", p.Tool, err)
+	var raw []byte
+	if res.StructuredContent != nil {
+		raw, err = json.Marshal(res.StructuredContent)
+		if err != nil {
+			return nil, fmt.Errorf("%s: read the answer: %w", p.Tool, err)
+		}
+	} else {
+		for _, c := range res.Content {
+			if tc, ok := c.(mcp.TextContent); ok {
+				raw = []byte(tc.Text)
+				break
+			}
+		}
+		if len(raw) == 0 {
+			return nil, fmt.Errorf("%s: read the answer: neither StructuredContent nor TextContent present", p.Tool)
+		}
 	}
 	var answer struct {
 		Nodes []struct {
