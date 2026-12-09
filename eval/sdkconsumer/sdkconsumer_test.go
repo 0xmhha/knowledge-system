@@ -1,0 +1,868 @@
+package sdkconsumer_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	goscope "github.com/0xmhha/knowledge-system/pkg/scope/golang"
+	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/memory"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/store/storetest"
+	"github.com/0xmhha/knowledge-system/pkg/vector"
+)
+
+func openMigratedSQLite(t *testing.T, name string) *sqlite.Store {
+	t.Helper()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), name))
+	if err != nil {
+		t.Fatalf("sqlite.Open(%s): %v", name, err)
+	}
+	if err := st.Migrate(); err != nil {
+		_ = st.Close()
+		t.Fatalf("st.Migrate(%s): %v", name, err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+	})
+	return st
+}
+
+func writeProjectFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(abs), err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", abs, err)
+		}
+	}
+}
+
+func mustLocateSingleSymbol(t *testing.T, ctx context.Context, q *graph.Querier, query string) model.Symbol {
+	t.Helper()
+	syms, err := q.LocateExact(ctx, query, 10)
+	if err != nil {
+		t.Fatalf("LocateExact(%q): %v", query, err)
+	}
+	if len(syms) == 0 {
+		t.Fatalf("LocateExact(%q): expected at least 1 symbol, got 0", query)
+	}
+	for _, s := range syms {
+		if s.Layer != model.LayerOutside && s.Kind == "callable" {
+			return s
+		}
+	}
+	return syms[0]
+}
+
+// ---------------------------------------------------------------------------
+// TS-01: External Consumer Builds Graph As-Is via Public pkg/ APIs
+// ---------------------------------------------------------------------------
+
+func TestTS01_ExternalGraphBuildAsIs(t *testing.T) {
+	sampleRoot := t.TempDir()
+	writeProjectFiles(t, sampleRoot, map[string]string{
+		"go.mod": "module example.com/ordersvc\n\ngo 1.25\n",
+		"main.go": `package main
+
+import (
+	"fmt"
+
+	"example.com/ordersvc/service"
+)
+
+func runCheckout() error {
+	repo := service.NewMemoryOrderStore()
+	svc := service.NewOrderService(repo)
+	return svc.PlaceOrder("ord-100", 3)
+}
+
+func main() {
+	if err := runCheckout(); err != nil {
+		fmt.Println("checkout failed:", err)
+	}
+}
+`,
+		"service/order.go": `package service
+
+type OrderService struct {
+	store OrderStore
+}
+
+func NewOrderService(store OrderStore) *OrderService {
+	return &OrderService{store: store}
+}
+
+func (svc *OrderService) PlaceOrder(id string, qty int) error {
+	total := computeOrderTotal(qty)
+	return svc.store.SaveOrder(id, total)
+}
+
+func computeOrderTotal(qty int) int {
+	return qty * 100
+}
+`,
+		"service/repo.go": `package service
+
+type OrderStore interface {
+	SaveOrder(id string, total int) error
+}
+
+type MemoryOrderStore struct {
+	saved map[string]int
+}
+
+func NewMemoryOrderStore() *MemoryOrderStore {
+	return &MemoryOrderStore{saved: make(map[string]int)}
+}
+
+func (s *MemoryOrderStore) SaveOrder(id string, total int) error {
+	return persistRecord(s.saved, id, total)
+}
+
+func persistRecord(dst map[string]int, id string, total int) error {
+	dst[id] = total
+	return nil
+}
+`,
+	})
+
+	st := openMigratedSQLite(t, "ts01_graph.db")
+	builder, err := graph.NewBuilder(
+		graph.WithStore(st.Graph()),
+		graph.WithScopeExtractor(goscope.NewExtractor()),
+		graph.WithFrontend(gofe.NewFrontend()),
+	)
+	if err != nil {
+		t.Fatalf("graph.NewBuilder: %v", err)
+	}
+	defer func() {
+		if err := builder.Close(); err != nil {
+			t.Errorf("builder.Close: %v", err)
+		}
+	}()
+
+	ctx := context.Background()
+	report, delta, err := builder.BuildCold(ctx, sampleRoot)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+	if report.ViewGen <= 0 || report.Incremental {
+		t.Fatalf("unexpected BuildReport lifecycle: %+v", report)
+	}
+	if report.Symbols <= 0 || report.Edges <= 0 || report.ReachEntries <= 0 {
+		t.Fatalf("expected positive Symbols, Edges, and ReachEntries, got %+v", report)
+	}
+	if !delta.IsCold || len(delta.AddedFiles) != 3 || len(delta.AddedSymbols) == 0 {
+		t.Fatalf("unexpected cold GraphDelta: %+v", delta)
+	}
+
+	querier := graph.NewQuerier(st.Graph())
+
+	placeOrderSym := mustLocateSingleSymbol(t, ctx, querier, "PlaceOrder")
+	persistSym := mustLocateSingleSymbol(t, ctx, querier, "persistRecord")
+	runCheckoutSym := mustLocateSingleSymbol(t, ctx, querier, "runCheckout")
+	totalSym := mustLocateSingleSymbol(t, ctx, querier, "computeOrderTotal")
+
+	// Verify LocateExact also resolves by canonical SymbolID and QualifiedName.
+	byID, err := querier.LocateExact(ctx, placeOrderSym.SymbolID, 5)
+	if err != nil || len(byID) != 1 || byID[0].SymbolID != placeOrderSym.SymbolID {
+		t.Fatalf("LocateExact(SymbolID) = (%+v, %v)", byID, err)
+	}
+	byQName, err := querier.LocateExact(ctx, totalSym.QualifiedName, 5)
+	if err != nil || len(byQName) == 0 || byQName[0].SymbolID != totalSym.SymbolID {
+		t.Fatalf("LocateExact(QualifiedName) = (%+v, %v)", byQName, err)
+	}
+
+	// Verify trigram-accelerated LocateRegex.
+	regexHits, err := querier.LocateRegex(ctx, `func\s+computeOrderTotal`, 10)
+	if err != nil || len(regexHits) != 1 || regexHits[0].FilePath != "service/order.go" {
+		t.Fatalf("LocateRegex = (%+v, %v)", regexHits, err)
+	}
+
+	// Verify Impact over interface dispatch & helper chain targeting persistRecord.
+	impact, err := querier.Impact(ctx, persistSym.SymbolID, 5)
+	if err != nil {
+		t.Fatalf("Impact(persistRecord): %v", err)
+	}
+	if impact.TotalImpacted == 0 {
+		t.Fatalf("expected non-zero TotalImpacted for persistRecord, got %+v", impact)
+	}
+	impactedIDs := make(map[string]bool, len(impact.Impacted))
+	for _, imp := range impact.Impacted {
+		impactedIDs[imp.Symbol.SymbolID] = true
+	}
+	if !impactedIDs[placeOrderSym.SymbolID] {
+		t.Fatalf("expected PlaceOrder (%s) in Impact of persistRecord, got %+v", placeOrderSym.SymbolID, impact.Impacted)
+	}
+
+	// Verify Flow from runCheckout -> PlaceOrder and PlaceOrder -> persistRecord (interface dispatch + helper).
+	flowToService, err := querier.Flow(ctx, runCheckoutSym.SymbolID, placeOrderSym.SymbolID, 4)
+	if err != nil {
+		t.Fatalf("Flow(runCheckout -> PlaceOrder): %v", err)
+	}
+	if !flowToService.Found || flowToService.Depth < 1 {
+		t.Fatalf("expected Flow runCheckout -> PlaceOrder, got %+v", flowToService)
+	}
+
+	flowToRepo, err := querier.Flow(ctx, placeOrderSym.SymbolID, persistSym.SymbolID, 6)
+	if err != nil {
+		t.Fatalf("Flow(PlaceOrder -> persistRecord): %v", err)
+	}
+	if !flowToRepo.Found || flowToRepo.Depth < 2 {
+		t.Fatalf("expected multi-hop Flow PlaceOrder -> persistRecord via SaveOrder, got %+v", flowToRepo)
+	}
+
+	// Verify SyncIncremental on modifying 1 of 3 files (33.3% <= 40% churn threshold).
+	writeProjectFiles(t, sampleRoot, map[string]string{
+		"service/repo.go": `package service
+
+type OrderStore interface {
+	SaveOrder(id string, total int) error
+}
+
+type MemoryOrderStore struct {
+	saved map[string]int
+}
+
+func NewMemoryOrderStore() *MemoryOrderStore {
+	return &MemoryOrderStore{saved: make(map[string]int)}
+}
+
+func (s *MemoryOrderStore) SaveOrder(id string, total int) error {
+	return persistRecord(s.saved, id, total, "v2")
+}
+
+func persistRecord(dst map[string]int, id string, total int, tag string) error {
+	_ = tag
+	dst[id] = total
+	return nil
+}
+`,
+	})
+
+	incReport, incDelta, err := builder.SyncIncremental(ctx, sampleRoot)
+	if err != nil {
+		t.Fatalf("SyncIncremental: %v", err)
+	}
+	if !incReport.Incremental || incReport.ViewGen != report.ViewGen+1 || incReport.ParentGen != report.ViewGen {
+		t.Fatalf("unexpected incremental BuildReport: %+v", incReport)
+	}
+	if incDelta.IsCold {
+		t.Fatalf("expected incremental GraphDelta.IsCold=false, got %+v", incDelta)
+	}
+	if !slices.Equal(incDelta.ModifiedFiles, []string{"service/repo.go"}) {
+		t.Fatalf("ModifiedFiles = %v, want [service/repo.go]", incDelta.ModifiedFiles)
+	}
+	updatedIDs := make(map[string]bool, len(incDelta.UpdatedSymbols))
+	for _, s := range incDelta.UpdatedSymbols {
+		updatedIDs[s.SymbolID] = true
+	}
+	if !updatedIDs[persistSym.SymbolID] {
+		t.Fatalf("expected UpdatedSymbols to contain %s, got %+v", persistSym.SymbolID, incDelta.UpdatedSymbols)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// TS-02: Custom ScopePolicy + CrossLangLinker Extension Points
+// ---------------------------------------------------------------------------
+
+type protoRPCFrontend struct{}
+
+var _ spi.LanguageFrontend = (*protoRPCFrontend)(nil)
+
+func (*protoRPCFrontend) Language() string     { return "proto" }
+func (*protoRPCFrontend) Extensions() []string { return []string{".proto"} }
+
+func (*protoRPCFrontend) ExtractFast(_ context.Context, file spi.ScopedFile, _ []byte) (spi.FastUnit, error) {
+	symID := identity.Format(identity.Parts{
+		Lang:       identity.LangProto,
+		ModuleID:   "orders",
+		SymbolPath: "CreateOrderRPC",
+	})
+	return spi.FastUnit{
+		File:    file,
+		Package: "orders",
+		Symbols: []model.Symbol{
+			{
+				SymbolID:      symID,
+				Language:      "proto",
+				Kind:          "callable",
+				LangKind:      "Protobuf RPC",
+				Name:          "CreateOrderRPC",
+				SimpleName:    "CreateOrderRPC",
+				QualifiedName: "orders.CreateOrderRPC",
+				FilePath:      file.Path,
+				StartLine:     1,
+				EndLine:       1,
+				Layer:         model.LayerProduction,
+				Visibility:    "public",
+				Signature:     "rpc CreateOrderRPC(OrderReq) returns (OrderResp)",
+				Provenance:    spi.TierASTStructural,
+				IsReachable:   true,
+			},
+		},
+	}, nil
+}
+
+func (p *protoRPCFrontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, _ []string) (spi.SemanticUnit, error) {
+	unit := spi.SemanticUnit{
+		Language: "proto",
+		ConfigID: scope.ConfigID,
+		Packages: []string{"orders"},
+	}
+	for _, sf := range scope.Files {
+		fu, err := p.ExtractFast(ctx, sf, nil)
+		if err != nil {
+			return spi.SemanticUnit{}, err
+		}
+		unit.Symbols = append(unit.Symbols, fu.Symbols...)
+	}
+	return unit, nil
+}
+
+func (*protoRPCFrontend) Dependencies(_ context.Context, _ spi.BuildScope) (map[string][]string, error) {
+	return map[string][]string{}, nil
+}
+
+type syntheticRPCLinker struct {
+	invoked atomic.Int32
+}
+
+var _ spi.CrossLangLinker = (*syntheticRPCLinker)(nil)
+
+func (*syntheticRPCLinker) Name() string { return "synthetic-rpc-linker" }
+
+func (l *syntheticRPCLinker) Link(_ context.Context, units []spi.SemanticUnit) ([]model.Edge, error) {
+	l.invoked.Add(1)
+	var goHandlers []model.Symbol
+	var protoRPCs []model.Symbol
+	for _, u := range units {
+		for _, s := range u.Symbols {
+			switch {
+			case u.Language == "go" && s.SimpleName == "HandleCreateOrder":
+				goHandlers = append(goHandlers, s)
+			case u.Language == "proto" && s.SimpleName == "CreateOrderRPC":
+				protoRPCs = append(protoRPCs, s)
+			}
+		}
+	}
+	var edges []model.Edge
+	for _, h := range goHandlers {
+		for _, rpc := range protoRPCs {
+			edges = append(edges, model.Edge{
+				SrcPK:        identity.SymPK(h.SymbolID),
+				DstPK:        identity.SymPK(rpc.SymbolID),
+				KindID:       model.EdgeRPCCalls,
+				Line:         h.StartLine,
+				Count:        1,
+				Provenance:   spi.TierStaticFlow,
+				DispatchKind: "custom_rpc",
+			})
+		}
+	}
+	return edges, nil
+}
+
+func TestTS02_ExternalGraphCustomLinkerAndScopePolicy(t *testing.T) {
+	sampleRoot := t.TempDir()
+	writeProjectFiles(t, sampleRoot, map[string]string{
+		"go.mod": "module example.com/rpcapp\n\ngo 1.25\n",
+		"handler/rpc.go": `package handler
+
+func HandleCreateOrder(orderID string) string {
+	return "ok:" + orderID
+}
+`,
+		"ignored/legacy.go": `package ignored
+
+func LegacyExcludedHandler() string {
+	return "legacy"
+}
+`,
+		"api/order.proto": "rpc CreateOrderRPC(OrderReq) returns (OrderResp);\n",
+	})
+
+	// Custom ScopePolicy excludes ignored/** and injects the non-Go .proto IDL file.
+	excludeIgnored := spi.ExcludePatternsPolicy("ignored/**")
+	injectProtoPolicy := spi.ScopePolicyFunc(func(scope spi.BuildScope) spi.BuildScope {
+		protoRel := "api/order.proto"
+		protoAbs := filepath.Join(scope.Root, filepath.FromSlash(protoRel))
+		if raw, err := os.ReadFile(protoAbs); err == nil {
+			sum := sha256.Sum256(raw)
+			scope.Files = append(scope.Files, spi.ScopedFile{
+				Path:     protoRel,
+				AbsPath:  protoAbs,
+				Language: "proto",
+				Package:  "orders",
+				Layer:    model.LayerProduction,
+				SHA256:   hex.EncodeToString(sum[:]),
+			})
+		}
+		return scope
+	})
+
+	linker := &syntheticRPCLinker{}
+	st := openMigratedSQLite(t, "ts02_custom.db")
+	builder, err := graph.NewBuilder(
+		graph.WithStore(st.Graph()),
+		graph.WithScopeExtractor(goscope.NewExtractor()),
+		graph.WithFrontend(gofe.NewFrontend()),
+		graph.WithFrontend(&protoRPCFrontend{}),
+		graph.WithScopePolicy(excludeIgnored),
+		graph.WithScopePolicy(injectProtoPolicy),
+		graph.WithCrossLangLinker(linker),
+	)
+	if err != nil {
+		t.Fatalf("graph.NewBuilder: %v", err)
+	}
+	defer func() { _ = builder.Close() }()
+
+	ctx := context.Background()
+	report, _, err := builder.BuildCold(ctx, sampleRoot)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+	if linker.invoked.Load() == 0 {
+		t.Fatal("expected custom CrossLangLinker to be invoked")
+	}
+	if report.CrossLangEdges != 1 {
+		t.Fatalf("CrossLangEdges = %d, want 1", report.CrossLangEdges)
+	}
+
+	querier := graph.NewQuerier(st.Graph())
+
+	// Excluded file symbols must not be indexed.
+	excludedSyms, err := querier.LocateExact(ctx, "LegacyExcludedHandler", 10)
+	if err != nil {
+		t.Fatalf("LocateExact(LegacyExcludedHandler): %v", err)
+	}
+	if len(excludedSyms) != 0 {
+		t.Fatalf("expected 0 matches for excluded file symbol, got %+v", excludedSyms)
+	}
+
+	handlerSym := mustLocateSingleSymbol(t, ctx, querier, "HandleCreateOrder")
+	rpcSym := mustLocateSingleSymbol(t, ctx, querier, "CreateOrderRPC")
+
+	// Verify Querier.EdgesFrom returns the synthetic RPC edge with TierStaticFlow.
+	edges, err := querier.EdgesFrom(ctx, handlerSym.SymbolID, model.EdgeRPCCalls)
+	if err != nil {
+		t.Fatalf("EdgesFrom: %v", err)
+	}
+	if len(edges) != 1 || edges[0].DstPK != rpcSym.SymPK || edges[0].Provenance != spi.TierStaticFlow {
+		t.Fatalf("unexpected EdgesFrom(EdgeRPCCalls): %+v", edges)
+	}
+
+	// Verify Querier.Flow traverses the custom linker edge and preserves ProvenanceTier.
+	flow, err := querier.Flow(ctx, handlerSym.SymbolID, rpcSym.SymbolID, 4)
+	if err != nil {
+		t.Fatalf("Flow: %v", err)
+	}
+	if !flow.Found || flow.Depth != 1 || len(flow.Edges) != 1 {
+		t.Fatalf("unexpected Flow result: %+v", flow)
+	}
+	if flow.Edges[0].KindID != model.EdgeRPCCalls || flow.Edges[0].Provenance != spi.TierStaticFlow {
+		t.Fatalf("unexpected Flow edge provenance/kind: %+v", flow.Edges[0])
+	}
+
+	// Verify Querier.Impact surfaces the handler as an impacted cross-language caller.
+	impact, err := querier.Impact(ctx, rpcSym.SymbolID, 3)
+	if err != nil {
+		t.Fatalf("Impact: %v", err)
+	}
+	if impact.TotalImpacted != 1 || impact.Impacted[0].Symbol.SymbolID != handlerSym.SymbolID {
+		t.Fatalf("unexpected Impact.Impacted: %+v", impact.Impacted)
+	}
+	if impact.Impacted[0].Provenance != spi.TierStaticFlow || impact.Impacted[0].EdgeKind != model.EdgeRPCCalls {
+		t.Fatalf("unexpected Impact provenance/kind: %+v", impact.Impacted[0])
+	}
+	if len(impact.CrossLangCallers) != 1 || impact.CrossLangCallers[0].Symbol.SymbolID != handlerSym.SymbolID {
+		t.Fatalf("unexpected CrossLangCallers: %+v", impact.CrossLangCallers)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// TS-03: Custom Vector Chunker, Embedder, Hybrid Search & ProjectDelta Drift
+// ---------------------------------------------------------------------------
+
+type domainDecoratingChunker struct {
+	base  *vector.DefaultGraphChunker
+	calls atomic.Int32
+}
+
+var _ spi.Chunker = (*domainDecoratingChunker)(nil)
+
+func (c *domainDecoratingChunker) ChunkSymbol(ctx context.Context, in spi.ChunkInput) ([]model.VectorChunk, error) {
+	c.calls.Add(1)
+	chunks, err := c.base.ChunkSymbol(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	for i := range chunks {
+		chunks[i].Title = "[domain:billing] " + chunks[i].Title
+		chunks[i].ContextPrefix = "[domain:billing] " + chunks[i].ContextPrefix
+		chunks[i].BodyText = chunks[i].ContextPrefix + "\n" + in.SourceBody
+	}
+	return chunks, nil
+}
+
+type deterministicKeywordEmbedder struct {
+	dims       int
+	batchCalls atomic.Int32
+	embedCalls atomic.Int32
+}
+
+var _ spi.Embedder = (*deterministicKeywordEmbedder)(nil)
+
+func (*deterministicKeywordEmbedder) ModelName() string { return "custom-billing-embedder-v1" }
+func (e *deterministicKeywordEmbedder) Dims() int       { return e.dims }
+
+func (e *deterministicKeywordEmbedder) Embed(_ context.Context, text string) ([]float32, error) {
+	e.embedCalls.Add(1)
+	return e.encode(text), nil
+}
+
+func (e *deterministicKeywordEmbedder) EmbedBatch(_ context.Context, texts []string) ([][]float32, error) {
+	e.batchCalls.Add(1)
+	out := make([][]float32, len(texts))
+	for i, text := range texts {
+		out[i] = e.encode(text)
+	}
+	return out, nil
+}
+
+func (e *deterministicKeywordEmbedder) encode(text string) []float32 {
+	vec := make([]float32, e.dims)
+	lower := strings.ToLower(text)
+	keywords := []string{
+		"calculateinvoicetax", "tax", "invoice",
+		"applyseasonaldiscount", "discount", "seasonal",
+		"archiveledgerentry", "ledger", "archive",
+		"main",
+	}
+	for idx, kw := range keywords {
+		if idx < e.dims && strings.Contains(lower, kw) {
+			vec[idx] += 4.0
+		}
+	}
+	// Deterministic base signal so every non-empty text has unit norm.
+	vec[e.dims-1] = 0.25
+	var sumSq float64
+	for _, x := range vec {
+		sumSq += float64(x) * float64(x)
+	}
+	norm := float32(math.Sqrt(sumSq))
+	if norm > 0 {
+		for i := range vec {
+			vec[i] /= norm
+		}
+	}
+	return vec
+}
+
+func TestTS03_ExternalVectorCustomChunkerAndEmbedder(t *testing.T) {
+	// Verify recommended Ollama model constants exported by pkg/vector.
+	if vector.DefaultOllamaModel != "qwen3-embedding:0.6b" {
+		t.Fatalf("DefaultOllamaModel = %q, want qwen3-embedding:0.6b", vector.DefaultOllamaModel)
+	}
+	if vector.RecommendedHighPrecisionModel != "qwen3-embedding:4b" {
+		t.Fatalf("RecommendedHighPrecisionModel = %q, want qwen3-embedding:4b", vector.RecommendedHighPrecisionModel)
+	}
+	if vector.RecommendedHighPrecisionDim != 512 {
+		t.Fatalf("RecommendedHighPrecisionDim = %d, want 512", vector.RecommendedHighPrecisionDim)
+	}
+
+	sampleRoot := t.TempDir()
+	writeProjectFiles(t, sampleRoot, map[string]string{
+		"go.mod": "module example.com/billingapp\n\ngo 1.25\n",
+		"main.go": `package main
+
+import "example.com/billingapp/billing"
+
+func main() {
+	_ = billing.CalculateInvoiceTax(1000)
+	_ = billing.ApplySeasonalDiscount(500)
+}
+`,
+		"billing/invoice.go": `package billing
+
+func CalculateInvoiceTax(amount int) int {
+	return amount * 10 / 100
+}
+`,
+		"billing/discount.go": `package billing
+
+func ApplySeasonalDiscount(price int) int {
+	return price - 50
+}
+`,
+		"ledger/ledger.go": `package ledger
+
+func ArchiveLedgerEntry(entryID string) string {
+	return "archived:" + entryID
+}
+`,
+	})
+
+	st := openMigratedSQLite(t, "ts03_vector.db")
+	gb, err := graph.NewBuilder(
+		graph.WithStore(st.Graph()),
+		graph.WithScopeExtractor(goscope.NewExtractor()),
+		graph.WithFrontend(gofe.NewFrontend()),
+	)
+	if err != nil {
+		t.Fatalf("graph.NewBuilder: %v", err)
+	}
+	defer func() { _ = gb.Close() }()
+
+	ctx := context.Background()
+	rep1, _, err := gb.BuildCold(ctx, sampleRoot)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+
+	querier := graph.NewQuerier(st.Graph())
+	taxSym := mustLocateSingleSymbol(t, ctx, querier, "CalculateInvoiceTax")
+	ledgerSym := mustLocateSingleSymbol(t, ctx, querier, "ArchiveLedgerEntry")
+
+	chunker := &domainDecoratingChunker{base: vector.NewDefaultGraphChunker()}
+	embedder := &deterministicKeywordEmbedder{dims: 32}
+
+	vb, err := vector.NewBuilder(
+		vector.WithGraphReader(st.Graph()),
+		vector.WithVectorStore(st.Vector()),
+		vector.WithChunker(chunker),
+		vector.WithEmbedder(embedder),
+		vector.WithSanitizer(sanitizer.Default()),
+	)
+	if err != nil {
+		t.Fatalf("vector.NewBuilder: %v", err)
+	}
+
+	projRep, err := vb.ProjectFromGraph(ctx, rep1.ViewGen)
+	if err != nil {
+		t.Fatalf("ProjectFromGraph: %v", err)
+	}
+	if chunker.calls.Load() == 0 || embedder.batchCalls.Load() == 0 {
+		t.Fatalf("expected custom chunker & embedder calls > 0, got chunker=%d embedBatch=%d",
+			chunker.calls.Load(), embedder.batchCalls.Load())
+	}
+	if projRep.SymbolsProcessed == 0 || projRep.ChunksWritten == 0 || projRep.LinksWritten == 0 {
+		t.Fatalf("unexpected ProjectReport: %+v", projRep)
+	}
+
+	// Verify chunk_symbol_links exist and carry custom chunker decoration.
+	linked, err := st.Vector().GetLinkedChunksForSymbol(taxSym.SymbolID, nil, 10)
+	if err != nil || len(linked) != 1 {
+		t.Fatalf("GetLinkedChunksForSymbol(%s) = (%+v, %v); want 1", taxSym.SymbolID, linked, err)
+	}
+	if !strings.HasPrefix(linked[0].Chunk.Title, "[domain:billing] ") {
+		t.Fatalf("expected decorated title, got %q", linked[0].Chunk.Title)
+	}
+
+	// Verify FTS5 search works over projected chunks.
+	ftsHits, err := st.Vector().SearchVectorChunksFTS("CalculateInvoiceTax", spi.VectorChunkSearchFilter{Limit: 5})
+	if err != nil || len(ftsHits) == 0 {
+		t.Fatalf("SearchVectorChunksFTS = (%+v, %v); want non-empty", ftsHits, err)
+	}
+
+	// Verify INT8 quantized slabs exist.
+	slabs, err := st.Vector().ListVectorChunkSlabs()
+	if err != nil || len(slabs) == 0 {
+		t.Fatalf("ListVectorChunkSlabs = (len=%d, err=%v); want >0", len(slabs), err)
+	}
+	for _, sl := range slabs {
+		if sl.Dims != 32 || len(sl.VecInt8) != 32 || sl.VecScale <= 0 {
+			t.Fatalf("unexpected INT8 slab quantization: %+v", sl)
+		}
+	}
+
+	// Verify SearchHybrid ranks CalculateInvoiceTax #1.
+	hits, err := vb.SearchHybrid(ctx, "CalculateInvoiceTax", vector.SearchOptions{TopK: 5})
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("SearchHybrid = (%+v, %v); want hits", hits, err)
+	}
+	wantTaxChunkID := "code:" + taxSym.SymbolID
+	if hits[0].Chunk.ChunkID != wantTaxChunkID {
+		t.Fatalf("SearchHybrid top hit = %q, want %q (all=%+v)", hits[0].Chunk.ChunkID, wantTaxChunkID, hits)
+	}
+
+	// Seed human_verified decision chunks linked to CalculateInvoiceTax and ArchiveLedgerEntry.
+	taxVec := embedder.encode("Tax rounding invariant for CalculateInvoiceTax")
+	ledgerVec := embedder.encode("Ledger retention invariant for ArchiveLedgerEntry")
+	if err := st.Vector().InsertVectorChunks([]model.VectorChunk{
+		{
+			ChunkID:        "dec:tax-rounding",
+			SourceKind:     "decision",
+			Language:       "go",
+			Title:          "Tax rounding rule",
+			BodyText:       "CalculateInvoiceTax truncates fractional cents.",
+			Verified:       true,
+			AuthorType:     string(sanitizer.TrustHumanVerified),
+			RationaleSlot:  "constraint",
+			SourcePath:     "billing/invoice.go",
+			LinkedCodeHash: "old-tax-hash-v1",
+			DriftStatus:    "fresh",
+			EmbedModel:     embedder.ModelName(),
+			Dims:           32,
+			VecF32:         taxVec,
+			CreatedAt:      1700000000,
+		},
+		{
+			ChunkID:        "dec:ledger-retention",
+			SourceKind:     "decision",
+			Language:       "go",
+			Title:          "Ledger retention rule",
+			BodyText:       "ArchiveLedgerEntry writes immutable archive records.",
+			Verified:       true,
+			AuthorType:     string(sanitizer.TrustHumanVerified),
+			RationaleSlot:  "constraint",
+			SourcePath:     "ledger/ledger.go",
+			LinkedCodeHash: "old-ledger-hash-v1",
+			DriftStatus:    "fresh",
+			EmbedModel:     embedder.ModelName(),
+			Dims:           32,
+			VecF32:         ledgerVec,
+			CreatedAt:      1700000000,
+		},
+	}); err != nil {
+		t.Fatalf("InsertVectorChunks(human_verified): %v", err)
+	}
+	if err := st.Vector().InsertChunkSymbolLinks([]model.ChunkSymbolLink{
+		{ChunkID: "dec:tax-rounding", SymbolID: taxSym.SymbolID, Role: "constrains", Weight: 1.0, Provenance: "human_verified"},
+		{ChunkID: "dec:ledger-retention", SymbolID: ledgerSym.SymbolID, Role: "constrains", Weight: 1.0, Provenance: "human_verified"},
+	}); err != nil {
+		t.Fatalf("InsertChunkSymbolLinks(human_verified): %v", err)
+	}
+
+	// Step 1 of ProjectDelta: update billing/invoice.go (1/4 = 25% <= 40% churn) -> marks dec:tax-rounding suspect_drift without deleting it.
+	writeProjectFiles(t, sampleRoot, map[string]string{
+		"billing/invoice.go": `package billing
+
+func CalculateInvoiceTax(amount int) int {
+	return amount * 12 / 100
+}
+`,
+	})
+	_, deltaUpdate, err := gb.SyncIncremental(ctx, sampleRoot)
+	if err != nil {
+		t.Fatalf("SyncIncremental(update invoice): %v", err)
+	}
+	if deltaUpdate.IsCold {
+		t.Fatalf("expected incremental GraphDelta for invoice update, got %+v", deltaUpdate)
+	}
+
+	deltaRep1, err := vb.ProjectDelta(ctx, deltaUpdate, spi.DocDelta{}, spi.GitDelta{})
+	if err != nil {
+		t.Fatalf("ProjectDelta(update): %v", err)
+	}
+	if deltaRep1.DriftMarked != 1 {
+		t.Fatalf("DriftMarked = %d, want 1", deltaRep1.DriftMarked)
+	}
+	taxDecision, err := st.Vector().GetVectorChunksByIDs([]string{"dec:tax-rounding"})
+	if err != nil || len(taxDecision) != 1 {
+		t.Fatalf("expected dec:tax-rounding preserved, got (%+v, %v)", taxDecision, err)
+	}
+	if taxDecision[0].DriftStatus != "suspect_drift" || !taxDecision[0].Verified {
+		t.Fatalf("expected dec:tax-rounding suspect_drift & verified=true, got %+v", taxDecision[0])
+	}
+
+	// Step 2 of ProjectDelta: delete ArchiveLedgerEntry from ledger/ledger.go -> marks dec:ledger-retention orphaned_drift and purges dangling links.
+	writeProjectFiles(t, sampleRoot, map[string]string{
+		"ledger/ledger.go": `package ledger
+
+func CurrentLedgerVersion() int {
+	return 2
+}
+`,
+	})
+	_, deltaDelete, err := gb.SyncIncremental(ctx, sampleRoot)
+	if err != nil {
+		t.Fatalf("SyncIncremental(delete symbol): %v", err)
+	}
+	if deltaDelete.IsCold || !slices.Contains(deltaDelete.DeletedSymbolIDs, ledgerSym.SymbolID) {
+		t.Fatalf("expected incremental GraphDelta with DeletedSymbolIDs containing %s, got %+v", ledgerSym.SymbolID, deltaDelete)
+	}
+
+	deltaRep2, err := vb.ProjectDelta(ctx, deltaDelete, spi.DocDelta{}, spi.GitDelta{})
+	if err != nil {
+		t.Fatalf("ProjectDelta(delete): %v", err)
+	}
+	if deltaRep2.OrphansMarked != 1 {
+		t.Fatalf("OrphansMarked = %d, want 1", deltaRep2.OrphansMarked)
+	}
+	if deltaRep2.LinksPurged < 1 {
+		t.Fatalf("LinksPurged = %d, want >= 1", deltaRep2.LinksPurged)
+	}
+
+	ledgerDecision, err := st.Vector().GetVectorChunksByIDs([]string{"dec:ledger-retention"})
+	if err != nil || len(ledgerDecision) != 1 {
+		t.Fatalf("expected dec:ledger-retention preserved after symbol deletion, got (%+v, %v)", ledgerDecision, err)
+	}
+	if ledgerDecision[0].DriftStatus != "orphaned_drift" {
+		t.Fatalf("expected dec:ledger-retention DriftStatus=orphaned_drift, got %q", ledgerDecision[0].DriftStatus)
+	}
+
+	danglingLinks, err := st.Vector().GetLinkedChunksForSymbol(ledgerSym.SymbolID, nil, 10)
+	if err != nil {
+		t.Fatalf("GetLinkedChunksForSymbol(deleted): %v", err)
+	}
+	if len(danglingLinks) != 0 {
+		t.Fatalf("expected dangling chunk_symbol_links purged for %s, got %+v", ledgerSym.SymbolID, danglingLinks)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// TS-04: Store Backend Parity (SQLite vs In-Memory)
+// ---------------------------------------------------------------------------
+
+func TestTS04_StoreBackendParity_SQLiteVsMemory(t *testing.T) {
+	t.Run("SQLite", func(t *testing.T) {
+		storetest.RunContractSuite(t, func(t *testing.T) storetest.StoreBundle {
+			t.Helper()
+			st, err := sqlite.Open(filepath.Join(t.TempDir(), "parity.db"))
+			if err != nil {
+				t.Fatalf("sqlite.Open: %v", err)
+			}
+			if err := st.Migrate(); err != nil {
+				_ = st.Close()
+				t.Fatalf("st.Migrate: %v", err)
+			}
+			return storetest.StoreBundle{
+				Graph:      st.Graph(),
+				Vector:     st.Vector(),
+				Governance: st.Governance(),
+				Close:      st.Close,
+			}
+		})
+	})
+
+	t.Run("Memory", func(t *testing.T) {
+		storetest.RunContractSuite(t, func(t *testing.T) storetest.StoreBundle {
+			t.Helper()
+			st := memory.New()
+			return storetest.StoreBundle{
+				Graph:      st.Graph(),
+				Vector:     st.Vector(),
+				Governance: st.Governance(),
+				Close:      st.Close,
+			}
+		})
+	})
+}

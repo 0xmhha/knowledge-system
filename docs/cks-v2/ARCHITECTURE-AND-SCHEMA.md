@@ -8,7 +8,7 @@
 
 | Legacy v1 Bottleneck | CKS v2 Unified Architecture (`graph_v2.db`) |
 |---|---|
-| Separate `graph.db` + `vector.db` with 1-way `canonical_id` join | Single pure-Go SQLite v2.5 database (`internal/storage/sqlite/schema_v2.sql`) with bidirectional N:M `chunk_symbol_links` (`defines`, `motivates`, `constrains`, `changes`, `fixes_regression`, `supersedes`, `warns_against`) |
+| Separate `graph.db` + `vector.db` with 1-way `canonical_id` join | Single pure-Go SQLite v2.5 database (`pkg/store/sqlite/schema_v2.sql`) with bidirectional N:M `chunk_symbol_links` (`defines`, `motivates`, `constrains`, `changes`, `fixes_regression`, `supersedes`, `warns_against`) |
 | Statement-node bloat (~76.8% nodes) & duplicated file blobs | Declaration-only `symbols`, compact integer-packed `stmt_facts`, zstd-compressed `file_blobs` (1 row/file), and 3NF `change_requests` / `symbol_changes` history DAG |
 | Cold-only rebuilds | Dependency-tracked incremental rebuilds (`file_deps` reverse dirty closure + `view_generations` atomic publication) + unified `cks reindex --v2` |
 | High-token `ContentBoth` / verbose JSON MCP payloads | Single-copy `TextContent` with lossless tabular **`CKX1`** wire format (`internal/mcp/wire/ckx1.go`), salience AST elision, and 7-tool compact read-only facade (`<= 3,500 B` tool schema) |
@@ -43,7 +43,7 @@ local_disamb = file_rel ":" decl_ordinal_or_rel_line ;
 
 ---
 
-## 3. Unified SQLite v2.5 Schema (`internal/storage/sqlite/schema_v2.sql`)
+## 3. Unified SQLite v2.5 Schema (`pkg/store/sqlite/schema_v2.sql`)
 
 | Table / Index | Purpose |
 |---|---|

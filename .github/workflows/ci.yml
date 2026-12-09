@@ -24,6 +24,8 @@ jobs:
       # (make test-race); CI runs the same tests without it.
       - name: Test
         run: make test
+      - name: Public SDK build and external consumer suite (TS-01..TS-04)
+        run: make sdk-test
       - name: Knowledge manager (actual stdio, mock lifecycle, no Claude/model dependency)
         run: make manager-test
       - name: Guided setup tool (v1 and v2 unit + end-to-end tests)
@@ -51,6 +53,8 @@ jobs:
         run: make build
       - name: Test
         run: make test
+      - name: Public SDK build and external consumer suite (TS-01..TS-04)
+        run: make sdk-test
 
   # Successor of code-knowledge-vector's eval-gate job: recall regression
   # gate over the vendored sample corpus with the deterministic mock

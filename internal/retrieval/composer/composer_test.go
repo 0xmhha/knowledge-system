@@ -11,12 +11,12 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/score"
-	"github.com/0xmhha/knowledge-system/internal/mcp/wire"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/wire"
 )
 
 func buildSyntheticWorkspace(t *testing.T) (*sqlite.Store, *vector.Bridge, *composer.Engine) {

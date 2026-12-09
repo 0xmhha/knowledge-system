@@ -48,30 +48,19 @@ var af06TransitionalPackages = map[string]bool{
 	"pkg/vector/mcp":          true,
 }
 
-// af02TransitionalEdges enumerates known pre-Wave-1 layer-order and
+// af02TransitionalEdges enumerates known remaining Wave 2-3 layer-order and
 // scope->frontend transitional edges allowed only while
 // EnforceNoTransitional is false.
 var af02TransitionalEdges = map[edgeKey]bool{
 	// Existing scope -> frontend dependency until treesitter scope adapter moves.
 	{from: "internal/scope/typescript", to: "internal/frontends/treesitter"}: true,
-	// Pre-Wave-1 storage -> core model/identity dependencies before model/identity move to pkg/ L0.
-	{from: "internal/storage/sqlite", to: "internal/core/identity"}: true,
-	{from: "internal/storage/sqlite", to: "internal/core/model"}:    true,
-	{from: "internal/storage/vector", to: "internal/core/model"}:    true,
-	// Pre-Wave-1 storage/core -> retrieval/trigram dependencies before trigram moves to lower layer.
-	{from: "internal/storage/sqlite", to: "internal/retrieval/trigram"}: true,
-	{from: "internal/core/merge", to: "internal/retrieval/trigram"}:     true,
-	// Pre-Wave-1/2 orchestrator & retrieval transitional couplings.
-	{from: "internal/v2build", to: "internal/knowledge"}:           true,
-	{from: "internal/retrieval/composer", to: "internal/mcp/wire"}: true,
+	// Wave 2-3 orchestrator transitional coupling.
+	{from: "internal/v2build", to: "internal/knowledge"}: true,
 }
 
 // af04TransitionalEdges enumerates known legacy v1 migration edges from v2/storage
 // allowed only while EnforceNoTransitional is false.
-var af04TransitionalEdges = map[edgeKey]bool{
-	// Removed in Wave 1 once v1 migration adapter leaves internal/storage/sqlite.
-	{from: "internal/storage/sqlite", to: "internal/graph/persist"}: true,
-}
+var af04TransitionalEdges = map[edgeKey]bool{}
 
 // af07PermanentExemptFiles lists files that intentionally document the pack
 // branding mechanism itself (aligned with scripts/check-boundaries.sh).

@@ -1,0 +1,480 @@
+package spi
+
+import (
+	"context"
+	"path"
+	"strings"
+
+	"github.com/0xmhha/knowledge-system/pkg/model"
+)
+
+// ---------------------------------------------------------------------------
+// Shared Storage DTOs (1:1 contract with storage adapters)
+// ---------------------------------------------------------------------------
+
+// SymbolSearchHit pairs a symbol with its FTS5 relevance scores.
+type SymbolSearchHit struct {
+	Symbol   model.Symbol
+	Score    float64 // min-max normalized within this result set [0, 1]
+	RawScore float64 // -bm25(symbol_fts), higher is stronger
+}
+
+// SymbolEdge pairs a connected Symbol with the connecting Edge.
+type SymbolEdge struct {
+	Symbol model.Symbol
+	Edge   model.Edge
+}
+
+// SymbolChangeWithCR pairs a SymbolChange with its normalized ChangeRequest metadata.
+type SymbolChangeWithCR struct {
+	Change  model.SymbolChange
+	Request model.ChangeRequest
+}
+
+// LinkedChunk pairs a ChunkSymbolLink with its VectorChunk payload.
+type LinkedChunk struct {
+	Link  model.ChunkSymbolLink
+	Chunk model.VectorChunk
+}
+
+// VectorChunkSearchFilter constrains SearchVectorChunksFTS over metadata and bi-temporal validity.
+type VectorChunkSearchFilter struct {
+	SourceKinds       []string
+	VerifiedOnly      bool
+	AsOfUnix          int64
+	IncludeSuperseded bool
+	Limit             int
+}
+
+// VectorChunkFTSHit pairs a matched vector_chunks chunk_id with its positive BM25 score.
+type VectorChunkFTSHit struct {
+	ChunkID string
+	Score   float64
+}
+
+// VectorChunkSlab holds compact metadata and quantized INT8 vector data for fast Stage-1 scans.
+type VectorChunkSlab struct {
+	ChunkID      string
+	SourceKind   string
+	Verified     bool
+	ValidFrom    int64
+	ValidUntil   *int64
+	SupersededBy string
+	DriftStatus  string
+	SourcePath   string
+	VecInt8      []int8
+	VecScale     float32
+	Dims         int
+}
+
+// StoreStats summarizes row counts for a view generation.
+type StoreStats struct {
+	ViewGen          int64
+	FileBlobs        int
+	FileDeps         int
+	FileTrigrams     int
+	Symbols          int
+	SymbolsByLayer   map[model.Layer]int
+	Edges            int
+	StmtFacts        int
+	UnresolvedRefs   int
+	ReachEntries     int
+	ChangeRequests   int
+	SymbolChanges    int
+	VectorChunks     int
+	ChunkSymbolLinks int
+	SafetyFindings   int
+}
+
+// FileTrigram represents one inverted-index posting list row in file_trigrams.
+type FileTrigram struct {
+	ViewGen        int64
+	Layer          int
+	Trigram        [3]byte
+	PostingRoaring []byte
+}
+
+// ---------------------------------------------------------------------------
+// Scope Policy Helpers
+// ---------------------------------------------------------------------------
+
+// ScopePolicy filters or transforms a BuildScope prior to indexing.
+type ScopePolicy interface {
+	Filter(scope BuildScope) BuildScope
+}
+
+// ScopePolicyFunc adapts a plain function to ScopePolicy.
+type ScopePolicyFunc func(BuildScope) BuildScope
+
+// Filter executes f(scope), or returns scope unchanged when f is nil.
+func (f ScopePolicyFunc) Filter(scope BuildScope) BuildScope {
+	if f == nil {
+		return scope
+	}
+	return f(scope)
+}
+
+// LinkedOnlyPolicy excludes outside-layer files from BuildScope.Files so only
+// files belonging to the linked build (production, test, generated) remain.
+var LinkedOnlyPolicy ScopePolicy = ScopePolicyFunc(func(scope BuildScope) BuildScope {
+	if len(scope.Files) == 0 {
+		return scope
+	}
+	filtered := make([]ScopedFile, 0, len(scope.Files))
+	for _, f := range scope.Files {
+		if f.Layer == model.LayerOutside {
+			continue
+		}
+		filtered = append(filtered, f)
+	}
+	scope.Files = filtered
+	return scope
+})
+
+// ExcludePatternsPolicy returns a ScopePolicy that drops any file or explicit
+// inclusion whose slash-normalized path (or basename) matches any of globs.
+func ExcludePatternsPolicy(globs ...string) ScopePolicy {
+	patterns := make([]string, 0, len(globs))
+	for _, g := range globs {
+		g = strings.TrimSpace(strings.ReplaceAll(g, "\\", "/"))
+		if g != "" {
+			patterns = append(patterns, g)
+		}
+	}
+	return ScopePolicyFunc(func(scope BuildScope) BuildScope {
+		if len(patterns) == 0 {
+			return scope
+		}
+		if len(scope.Files) > 0 {
+			filtered := make([]ScopedFile, 0, len(scope.Files))
+			for _, f := range scope.Files {
+				if !matchesAnyGlob(f.Path, patterns) {
+					filtered = append(filtered, f)
+				}
+			}
+			scope.Files = filtered
+		}
+		if len(scope.Inclusions) > 0 {
+			filteredInc := make([]ExplicitInclude, 0, len(scope.Inclusions))
+			for _, inc := range scope.Inclusions {
+				if !matchesAnyGlob(inc.Path, patterns) {
+					filteredInc = append(filteredInc, inc)
+				}
+			}
+			scope.Inclusions = filteredInc
+		}
+		return scope
+	})
+}
+
+func matchesAnyGlob(rawPath string, patterns []string) bool {
+	norm := strings.TrimPrefix(strings.ReplaceAll(rawPath, "\\", "/"), "./")
+	base := path.Base(norm)
+	for _, pat := range patterns {
+		if matchGlob(pat, norm) {
+			return true
+		}
+		if !strings.Contains(pat, "/") {
+			if ok, _ := path.Match(pat, base); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchGlob(pattern, target string) bool {
+	pattern = strings.TrimPrefix(pattern, "./")
+	if !strings.Contains(pattern, "**") {
+		ok, _ := path.Match(pattern, target)
+		return ok
+	}
+	patSegs := strings.Split(pattern, "/")
+	tgtSegs := strings.Split(target, "/")
+	return matchSegments(patSegs, tgtSegs)
+}
+
+func matchSegments(patSegs, tgtSegs []string) bool {
+	for len(patSegs) > 0 {
+		if patSegs[0] == "**" {
+			patSegs = patSegs[1:]
+			if len(patSegs) == 0 {
+				return true
+			}
+			for i := 0; i <= len(tgtSegs); i++ {
+				if matchSegments(patSegs, tgtSegs[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(tgtSegs) == 0 {
+			return false
+		}
+		ok, err := path.Match(patSegs[0], tgtSegs[0])
+		if err != nil || !ok {
+			return false
+		}
+		patSegs = patSegs[1:]
+		tgtSegs = tgtSegs[1:]
+	}
+	return len(tgtSegs) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Delta Types
+// ---------------------------------------------------------------------------
+
+// GraphDelta describes file- and symbol-level changes produced by a build.
+type GraphDelta struct {
+	ViewGen          int64
+	ParentGen        int64
+	AddedFiles       []string
+	ModifiedFiles    []string
+	DeletedFiles     []string
+	AddedSymbols     []model.Symbol
+	UpdatedSymbols   []model.Symbol
+	DeletedSymbolIDs []string
+	IsCold           bool
+}
+
+// DocDelta describes documentation path changes between ingestion runs.
+type DocDelta struct {
+	AddedPaths    []string
+	ModifiedPaths []string
+	DeletedPaths  []string
+}
+
+// GitDelta describes newly ingested commits from git history.
+type GitDelta struct {
+	AddedCommits []string
+}
+
+// ---------------------------------------------------------------------------
+// Narrow Hexagonal Storage Ports
+// ---------------------------------------------------------------------------
+
+// GraphReader defines read-only queries against a symbol/edge/file graph store.
+type GraphReader interface {
+	ActiveViewGen() (int64, error)
+	GetViewGen(viewGen int64) (model.ViewGeneration, error)
+	GetSymbolByID(viewGen int64, symbolID string) (model.Symbol, bool, error)
+	GetSymbolByPK(symPK int64) (model.Symbol, bool, error)
+	FindSymbolsBySimpleName(viewGen int64, simpleName string, layer model.Layer, ignoreCase bool, limit int) ([]model.Symbol, error)
+	FindSymbolsByQName(viewGen int64, qname string, limit int) ([]model.Symbol, error)
+	SearchSymbolFTS(viewGen int64, query string, layer model.Layer, limit int) ([]SymbolSearchHit, error)
+	GetEdgesBySrc(viewGen int64, srcPK int64, kinds []model.EdgeKindID, includeCrossLayer bool) ([]model.Edge, error)
+	GetEdgesByDst(viewGen int64, dstPK int64, kinds []model.EdgeKindID, includeCrossLayer bool) ([]model.Edge, error)
+	GetCallers(viewGen int64, dstPK int64, includeCrossLayer bool, limit int) ([]SymbolEdge, error)
+	GetCallees(viewGen int64, srcPK int64, includeCrossLayer bool, limit int) ([]SymbolEdge, error)
+	GetStmtFacts(ownerPK int64) ([]model.StmtFact, error)
+	GetUnresolvedRefs(viewGen int64, srcPK int64) ([]model.UnresolvedRef, error)
+	GetReach(viewGen int64, targetPK int64) (model.ReachEntry, bool, error)
+	GetFileBlob(viewGen int64, fileID int64) (model.FileBlob, bool, error)
+	GetFileBlobByPath(viewGen int64, filePath string) (model.FileBlob, bool, error)
+	GetFileLines(viewGen int64, fileID int64, startLine, endLine int) (string, error)
+	GetTrigramPostings(viewGen int64, layer int, tri [3]byte) ([]uint32, error)
+	GetFileDeps(viewGen int64, srcFileID int64) ([]model.FileDep, error)
+	GetReverseFileDeps(viewGen int64, depFileID int64) ([]model.FileDep, error)
+	GetSymbolChanges(symbolID string, beforeUnix int64, limit int) ([]SymbolChangeWithCR, error)
+	GetSafetyFindings(viewGen int64, symPK int64) ([]model.SafetyFinding, error)
+	ListChangeRequestIDs() (map[string]struct{}, error)
+	GetManifest() (map[string]string, error)
+	GetManifestKey(key string) (string, bool, error)
+	Stats(viewGen int64) (StoreStats, error)
+	ListSymbols(viewGen int64) ([]model.Symbol, error)
+	ListEdges(viewGen int64) ([]model.Edge, error)
+	ListFileBlobs(viewGen int64) ([]model.FileBlob, error)
+}
+
+// GraphWriter defines write operations for publishing graph generations and facts.
+type GraphWriter interface {
+	BeginViewGen(parentGen int64, commitSHA string, incremental bool) (int64, error)
+	PublishViewGen(viewGen int64) error
+	InsertBuildConfig(cfg model.BuildConfig) error
+	InsertFileBlobs(blobs []model.FileBlob) error
+	InsertFileDeps(deps []model.FileDep) error
+	InsertFileTrigrams(rows []FileTrigram) error
+	InsertSymbols(syms []model.Symbol) error
+	InsertEdges(edges []model.Edge) error
+	InsertStmtFacts(facts []model.StmtFact) error
+	InsertUnresolvedRefs(refs []model.UnresolvedRef) error
+	InsertReachEntries(entries []model.ReachEntry) error
+	InsertSafetyFindings(findings []model.SafetyFinding) error
+	RebuildSymbolFTS(viewGen int64) error
+	SetManifest(kv map[string]string) error
+	SetManifestKey(key, value string) error
+}
+
+// GraphStore combines GraphReader, GraphWriter, and resource cleanup.
+type GraphStore interface {
+	GraphReader
+	GraphWriter
+	Close() error
+}
+
+// VectorReader defines read-only queries over vector chunks and symbol links.
+type VectorReader interface {
+	GetLinkedChunksForSymbol(symbolID string, roles []string, limit int) ([]LinkedChunk, error)
+	SearchVectorChunksFTS(query string, f VectorChunkSearchFilter) ([]VectorChunkFTSHit, error)
+	// GetVectorChunksByIDs hydrates stored VectorChunk rows by ID in input order.
+	// Direct ID hydration returns raw stored rows (including quarantined_untrusted
+	// chunks) for governance and inspection; retrieval callers MUST filter
+	// quarantined rows before returning results to agents.
+	GetVectorChunksByIDs(chunkIDs []string) ([]model.VectorChunk, error)
+	ListVectorChunkSlabs() ([]VectorChunkSlab, error)
+	DetectVectorEmbedConfig() (embedModel string, dims int, totalChunks int64, err error)
+}
+
+// VectorWriter defines mutations over vector chunks, symbol links, and drift markers.
+type VectorWriter interface {
+	InsertVectorChunks(chunks []model.VectorChunk) error
+	DeleteVectorChunk(chunkID string) error
+	DeleteVectorChunksByPath(sourcePath string) (int64, error)
+	DeleteDeterministicVectorChunksByPathAndKinds(sourcePath string, sourceKinds []string) (int64, error)
+	InsertChunkSymbolLinks(links []model.ChunkSymbolLink) error
+	PurgeDanglingChunkSymbolLinks(viewGen int64) (int64, error)
+	MarkDriftSuspectBySymbol(symbolID, newCodeHash string) (int64, error)
+	MarkDriftOrphanedBySymbol(symbolID string) (int64, error)
+	SupersedeVectorChunk(oldChunkID, newChunkID string, atUnix int64) error
+	RebuildVectorChunksFTS() error
+}
+
+// VectorStore combines VectorReader, VectorWriter, and resource cleanup.
+type VectorStore interface {
+	VectorReader
+	VectorWriter
+	Close() error
+}
+
+// ---------------------------------------------------------------------------
+// Governance & Ontology Ports
+// ---------------------------------------------------------------------------
+
+// GovernanceProposal represents a quarantined architectural or domain decision
+// proposal awaiting human review.
+type GovernanceProposal struct {
+	DecisionID           string
+	Title                string
+	BodyText             string
+	RationaleSlot        string
+	SymbolIDsJSON        string
+	SupersedesChunkID    string
+	SourcePath           string
+	CommitSHA            string
+	Proposer             string
+	Status               string // "pending" | "approved" | "rejected" | "revoked"
+	ConflictWarningsJSON string
+	ContentSHA256        string
+	CreatedAt            int64
+	ReviewedAt           *int64
+	Reviewer             string
+	ReviewNote           string
+}
+
+// GovernanceAuditEntry records an immutable hash-chained audit event for a GovernanceProposal.
+type GovernanceAuditEntry struct {
+	AuditID       int64
+	DecisionID    string
+	Action        string
+	Actor         string
+	Reason        string
+	ContentSHA256 string
+	CreatedAt     int64
+	PrevHash      string
+	EntryHash     string
+	PayloadSHA256 string
+}
+
+// GovernanceStore persists quarantined decision proposals and their tamper-evident audit log.
+type GovernanceStore interface {
+	ProposeDecision(proposal GovernanceProposal) error
+	GetPendingDecision(decisionID string) (GovernanceProposal, bool, error)
+	ListPendingDecisions(status string, limit int) ([]GovernanceProposal, error)
+	ApprovePendingDecision(decisionID, reviewer, reviewNote string, atUnix int64) error
+	RejectPendingDecision(decisionID, reviewer, reason string, atUnix int64) error
+	ListAuditLog(decisionID string, limit int) ([]GovernanceAuditEntry, error)
+	VerifyAuditChain() error
+	Close() error
+}
+
+// OntologyConcept represents a domain concept, invariant, or architectural boundary.
+type OntologyConcept struct {
+	ConceptID   string
+	Name        string
+	Kind        string
+	Description string
+	ParentID    string
+	AttrsJSON   string
+	CreatedAt   int64
+	UpdatedAt   int64
+}
+
+// OntologyAssertion links an OntologyConcept to a canonical SymbolID with a typed predicate.
+type OntologyAssertion struct {
+	AssertionID string
+	ConceptID   string
+	SymbolID    string
+	Predicate   string
+	Confidence  float64
+	Provenance  string
+	Evidence    string
+	CreatedAt   int64
+}
+
+// OntologyStore provides a minimal forward-compatible port for ontology concepts and assertions.
+type OntologyStore interface {
+	UpsertConcept(concept OntologyConcept) error
+	GetConcept(conceptID string) (OntologyConcept, bool, error)
+	ListConcepts(kind string, limit int) ([]OntologyConcept, error)
+	UpsertAssertion(assertion OntologyAssertion) error
+	ListAssertionsForSymbol(symbolID string) ([]OntologyAssertion, error)
+	Close() error
+}
+
+// ---------------------------------------------------------------------------
+// Vector / AI Extension Ports
+// ---------------------------------------------------------------------------
+
+// Embedder produces dense float32 embeddings for text and code snippets.
+type Embedder interface {
+	ModelName() string
+	Dims() int
+	Embed(ctx context.Context, text string) ([]float32, error)
+	EmbedBatch(ctx context.Context, texts []string) ([][]float32, error)
+}
+
+// QueryEmbedder extends Embedder for asymmetric models whose query embedding
+// differs from passage embedding.
+type QueryEmbedder interface {
+	Embedder
+	EmbedQuery(ctx context.Context, query string) ([]float32, error)
+}
+
+// ChunkInput provides symbol metadata and graph neighborhood context to a Chunker.
+type ChunkInput struct {
+	Symbol     model.Symbol
+	FilePath   string
+	SourceBody string
+	Callers    []string
+	Callees    []string
+	ViewGen    int64
+}
+
+// Chunker transforms a symbol and its context into embeddable VectorChunks.
+type Chunker interface {
+	ChunkSymbol(ctx context.Context, in ChunkInput) ([]model.VectorChunk, error)
+}
+
+// RerankCandidate represents a retrieved candidate passed into a Reranker.
+type RerankCandidate struct {
+	ChunkID string
+	Text    string
+	Title   string
+	Score   float64
+}
+
+// Reranker rescores and reorders retrieval candidates against a query.
+type Reranker interface {
+	Rerank(ctx context.Context, query string, candidates []RerankCandidate) ([]RerankCandidate, error)
+}
