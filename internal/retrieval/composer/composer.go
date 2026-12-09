@@ -46,12 +46,10 @@ type Engine struct {
 }
 
 // NewEngine constructs a Composer Engine backed by store and optional vector bridge.
+// Passing bridge == nil disables vector/semantic queries (graph-only offline mode).
 func NewEngine(store *sqlite.Store, bridge *vector.Bridge, opts Options) (*Engine, error) {
 	if store == nil {
 		return nil, fmt.Errorf("composer.NewEngine: nil sqlite store")
-	}
-	if bridge == nil {
-		bridge = vector.NewBridge(store, nil)
 	}
 	budget := opts.DefaultBudgetTokens
 	if budget <= 0 {
@@ -89,9 +87,6 @@ func (e *Engine) resolveViewGen() (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("resolve active view_gen: %w", err)
 	}
-	if vg == 0 {
-		return 1, nil
-	}
 	return vg, nil
 }
 
@@ -113,6 +108,19 @@ func (e *Engine) getCache(ctx context.Context) (*viewCache, error) {
 	defer e.mu.Unlock()
 	if e.cache != nil && e.cache.viewGen == vg {
 		return e.cache, nil
+	}
+	if vg == 0 {
+		cfg := e.configName
+		if cfg == "" {
+			cfg = "default"
+		}
+		loaded := &viewCache{
+			viewGen:    0,
+			configName: cfg,
+			rawBlobs:   make(map[int64]model.FileBlob),
+		}
+		e.cache = loaded
+		return loaded, nil
 	}
 	loaded, err := loadViewCache(ctx, e.store, vg, e.configName)
 	if err != nil {
@@ -340,6 +348,10 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 	modeOpts.BeforeUnix = req.BeforeUnix
 	modeOpts.IncludeSuperseded = req.IncludeSuperseded
 
+	if vc.viewGen == 0 {
+		return e.composeContextStandaloneVector(ctx, vc, req, cls, layer, maxCore, budget)
+	}
+
 	recall, err := e.recallSeeds(ctx, vc, req.Query, cls, layer, modeOpts)
 	if err != nil {
 		return nil, err
@@ -500,8 +512,12 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 	if req.Kind != "" && req.Kind != "auto" {
 		modeOpts = applyModeOverride(&cls, req.Kind)
 	}
+	if vc.viewGen == 0 {
+		return e.locateStandaloneVector(ctx, vc, req, cls, layer, limit, budget)
+	}
 	isExactMode := cls.Kind == router.KindExact || strings.EqualFold(strings.TrimSpace(req.Kind), "exact")
 	modeOpts.ExactShortCircuit = isExactMode
+	modeOpts.RegexShortCircuit = strings.EqualFold(strings.TrimSpace(req.Kind), "regex") || cls.IsRegex
 	compactLocate := !req.IncludeBody
 
 	recall, err := e.recallSeeds(ctx, vc, req.Query, cls, layer, modeOpts)
@@ -1384,6 +1400,9 @@ func (e *Engine) GetRationale(ctx context.Context, req RationaleRequest) (*Ratio
 
 	cls := router.Classify(req.Target)
 	cls.NeedsRationale = true
+	if vc.viewGen == 0 {
+		return e.getRationaleStandaloneVector(ctx, vc, req, budget)
+	}
 	recall, err := e.recallSeeds(ctx, vc, req.Target, cls, model.LayerProduction, recallModeOpts{
 		BeforeUnix: req.BeforeUnix,
 	})
@@ -1467,13 +1486,55 @@ func (e *Engine) WorkspaceInfo(ctx context.Context) (*WorkspaceResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("workspace stats: %w", err)
 	}
-	vg, err := e.store.GetViewGen(vc.viewGen)
-	if err != nil {
-		vg = model.ViewGeneration{ViewGen: vc.viewGen, State: "active"}
+	var vg model.ViewGeneration
+	var embedModel string
+	var embedDims int
+	if vc.viewGen == 0 {
+		vg = model.ViewGeneration{ViewGen: 0, State: "vector_only"}
+		embedModel, embedDims, _, _ = e.store.DetectVectorEmbedConfig()
+		if embedModel == "" && e.bridge != nil && e.bridge.Embedder() != nil {
+			embedModel = e.bridge.Embedder().ModelName()
+			embedDims = e.bridge.Embedder().Dims()
+		}
+	} else {
+		vg, err = e.store.GetViewGen(vc.viewGen)
+		if err != nil {
+			vg = model.ViewGeneration{ViewGen: vc.viewGen, State: "active"}
+		}
 	}
 	manifest, err := e.store.GetManifest()
 	if err != nil {
 		manifest = map[string]string{}
+	}
+
+	rows := [][]string{
+		{"view_gen", strconv.FormatInt(stats.ViewGen, 10)},
+		{"state", vg.State},
+		{"commit_sha", vg.CommitSHA},
+		{"file_blobs", strconv.Itoa(stats.FileBlobs)},
+		{"symbols_total", strconv.Itoa(stats.Symbols)},
+		{"symbols_production", strconv.Itoa(stats.SymbolsByLayer[model.LayerProduction])},
+		{"symbols_test", strconv.Itoa(stats.SymbolsByLayer[model.LayerTest])},
+		{"symbols_generated", strconv.Itoa(stats.SymbolsByLayer[model.LayerGenerated])},
+		{"symbols_outside", strconv.Itoa(stats.SymbolsByLayer[model.LayerOutside])},
+		{"edges", strconv.Itoa(stats.Edges)},
+		{"stmt_facts", strconv.Itoa(stats.StmtFacts)},
+		{"reach_entries", strconv.Itoa(stats.ReachEntries)},
+		{"safety_findings", strconv.Itoa(stats.SafetyFindings)},
+		{"vector_chunks", strconv.Itoa(stats.VectorChunks)},
+		{"chunk_symbol_links", strconv.Itoa(stats.ChunkSymbolLinks)},
+		{"change_requests", strconv.Itoa(stats.ChangeRequests)},
+		{"unresolved_refs", strconv.Itoa(stats.UnresolvedRefs)},
+	}
+	unknowns := []string{fmt.Sprintf("%d total unresolved_refs in workspace", stats.UnresolvedRefs)}
+	if vc.viewGen == 0 {
+		if embedModel != "" {
+			rows = append(rows, []string{"embed_model", embedModel})
+		}
+		if embedDims > 0 {
+			rows = append(rows, []string{"embed_dims", strconv.Itoa(embedDims)})
+		}
+		unknowns = []string{"vector-only mode: no active graph view_gen (view_gen=0)"}
 	}
 
 	doc := wire.Document{
@@ -1492,28 +1553,10 @@ func (e *Engine) WorkspaceInfo(ctx context.Context) (*WorkspaceResult, error) {
 				Name:    "workspace",
 				Comment: "ACTIVE_WORKSPACE_STATS",
 				Fields:  []string{"metric", "value"},
-				Rows: [][]string{
-					{"view_gen", strconv.FormatInt(stats.ViewGen, 10)},
-					{"state", vg.State},
-					{"commit_sha", vg.CommitSHA},
-					{"file_blobs", strconv.Itoa(stats.FileBlobs)},
-					{"symbols_total", strconv.Itoa(stats.Symbols)},
-					{"symbols_production", strconv.Itoa(stats.SymbolsByLayer[model.LayerProduction])},
-					{"symbols_test", strconv.Itoa(stats.SymbolsByLayer[model.LayerTest])},
-					{"symbols_generated", strconv.Itoa(stats.SymbolsByLayer[model.LayerGenerated])},
-					{"symbols_outside", strconv.Itoa(stats.SymbolsByLayer[model.LayerOutside])},
-					{"edges", strconv.Itoa(stats.Edges)},
-					{"stmt_facts", strconv.Itoa(stats.StmtFacts)},
-					{"reach_entries", strconv.Itoa(stats.ReachEntries)},
-					{"safety_findings", strconv.Itoa(stats.SafetyFindings)},
-					{"vector_chunks", strconv.Itoa(stats.VectorChunks)},
-					{"chunk_symbol_links", strconv.Itoa(stats.ChunkSymbolLinks)},
-					{"change_requests", strconv.Itoa(stats.ChangeRequests)},
-					{"unresolved_refs", strconv.Itoa(stats.UnresolvedRefs)},
-				},
+				Rows:    rows,
 			},
 		},
-		Unknowns: []string{fmt.Sprintf("%d total unresolved_refs in workspace", stats.UnresolvedRefs)},
+		Unknowns: unknowns,
 	}
 	ckx1 := wire.Encode(doc)
 	used := EstimateTokens(ckx1)
@@ -1544,6 +1587,7 @@ type recallBundle struct {
 type recallModeOpts struct {
 	SkipExact         bool
 	ExactShortCircuit bool
+	RegexShortCircuit bool
 	VectorMin         float64
 	BeforeUnix        int64
 	IncludeSuperseded bool
@@ -1652,6 +1696,9 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 				addCandidate(*rm.Symbol, 1.0, 0, true)
 			}
 		}
+		if opts.RegexShortCircuit {
+			return out, nil
+		}
 	}
 
 	// Channel B: Tier-0 Exact Symbol Lookup on ExtractedSymbols (+ single-token query).
@@ -1696,7 +1743,7 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 	// Channel E: Hybrid Search (Dense INT8+FP32 KNN + FTS5 BM25 + Bi-Temporal/Negation) via Bridge + N:M Linked Symbols.
 	if !shortCircuitExact && e.bridge != nil {
 		vecFloor := opts.VectorMin
-		if vecFloor <= 0 {
+		if vecFloor <= 0 && e.bridge.Embedder() != nil {
 			if _, isHash := e.bridge.Embedder().(*vector.LocalHashEmbedder); isHash {
 				vecFloor = 0.22
 			}
@@ -4502,4 +4549,479 @@ func mergeUniqueEdgeSummaries(primary, secondary []EdgeSummary) []EdgeSummary {
 		add(e)
 	}
 	return out
+}
+
+// --- Standalone Vector-Only (viewGen == 0) Support ---
+
+type standaloneVectorHit struct {
+	chunk    model.VectorChunk
+	score    float64
+	matchSrc string
+}
+
+func (e *Engine) searchStandaloneVectorChunks(
+	ctx context.Context,
+	query, kind, queryKind string,
+	limit int,
+	asOfUnix int64,
+	includeSuperseded bool,
+) ([]standaloneVectorHit, error) {
+	if e.bridge == nil || strings.TrimSpace(query) == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+
+	kindLow := strings.ToLower(strings.TrimSpace(kind))
+	if kindLow == "fts" {
+		return e.searchVectorChunksFTSOnly(query, limit, asOfUnix, includeSuperseded)
+	}
+
+	var vecFloor float64
+	if kindLow == "semantic" {
+		vecFloor = 0.15
+	} else if emb := e.bridge.Embedder(); emb != nil {
+		if _, isHash := emb.(*vector.LocalHashEmbedder); isHash {
+			vecFloor = 0.22
+		}
+	}
+
+	hRes, err := e.bridge.SearchHybrid(ctx, query, vector.HybridSearchOptions{
+		TopK:              limit,
+		QueryKind:         queryKind,
+		AsOfUnix:          asOfUnix,
+		IncludeSuperseded: includeSuperseded,
+		VecAbstainFloor:   vecFloor,
+	})
+	if err == nil && !hRes.Abstained && len(hRes.Hits) > 0 {
+		src := "hybrid"
+		if kindLow == "semantic" {
+			src = "semantic"
+		}
+		out := make([]standaloneVectorHit, 0, len(hRes.Hits))
+		for _, hh := range hRes.Hits {
+			if hh.Chunk.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) || hh.Chunk.AuthorType == string(sanitizer.TrustQuarantinedUntrusted) {
+				continue
+			}
+			sc := math.Max(hh.Score, hh.VectorNorm)
+			if hh.LexicalNorm > 0.5 && sc < 0.25 {
+				sc = math.Max(sc, hh.LexicalNorm*0.5)
+			}
+			out = append(out, standaloneVectorHit{
+				chunk:    hh.Chunk,
+				score:    sc,
+				matchSrc: src,
+			})
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+
+	// On small standalone doc corpora, FTS5 IDF may fall below SearchHybrid's
+	// default calibrated floor; fall back to direct FTS unless semantic-only was requested.
+	if kindLow != "semantic" {
+		return e.searchVectorChunksFTSOnly(query, limit, asOfUnix, includeSuperseded)
+	}
+	return nil, err
+}
+
+func (e *Engine) searchVectorChunksFTSOnly(query string, limit int, asOfUnix int64, includeSuperseded bool) ([]standaloneVectorHit, error) {
+	if e.store == nil || strings.TrimSpace(query) == "" {
+		return nil, nil
+	}
+	ftsHits, err := e.store.SearchVectorChunksFTS(query, sqlite.VectorChunkSearchFilter{
+		AsOfUnix:          asOfUnix,
+		IncludeSuperseded: includeSuperseded,
+		Limit:             limit,
+	})
+	if err != nil || len(ftsHits) == 0 {
+		return nil, err
+	}
+
+	ids := make([]string, 0, len(ftsHits))
+	scoreByID := make(map[string]float64, len(ftsHits))
+	for _, h := range ftsHits {
+		if h.ChunkID == "" {
+			continue
+		}
+		ids = append(ids, h.ChunkID)
+		scoreByID[h.ChunkID] = h.Score
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	chunks, err := e.store.GetVectorChunksByIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+	chunkByID := make(map[string]model.VectorChunk, len(chunks))
+	for _, ch := range chunks {
+		if ch.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) || ch.AuthorType == string(sanitizer.TrustQuarantinedUntrusted) {
+			continue
+		}
+		if asOfUnix == 0 && !includeSuperseded && (ch.SupersededBy != "" || ch.ValidUntil != nil) {
+			continue
+		}
+		chunkByID[ch.ChunkID] = ch
+	}
+
+	out := make([]standaloneVectorHit, 0, len(ids))
+	for _, id := range ids {
+		ch, ok := chunkByID[id]
+		if !ok {
+			continue
+		}
+		sc := scoreByID[id]
+		if sc <= 0 {
+			sc = 0.5
+		}
+		out = append(out, standaloneVectorHit{
+			chunk:    ch,
+			score:    sc,
+			matchSrc: "fts",
+		})
+	}
+	return out, nil
+}
+
+func vectorChunkToSymbol(ch model.VectorChunk, layer model.Layer) model.Symbol {
+	qname := ch.Title
+	if qname == "" {
+		qname = ch.ChunkID
+	}
+	prov := model.TierASTStructural
+	if ch.Verified {
+		prov = model.TierCompilerVerified
+	}
+	return model.Symbol{
+		SymbolID:      ch.ChunkID,
+		Kind:          ch.SourceKind,
+		Name:          qname,
+		SimpleName:    qname,
+		QualifiedName: qname,
+		FilePath:      ch.SourcePath,
+		StartLine:     1,
+		EndLine:       1,
+		Layer:         layer,
+		Provenance:    prov,
+		DocSummary:    compactSingleLine(ch.BodyText, 180),
+	}
+}
+
+func vectorChunkToConstraintItem(ch model.VectorChunk) ConstraintItem {
+	ver := "unverified"
+	if ch.Verified {
+		ver = "verified"
+	}
+	summary := ch.Title
+	if ch.BodyText != "" && !strings.EqualFold(strings.TrimSpace(ch.Title), strings.TrimSpace(ch.BodyText)) {
+		if summary != "" {
+			summary += ": " + ch.BodyText
+		} else {
+			summary = ch.BodyText
+		}
+	}
+	role := ch.SourceKind
+	if role == "" {
+		role = "doc"
+	}
+	return ConstraintItem{
+		SourceID:    ch.ChunkID,
+		Role:        role,
+		Verified:    ver,
+		Summary:     compactSingleLine(summary, 240),
+		DriftStatus: ch.DriftStatus,
+		AuthorType:  ch.AuthorType,
+	}
+}
+
+func (e *Engine) locateStandaloneVector(
+	ctx context.Context,
+	vc *viewCache,
+	req LocateRequest,
+	cls router.Classification,
+	layer model.Layer,
+	limit, budget int,
+) (*LocateResult, error) {
+	compactLocate := !req.IncludeBody
+	kindLow := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kindLow == "exact" || kindLow == "regex" {
+		if kindLow == "regex" {
+			pat := cls.RegexPattern
+			if pat == "" {
+				pat = strings.TrimSpace(req.Query)
+			}
+			if _, err := regexp.Compile(pat); err != nil {
+				return nil, fmt.Errorf("compile regex %q: %w", pat, err)
+			}
+		}
+		reason := "ABSTAINED: exact/regex code search unavailable without active graph view_gen"
+		card := wire.Card{
+			Header: wire.Header{
+				Tool:   "code_locate",
+				Mode:   string(cls.Kind),
+				Layer:  string(layer),
+				Config: vc.configName,
+			},
+			Unknowns: []string{reason},
+			Compact:  compactLocate,
+		}
+		ckx1, finalCard, used := renderBudgetedCard(card, budget)
+		return &LocateResult{
+			CKX1:          ckx1,
+			Card:          finalCard,
+			Abstained:     true,
+			AbstainReason: reason,
+			QueryKind:     cls.Kind,
+			UsedTokens:    used,
+		}, nil
+	}
+
+	hits, err := e.searchStandaloneVectorChunks(ctx, req.Query, kindLow, string(cls.Kind), limit, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(hits) == 0 {
+		reason := "ABSTAINED: no matching document or chunk in indexed workspace"
+		card := wire.Card{
+			Header: wire.Header{
+				Tool:   "code_locate",
+				Mode:   string(cls.Kind),
+				Layer:  string(layer),
+				Config: vc.configName,
+			},
+			Unknowns: []string{reason},
+			Compact:  compactLocate,
+		}
+		ckx1, finalCard, used := renderBudgetedCard(card, budget)
+		return &LocateResult{
+			CKX1:          ckx1,
+			Card:          finalCard,
+			Abstained:     true,
+			AbstainReason: reason,
+			QueryKind:     cls.Kind,
+			UsedTokens:    used,
+		}, nil
+	}
+
+	matches := make([]LocateMatch, 0, len(hits))
+	cardCore := make([]wire.CoreSymbol, 0, len(hits))
+	var bodies []wire.BodyBlock
+	for _, h := range hits {
+		sym := vectorChunkToSymbol(h.chunk, layer)
+		matches = append(matches, LocateMatch{
+			Symbol:   sym,
+			Score:    h.score,
+			MatchSrc: h.matchSrc,
+			Line:     1,
+			Snippet:  sym.DocSummary,
+		})
+		cardCore = append(cardCore, wire.CoreSymbol{
+			ID:         sym.SymbolID,
+			Kind:       sym.Kind,
+			QName:      sym.QualifiedName,
+			File:       sym.FilePath,
+			Span:       "1-1",
+			StartLine:  1,
+			EndLine:    1,
+			Authority:  h.score,
+			Provenance: sym.Provenance.String(),
+		})
+		if req.IncludeBody && len(bodies) < 3 && h.chunk.BodyText != "" {
+			bodies = append(bodies, wire.AnchorBody(h.chunk.SourcePath, 1, h.chunk.BodyText))
+		}
+	}
+
+	modeName := string(cls.Kind)
+	if kindLow != "" && kindLow != "auto" {
+		modeName = kindLow
+	}
+	card := wire.Card{
+		Header: wire.Header{
+			Tool:   "code_locate",
+			Mode:   modeName,
+			Layer:  string(layer),
+			Config: vc.configName,
+		},
+		Core:    cardCore,
+		Bodies:  bodies,
+		Compact: compactLocate,
+	}
+	ckx1, finalCard, used := renderBudgetedCard(card, budget)
+	return &LocateResult{
+		CKX1:       ckx1,
+		Card:       finalCard,
+		Abstained:  false,
+		QueryKind:  cls.Kind,
+		Matches:    matches,
+		UsedTokens: used,
+	}, nil
+}
+
+func (e *Engine) composeContextStandaloneVector(
+	ctx context.Context,
+	vc *viewCache,
+	req ContextRequest,
+	cls router.Classification,
+	layer model.Layer,
+	maxCore, budget int,
+) (*ContextResult, error) {
+	if e.bridge == nil {
+		return e.buildAbstainedContextResult(vc, cls, budget), nil
+	}
+	hits, err := e.searchStandaloneVectorChunks(ctx, req.Query, req.Mode, string(cls.Kind), 8, req.BeforeUnix, req.IncludeSuperseded)
+	if err != nil {
+		return nil, err
+	}
+	if len(hits) == 0 {
+		return e.buildAbstainedContextResult(vc, cls, budget), nil
+	}
+
+	coreLimit := maxCore
+	if coreLimit <= 0 || coreLimit > len(hits) {
+		coreLimit = len(hits)
+		if coreLimit > 3 {
+			coreLimit = 3
+		}
+	}
+
+	coreSyms := make([]model.Symbol, 0, coreLimit)
+	cardCore := make([]wire.CoreSymbol, 0, coreLimit)
+	bodies := make([]wire.BodyBlock, 0, coreLimit)
+	constraints := make([]ConstraintItem, 0, len(hits))
+
+	for i, h := range hits {
+		constraints = append(constraints, vectorChunkToConstraintItem(h.chunk))
+		if i < coreLimit {
+			sym := vectorChunkToSymbol(h.chunk, layer)
+			coreSyms = append(coreSyms, sym)
+			cardCore = append(cardCore, wire.CoreSymbol{
+				ID:         sym.SymbolID,
+				Kind:       sym.Kind,
+				QName:      sym.QualifiedName,
+				File:       sym.FilePath,
+				Span:       "1-1",
+				StartLine:  1,
+				EndLine:    1,
+				Authority:  h.score,
+				Provenance: sym.Provenance.String(),
+			})
+			if h.chunk.BodyText != "" {
+				bodies = append(bodies, wire.AnchorBody(h.chunk.SourcePath, 1, h.chunk.BodyText))
+			}
+		}
+	}
+
+	wireConstraints := buildWireConstraints(constraints)
+	card := wire.Card{
+		Header: wire.Header{
+			Tool:   "code_context",
+			Mode:   string(cls.Kind),
+			Layer:  string(layer),
+			Config: vc.configName,
+		},
+		Core:        cardCore,
+		Bodies:      bodies,
+		Constraints: wireConstraints,
+	}
+	ckx1, finalCard, used := renderBudgetedCard(card, budget)
+
+	conf := "low"
+	if hits[0].score >= 0.70 {
+		conf = "high"
+	} else if hits[0].score >= 0.35 {
+		conf = "medium"
+	}
+
+	return &ContextResult{
+		CKX1:         ckx1,
+		Card:         finalCard,
+		Abstained:    false,
+		Confidence:   conf,
+		QueryKind:    cls.Kind,
+		UsedTokens:   used,
+		BudgetTokens: budget,
+		ViewGen:      0,
+		CoreSymbols:  coreSyms,
+		Constraints:  constraints,
+	}, nil
+}
+
+func (e *Engine) getRationaleStandaloneVector(
+	ctx context.Context,
+	vc *viewCache,
+	req RationaleRequest,
+	budget int,
+) (*RationaleResult, error) {
+	if e.bridge == nil {
+		return abstainedRationaleResult(vc, budget, "ABSTAINED: rationale target not found in indexed workspace"), nil
+	}
+	hits, err := e.searchStandaloneVectorChunks(ctx, req.Target, "", "rationale", 10, req.BeforeUnix, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(hits) == 0 {
+		return abstainedRationaleResult(vc, budget, "ABSTAINED: rationale target not found in indexed workspace"), nil
+	}
+
+	var coreSyms []model.Symbol
+	var cardCore []wire.CoreSymbol
+	var allItems, constraints, history []ConstraintItem
+
+	for i, h := range hits {
+		isHist := h.chunk.SourceKind == "pr" || h.chunk.SourceKind == "commit"
+		if !req.IncludeHistory && isHist {
+			continue
+		}
+		item := vectorChunkToConstraintItem(h.chunk)
+		allItems = append(allItems, item)
+		if isHist {
+			history = append(history, item)
+		} else {
+			constraints = append(constraints, item)
+		}
+		if i < 3 {
+			sym := vectorChunkToSymbol(h.chunk, model.LayerProduction)
+			coreSyms = append(coreSyms, sym)
+			cardCore = append(cardCore, wire.CoreSymbol{
+				ID:         sym.SymbolID,
+				Kind:       sym.Kind,
+				QName:      sym.QualifiedName,
+				File:       sym.FilePath,
+				Span:       "1-1",
+				StartLine:  1,
+				EndLine:    1,
+				Authority:  h.score,
+				Provenance: sym.Provenance.String(),
+			})
+		}
+	}
+
+	if len(allItems) == 0 {
+		return abstainedRationaleResult(vc, budget, "ABSTAINED: rationale target not found in indexed workspace"), nil
+	}
+
+	card := wire.Card{
+		Header: wire.Header{
+			Tool:   "code_rationale",
+			Mode:   "rationale",
+			Layer:  string(model.LayerProduction),
+			Config: vc.configName,
+		},
+		Core:        cardCore,
+		Constraints: buildWireConstraints(allItems),
+	}
+	ckx1, finalCard, used := renderBudgetedCard(card, budget)
+	return &RationaleResult{
+		CKX1:        ckx1,
+		Card:        finalCard,
+		Abstained:   false,
+		CoreSymbols: coreSyms,
+		Constraints: constraints,
+		History:     history,
+		UsedTokens:  used,
+	}, nil
 }

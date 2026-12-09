@@ -2,8 +2,13 @@ package golang
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
@@ -135,5 +140,70 @@ func TestExtractor_BuildTagsSkipTestsAndExecguardIsolation(t *testing.T) {
 	}
 	if files["main_test.go"] {
 		t.Fatalf("expected main_test.go to be excluded when SkipTests=true")
+	}
+}
+
+func TestExtractor_DefaultGOPROXYOffIsolation(t *testing.T) {
+	defaultEnv := buildSubprocessEnv(nil)
+	if defaultEnv["GOPROXY"] != "off" {
+		t.Fatalf("buildSubprocessEnv(nil)[GOPROXY] = %q, want off", defaultEnv["GOPROXY"])
+	}
+	overrideEnv := buildSubprocessEnv(map[string]string{"GOPROXY": "https://proxy.example.invalid"})
+	if overrideEnv["GOPROXY"] != "https://proxy.example.invalid" {
+		t.Fatalf("buildSubprocessEnv(override)[GOPROXY] = %q, want override", overrideEnv["GOPROXY"])
+	}
+
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	// Even if parent environment sets GOPROXY to a proxy server, Extract must
+	// default GOPROXY=off so untrusted repos cannot trigger network fetches.
+	t.Setenv("GOPROXY", srv.URL)
+	t.Setenv("GOSUMDB", "off")
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/goproxyiso\n\ngo 1.25\n\nrequire example.com/unfetched v1.0.0\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nimport _ \"example.com/unfetched\"\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	ext := NewExtractor()
+	if _, err := ext.Extract(context.Background(), dir, spi.ScopeOptions{}); err != nil {
+		t.Fatalf("Extract(default GOPROXY=off): %v", err)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP hits to GOPROXY under default isolation, got %d", got)
+	}
+
+	// Verify the go subprocess itself observes GOPROXY=off by default despite parent env,
+	// and observes the caller's override when opts.Env explicitly specifies GOPROXY.
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("lookpath go: %v", err)
+	}
+	readGoProxy := func(env map[string]string) string {
+		out, stderrText, runErr := runCmd(context.Background(), goBin, dir, buildSubprocessEnv(env), "env", "-json", "GOPROXY")
+		if runErr != nil {
+			t.Fatalf("go env GOPROXY (%s): %v", stderrText, runErr)
+		}
+		var parsed struct {
+			GOPROXY string `json:"GOPROXY"`
+		}
+		if uErr := json.Unmarshal(out, &parsed); uErr != nil {
+			t.Fatalf("unmarshal go env: %v", uErr)
+		}
+		return parsed.GOPROXY
+	}
+	if got := readGoProxy(nil); got != "off" {
+		t.Fatalf("subprocess go env GOPROXY = %q, want off when parent GOPROXY=%q", got, srv.URL)
+	}
+	if got := readGoProxy(map[string]string{"GOPROXY": srv.URL}); got != srv.URL {
+		t.Fatalf("subprocess go env GOPROXY = %q, want explicit override %q", got, srv.URL)
 	}
 }

@@ -31,7 +31,6 @@ package mcpcli
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -43,11 +42,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/0xmhha/knowledge-system/internal/knowledge"
-	"github.com/0xmhha/knowledge-system/internal/mcp/facade"
-	v2composer "github.com/0xmhha/knowledge-system/internal/retrieval/composer"
+	"github.com/0xmhha/knowledge-system/cmd/cks/modecli"
 	"github.com/0xmhha/knowledge-system/internal/setup"
-	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	v2vector "github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/internal/system/backendmeasure"
 	"github.com/0xmhha/knowledge-system/internal/system/ckgclient"
@@ -67,6 +63,7 @@ import (
 	cksmcp "github.com/0xmhha/knowledge-system/internal/system/mcp"
 	"github.com/0xmhha/knowledge-system/internal/system/netutil"
 	"github.com/0xmhha/knowledge-system/internal/system/vocab"
+	"github.com/0xmhha/knowledge-system/pkg/cks"
 	"github.com/0xmhha/knowledge-system/pkg/sourcepath"
 	"github.com/0xmhha/knowledge-system/pkg/vector/embed/ollama"
 	ckvtypes "github.com/0xmhha/knowledge-system/pkg/vector/types"
@@ -81,14 +78,21 @@ import (
 // working; NewCmd copies it here.
 var builderVersion = "cks-mcp/0.0.1-dev"
 
-// NewCmd builds the `cks mcp` command group: the fused MCP server in the
-// foreground, its supervised-instance verbs (up/down/reload/...), and the
-// config helpers (gen-config, client-config). version is the build stamp
-// injected into package main.
+// NewCmd builds the `cks mcp` command group with default hybrid mode (`cks`):
+// the fused MCP server in the foreground, its supervised-instance verbs
+// (up/down/reload/...), and the config helpers (gen-config, client-config).
 func NewCmd(version string) *cobra.Command {
-	if version != "" {
-		builderVersion = version
+	return NewCmdWithDefaultMode(version, cks.ModeHybrid)
+}
+
+// NewCmdWithDefaultMode builds the `cks mcp` command group with a caller-supplied
+// default EngineMode.
+func NewCmdWithDefaultMode(version string, defaultMode cks.EngineMode) *cobra.Command {
+	effectiveVersion := strings.TrimSpace(version)
+	if effectiveVersion == "" {
+		effectiveVersion = builderVersion
 	}
+	normDefault := defaultMode.Normalized()
 
 	var (
 		configPath            string
@@ -96,6 +100,8 @@ func NewCmd(version string) *cobra.Command {
 		httpAddrOverride      string
 		portOverride          string
 		engineVersion         string
+		modeFlag              string
+		dbPath                string
 		v2DBPath              string
 		datasetDir            string
 		ckgPath               string
@@ -107,6 +113,8 @@ func NewCmd(version string) *cobra.Command {
 		compatV1Tools         bool
 		enableGovernanceTools bool
 	)
+	modeFlag = normDefault.String()
+
 	mcpCmd := &cobra.Command{
 		Use:     "mcp",
 		Aliases: []string{"serve"},
@@ -118,45 +126,80 @@ func NewCmd(version string) *cobra.Command {
 			if portOverride != "" && httpAddrOverride != "" {
 				return fmt.Errorf("--port and --http-addr are mutually exclusive (--http-addr already carries a port)")
 			}
+			effectiveDB, err := modecli.ResolveDBAlias(dbPath, v2DBPath)
+			if err != nil {
+				return err
+			}
 			eng := strings.ToLower(strings.TrimSpace(engineVersion))
 			if eng == "" {
-				eng = "v1"
+				eng = "v2"
 			}
-			switch eng {
-			case "v1":
-				return run(ctx, configPath, nameOverride, httpAddrOverride, portOverride)
-			case "v2":
-				if portOverride != "" || httpAddrOverride != "" {
-					return fmt.Errorf("--engine=v2 supports stdio transport only (--port and --http-addr are only valid with --engine=v1)")
-				}
-				return runV2(ctx, v2ServeOptions{
-					ConfigPath:            configPath,
-					NameOverride:          nameOverride,
-					V2DBPath:              v2DBPath,
-					DatasetDir:            datasetDir,
-					CKGPath:               ckgPath,
-					Embedder:              embedderKind,
-					EmbedModel:            embedModel,
-					OllamaModel:           ollamaModel,
-					EmbedDim:              embedDim,
-					OllamaURL:             ollamaURL,
-					CompatV1Tools:         compatV1Tools,
-					EnableGovernanceTools: enableGovernanceTools,
-					OllamaSet:             cmd.Flags().Changed("ollama-model"),
-					EmbedderSet:           cmd.Flags().Changed("embedder"),
-					EmbedModelSet:         cmd.Flags().Changed("embed-model"),
-				}, cmd.InOrStdin(), cmd.OutOrStdout())
-			default:
+			if eng != "v1" && eng != "v2" {
 				return fmt.Errorf("invalid --engine %q (supported: v1, v2)", engineVersion)
 			}
+
+			modeExplicit := modecli.IsModeExplicitlySet(cmd)
+			// Seamless legacy v1 YAML compatibility: when --engine was not
+			// explicitly passed and --config is used without v2 DB flags or
+			// explicit --mode, dispatch to legacy v1 unless the config locates
+			// an existing graph_v2.db.
+			if eng == "v2" && !cmd.Flags().Changed("engine") &&
+				strings.TrimSpace(configPath) != "" &&
+				strings.TrimSpace(dbPath) == "" &&
+				strings.TrimSpace(v2DBPath) == "" &&
+				strings.TrimSpace(datasetDir) == "" &&
+				strings.TrimSpace(ckgPath) == "" &&
+				!modeExplicit {
+				if !hasExistingV2DBFromConfig(configPath) {
+					eng = "v1"
+				}
+			}
+
+			if eng == "v1" {
+				if modeExplicit {
+					if _, merr := modecli.ResolveCommandMode(cmd, modeFlag, normDefault); merr != nil {
+						return merr
+					}
+				}
+				return run(ctx, configPath, nameOverride, httpAddrOverride, portOverride)
+			}
+
+			mode, err := modecli.ResolveCommandMode(cmd, modeFlag, normDefault)
+			if err != nil {
+				return err
+			}
+			return runV2(ctx, v2ServeOptions{
+				Version:               effectiveVersion,
+				ConfigPath:            configPath,
+				NameOverride:          nameOverride,
+				Mode:                  mode.String(),
+				DBPath:                effectiveDB,
+				V2DBPath:              effectiveDB,
+				DatasetDir:            datasetDir,
+				CKGPath:               ckgPath,
+				HTTPAddr:              httpAddrOverride,
+				Port:                  portOverride,
+				Embedder:              embedderKind,
+				EmbedModel:            embedModel,
+				OllamaModel:           ollamaModel,
+				EmbedDim:              embedDim,
+				OllamaURL:             ollamaURL,
+				CompatV1Tools:         compatV1Tools,
+				EnableGovernanceTools: enableGovernanceTools,
+				OllamaSet:             cmd.Flags().Changed("ollama-model"),
+				EmbedderSet:           cmd.Flags().Changed("embedder"),
+				EmbedModelSet:         cmd.Flags().Changed("embed-model"),
+			}, cmd.InOrStdin(), cmd.OutOrStdout())
 		},
 	}
 	mcpCmd.Flags().StringVar(&configPath, "config", "", "path to cks.yaml (optional; falls back to defaults)")
 	mcpCmd.Flags().StringVar(&nameOverride, "name", "", "override config name (MCP instance name) — for running several instances")
-	mcpCmd.Flags().StringVar(&portOverride, "port", "", "serve on this port instead of the configured one; the host is kept (or 127.0.0.1 when the config names none)")
-	mcpCmd.Flags().StringVar(&httpAddrOverride, "http-addr", "", "full host:port override when you need to name the interface yourself; prefer --port")
-	mcpCmd.Flags().StringVar(&engineVersion, "engine", "v1", "retrieval engine version (v1|v2)")
-	mcpCmd.Flags().StringVar(&v2DBPath, "v2-db", "", "path to unified graph_v2.db (or directory containing it) when --engine=v2")
+	mcpCmd.Flags().StringVar(&portOverride, "port", "", "serve on this port instead of the configured one (v2 binds 127.0.0.1:<port>)")
+	mcpCmd.Flags().StringVar(&httpAddrOverride, "http-addr", "", "full host:port override (v2 requires a loopback host:port; prefer --port)")
+	mcpCmd.Flags().StringVar(&engineVersion, "engine", "v2", "retrieval engine version (v1|v2)")
+	mcpCmd.Flags().StringVar(&modeFlag, "mode", modeFlag, "engine mode: cks (hybrid graph+vector), ckg (graph-only, offline), or ckv (vector-only)")
+	mcpCmd.Flags().StringVar(&dbPath, "db", "", "path to unified graph_v2.db (or directory containing it) when --engine=v2")
+	mcpCmd.Flags().StringVar(&v2DBPath, "v2-db", "", "alias for --db: path to unified graph_v2.db (or directory containing it) when --engine=v2")
 	mcpCmd.Flags().StringVar(&datasetDir, "dataset", "", "dataset directory (<dataset>/graph_v2.db) when --engine=v2")
 	mcpCmd.Flags().StringVar(&ckgPath, "ckg", "", "fallback path to graph_v2.db or graph directory when --engine=v2")
 	mcpCmd.Flags().StringVar(&embedderKind, "embedder", "hash", "dense embedder backend for --engine=v2 (hash|ollama|auto; defaults to ollama when --ollama-model is set)")
@@ -967,11 +1010,16 @@ func computeStartupAlignment(ctx context.Context, cfg *config.Config, be *backen
 }
 
 type v2ServeOptions struct {
+	Version               string
 	ConfigPath            string
 	NameOverride          string
+	Mode                  string
+	DBPath                string
 	V2DBPath              string
 	DatasetDir            string
 	CKGPath               string
+	HTTPAddr              string
+	Port                  string
 	Embedder              string
 	EmbedModel            string
 	OllamaModel           string
@@ -984,7 +1032,20 @@ type v2ServeOptions struct {
 	EmbedModelSet         bool
 }
 
+func hasExistingV2DBFromConfig(configPath string) bool {
+	p, _, err := resolveV2DBPath(v2ServeOptions{ConfigPath: configPath})
+	if err != nil || p == "" {
+		return false
+	}
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
 func runV2(ctx context.Context, opts v2ServeOptions, in io.Reader, out io.Writer) error {
+	listenAddr, err := modecli.ResolveV2HTTPAddr(opts.HTTPAddr, opts.Port)
+	if err != nil {
+		return err
+	}
 	srv, cleanup, err := initV2Server(opts)
 	if err != nil {
 		return err
@@ -994,13 +1055,7 @@ func runV2(ctx context.Context, opts v2ServeOptions, in io.Reader, out io.Writer
 			_ = cleanup()
 		}
 	}()
-	if in == nil {
-		in = os.Stdin
-	}
-	if out == nil {
-		out = os.Stdout
-	}
-	return serveV2Stdio(ctx, srv, in, out)
+	return modecli.ServeV2(ctx, srv, listenAddr, in, out)
 }
 
 func initV2Server(opts v2ServeOptions) (*mcpserver.MCPServer, func() error, error) {
@@ -1008,138 +1063,52 @@ func initV2Server(opts v2ServeOptions) (*mcpserver.MCPServer, func() error, erro
 	if err != nil {
 		return nil, nil, err
 	}
-	info, err := os.Stat(dbPath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("v2 db unavailable at %s: %w", dbPath, err)
+	defaultName := strings.TrimSpace(cfgName)
+	if defaultName == "" {
+		defaultName = cksmcp.DefaultInstanceName()
 	}
-	if info.IsDir() {
-		return nil, nil, fmt.Errorf("v2 db path %q is a directory, expected graph_v2.db file", dbPath)
+	ver := strings.TrimSpace(opts.Version)
+	if ver == "" {
+		ver = builderVersion
 	}
-
-	var v2Store *v2sqlite.Store
-	if opts.EnableGovernanceTools {
-		v2Store, err = v2sqlite.Open(dbPath)
-		if err == nil {
-			if merr := v2Store.Migrate(); merr != nil {
-				_ = v2Store.Close()
-				return nil, nil, fmt.Errorf("migrate graph_v2.db for governance: %w", merr)
-			}
-		}
-	} else {
-		v2Store, err = v2sqlite.OpenReadOnly(dbPath)
-	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("open graph_v2.db: %w", err)
-	}
-
-	emb, embClose, err := buildV2Embedder(v2Store, opts)
-	if err != nil {
-		_ = v2Store.Close()
-		return nil, nil, err
-	}
-
-	cleanup := func() error {
-		var errs []error
-		if embClose != nil {
-			if cerr := embClose(); cerr != nil {
-				errs = append(errs, cerr)
-			}
-		}
-		if cerr := v2Store.Close(); cerr != nil {
-			errs = append(errs, cerr)
-		}
-		return errors.Join(errs...)
-	}
-
-	instanceName := strings.TrimSpace(opts.NameOverride)
-	if instanceName == "" {
-		instanceName = strings.TrimSpace(cfgName)
-	}
-	if instanceName == "" {
-		instanceName = cksmcp.DefaultInstanceName()
-	}
-
-	bridge := v2vector.NewBridge(v2Store, emb)
-	engine, err := v2composer.NewEngine(v2Store, bridge, v2composer.Options{
-		ConfigName: instanceName,
+	return modecli.InitV2Server(modecli.V2ServeOptions{
+		Version:               ver,
+		DefaultInstanceName:   defaultName,
+		NameOverride:          opts.NameOverride,
+		Mode:                  opts.Mode,
+		DBPath:                dbPath,
+		V2DBPath:              dbPath,
+		HTTPAddr:              opts.HTTPAddr,
+		Port:                  opts.Port,
+		Embedder:              opts.Embedder,
+		EmbedModel:            opts.EmbedModel,
+		OllamaModel:           opts.OllamaModel,
+		EmbedDim:              opts.EmbedDim,
+		OllamaURL:             opts.OllamaURL,
+		CompatV1Tools:         opts.CompatV1Tools,
+		EnableGovernanceTools: opts.EnableGovernanceTools,
+		OllamaSet:             opts.OllamaSet,
+		EmbedderSet:           opts.EmbedderSet,
+		EmbedModelSet:         opts.EmbedModelSet,
 	})
-	if err != nil {
-		_ = cleanup()
-		return nil, nil, fmt.Errorf("init v2 composer engine: %w", err)
-	}
-
-	instructions := "CKS v2 7-tool compact read-only facade (CKX1 wire format by default; pass format=\"json\" for JSON)."
-	if opts.CompatV1Tools {
-		instructions += " Legacy cks.context.* compatibility tools are also enabled."
-	}
-	if opts.EnableGovernanceTools {
-		instructions += " Opt-in governance tools (code_record_decision, code_check_intent_conflict, code_prepare_commit_rationale) are enabled; staged decisions remain quarantined until human approval."
-	}
-
-	srv := mcpserver.NewMCPServer(instanceName, builderVersion, mcpserver.WithInstructions(instructions))
-	facade.Register(srv, engine, facade.Options{})
-	if opts.CompatV1Tools {
-		facade.RegisterCompatV1Tools(srv, engine, facade.Options{})
-	}
-	if opts.EnableGovernanceTools {
-		gov, gerr := knowledge.NewGovernanceEngine(v2Store, bridge, knowledge.GovernanceOptions{})
-		if gerr != nil {
-			_ = cleanup()
-			return nil, nil, fmt.Errorf("init v2 governance engine: %w", gerr)
-		}
-		facade.RegisterGovernanceTools(srv, gov)
-	}
-	return srv, cleanup, nil
 }
 
 func resolveV2DBPath(opts v2ServeOptions) (string, string, error) {
-	var cfgName string
-	if opts.V2DBPath != "" {
-		p := filepath.Clean(opts.V2DBPath)
-		if info, err := os.Stat(p); err == nil && info.IsDir() {
-			return filepath.Join(p, "graph_v2.db"), cfgName, nil
-		}
-		return p, cfgName, nil
-	}
-	if opts.DatasetDir != "" {
-		root := filepath.Clean(opts.DatasetDir)
-		candidates := []string{
-			filepath.Join(root, "graph_v2.db"),
-			filepath.Join(root, "current", "graph_v2.db"),
-			filepath.Join(root, "graph", "graph_v2.db"),
-		}
-		for _, cand := range candidates {
-			if resolved, rerr := filepath.EvalSymlinks(cand); rerr == nil {
-				if info, serr := os.Stat(resolved); serr == nil && !info.IsDir() {
-					return resolved, cfgName, nil
-				}
-			}
-			if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
-				return cand, cfgName, nil
-			}
-		}
-		return filepath.Join(root, "graph_v2.db"), cfgName, nil
-	}
-	if opts.CKGPath != "" {
-		p := filepath.Clean(opts.CKGPath)
-		if info, err := os.Stat(p); err == nil && info.IsDir() {
-			return filepath.Join(p, "graph_v2.db"), cfgName, nil
-		}
-		if filepath.Base(p) == "graph_v2.db" {
-			return p, cfgName, nil
-		}
-		sibling := filepath.Join(filepath.Dir(p), "graph_v2.db")
-		if _, err := os.Stat(sibling); err == nil {
-			return sibling, cfgName, nil
-		}
-		return p, cfgName, nil
+	if opts.DBPath != "" || opts.V2DBPath != "" || opts.DatasetDir != "" || opts.CKGPath != "" {
+		dbPath, err := modecli.ResolveV2DBPath(modecli.V2ServeOptions{
+			DBPath:     opts.DBPath,
+			V2DBPath:   opts.V2DBPath,
+			DatasetDir: opts.DatasetDir,
+			CKGPath:    opts.CKGPath,
+		})
+		return dbPath, "", err
 	}
 	if opts.ConfigPath != "" {
 		cfg, err := loadConfig(opts.ConfigPath)
 		if err != nil {
 			return "", "", fmt.Errorf("config_invalid: load config: %w", err)
 		}
-		cfgName = cfg.Name
+		cfgName := cfg.Name
 		if ckg := strings.TrimSpace(cfg.Backends.CKG.Path); ckg != "" {
 			if resolved, rerr := filepath.EvalSymlinks(ckg); rerr == nil {
 				ckg = resolved
@@ -1156,98 +1125,7 @@ func resolveV2DBPath(opts v2ServeOptions) (string, string, error) {
 				return parent, cfgName, nil
 			}
 		}
-		return "", cfgName, fmt.Errorf("config %q does not locate a graph_v2.db; pass --v2-db or --dataset", opts.ConfigPath)
+		return "", cfgName, fmt.Errorf("config %q does not locate a graph_v2.db; pass --db, --v2-db, or --dataset", opts.ConfigPath)
 	}
-	return "", "", fmt.Errorf("--engine=v2 requires --v2-db, --dataset, or --ckg pointing to graph_v2.db")
-}
-
-func buildV2Embedder(store *v2sqlite.Store, opts v2ServeOptions) (v2vector.Embedder, func() error, error) {
-	kind := strings.ToLower(strings.TrimSpace(opts.Embedder))
-	if kind == "" {
-		kind = "hash"
-	}
-	if (opts.OllamaSet || strings.TrimSpace(opts.OllamaModel) != "") && !opts.EmbedderSet {
-		kind = "ollama"
-	}
-
-	if kind == "auto" {
-		if store != nil {
-			if storedModel, storedDim, total, err := store.DetectVectorEmbedConfig(); err == nil && total > 0 && storedModel != "" {
-				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(storedModel)), "local-hash") {
-					dims := storedDim
-					if opts.EmbedDim > 0 {
-						dims = opts.EmbedDim
-					}
-					if dims <= 0 {
-						dims = v2vector.DefaultDims
-					}
-					return v2vector.NewLocalHashEmbedder(dims), nil, nil
-				}
-				endpoint := strings.TrimSpace(opts.OllamaURL)
-				if endpoint == "" {
-					endpoint = v2vector.DefaultOllamaEndpoint
-				}
-				targetDim := storedDim
-				if opts.EmbedDim > 0 {
-					targetDim = opts.EmbedDim
-				}
-				adapter, err := v2vector.NewOllamaEmbedderAdapter(v2vector.OllamaOptions{
-					Endpoint:  endpoint,
-					ModelName: storedModel,
-					TargetDim: targetDim,
-				})
-				if err != nil {
-					return nil, nil, fmt.Errorf("init v2 ollama embedder (%s): %w", storedModel, err)
-				}
-				return adapter, adapter.Close, nil
-			}
-		}
-		dims := opts.EmbedDim
-		if dims <= 0 {
-			dims = v2vector.DefaultDims
-		}
-		return v2vector.NewLocalHashEmbedder(dims), nil, nil
-	}
-
-	switch kind {
-	case "hash", "local-hash", "mock":
-		dims := opts.EmbedDim
-		if dims <= 0 {
-			dims = v2vector.DefaultDims
-		}
-		return v2vector.NewLocalHashEmbedder(dims), nil, nil
-	case "ollama":
-		modelName := strings.TrimSpace(opts.EmbedModel)
-		if !opts.EmbedModelSet && strings.TrimSpace(opts.OllamaModel) != "" {
-			modelName = strings.TrimSpace(opts.OllamaModel)
-		}
-		if modelName == "" {
-			modelName = v2vector.DefaultOllamaModel
-		}
-		endpoint := strings.TrimSpace(opts.OllamaURL)
-		if endpoint == "" {
-			endpoint = v2vector.DefaultOllamaEndpoint
-		}
-		adapter, err := v2vector.NewOllamaEmbedderAdapter(v2vector.OllamaOptions{
-			Endpoint:  endpoint,
-			ModelName: modelName,
-			TargetDim: opts.EmbedDim,
-		})
-		if err != nil {
-			return nil, nil, fmt.Errorf("init v2 ollama embedder (%s): %w", modelName, err)
-		}
-		return adapter, adapter.Close, nil
-	default:
-		return nil, nil, fmt.Errorf("invalid --embedder %q (supported: hash, ollama, auto)", opts.Embedder)
-	}
-}
-
-func serveV2Stdio(ctx context.Context, srv *mcpserver.MCPServer, in io.Reader, out io.Writer) error {
-	sessionCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	err := mcpserver.NewStdioServer(srv).Listen(sessionCtx, in, out)
-	if err != nil && (ctx.Err() == nil || !errors.Is(err, ctx.Err())) {
-		return fmt.Errorf("mcp v2: serve stdio: %w", err)
-	}
-	return nil
+	return "", "", fmt.Errorf("--engine=v2 requires --v2-db, --db, --dataset, or --ckg pointing to graph_v2.db")
 }

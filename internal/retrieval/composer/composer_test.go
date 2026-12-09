@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3225,4 +3226,73 @@ func TestComposer_TrustColumnAndQuarantineExclusion(t *testing.T) {
 		t.Fatalf("GetRationale: %v", err)
 	}
 	assertTrustAndQuarantine("code_rationale", ratRes.CKX1, ratRes.Constraints)
+}
+
+type regexCountingEmbedder struct {
+	inner vector.Embedder
+	calls atomic.Int64
+}
+
+func (c *regexCountingEmbedder) ModelName() string { return c.inner.ModelName() }
+func (c *regexCountingEmbedder) Dims() int         { return c.inner.Dims() }
+
+func (c *regexCountingEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
+	c.calls.Add(1)
+	return c.inner.Embed(ctx, text)
+}
+
+func (c *regexCountingEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	c.calls.Add(1)
+	return c.inner.EmbedBatch(ctx, texts)
+}
+
+func TestLocate_RegexShortCircuit_ZeroEmbedderCallsAndAbstain(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := buildSyntheticWorkspace(t)
+
+	emb := &regexCountingEmbedder{inner: vector.NewLocalHashEmbedder(256)}
+	br := vector.NewBridge(st, emb)
+	eng, err := composer.NewEngine(st, br, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Matching regex with explicit kind="regex" must return exact @hits with 0 embedder calls.
+	res, err := eng.Locate(ctx, composer.LocateRequest{
+		Query:       `p\.mu\.(Lock|Unlock)\(\)`,
+		Kind:        "regex",
+		IncludeBody: false,
+		Limit:       20,
+	})
+	if err != nil {
+		t.Fatalf("Locate(regex hit): %v", err)
+	}
+	if res.Abstained {
+		t.Fatalf("expected non-abstaining regex result, got %q", res.AbstainReason)
+	}
+	if len(res.Matches) < 4 {
+		t.Fatalf("expected >=4 regex matches, got %d: %+v", len(res.Matches), res.Matches)
+	}
+	if !strings.Contains(res.CKX1, "CKX1 @hits\n") {
+		t.Fatalf("expected CKX1 @hits section:\n%s", res.CKX1)
+	}
+	if got := emb.calls.Load(); got != 0 {
+		t.Fatalf("expected 0 embedder calls on regex short-circuit hit, got %d", got)
+	}
+
+	// Non-matching regex with explicit kind="regex" must also make 0 embedder calls and abstain cleanly.
+	missRes, err := eng.Locate(ctx, composer.LocateRequest{
+		Query: `NeverMatchesAnythingXYZ_12345`,
+		Kind:  "regex",
+		Limit: 20,
+	})
+	if err != nil {
+		t.Fatalf("Locate(regex miss): %v", err)
+	}
+	if !missRes.Abstained {
+		t.Fatalf("expected Abstained=true on non-matching regex, got %+v", missRes)
+	}
+	if got := emb.calls.Load(); got != 0 {
+		t.Fatalf("expected 0 embedder calls on regex short-circuit miss, got %d", got)
+	}
 }

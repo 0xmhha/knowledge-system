@@ -21,7 +21,7 @@ test-race:
 # sdk-test: verify zero-CGO compilation of public pkg/ SDK surfaces and run
 # standalone external consumer integration tests (TS-01..TS-04) under -race.
 sdk-test:
-	CGO_ENABLED=0 $(GO) build ./pkg/model ./pkg/identity ./pkg/spi ./pkg/wire ./pkg/trigram ./pkg/security/... ./pkg/store/... ./pkg/analysis/... ./pkg/scope/golang ./pkg/frontend/golang ./pkg/graph ./pkg/vector
+	CGO_ENABLED=0 $(GO) build ./pkg/model ./pkg/identity ./pkg/spi ./pkg/wire ./pkg/trigram ./pkg/security/... ./pkg/store/... ./pkg/analysis/... ./pkg/scope ./pkg/scope/golang ./pkg/frontend/golang ./pkg/graph ./pkg/vector ./pkg/cks ./pkg/mcpserver
 	(cd eval/sdkconsumer && GOWORK=off CGO_ENABLED=0 $(GO) test -count=1 -v ./...)
 	(cd eval/sdkconsumer && GOWORK=off $(GO) test -count=1 -race -v ./...)
 

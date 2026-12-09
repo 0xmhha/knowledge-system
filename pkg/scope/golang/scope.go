@@ -327,6 +327,9 @@ func isGeneratedGoSource(src []byte) bool {
 
 func buildSubprocessEnv(overrides map[string]string) map[string]string {
 	extra := execguard.GoIsolatedEnv()
+	// Default GOPROXY=off so untrusted repositories cannot trigger network module
+	// fetches during `go list -deps` unless the caller explicitly sets GOPROXY.
+	extra["GOPROXY"] = "off"
 	for k, v := range overrides {
 		if k != "" {
 			extra[k] = v

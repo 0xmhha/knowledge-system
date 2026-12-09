@@ -235,8 +235,12 @@ func IngestWorkspace(ctx context.Context, store *sqlite.Store, bridge *vector.Br
 	}
 
 	// (d) Git commit history DAG.
+	maxGitCommits := opts.MaxGitCommits
+	if maxGitCommits <= 0 {
+		maxGitCommits = defaultMaxGitCommits
+	}
 	if !opts.SkipGit && strings.TrimSpace(opts.Root) != "" {
-		gitRes, err := IngestGitHistory(ctx, opts.Root, symbols, opts.MaxGitCommits)
+		gitRes, err := IngestGitHistory(ctx, opts.Root, symbols, maxGitCommits)
 		if err != nil {
 			return nil, fmt.Errorf("ingest git history: %w", err)
 		}
@@ -290,6 +294,15 @@ func IngestWorkspace(ctx context.Context, store *sqlite.Store, bridge *vector.Br
 		return nil, err
 	}
 	report.DriftReport = driftRep
+
+	if !opts.SkipGit && strings.TrimSpace(opts.Root) != "" {
+		if headSHA := currentGitHeadSHA(ctx, opts.Root); headSHA != "" {
+			if err := persistGitSyncManifest(store, headSHA, maxGitCommits); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	bridge.InvalidateSlab()
 	return report, nil
 }

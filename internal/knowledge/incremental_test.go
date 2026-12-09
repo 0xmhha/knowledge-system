@@ -476,3 +476,126 @@ All published view generations require fsync durability.
 		t.Fatalf("expected all %d chunks preserved after clean sync, got %d: %+v", len(wantChunks), len(gotAfter), gotAfter)
 	}
 }
+
+func TestSyncWorkspaceIncremental_GitHeadCacheSkipsCleanAndInvalidatesOnNewCommit(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+
+	writeRepoFile(t, repoDir, "go.mod", "module example.com/gitcache\n\ngo 1.25.0\n")
+	writeRepoFile(t, repoDir, "pkg/calc/calc.go", `package calc
+
+func Sum(a, b int) int {
+	return a + b
+}
+`)
+
+	runGit(t, repoDir, "init")
+	runGit(t, repoDir, "config", "user.name", "Tester")
+	runGit(t, repoDir, "config", "user.email", "tester@example.com")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "feat: initial calc")
+
+	// Add a commit that touches 0 indexed symbols (unindexed .txt file).
+	writeRepoFile(t, repoDir, "notes.txt", "release checklist\n")
+	runGit(t, repoDir, "add", "notes.txt")
+	runGit(t, repoDir, "commit", "-m", "chore: add unindexed notes")
+
+	st := openTestStore(t)
+	reg := spi.NewRegistry()
+	reg.RegisterFrontend(gofe.NewFrontend())
+
+	emb := &countingEmbedder{inner: vector.NewLocalHashEmbedder(64)}
+	bridge := vector.NewBridge(st, emb)
+
+	scope := buildGoScope(repoDir, "pkg/calc/calc.go")
+	orch := merge.NewOrchestrator(st, reg)
+	coldRep, err := orch.BuildCold(ctx, scope)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+
+	// Pass 1: IngestWorkspace must record git_last_head_sha and git_last_max_commits.
+	if _, err := knowledge.IngestWorkspace(ctx, st, bridge, knowledge.IngestOptions{
+		Root:          repoDir,
+		ViewGen:       coldRep.ViewGen,
+		MaxGitCommits: 20,
+	}); err != nil {
+		t.Fatalf("IngestWorkspace: %v", err)
+	}
+
+	head1, okHead, err := st.GetManifestKey("git_last_head_sha")
+	if err != nil || !okHead || head1 == "" {
+		t.Fatalf("expected git_last_head_sha recorded after Pass 1, got (%q, %v, %v)", head1, okHead, err)
+	}
+	max1, okMax, err := st.GetManifestKey("git_last_max_commits")
+	if err != nil || !okMax || max1 != "20" {
+		t.Fatalf("expected git_last_max_commits=20 after Pass 1, got (%q, %v, %v)", max1, okMax, err)
+	}
+
+	// Pass 2: Clean SyncWorkspaceIncremental must O(1)-short-circuit with 0 git/link work.
+	emb.reset()
+	cleanRep, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+		Root:          repoDir,
+		ViewGen:       coldRep.ViewGen,
+		MaxGitCommits: 20,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceIncremental(clean): %v", err)
+	}
+	if cleanRep.CommitChunksAdded != 0 || cleanRep.ChangeRequestsAdded != 0 ||
+		cleanRep.SymbolChangesAdded != 0 || cleanRep.LinksWritten != 0 {
+		t.Fatalf("expected zero git/link activity on clean sync, got %+v", cleanRep)
+	}
+	if emb.calls.Load() != 0 {
+		t.Fatalf("expected 0 embed calls on clean sync, got %d", emb.calls.Load())
+	}
+
+	// Pass 3: Add a new commit modifying pkg/calc/calc.go -> invalidates cache & ingests commit #3.
+	writeRepoFile(t, repoDir, "pkg/calc/calc.go", `package calc
+
+func Sum(a, b int) int {
+	return a + b + 1
+}
+`)
+	runGit(t, repoDir, "add", "pkg/calc/calc.go")
+	runGit(t, repoDir, "commit", "-m", "feat: adjust Sum offset")
+
+	incBuild, err := orch.BuildIncremental(ctx, scope, coldRep.ViewGen)
+	if err != nil {
+		t.Fatalf("BuildIncremental: %v", err)
+	}
+
+	emb.reset()
+	nextRep, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+		Root:          repoDir,
+		ViewGen:       incBuild.ViewGen,
+		ChangedFiles:  incBuild.ChangedFiles,
+		DeletedFiles:  incBuild.DeletedFiles,
+		MaxGitCommits: 20,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceIncremental(new commit): %v", err)
+	}
+	if nextRep.CommitChunksAdded != 1 || nextRep.ChangeRequestsAdded != 1 || nextRep.SymbolChangesAdded < 1 {
+		t.Fatalf("expected 1 new commit CR/chunk and >=1 symbol_change ingested, got %+v", nextRep)
+	}
+	head2, okHead2, err := st.GetManifestKey("git_last_head_sha")
+	if err != nil || !okHead2 || head2 == "" || head2 == head1 {
+		t.Fatalf("expected git_last_head_sha updated from %q, got (%q, %v, %v)", head1, head2, okHead2, err)
+	}
+
+	// Pass 4: Subsequent clean sync with new HEAD must again report zero activity.
+	emb.reset()
+	cleanAfterRep, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+		Root:          repoDir,
+		ViewGen:       incBuild.ViewGen,
+		MaxGitCommits: 20,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceIncremental(clean after commit): %v", err)
+	}
+	if cleanAfterRep.CommitChunksAdded != 0 || cleanAfterRep.ChangeRequestsAdded != 0 ||
+		cleanAfterRep.SymbolChangesAdded != 0 || cleanAfterRep.LinksWritten != 0 || emb.calls.Load() != 0 {
+		t.Fatalf("expected zero activity after new HEAD cached, got %+v embedCalls=%d", cleanAfterRep, emb.calls.Load())
+	}
+}

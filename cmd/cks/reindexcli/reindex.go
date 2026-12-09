@@ -11,12 +11,21 @@ import (
 
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
+	"github.com/0xmhha/knowledge-system/pkg/cks"
 )
 
-// NewCmd builds the `cks reindex` command.
+// NewCmd builds the `cks reindex` command with default hybrid mode (`cks`).
 func NewCmd() *cobra.Command {
+	return NewCmdWithDefaultMode(cks.ModeHybrid)
+}
+
+// NewCmdWithDefaultMode builds the `reindex` command with a caller-supplied
+// default EngineMode so thin `ckg`/`ckv` wrappers can reuse the exact same command.
+func NewCmdWithDefaultMode(defaultMode cks.EngineMode) *cobra.Command {
+	normDefault := defaultMode.Normalized()
 	var (
 		v2            bool
+		modeFlag      string
 		srcRoot       string
 		dbPath        string
 		outDir        string
@@ -30,6 +39,7 @@ func NewCmd() *cobra.Command {
 		force         bool
 		jsonOut       bool
 	)
+	modeFlag = normDefault.String()
 
 	cmd := &cobra.Command{
 		Use:   "reindex",
@@ -57,14 +67,28 @@ When graph_v2.db already exists (and --force is not set):
 				return fmt.Errorf("either --db or --out is required")
 			}
 
+			mode, err := resolveMode(cmd, modeFlag, normDefault)
+			if err != nil {
+				return err
+			}
+			effectiveWithKnowledge := withKnowledge
+			buildMode := mode.String()
+			if mode == cks.ModeGraphOnly {
+				effectiveWithKnowledge = false
+			} else if mode == cks.ModeHybrid && !withKnowledge {
+				// Preserve legacy --with-knowledge=false behavior in hybrid mode.
+				buildMode = ""
+			}
+
 			res, err := v2build.Run(cmd.Context(), v2build.Options{
 				SrcRoot:          srcRoot,
 				DBPath:           dbPath,
 				OutDir:           outDir,
+				Mode:             buildMode,
 				Languages:        langs,
 				ForceCold:        force,
 				Incremental:      !force,
-				WithKnowledge:    withKnowledge,
+				WithKnowledge:    effectiveWithKnowledge,
 				Embedder:         embedder,
 				DefaultEmbedder:  "ollama",
 				EmbedModel:       embedModel,
@@ -113,6 +137,7 @@ When graph_v2.db already exists (and --force is not set):
 	}
 
 	cmd.Flags().BoolVar(&v2, "v2", true, "run unified CKS v2 incremental reindex on graph_v2.db")
+	cmd.Flags().StringVar(&modeFlag, "mode", modeFlag, "engine mode: cks (hybrid graph+vector), ckg (graph-only, offline), or ckv (vector-only)")
 	cmd.Flags().StringVar(&srcRoot, "src", "", "source repository root (required)")
 	cmd.Flags().StringVar(&dbPath, "db", "", "path to unified graph_v2.db file (or directory containing it)")
 	cmd.Flags().StringVar(&outDir, "out", "", "dataset directory holding graph_v2.db (alternative to --db)")
@@ -127,4 +152,16 @@ When graph_v2.db already exists (and --force is not set):
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit structured JSON reindex summary to stdout")
 	_ = cmd.MarkFlagRequired("src")
 	return cmd
+}
+
+func resolveMode(cmd *cobra.Command, localValue string, defaultMode cks.EngineMode) (cks.EngineMode, error) {
+	if cmd.Flags().Changed("mode") {
+		return cks.ParseMode(localValue)
+	}
+	for p := cmd.Parent(); p != nil; p = p.Parent() {
+		if pf := p.PersistentFlags().Lookup("mode"); pf != nil && pf.Changed {
+			return cks.ParseMode(pf.Value.String())
+		}
+	}
+	return cks.ParseMode(defaultMode.Normalized().String())
 }

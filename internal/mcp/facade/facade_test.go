@@ -1,9 +1,11 @@
 package facade_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mark3labs/mcp-go/client"
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	server "github.com/mark3labs/mcp-go/server"
 
@@ -31,6 +34,8 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/cks"
+	"github.com/0xmhha/knowledge-system/pkg/mcpserver"
 )
 
 func buildMiniFacadeServer(t *testing.T) (*server.MCPServer, *composer.Engine) {
@@ -1163,5 +1168,477 @@ func TestFacade_CodeImpactPaginationAndBudgetParams(t *testing.T) {
 	}
 	if docBudget.Header.Extra["truncated"] != "true" || docBudget.Header.Extra["more"] != "true" {
 		t.Fatalf("expected truncated=true and more=true on tight budget facade call, got %+v", docBudget.Header.Extra)
+	}
+}
+
+func buildMiniTempGraphV2DB(t *testing.T, dbPath string) (*sqlite.Store, *vector.Bridge) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open(%s): %v", dbPath, err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	vg, err := st.BeginViewGen(0, "ts08parity", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+
+	src := `package txpool
+
+// Domain Constraint #132 (verified): preserve tipCache across normal reorgs.
+type TxPool struct {
+	tipCache map[string]uint64
+}
+
+func (p *TxPool) ReorgReset(baseFeeChanged bool) {
+	if !baseFeeChanged {
+		return
+	}
+	clear(p.tipCache)
+}
+
+func (p *TxPool) ResetAll() {
+	p.ReorgReset(true)
+}
+`
+	fID := identity.FileID(vg, "pkg/txpool/txpool.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{
+		{FileID: fID, ViewGen: vg, FilePath: "pkg/txpool/txpool.go", Language: "go", Layer: model.LayerProduction, Content: []byte(src)},
+	}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+
+	postings := make(map[[3]byte][]uint32)
+	low := strings.ToLower(src)
+	for i := 0; i <= len(low)-3; i++ {
+		tri := [3]byte{low[i], low[i+1], low[i+2]}
+		if tri[0] == ' ' && tri[1] == ' ' && tri[2] == ' ' {
+			continue
+		}
+		if len(postings[tri]) == 0 {
+			postings[tri] = []uint32{0}
+		}
+	}
+	var triRows []sqlite.FileTrigram
+	for tri, ids := range postings {
+		triRows = append(triRows, sqlite.FileTrigram{ViewGen: vg, Layer: 0, Trigram: tri, PostingRoaring: trigram.EncodePostings(ids)})
+	}
+	if err := st.InsertFileTrigrams(triRows); err != nil {
+		t.Fatalf("InsertFileTrigrams: %v", err)
+	}
+
+	idPool := "go:example.com/app/txpool:TxPool"
+	idReorg := "go:example.com/app/txpool:(*TxPool).ReorgReset"
+	idReset := "go:example.com/app/txpool:(*TxPool).ResetAll"
+	syms := []model.Symbol{
+		{SymPK: identity.SymPK(idPool), ViewGen: vg, SymbolID: idPool, Language: "go", Kind: "type", LangKind: "Struct", Name: "TxPool", SimpleName: "TxPool", QualifiedName: "txpool.TxPool", FileID: fID, StartLine: 4, EndLine: 6, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified},
+		{SymPK: identity.SymPK(idReorg), ViewGen: vg, SymbolID: idReorg, Language: "go", Kind: "callable", LangKind: "Method", Name: "ReorgReset", SimpleName: "ReorgReset", QualifiedName: "txpool.(*TxPool).ReorgReset", FileID: fID, StartLine: 8, EndLine: 13, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified, Signature: "func (p *TxPool) ReorgReset(baseFeeChanged bool)"},
+		{SymPK: identity.SymPK(idReset), ViewGen: vg, SymbolID: idReset, Language: "go", Kind: "callable", LangKind: "Method", Name: "ResetAll", SimpleName: "ResetAll", QualifiedName: "txpool.(*TxPool).ResetAll", FileID: fID, StartLine: 15, EndLine: 17, Layer: model.LayerProduction, Provenance: model.TierCompilerVerified},
+	}
+	if err := st.InsertSymbols(syms); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	edges := []model.Edge{
+		{ViewGen: vg, SrcPK: identity.SymPK(idReset), DstPK: identity.SymPK(idReorg), KindID: model.EdgeCalls, Line: 16, Provenance: model.TierCompilerVerified},
+	}
+	if err := st.InsertEdges(edges); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
+	if err := st.InsertSafetyFindings([]model.SafetyFinding{
+		{ViewGen: vg, SymPK: identity.SymPK(idReorg), Category: "logic", RuleID: "UNGUARDED_STATE_MUTATION", Severity: "high", FileLine: 12, EvidenceJSON: "clears tipCache", Provenance: model.TierStaticFlow},
+	}); err != nil {
+		t.Fatalf("InsertSafetyFindings: %v", err)
+	}
+	if err := st.RebuildSymbolFTS(vg); err != nil {
+		t.Fatalf("RebuildSymbolFTS: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	br := vector.NewBridge(st, vector.NewLocalHashEmbedder(256))
+	chunks, links := vector.ExtractDocConstraintsFromSource("pkg/txpool/txpool.go", []byte(src), syms)
+	for _, ch := range chunks {
+		var chLinks []model.ChunkSymbolLink
+		for _, l := range links {
+			if l.ChunkID == ch.ChunkID {
+				chLinks = append(chLinks, l)
+			}
+		}
+		if err := br.IndexChunk(ctx, ch, chLinks); err != nil {
+			t.Fatalf("IndexChunk: %v", err)
+		}
+	}
+	return st, br
+}
+
+func TestFacade_ModeGating_CKS_CKG_CKV(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. ModeHybrid ("cks") registers all 7 tools.
+	hybridSt, hybridBr := buildMiniTempGraphV2DB(t, filepath.Join(t.TempDir(), "hybrid.db"))
+	hybridEng, err := composer.NewEngine(hybridSt, hybridBr, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine(hybrid): %v", err)
+	}
+	hybridSrv := server.NewMCPServer("cks-mode-hybrid", "2.0.0")
+	facade.Register(hybridSrv, hybridEng, facade.Options{Mode: cks.ModeHybrid})
+	if got := len(facade.BuildTools(hybridEng, facade.Options{Mode: cks.ModeHybrid})); got != 7 {
+		t.Fatalf("ModeHybrid BuildTools len = %d, want 7", got)
+	}
+	for _, name := range facade.ToolNames() {
+		if hybridSrv.GetTool(name) == nil {
+			t.Fatalf("ModeHybrid missing tool %q", name)
+		}
+	}
+
+	// 2. ModeGraphOnly ("ckg") registers 6 tools (no code_rationale) and works with bridge == nil.
+	graphOnlyEng, err := composer.NewEngine(hybridSt, nil, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine(ckg): %v", err)
+	}
+	if graphOnlyEng.Bridge() != nil {
+		t.Fatalf("expected nil Bridge in graph-only mode")
+	}
+	ckgSrv := server.NewMCPServer("cks-mode-ckg", "2.0.0")
+	facade.Register(ckgSrv, graphOnlyEng, facade.Options{Mode: cks.ModeGraphOnly})
+	ckgTools := facade.BuildTools(graphOnlyEng, facade.Options{Mode: cks.ModeGraphOnly})
+	if len(ckgTools) != 6 {
+		t.Fatalf("ModeGraphOnly BuildTools len = %d, want 6", len(ckgTools))
+	}
+	if ckgSrv.GetTool(facade.ToolRationale) != nil {
+		t.Fatalf("ModeGraphOnly must not register %q", facade.ToolRationale)
+	}
+
+	// Semantic search is explicitly rejected in ckg mode.
+	semErrRes := callFacadeTool(t, ckgSrv, facade.ToolLocate, map[string]any{
+		"query": "tipCache reorg",
+		"kind":  "semantic",
+	})
+	if !semErrRes.IsError {
+		t.Fatalf("expected IsError=true for code_locate kind=semantic in ckg mode")
+	}
+	if txt := semErrRes.Content[0].(mcp.TextContent).Text; !strings.Contains(txt, "disabled in ckg") {
+		t.Fatalf("unexpected ckg semantic error: %q", txt)
+	}
+
+	// Graph tools work with nil bridge.
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{facade.ToolLocate, map[string]any{"query": "ReorgReset", "kind": "exact"}},
+		{facade.ToolContext, map[string]any{"query": "(*TxPool).ReorgReset"}},
+		{facade.ToolFlow, map[string]any{"from": "ResetAll", "to": "ReorgReset"}},
+		{facade.ToolImpact, map[string]any{"target": "(*TxPool).ReorgReset"}},
+		{facade.ToolVerifyLogic, map[string]any{"query": "ReorgReset"}},
+		{facade.ToolWorkspace, map[string]any{}},
+	} {
+		res := callFacadeTool(t, ckgSrv, tc.tool, tc.args)
+		if res.IsError {
+			t.Fatalf("ckg %s returned IsError: %+v", tc.tool, res.Content)
+		}
+		txt := res.Content[0].(mcp.TextContent).Text
+		if !strings.HasPrefix(txt, "CKX1 ") {
+			t.Fatalf("ckg %s did not return CKX1: %q", tc.tool, txt)
+		}
+	}
+
+	// 3. ModeVectorOnly ("ckv") registers 4 tools and works on standalone docs-only DB (viewGen == 0).
+	vecDBPath := filepath.Join(t.TempDir(), "docs_only.db")
+	vecSt, err := sqlite.Open(vecDBPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open(docs_only): %v", err)
+	}
+	t.Cleanup(func() { _ = vecSt.Close() })
+	if err := vecSt.Migrate(); err != nil {
+		t.Fatalf("Migrate(docs_only): %v", err)
+	}
+	if vg, err := vecSt.ActiveViewGen(); err != nil || vg != 0 {
+		t.Fatalf("expected ActiveViewGen=0 on standalone docs DB, got (%d, %v)", vg, err)
+	}
+	vecBr := vector.NewBridge(vecSt, vector.NewLocalHashEmbedder(256))
+	if err := vecBr.IndexChunks(ctx, []model.VectorChunk{
+		{
+			ChunkID:    "adr:002-consensus",
+			SourceKind: "adr",
+			Title:      "ADR-002 Consensus Quorum Safety",
+			BodyText:   "Quorum signatures must be verified deterministically before block finalization.",
+			SourcePath: "docs/adr/ADR-002-consensus.md",
+			Verified:   true,
+			AuthorType: "human_verified",
+		},
+		{
+			ChunkID:    "policy:execguard",
+			SourceKind: "policy",
+			Title:      "ExecGuard Security Policy",
+			BodyText:   "Never bypass execguard isolation for external subprocess commands.",
+			SourcePath: "docs/policy/security.md",
+			Verified:   true,
+			AuthorType: "human_verified",
+		},
+	}, nil); err != nil {
+		t.Fatalf("IndexChunks(docs_only): %v", err)
+	}
+
+	ckvEng, err := composer.NewEngine(vecSt, vecBr, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine(ckv): %v", err)
+	}
+	ckvSrv := server.NewMCPServer("cks-mode-ckv", "2.0.0")
+	facade.Register(ckvSrv, ckvEng, facade.Options{Mode: cks.ModeVectorOnly})
+	ckvTools := facade.BuildTools(ckvEng, facade.Options{Mode: cks.ModeVectorOnly})
+	if len(ckvTools) != 4 {
+		t.Fatalf("ModeVectorOnly BuildTools len = %d, want 4", len(ckvTools))
+	}
+	for _, disallowed := range []string{facade.ToolFlow, facade.ToolImpact, facade.ToolVerifyLogic} {
+		if ckvSrv.GetTool(disallowed) != nil {
+			t.Fatalf("ModeVectorOnly must not register %q", disallowed)
+		}
+	}
+
+	// Exact/regex code_locate is rejected in ckv mode.
+	for _, k := range []string{"exact", "regex"} {
+		errRes := callFacadeTool(t, ckvSrv, facade.ToolLocate, map[string]any{
+			"query": "Consensus",
+			"kind":  k,
+		})
+		if !errRes.IsError {
+			t.Fatalf("expected IsError=true for code_locate kind=%s in ckv mode", k)
+		}
+		if txt := errRes.Content[0].(mcp.TextContent).Text; !strings.Contains(txt, "disabled in ckv") {
+			t.Fatalf("unexpected ckv %s error: %q", k, txt)
+		}
+	}
+
+	// Standalone vector-only queries succeed with viewGen == 0.
+	locCKV := callFacadeTool(t, ckvSrv, facade.ToolLocate, map[string]any{"query": "Quorum signatures", "kind": "fts"})
+	if locCKV.IsError {
+		t.Fatalf("ckv code_locate error: %+v", locCKV.Content)
+	}
+	locCKVText := locCKV.Content[0].(mcp.TextContent).Text
+	if strings.Contains(locCKVText, "ABSTAINED") || !strings.Contains(locCKVText, "adr:002-consensus") {
+		t.Fatalf("ckv code_locate unexpected payload:\n%s", locCKVText)
+	}
+
+	ctxCKV := callFacadeTool(t, ckvSrv, facade.ToolContext, map[string]any{"query": "Quorum signatures"})
+	if ctxCKV.IsError {
+		t.Fatalf("ckv code_context error: %+v", ctxCKV.Content)
+	}
+	ctxCKVText := ctxCKV.Content[0].(mcp.TextContent).Text
+	if strings.Contains(ctxCKVText, "ABSTAINED") || !strings.Contains(ctxCKVText, "adr:002-consensus") {
+		t.Fatalf("ckv code_context unexpected payload:\n%s", ctxCKVText)
+	}
+
+	ratCKV := callFacadeTool(t, ckvSrv, facade.ToolRationale, map[string]any{"target": "execguard isolation"})
+	if ratCKV.IsError {
+		t.Fatalf("ckv code_rationale error: %+v", ratCKV.Content)
+	}
+	ratCKVText := ratCKV.Content[0].(mcp.TextContent).Text
+	if strings.Contains(ratCKVText, "ABSTAINED") || !strings.Contains(ratCKVText, "policy:execguard") {
+		t.Fatalf("ckv code_rationale unexpected payload:\n%s", ratCKVText)
+	}
+
+	wsCKV := callFacadeTool(t, ckvSrv, facade.ToolWorkspace, map[string]any{"format": "json"})
+	if wsCKV.IsError {
+		t.Fatalf("ckv code_workspace error: %+v", wsCKV.Content)
+	}
+	var wsRes composer.WorkspaceResult
+	if err := json.Unmarshal([]byte(wsCKV.Content[0].(mcp.TextContent).Text), &wsRes); err != nil {
+		t.Fatalf("unmarshal ckv workspace json: %v", err)
+	}
+	if wsRes.ViewGen != 0 || wsRes.Stats.VectorChunks != 2 {
+		t.Fatalf("unexpected ckv workspace result: view_gen=%d vector_chunks=%d", wsRes.ViewGen, wsRes.Stats.VectorChunks)
+	}
+}
+
+func TestFacade_TS08_StdioVsLoopbackHTTPParity(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dbPath := filepath.Join(t.TempDir(), "graph_v2.db")
+	st, br := buildMiniTempGraphV2DB(t, dbPath)
+	eng, err := composer.NewEngine(st, br, composer.Options{DefaultBudgetTokens: 2800})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	srv := server.NewMCPServer("cks-v2-ts08-parity", "2.0.0")
+	facade.Register(srv, eng, facade.Options{})
+
+	// 1. Start Loopback Streamable HTTP server on 127.0.0.1:0.
+	httpCtx, httpCancel := context.WithCancel(ctx)
+	hs, err := mcpserver.StartHTTP(httpCtx, srv, mcpserver.HTTPConfig{
+		Addr:            "127.0.0.1:0",
+		ShutdownTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		httpCancel()
+		t.Fatalf("StartHTTP: %v", err)
+	}
+
+	httpClient, err := client.NewStreamableHttpClient(hs.EndpointURL())
+	if err != nil {
+		httpCancel()
+		t.Fatalf("NewStreamableHttpClient: %v", err)
+	}
+	callCtx, callCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer callCancel()
+
+	if err := httpClient.Start(callCtx); err != nil {
+		httpCancel()
+		t.Fatalf("httpClient.Start: %v", err)
+	}
+	initReq := mcp.InitializeRequest{}
+	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+	initReq.Params.ClientInfo = mcp.Implementation{Name: "ts08-http", Version: "1.0.0"}
+	if _, err := httpClient.Initialize(callCtx, initReq); err != nil {
+		httpCancel()
+		t.Fatalf("httpClient.Initialize: %v", err)
+	}
+
+	// 2. Start Stdio server over io.Pipe for the exact same MCPServer.
+	stdioCtx, stdioCancel := context.WithCancel(ctx)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	stdioErrCh := make(chan error, 1)
+	go func() {
+		stdioErrCh <- mcpserver.ServeStdio(stdioCtx, srv, inR, outW)
+	}()
+
+	scanner := bufio.NewScanner(outR)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	writeStdio := func(v any) {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal stdio req: %v", err)
+		}
+		if _, err := inW.Write(append(b, '\n')); err != nil {
+			t.Fatalf("write stdio pipe: %v", err)
+		}
+	}
+	readStdio := func() map[string]any {
+		t.Helper()
+		if !scanner.Scan() {
+			t.Fatalf("stdio scanner failed: %v", scanner.Err())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(scanner.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal stdio resp: %v", err)
+		}
+		return out
+	}
+
+	writeStdio(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": mcp.LATEST_PROTOCOL_VERSION,
+			"clientInfo":      map[string]any{"name": "ts08-stdio", "version": "1.0.0"},
+		},
+	})
+	_ = readStdio()
+	writeStdio(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+	})
+
+	// 3. Call all 7 tools in both format="ckx1" and format="json" over BOTH transports.
+	toolCalls := []struct {
+		name string
+		args map[string]any
+	}{
+		{facade.ToolLocate, map[string]any{"query": "ReorgReset", "kind": "exact"}},
+		{facade.ToolContext, map[string]any{"query": "(*TxPool).ReorgReset"}},
+		{facade.ToolFlow, map[string]any{"from": "ResetAll", "to": "ReorgReset"}},
+		{facade.ToolImpact, map[string]any{"target": "(*TxPool).ReorgReset"}},
+		{facade.ToolVerifyLogic, map[string]any{"query": "ReorgReset"}},
+		{facade.ToolRationale, map[string]any{"target": "(*TxPool).ReorgReset"}},
+		{facade.ToolWorkspace, map[string]any{}},
+	}
+
+	reqID := 2
+	for _, format := range []string{"ckx1", "json"} {
+		for _, tc := range toolCalls {
+			args := make(map[string]any, len(tc.args)+1)
+			for k, v := range tc.args {
+				args[k] = v
+			}
+			args["format"] = format
+
+			// HTTP call.
+			httpReq := mcp.CallToolRequest{}
+			httpReq.Params.Name = tc.name
+			httpReq.Params.Arguments = args
+			httpRes, err := httpClient.CallTool(callCtx, httpReq)
+			if err != nil {
+				t.Fatalf("HTTP %s (%s): %v", tc.name, format, err)
+			}
+			if len(httpRes.Content) != 1 {
+				t.Fatalf("HTTP %s (%s): content len = %d, want 1", tc.name, format, len(httpRes.Content))
+			}
+			httpTC, ok := httpRes.Content[0].(mcp.TextContent)
+			if !ok {
+				t.Fatalf("HTTP %s (%s): expected TextContent, got %T", tc.name, format, httpRes.Content[0])
+			}
+
+			// Stdio call.
+			writeStdio(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      reqID,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      tc.name,
+					"arguments": args,
+				},
+			})
+			reqID++
+			stdioResp := readStdio()
+			stdioResult, _ := stdioResp["result"].(map[string]any)
+			stdioContent, _ := stdioResult["content"].([]any)
+			if len(stdioContent) != 1 {
+				t.Fatalf("Stdio %s (%s): content = %+v", tc.name, format, stdioResp)
+			}
+			stdioItem, _ := stdioContent[0].(map[string]any)
+			stdioText, _ := stdioItem["text"].(string)
+
+			// Assert 100% byte-for-byte parity.
+			if stdioText != httpTC.Text {
+				t.Fatalf("TS-08 parity mismatch on %s (format=%s):\n--- STDIO ---\n%s\n--- HTTP ---\n%s",
+					tc.name, format, stdioText, httpTC.Text)
+			}
+		}
+	}
+
+	// 4. Verify graceful shutdown < 5s on both transports.
+	_ = httpClient.Close()
+	shutdownStart := time.Now()
+	httpCancel()
+	if err := hs.Wait(); err != nil {
+		t.Fatalf("HTTP Wait: %v", err)
+	}
+	if elapsed := time.Since(shutdownStart); elapsed >= 5*time.Second {
+		t.Fatalf("HTTP shutdown took %v (>= 5s)", elapsed)
+	}
+
+	_ = inW.Close()
+	stdioCancel()
+	_ = outR.Close()
+	select {
+	case err := <-stdioErrCh:
+		if err != nil {
+			t.Fatalf("ServeStdio exit err: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("ServeStdio shutdown exceeded 5s")
 	}
 }

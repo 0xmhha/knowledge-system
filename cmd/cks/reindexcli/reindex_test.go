@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"github.com/0xmhha/knowledge-system/cmd/cks/reindexcli"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
+	"github.com/0xmhha/knowledge-system/pkg/cks"
 )
 
 func runGitCmd(t *testing.T, dir string, args ...string) {
@@ -239,5 +244,119 @@ func TestReindexCLI_ValidationErrors(t *testing.T) {
 	}
 	if _, err := runReindexCLI(t, "--v2", "--src", t.TempDir()); err == nil || !strings.Contains(err.Error(), "--db or --out") {
 		t.Fatalf("expected missing --db/--out error, got %v", err)
+	}
+	if _, err := runReindexCLI(t, "--v2", "--mode", "invalid", "--src", t.TempDir(), "--db", filepath.Join(t.TempDir(), "x.db")); err == nil || !strings.Contains(err.Error(), "unsupported engine mode") {
+		t.Fatalf("expected unsupported engine mode error, got %v", err)
+	}
+}
+
+func TestReindexCLI_ModeCKG_OfflineZeroVectorChunks_And_ModeCKSHybrid(t *testing.T) {
+	repoDir := t.TempDir()
+	writeFile(t, repoDir, "go.mod", "module example.com/reindexmode\n\ngo 1.25.0\n")
+	writeFile(t, repoDir, "pkg/math/add.go", `package math
+
+// Add adds two integers.
+func Add(a, b int) int {
+	return a + b
+}
+`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected HTTP call in ckg offline mode: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	ckgDB := filepath.Join(t.TempDir(), "ckg.db")
+	outCKG, err := runReindexCLI(t,
+		"--v2", "--mode", "ckg",
+		"--with-knowledge=true",
+		"--src", repoDir,
+		"--db", ckgDB,
+		"--ollama-url", srv.URL,
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("cks reindex --mode=ckg failed: %v", err)
+	}
+	var resCKG v2build.Result
+	if err := json.Unmarshal([]byte(outCKG), &resCKG); err != nil {
+		t.Fatalf("decode ckg result: %v\n%s", err, outCKG)
+	}
+	if resCKG.FullIngest != nil || resCKG.IncrementalSync != nil || resCKG.ResolvedEmbedder != "" {
+		t.Fatalf("expected zero knowledge/embedder activity in ckg mode, got %+v", resCKG)
+	}
+
+	ckgStore, err := v2sqlite.OpenReadOnly(ckgDB)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(ckg): %v", err)
+	}
+	genCKG, _ := ckgStore.ActiveViewGen()
+	statsCKG, err := ckgStore.Stats(genCKG)
+	_ = ckgStore.Close()
+	if err != nil {
+		t.Fatalf("Stats(ckg): %v", err)
+	}
+	if statsCKG.Symbols == 0 || statsCKG.VectorChunks != 0 {
+		t.Fatalf("expected populated symbols and 0 vector_chunks in ckg mode, got %+v", statsCKG)
+	}
+
+	// Default/explicit cks mode populates both graph and vector chunks.
+	cksDB := filepath.Join(t.TempDir(), "cks.db")
+	outCKS, err := runReindexCLI(t,
+		"--v2", "--mode", "cks",
+		"--src", repoDir,
+		"--db", cksDB,
+		"--embedder", "hash",
+		"--embed-dim", "64",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("cks reindex --mode=cks failed: %v", err)
+	}
+	var resCKS v2build.Result
+	if err := json.Unmarshal([]byte(outCKS), &resCKS); err != nil {
+		t.Fatalf("decode cks result: %v\n%s", err, outCKS)
+	}
+	if resCKS.FullIngest == nil || resCKS.FullIngest.CodeChunks == 0 {
+		t.Fatalf("expected hybrid FullIngest code chunks in cks mode, got %+v", resCKS.FullIngest)
+	}
+
+	// Parent persistent --mode=ckg inheritance and NewCmdWithDefaultMode(cks.ModeGraphOnly).
+	root := &cobra.Command{Use: "cks"}
+	root.PersistentFlags().String("mode", "cks", "engine mode")
+	root.AddCommand(reindexcli.NewCmd())
+
+	inheritedDB := filepath.Join(t.TempDir(), "inherited.db")
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"--mode", "ckg", "reindex", "--v2", "--src", repoDir, "--db", inheritedDB, "--ollama-url", "http://127.0.0.1:1", "--json"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("root --mode=ckg reindex failed: %v", err)
+	}
+	var resInherited v2build.Result
+	if err := json.Unmarshal(stdout.Bytes(), &resInherited); err != nil {
+		t.Fatalf("decode inherited result: %v", err)
+	}
+	if resInherited.FullIngest != nil || resInherited.ResolvedEmbedder != "" {
+		t.Fatalf("expected inherited ckg mode with zero embedder activity, got %+v", resInherited)
+	}
+
+	wrapperDB := filepath.Join(t.TempDir(), "wrapper.db")
+	wrapperCmd := reindexcli.NewCmdWithDefaultMode(cks.ModeGraphOnly)
+	var wOut, wErr bytes.Buffer
+	wrapperCmd.SetOut(&wOut)
+	wrapperCmd.SetErr(&wErr)
+	wrapperCmd.SetArgs([]string{"--v2", "--src", repoDir, "--db", wrapperDB, "--ollama-url", "http://127.0.0.1:1", "--json"})
+	if err := wrapperCmd.Execute(); err != nil {
+		t.Fatalf("NewCmdWithDefaultMode(ckg) reindex failed: %v", err)
+	}
+	var resWrapper v2build.Result
+	if err := json.Unmarshal(wOut.Bytes(), &resWrapper); err != nil {
+		t.Fatalf("decode wrapper result: %v", err)
+	}
+	if resWrapper.FullIngest != nil || resWrapper.ResolvedEmbedder != "" {
+		t.Fatalf("expected default ckg mode with zero embedder activity, got %+v", resWrapper)
 	}
 }

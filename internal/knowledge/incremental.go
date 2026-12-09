@@ -9,11 +9,19 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+)
+
+const (
+	manifestKeyGitLastHeadSHA    = "git_last_head_sha"
+	manifestKeyGitLastMaxCommits = "git_last_max_commits"
 )
 
 var deterministicCodeSourceKinds = []string{"code", "invariant", "constraint", "adr", "policy"}
@@ -459,21 +467,28 @@ func SyncWorkspaceIncremental(
 	}
 
 	// 4. Incremental Git commit history DAG (only new commits, cross-batch parent edges).
+	var pendingGitHeadSHA string
+	var effectiveMaxGitCommits int
+	var shouldPersistGitManifest bool
 	if !opts.SkipGit && strings.TrimSpace(opts.Root) != "" {
-		existingCRIDs, err := store.ListChangeRequestIDs()
-		if err != nil {
-			return nil, fmt.Errorf("list existing change_requests: %w", err)
+		effectiveMaxGitCommits = opts.MaxGitCommits
+		if effectiveMaxGitCommits <= 0 {
+			effectiveMaxGitCommits = defaultMaxGitCommits
 		}
-		hasNewCommits, err := hasPendingIncrementalGitCommits(ctx, opts.Root, opts.MaxGitCommits, existingCRIDs)
+		headSHA, existingCRIDs, hasNewCommits, cacheHit, err := hasPendingIncrementalGitCommitsCached(ctx, store, opts.Root, effectiveMaxGitCommits)
 		if err != nil {
 			return nil, fmt.Errorf("check incremental git commits: %w", err)
+		}
+		pendingGitHeadSHA = headSHA
+		if !cacheHit && headSHA != "" {
+			shouldPersistGitManifest = true
 		}
 		if hasNewCommits {
 			syms, err := ensureAllSymbols()
 			if err != nil {
 				return nil, err
 			}
-			gitRes, err := IngestIncrementalGitHistory(ctx, opts.Root, syms, opts.MaxGitCommits, existingCRIDs)
+			gitRes, err := IngestIncrementalGitHistory(ctx, opts.Root, syms, effectiveMaxGitCommits, existingCRIDs)
 			if err != nil {
 				return nil, fmt.Errorf("ingest incremental git history: %w", err)
 			}
@@ -535,6 +550,11 @@ func SyncWorkspaceIncremental(
 		return nil, err
 	}
 	report.DriftReport = driftRep
+	if shouldPersistGitManifest {
+		if err := persistGitSyncManifest(store, pendingGitHeadSHA, effectiveMaxGitCommits); err != nil {
+			return nil, err
+		}
+	}
 	return report, nil
 }
 
@@ -691,4 +711,71 @@ func loadStoredDeterministicDocFingerprints(store *sqlite.Store) (map[string]sto
 		}
 	}
 	return out, nil
+}
+
+func currentGitHeadSHA(ctx context.Context, root string) string {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return ""
+	}
+	res, err := execguard.NewRunner().Run(ctx, "git", []string{"-C", root, "rev-parse", "HEAD"}, execguard.Options{
+		Timeout:        10 * time.Second,
+		MaxOutputBytes: 4096,
+		ExtraEnv:       execguard.GitIsolatedEnv(),
+		IsolatedHome:   true,
+	})
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(res.Stdout))
+}
+
+func persistGitSyncManifest(store *sqlite.Store, headSHA string, maxCommits int) error {
+	if store == nil || headSHA == "" {
+		return nil
+	}
+	if maxCommits <= 0 {
+		maxCommits = defaultMaxGitCommits
+	}
+	if err := store.SetManifestKey(manifestKeyGitLastHeadSHA, headSHA); err != nil {
+		return err
+	}
+	return store.SetManifestKey(manifestKeyGitLastMaxCommits, strconv.Itoa(maxCommits))
+}
+
+func hasPendingIncrementalGitCommitsCached(
+	ctx context.Context,
+	store *sqlite.Store,
+	root string,
+	maxCommits int,
+) (headSHA string, existingCRIDs map[string]struct{}, pending bool, cacheHit bool, err error) {
+	if maxCommits <= 0 {
+		maxCommits = defaultMaxGitCommits
+	}
+	headSHA = currentGitHeadSHA(ctx, root)
+	if headSHA != "" {
+		storedHead, hasHead, err := store.GetManifestKey(manifestKeyGitLastHeadSHA)
+		if err != nil {
+			return "", nil, false, false, err
+		}
+		storedMaxStr, hasMax, err := store.GetManifestKey(manifestKeyGitLastMaxCommits)
+		if err != nil {
+			return "", nil, false, false, err
+		}
+		if hasHead && hasMax && storedHead == headSHA {
+			if storedMax, convErr := strconv.Atoi(strings.TrimSpace(storedMaxStr)); convErr == nil && storedMax >= maxCommits {
+				return headSHA, nil, false, true, nil
+			}
+		}
+	}
+
+	existingCRIDs, err = store.ListChangeRequestIDs()
+	if err != nil {
+		return headSHA, nil, false, false, fmt.Errorf("list existing change_requests: %w", err)
+	}
+	pending, err = hasPendingIncrementalGitCommits(ctx, root, maxCommits, existingCRIDs)
+	if err != nil {
+		return headSHA, nil, false, false, err
+	}
+	return headSHA, existingCRIDs, pending, false, nil
 }
