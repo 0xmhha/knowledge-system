@@ -22,7 +22,8 @@ test-race:
 # standalone external consumer integration tests (TS-01..TS-04) under -race.
 sdk-test:
 	CGO_ENABLED=0 $(GO) build ./pkg/model ./pkg/identity ./pkg/spi ./pkg/wire ./pkg/trigram ./pkg/security/... ./pkg/store/... ./pkg/analysis/... ./pkg/scope/golang ./pkg/frontend/golang ./pkg/graph ./pkg/vector
-	(cd eval/sdkconsumer && GOWORK=off CGO_ENABLED=0 $(GO) test -count=1 -race -v ./...)
+	(cd eval/sdkconsumer && GOWORK=off CGO_ENABLED=0 $(GO) test -count=1 -v ./...)
+	(cd eval/sdkconsumer && GOWORK=off $(GO) test -count=1 -race -v ./...)
 
 # Standard-library manager regressions use actual CKS binaries and owned
 # mock datasets. Claude Code, paid models and external Python packages are not
