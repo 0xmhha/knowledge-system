@@ -12,6 +12,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
 	"github.com/0xmhha/knowledge-system/internal/mcp/wire"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )
 
 const defaultBudgetTokens = 2800
@@ -409,10 +410,26 @@ func buildWireConstraints(items []ConstraintItem) []wire.Constraint {
 			SourceID: it.SourceID,
 			Role:     it.Role,
 			Verified: it.Verified,
+			Trust:    canonicalTrustTier(it.AuthorType),
 			Summary:  summary,
 		}
 	}
 	return wireCons
+}
+
+func canonicalTrustTier(authorType string) string {
+	switch strings.TrimSpace(authorType) {
+	case string(sanitizer.TrustHumanVerified):
+		return string(sanitizer.TrustHumanVerified)
+	case string(sanitizer.TrustCompilerVerified):
+		return string(sanitizer.TrustCompilerVerified)
+	case "llm_proposed", string(sanitizer.TrustLLMProposedQuarantined):
+		return string(sanitizer.TrustLLMProposedQuarantined)
+	case string(sanitizer.TrustQuarantinedUntrusted):
+		return string(sanitizer.TrustQuarantinedUntrusted)
+	default:
+		return string(sanitizer.TrustDeterministicUnreviewed)
+	}
 }
 
 // EstimateTokens provides a deterministic BPE-approximated token counter tuned

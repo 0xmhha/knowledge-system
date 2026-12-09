@@ -5,14 +5,19 @@ package facade
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	server "github.com/mark3labs/mcp-go/server"
 
+	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
+	"github.com/0xmhha/knowledge-system/pkg/security/redact"
 )
 
 // Canonical tool names exposed by the 7-tool compact read-only facade.
@@ -148,7 +153,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 					BudgetTokens: defBudget,
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("code_locate: %v", err)), nil
+					return toolErrorResult(ToolLocate, err), nil
 				}
 				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
 			},
@@ -170,7 +175,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 					BudgetTokens: budget,
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("code_context: %v", err)), nil
+					return toolErrorResult(ToolContext, err), nil
 				}
 				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
 			},
@@ -190,7 +195,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 					BudgetTokens: defBudget,
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("code_flow: %v", err)), nil
+					return toolErrorResult(ToolFlow, err), nil
 				}
 				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
 			},
@@ -215,7 +220,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 					BudgetTokens: budget,
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("code_impact: %v", err)), nil
+					return toolErrorResult(ToolImpact, err), nil
 				}
 				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
 			},
@@ -233,7 +238,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 					BudgetTokens: defBudget,
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("code_verify_logic: %v", err)), nil
+					return toolErrorResult(ToolVerifyLogic, err), nil
 				}
 				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
 			},
@@ -252,7 +257,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 					BudgetTokens:   defBudget,
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("code_rationale: %v", err)), nil
+					return toolErrorResult(ToolRationale, err), nil
 				}
 				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
 			},
@@ -262,7 +267,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				res, err := engine.WorkspaceInfo(ctx)
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("code_workspace: %v", err)), nil
+					return toolErrorResult(ToolWorkspace, err), nil
 				}
 				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
 			},
@@ -274,9 +279,68 @@ func formatResult(format, ckx1 string, payload any) *mcp.CallToolResult {
 	if strings.EqualFold(strings.TrimSpace(format), "json") {
 		raw, err := json.Marshal(payload)
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("encode json: %v", err))
+			return toolErrorResult("encode json", err)
 		}
 		return mcp.NewToolResultText(string(raw))
 	}
 	return mcp.NewToolResultText(ckx1)
+}
+
+func toolErrorResult(toolName string, err error) *mcp.CallToolResult {
+	return mcp.NewToolResultError(formatSafeToolError(toolName, err))
+}
+
+func formatSafeToolError(toolName string, err error) string {
+	if err == nil {
+		return redact.RedactText(toolName)
+	}
+	if isGovernanceError(err) {
+		return redact.RedactText(fmt.Sprintf("%s: %v", toolName, err))
+	}
+	if isUnexpectedInternalOrIOError(err) {
+		return redact.SanitizeError(toolName, err).Error()
+	}
+	return redact.RedactText(fmt.Sprintf("%s: %v", toolName, err))
+}
+
+func isGovernanceError(err error) bool {
+	return errors.Is(err, knowledge.ErrInvalidSymbolAnchor) ||
+		errors.Is(err, knowledge.ErrPoisoningDetected) ||
+		errors.Is(err, knowledge.ErrDuplicateDecision) ||
+		errors.Is(err, knowledge.ErrRateLimitExceeded) ||
+		errors.Is(err, knowledge.ErrDecisionNotFound) ||
+		errors.Is(err, knowledge.ErrInvalidTransition) ||
+		errors.Is(err, knowledge.ErrSoakTimeNotMet) ||
+		errors.Is(err, knowledge.ErrInvalidInput)
+}
+
+func isUnexpectedInternalOrIOError(err error) bool {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, os.ErrInvalid) ||
+		errors.Is(err, sql.ErrNoRows) ||
+		errors.Is(err, sql.ErrConnDone) ||
+		errors.Is(err, sql.ErrTxDone) {
+		return true
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"sql: database is closed",
+		"database disk image",
+		"unable to open database",
+		"database is locked",
+		"readonly database",
+		"file is not a database",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }

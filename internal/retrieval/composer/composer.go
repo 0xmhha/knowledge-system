@@ -22,6 +22,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
+	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )
 
 // Options configures a Single-Turn Context Composer Engine.
@@ -3474,6 +3475,9 @@ func (e *Engine) collectConstraintsAndHistory(
 	if e.bridge != nil && len(symIDs) > 0 {
 		if rationales, err := e.bridge.GetConstraintsForSymbolsAt(symIDs, beforeUnix, includeSuperseded); err == nil {
 			for _, r := range rationales {
+				if r.Chunk.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) || r.Chunk.AuthorType == string(sanitizer.TrustQuarantinedUntrusted) {
+					continue
+				}
 				if !includeHistory && (r.Link.Role == "changes" || r.Chunk.SourceKind == "pr" || r.Chunk.SourceKind == "commit") {
 					continue
 				}
@@ -3493,6 +3497,9 @@ func (e *Engine) collectConstraintsAndHistory(
 	// Include matched policy/invariant vector chunks when rationale/safety query hits them.
 	if includeVectorRationale {
 		for _, vh := range vectorHits {
+			if vh.Chunk.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) || vh.Chunk.AuthorType == string(sanitizer.TrustQuarantinedUntrusted) {
+				continue
+			}
 			if vh.Score < 0.25 {
 				continue
 			}

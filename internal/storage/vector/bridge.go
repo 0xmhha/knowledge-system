@@ -14,6 +14,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
+	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )
 
 // DefaultMaxPerFile caps candidates from any single file during hybrid fusion
@@ -435,6 +436,7 @@ func (b *Bridge) GetConstraintsForSymbolsAt(symbolIDs []string, asOfUnix int64, 
 	for _, r := range defaultRationaleRoles {
 		args = append(args, r)
 	}
+	q.WriteString(` AND vc.drift_status <> 'quarantined_untrusted' AND vc.author_type <> 'quarantined_untrusted'`)
 	if asOfUnix > 0 {
 		q.WriteString(` AND vc.valid_from <= ? AND (vc.valid_until IS NULL OR vc.valid_until > ?)`)
 		args = append(args, asOfUnix, asOfUnix)
@@ -488,6 +490,9 @@ func (b *Bridge) GetConstraintsForSymbolsAt(symbolIDs []string, asOfUnix int64, 
 		}
 		chunk.ChunkID = link.ChunkID
 		chunk.Verified = verified != 0
+		if isQuarantinedChunk(chunk) {
+			continue
+		}
 		chunk.VecF32 = DecodeFloat32s(vecBlob)
 		chunk.VecInt8 = DecodeInt8s(vecInt8Blob)
 		chunk.VecScale = float32(vecScale)
@@ -590,6 +595,9 @@ func (b *Bridge) searchVectorKNNWithVec(ctx context.Context, qVec []float32, opt
 	var fallbackIDs []string
 
 	for _, sl := range slabs {
+		if sl.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) {
+			continue
+		}
 		if kindSet != nil {
 			if _, ok := kindSet[sl.SourceKind]; !ok {
 				continue
@@ -647,6 +655,9 @@ func (b *Bridge) searchVectorKNNWithVec(ctx context.Context, qVec []float32, opt
 
 	hits := make([]VectorHit, 0, len(chunks))
 	for _, ch := range chunks {
+		if isQuarantinedChunk(ch) {
+			continue
+		}
 		var score float64
 		if len(ch.VecF32) > 0 {
 			score = float64(CosineSimilarity(qVec, ch.VecF32))
@@ -793,6 +804,10 @@ func (b *Bridge) SearchHybrid(ctx context.Context, query string, opts HybridSear
 			return HybridSearchResult{}, fmt.Errorf("hydrate fts-only chunks: %w", err)
 		}
 		for _, ch := range hydrated {
+			if isQuarantinedChunk(ch) {
+				delete(lexScores, ch.ChunkID)
+				continue
+			}
 			// Enforce consistent closed-window exclusion when AsOfUnix == 0 && !IncludeSuperseded.
 			if opts.AsOfUnix == 0 && !opts.IncludeSuperseded && (ch.SupersededBy != "" || ch.ValidUntil != nil) {
 				delete(lexScores, ch.ChunkID)
@@ -2084,4 +2099,9 @@ func sqlPlaceholders(n int) string {
 		out = append(out, ',', '?')
 	}
 	return string(out)
+}
+
+func isQuarantinedChunk(ch model.VectorChunk) bool {
+	return ch.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) ||
+		ch.AuthorType == string(sanitizer.TrustQuarantinedUntrusted)
 }

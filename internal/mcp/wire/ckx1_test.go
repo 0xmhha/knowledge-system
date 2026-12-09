@@ -1465,3 +1465,46 @@ func TestCompactRegexHitsRoundTrip(t *testing.T) {
 		t.Fatalf("@hits round-trip mismatch:\ngot:  %+v\nwant: %+v", decoded, doc)
 	}
 }
+
+func TestConstraintsTrustColumnRoundTrip(t *testing.T) {
+	card := Card{
+		Header: Header{
+			Tool:         "code_context",
+			Mode:         "rationale",
+			Layer:        "production",
+			BudgetTokens: 2000,
+			UsedTokens:   420,
+			Hash:         "sha256:123456",
+		},
+		Constraints: []Constraint{
+			{
+				SourceID: "decision:adr-01",
+				Role:     "constrains",
+				Verified: "verified",
+				Trust:    "human_verified",
+				Summary:  "Preserve atomic debit before credit.",
+			},
+			{
+				SourceID: "invariant:pkg/ledger.go:10",
+				Role:     "warns_against",
+				Verified: "verified",
+				Trust:    "deterministic_unreviewed",
+				Summary:  "Do not skip lock acquisition.",
+			},
+		},
+	}
+
+	wireText := FormatCard(card)
+	if !strings.Contains(wireText, "CKX1 section=constraints fields=source_id,role,verified,trust,summary") {
+		t.Fatalf("expected conditional trust column in constraints section:\n%s", wireText)
+	}
+
+	decoded, err := Decode(wireText)
+	if err != nil {
+		t.Fatalf("Decode(FormatCard) failed: %v\nwire:\n%s", err, wireText)
+	}
+	wantDoc := BuildCardDocument(card)
+	if !reflect.DeepEqual(decoded, wantDoc) {
+		t.Fatalf("constraints trust round-trip mismatch:\ngot:  %+v\nwant: %+v", decoded, wantDoc)
+	}
+}

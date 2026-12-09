@@ -109,6 +109,7 @@ type Constraint struct {
 	SourceID string
 	Role     string
 	Verified string
+	Trust    string
 	Summary  string
 }
 
@@ -298,14 +299,31 @@ func BuildCardDocument(card Card) Document {
 		})
 	}
 	if len(card.Constraints) > 0 {
+		hasTrust := false
+		for _, c := range card.Constraints {
+			if c.Trust != "" {
+				hasTrust = true
+				break
+			}
+		}
+		var fields []string
+		if hasTrust {
+			fields = []string{"source_id", "role", "verified", "trust", "summary"}
+		} else {
+			fields = []string{"source_id", "role", "verified", "summary"}
+		}
 		rows := make([][]string, len(card.Constraints))
 		for i, c := range card.Constraints {
-			rows[i] = []string{c.SourceID, c.Role, c.Verified, c.Summary}
+			if hasTrust {
+				rows[i] = []string{c.SourceID, c.Role, c.Verified, c.Trust, c.Summary}
+			} else {
+				rows[i] = []string{c.SourceID, c.Role, c.Verified, c.Summary}
+			}
 		}
 		doc.Sections = append(doc.Sections, Section{
 			Name:    "constraints",
 			Comment: sectionComment(card.Compact, "DESIGN_CONSTRAINTS_AND_RATIONALE (Bidirectional Graph->Vector N:M Join — DO NOT VIOLATE)"),
-			Fields:  []string{"source_id", "role", "verified", "summary"},
+			Fields:  fields,
 			Rows:    rows,
 		})
 	}

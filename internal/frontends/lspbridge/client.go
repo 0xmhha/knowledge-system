@@ -15,11 +15,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 var (
@@ -108,16 +111,105 @@ type Client struct {
 	procDone  chan error
 }
 
+var lspToolchainEnvKeys = []string{
+	"HOME",
+	"XDG_CACHE_HOME",
+	"GOPATH",
+	"GOMODCACHE",
+	"GOCACHE",
+	"GOROOT",
+	"CARGO_HOME",
+	"RUSTUP_HOME",
+	"JAVA_HOME",
+	"VIRTUAL_ENV",
+	"CONDA_PREFIX",
+	"NODE_PATH",
+	"NVM_DIR",
+	"PYENV_ROOT",
+}
+
+var blockedLSPEnvKeys = map[string]struct{}{
+	"AWS_SECRET_ACCESS_KEY": {},
+	"GITHUB_TOKEN":          {},
+	"OPENAI_API_KEY":        {},
+	"ANTHROPIC_API_KEY":     {},
+	"LD_PRELOAD":            {},
+	"DYLD_INSERT_LIBRARIES": {},
+}
+
+// sanitizedLSPEnv constructs a minimal subprocess environment from
+// execguard.DefaultAllowedEnvKeys() plus language toolchain variables required
+// by LSP servers, stripping arbitrary caller secrets and loader injections.
+func sanitizedLSPEnv() []string {
+	allowed := make(map[string]struct{}, len(lspToolchainEnvKeys)+12)
+	for _, k := range execguard.DefaultAllowedEnvKeys() {
+		if k != "" {
+			allowed[k] = struct{}{}
+		}
+	}
+	for _, k := range lspToolchainEnvKeys {
+		allowed[k] = struct{}{}
+	}
+
+	keys := make([]string, 0, len(allowed))
+	for k := range allowed {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	env := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+func buildLSPEnv(overrides []string) []string {
+	if len(overrides) == 0 {
+		return sanitizedLSPEnv()
+	}
+	envMap := make(map[string]string)
+	for _, entry := range sanitizedLSPEnv() {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			envMap[k] = v
+		}
+	}
+	for _, entry := range overrides {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if _, blocked := blockedLSPEnvKeys[strings.ToUpper(k)]; blocked {
+			continue
+		}
+		envMap[k] = v
+	}
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+envMap[k])
+	}
+	return out
+}
+
 // StartProcessClient spawns binary with args in workDir and attaches a JSON-RPC
 // 2.0 LSP Client to its stdin/stdout pipes.
 func StartProcessClient(ctx context.Context, binary string, args []string, workDir string, env []string) (*Client, error) {
-	cmd := exec.Command(binary, args...)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, binary, args...)
+	configureLSPProcessGroup(cmd)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	if len(env) > 0 {
-		cmd.Env = env
-	}
+	cmd.Env = buildLSPEnv(env)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("lspbridge: stdin pipe: %w", err)
@@ -417,6 +509,16 @@ func (c *Client) Notify(ctx context.Context, method string, params any) error {
 	return c.writeFrame(payload)
 }
 
+// Close shuts down the LSP client and terminates its process group if needed.
+func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	return c.Shutdown(ctx)
+}
+
 // Shutdown sends `shutdown`, `exit`, closes streams, and ensures clean
 // process teardown.
 func (c *Client) Shutdown(ctx context.Context) error {
@@ -448,7 +550,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 			select {
 			case <-c.procDone:
 			case <-time.After(750 * time.Millisecond):
-				_ = c.cmd.Process.Kill()
+				_ = killLSPProcessGroup(c.cmd)
 				<-c.procDone
 			}
 		}

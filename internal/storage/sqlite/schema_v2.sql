@@ -233,7 +233,7 @@ CREATE TABLE IF NOT EXISTS vector_chunks (
   author_type      TEXT NOT NULL DEFAULT 'deterministic',
   rationale_slot   TEXT NOT NULL DEFAULT '',
   linked_code_hash TEXT NOT NULL DEFAULT '',
-  drift_status     TEXT NOT NULL DEFAULT 'fresh',
+  drift_status     TEXT NOT NULL DEFAULT 'fresh' CHECK (drift_status IN ('fresh', 'suspect_drift', 'orphaned_drift', 'superseded', 'quarantined_untrusted')),
   vec_int8         BLOB,
   vec_scale        REAL NOT NULL DEFAULT 0.0
 ) WITHOUT ROWID;

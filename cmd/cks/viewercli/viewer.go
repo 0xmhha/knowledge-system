@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -26,6 +25,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/0xmhha/knowledge-system/internal/system/viewer"
+	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
 )
 
 // NewCmd builds the `cks viewer` command group.
@@ -33,6 +33,7 @@ func NewCmd() *cobra.Command {
 	var graph, apiURL string
 	var port int
 	var open bool
+	var allowRemoteAPI bool
 	cmd := &cobra.Command{
 		Use:   "viewer",
 		Short: "Serve the unified dashboard (graph + vector UI)",
@@ -43,13 +44,14 @@ func NewCmd() *cobra.Command {
 			}
 			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer cancel()
-			return runViewer(ctx, graph, apiURL, port, open, cmd.ErrOrStderr())
+			return runViewerWithOptions(ctx, graph, apiURL, port, open, allowRemoteAPI, cmd.ErrOrStderr())
 		},
 	}
 	cmd.Flags().StringVar(&graph, "graph", "", "graph directory containing graph.db — spawns a sibling 'ckg api' backend")
 	cmd.Flags().StringVar(&apiURL, "api-url", "", "already-running graph API base URL (e.g. http://127.0.0.1:8081) — no backend is spawned")
 	cmd.Flags().IntVar(&port, "port", 8080, "dashboard HTTP port")
 	cmd.Flags().BoolVar(&open, "open", false, "open browser on start")
+	cmd.Flags().BoolVar(&allowRemoteAPI, "allow-remote-api", false, "allow --api-url to target non-loopback hosts (unsafe on untrusted networks)")
 	cmd.AddCommand(newExportCmd())
 	return cmd
 }
@@ -57,12 +59,29 @@ func NewCmd() *cobra.Command {
 type backendLauncher func(context.Context, string, int, interface{ Write([]byte) (int, error) }) (*graphBackend, error)
 
 func runViewer(ctx context.Context, graph, apiURL string, port int, open bool, stderr interface{ Write([]byte) (int, error) }) error {
-	return runViewerWithBackend(ctx, graph, apiURL, port, open, stderr, func(ctx context.Context, graph string, port int, stderr interface{ Write([]byte) (int, error) }) (*graphBackend, error) {
+	return runViewerWithOptions(ctx, graph, apiURL, port, open, false, stderr)
+}
+
+func runViewerWithOptions(ctx context.Context, graph, apiURL string, port int, open, allowRemoteAPI bool, stderr interface{ Write([]byte) (int, error) }) error {
+	return runViewerWithBackendOptions(ctx, graph, apiURL, port, open, allowRemoteAPI, stderr, func(ctx context.Context, graph string, port int, stderr interface{ Write([]byte) (int, error) }) (*graphBackend, error) {
 		return startGraphBackend(ctx, siblingCkg(), []string{"api", "--graph", graph, "--port", fmt.Sprint(port)}, stderr, 5*time.Second)
 	})
 }
 
 func runViewerWithBackend(parent context.Context, graph, apiURL string, port int, open bool, stderr interface{ Write([]byte) (int, error) }, launch backendLauncher) (resultErr error) {
+	return runViewerWithBackendOptions(parent, graph, apiURL, port, open, false, stderr, launch)
+}
+
+func runViewerWithBackendOptions(parent context.Context, graph, apiURL string, port int, open, allowRemoteAPI bool, stderr interface{ Write([]byte) (int, error) }, launch backendLauncher) (resultErr error) {
+	if graph == "" {
+		if _, err := httpguard.ValidateLoopbackURL(apiURL, allowRemoteAPI); err != nil {
+			if errors.Is(err, httpguard.ErrNonLoopbackURL) {
+				return fmt.Errorf("--api-url: %w (pass --allow-remote-api to allow non-loopback targets)", err)
+			}
+			return fmt.Errorf("--api-url: %w", err)
+		}
+	}
+
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	base := apiURL
@@ -90,7 +109,7 @@ func runViewerWithBackend(parent context.Context, graph, apiURL string, port int
 		}
 	}
 
-	baseURL, err := url.Parse(base)
+	baseURL, err := httpguard.ValidateLoopbackURL(base, allowRemoteAPI)
 	if err != nil {
 		return fmt.Errorf("--api-url: %w", err)
 	}
