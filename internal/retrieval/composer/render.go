@@ -367,6 +367,18 @@ func compactElidedText(text string, maxChars int) string {
 	return joined
 }
 
+func compactRegexMatchLine(line string, maxChars int) string {
+	s := strings.TrimSpace(strings.ReplaceAll(line, "\t", " "))
+	if maxChars > 3 && len(s) > maxChars {
+		// Truncate safely on rune boundary.
+		runes := []rune(s)
+		if len(runes) > maxChars-3 {
+			return string(runes[:maxChars-3]) + "..."
+		}
+	}
+	return s
+}
+
 func formatSpan(sym model.Symbol) string {
 	if sym.StartLine <= 0 {
 		return "0-0"

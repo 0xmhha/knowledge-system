@@ -16,7 +16,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 )
 
-var deterministicCodeSourceKinds = []string{"code", "invariant", "constraint"}
+var deterministicCodeSourceKinds = []string{"code", "invariant", "constraint", "adr", "policy"}
 
 // IncrementalSyncOptions configures incremental knowledge synchronization on top
 // of an existing graph_v2.db after merge.Orchestrator.BuildIncremental (or
@@ -241,7 +241,7 @@ func SyncWorkspaceIncremental(
 				delKinds = append(delKinds, "code")
 			}
 			if !opts.SkipConstraints {
-				delKinds = append(delKinds, "invariant", "constraint")
+				delKinds = append(delKinds, "invariant", "constraint", "adr", "policy")
 			}
 			n, err := store.DeleteDeterministicVectorChunksByPathAndKinds(p, delKinds)
 			if err != nil {
@@ -342,70 +342,103 @@ func SyncWorkspaceIncremental(
 	// unchanged docs so drift detection catches modified linked code.
 	var supersedeEdges []SupersedeEdge
 	if !opts.SkipDocs && strings.TrimSpace(opts.Root) != "" {
-		syms, err := ensureAllSymbols()
-		if err != nil {
-			return nil, err
-		}
 		storedDocs, err := loadStoredDeterministicDocFingerprints(store)
 		if err != nil {
 			return nil, err
 		}
-		docChunks, docLinks, supEdges := IngestMarkdownKnowledge(opts.Root, syms)
+		parsedDocs := scanMarkdownDocs(opts.Root)
 
-		linksByChunk := make(map[string][]model.ChunkSymbolLink)
-		for _, l := range docLinks {
-			linksByChunk[l.ChunkID] = append(linksByChunk[l.ChunkID], l)
-		}
-
-		seenDocIDs := make(map[string]struct{}, len(docChunks))
-		updatedDocIDs := make(map[string]struct{})
-		var modifiedDocs []model.VectorChunk
-		for _, ch := range docChunks {
-			seenDocIDs[ch.ChunkID] = struct{}{}
-			if fp, exists := storedDocs[ch.ChunkID]; exists && docChunkUnchanged(fp, ch) {
-				report.DocChunksUnchanged++
-				continue
-			}
-			modifiedDocs = append(modifiedDocs, ch)
-			updatedDocIDs[ch.ChunkID] = struct{}{}
-		}
-
-		if len(modifiedDocs) > 0 {
-			// Lazily compute symbol body hashes for linked symbols of modified docs.
-			symByID := make(map[string]model.Symbol, len(syms))
-			for _, s := range syms {
-				if s.SymbolID != "" {
-					symByID[s.SymbolID] = s
+		// Fast path when the code symbol table did not change: verify each
+		// markdown file's metadata/body against storedDocs before loading the
+		// full symbol table or building the mention index.
+		skipDocSymbolResolution := false
+		var seenDocIDs map[string]struct{}
+		if len(changedPaths) == 0 && len(deletedPaths) == 0 && !opts.RefreshAllCode {
+			seenDocIDs = make(map[string]struct{}, len(parsedDocs))
+			allBaseUnchanged := true
+			for _, d := range parsedDocs {
+				seenDocIDs[d.chunkID] = struct{}{}
+				fp, exists := storedDocs[d.chunkID]
+				if !exists || !docBaseUnchanged(fp, d) {
+					allBaseUnchanged = false
+					break
 				}
 			}
-			blobCache := make(map[string]model.FileBlob)
-			for i := range modifiedDocs {
-				ch := &modifiedDocs[i]
-				cLinks := linksByChunk[ch.ChunkID]
-				if ch.LinkedCodeHash == "" && len(cLinks) > 0 {
-					for _, l := range cLinks {
-						if l.SymbolID == "" {
-							continue
-						}
-						if sym, ok := symByID[l.SymbolID]; ok && sym.FilePath != "" {
-							rel := normRelPath(sym.FilePath)
-							fb, cached := blobCache[rel]
-							if !cached {
-								if loaded, found, bErr := loadFileBlobForPath(store, viewGen, rel); bErr == nil && found {
-									fb = loaded
-									blobCache[rel] = fb
-								}
+			if allBaseUnchanged {
+				skipDocSymbolResolution = true
+				report.DocChunksUnchanged = len(seenDocIDs)
+			}
+		}
+
+		if !skipDocSymbolResolution {
+			syms, err := ensureAllSymbols()
+			if err != nil {
+				return nil, err
+			}
+			docChunks, docLinks, supEdges := buildMarkdownKnowledgeFromParsed(parsedDocs, syms)
+			docChunks = deduplicateChunks(docChunks)
+
+			linksByChunk := make(map[string][]model.ChunkSymbolLink)
+			for _, l := range docLinks {
+				linksByChunk[l.ChunkID] = append(linksByChunk[l.ChunkID], l)
+			}
+
+			seenDocIDs = make(map[string]struct{}, len(docChunks))
+			updatedDocIDs := make(map[string]struct{})
+			var modifiedDocs []model.VectorChunk
+			for _, ch := range docChunks {
+				seenDocIDs[ch.ChunkID] = struct{}{}
+				if fp, exists := storedDocs[ch.ChunkID]; exists && docChunkUnchanged(fp, ch) {
+					report.DocChunksUnchanged++
+					continue
+				}
+				modifiedDocs = append(modifiedDocs, ch)
+				updatedDocIDs[ch.ChunkID] = struct{}{}
+			}
+
+			if len(modifiedDocs) > 0 {
+				// Lazily compute symbol body hashes for linked symbols of modified docs.
+				symByID := make(map[string]model.Symbol, len(syms))
+				for _, s := range syms {
+					if s.SymbolID != "" {
+						symByID[s.SymbolID] = s
+					}
+				}
+				blobCache := make(map[string]model.FileBlob)
+				for i := range modifiedDocs {
+					ch := &modifiedDocs[i]
+					cLinks := linksByChunk[ch.ChunkID]
+					if ch.LinkedCodeHash == "" && len(cLinks) > 0 {
+						for _, l := range cLinks {
+							if l.SymbolID == "" {
+								continue
 							}
-							if h := SymbolBodyHash(fb.Content, fb.LineOffsets, sym); h != "" {
-								ch.LinkedCodeHash = h
-								break
+							if sym, ok := symByID[l.SymbolID]; ok && sym.FilePath != "" {
+								rel := normRelPath(sym.FilePath)
+								fb, cached := blobCache[rel]
+								if !cached {
+									if loaded, found, bErr := loadFileBlobForPath(store, viewGen, rel); bErr == nil && found {
+										fb = loaded
+										blobCache[rel] = fb
+									}
+								}
+								if h := SymbolBodyHash(fb.Content, fb.LineOffsets, sym); h != "" {
+									ch.LinkedCodeHash = h
+									break
+								}
 							}
 						}
 					}
+					deltaChunks = append(deltaChunks, *ch)
+					deltaLinks = append(deltaLinks, cLinks...)
+					report.DocChunksUpdated++
 				}
-				deltaChunks = append(deltaChunks, *ch)
-				deltaLinks = append(deltaLinks, cLinks...)
-				report.DocChunksUpdated++
+			}
+
+			for _, edge := range supEdges {
+				if _, updated := updatedDocIDs[edge.NewChunkID]; updated {
+					supersedeEdges = append(supersedeEdges, edge)
+				}
 			}
 		}
 
@@ -423,12 +456,6 @@ func SyncWorkspaceIncremental(
 			}
 			report.DocChunksDeleted++
 		}
-
-		for _, edge := range supEdges {
-			if _, updated := updatedDocIDs[edge.NewChunkID]; updated {
-				supersedeEdges = append(supersedeEdges, edge)
-			}
-		}
 	}
 
 	// 4. Incremental Git commit history DAG (only new commits, cross-batch parent edges).
@@ -437,29 +464,35 @@ func SyncWorkspaceIncremental(
 		if err != nil {
 			return nil, fmt.Errorf("list existing change_requests: %w", err)
 		}
-		syms, err := ensureAllSymbols()
+		hasNewCommits, err := hasPendingIncrementalGitCommits(ctx, opts.Root, opts.MaxGitCommits, existingCRIDs)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("check incremental git commits: %w", err)
 		}
-		gitRes, err := IngestIncrementalGitHistory(ctx, opts.Root, syms, opts.MaxGitCommits, existingCRIDs)
-		if err != nil {
-			return nil, fmt.Errorf("ingest incremental git history: %w", err)
-		}
-		if len(gitRes.ChangeRequests) > 0 {
-			if err := store.InsertChangeRequests(gitRes.ChangeRequests); err != nil {
-				return nil, fmt.Errorf("insert incremental change_requests: %w", err)
+		if hasNewCommits {
+			syms, err := ensureAllSymbols()
+			if err != nil {
+				return nil, err
 			}
-			report.ChangeRequestsAdded = len(gitRes.ChangeRequests)
-		}
-		if len(gitRes.SymbolChanges) > 0 {
-			if err := store.InsertSymbolChanges(gitRes.SymbolChanges); err != nil {
-				return nil, fmt.Errorf("insert incremental symbol_changes: %w", err)
+			gitRes, err := IngestIncrementalGitHistory(ctx, opts.Root, syms, opts.MaxGitCommits, existingCRIDs)
+			if err != nil {
+				return nil, fmt.Errorf("ingest incremental git history: %w", err)
 			}
-			report.SymbolChangesAdded = len(gitRes.SymbolChanges)
+			if len(gitRes.ChangeRequests) > 0 {
+				if err := store.InsertChangeRequests(gitRes.ChangeRequests); err != nil {
+					return nil, fmt.Errorf("insert incremental change_requests: %w", err)
+				}
+				report.ChangeRequestsAdded = len(gitRes.ChangeRequests)
+			}
+			if len(gitRes.SymbolChanges) > 0 {
+				if err := store.InsertSymbolChanges(gitRes.SymbolChanges); err != nil {
+					return nil, fmt.Errorf("insert incremental symbol_changes: %w", err)
+				}
+				report.SymbolChangesAdded = len(gitRes.SymbolChanges)
+			}
+			deltaChunks = append(deltaChunks, gitRes.Chunks...)
+			deltaLinks = append(deltaLinks, gitRes.Links...)
+			report.CommitChunksAdded = len(gitRes.Chunks)
 		}
-		deltaChunks = append(deltaChunks, gitRes.Chunks...)
-		deltaLinks = append(deltaLinks, gitRes.Links...)
-		report.CommitChunksAdded = len(gitRes.Chunks)
 	}
 
 	// 5. Embed and persist ONLY delta chunks & links.
@@ -509,6 +542,22 @@ func normRelPath(p string) string {
 	p = filepath.ToSlash(strings.TrimSpace(p))
 	p = strings.TrimPrefix(p, "./")
 	return p
+}
+
+func docBaseUnchanged(fp storedDocFingerprint, d parsedMarkdownDoc) bool {
+	if fp.SourceKind != d.sourceKind ||
+		fp.SourcePath != d.relPath ||
+		fp.Title != d.title ||
+		fp.BodyText != d.bodyText {
+		return false
+	}
+	if fp.ValidUntil.Valid != (d.meta.validUntil != nil) {
+		return false
+	}
+	if fp.ValidUntil.Valid && d.meta.validUntil != nil && fp.ValidUntil.Int64 != *d.meta.validUntil {
+		return false
+	}
+	return true
 }
 
 func docChunkUnchanged(fp storedDocFingerprint, ch model.VectorChunk) bool {
@@ -603,28 +652,43 @@ func loadFileBlobForPath(store *sqlite.Store, viewGen int64, relPath string) (mo
 	return fb, true, nil
 }
 
-func loadStoredDeterministicDocFingerprints(store *sqlite.Store) (map[string]storedDocFingerprint, error) {
-	rows, err := store.DB().Query(`SELECT
-		chunk_id, source_kind, source_path, title, body_text, context_prefix, valid_from, valid_until
-		FROM vector_chunks
-		WHERE author_type = 'deterministic'
-		  AND source_kind IN ('adr', 'policy', 'incident', 'pr', 'doc')
-		  AND source_path <> ''`)
-	if err != nil {
-		return nil, fmt.Errorf("list stored deterministic markdown chunks: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
+var deterministicMarkdownSourceKinds = []string{
+	"adr", "policy", "incident", "pr", "doc", "decision", "invariant",
+}
 
+func loadStoredDeterministicDocFingerprints(store *sqlite.Store) (map[string]storedDocFingerprint, error) {
+	// Query one source_kind at a time so SQLite's planner uses idx_vc_active_kind
+	// instead of falling back to a full vector_chunks table scan across code blobs.
 	out := make(map[string]storedDocFingerprint)
-	for rows.Next() {
-		var fp storedDocFingerprint
-		if err := rows.Scan(
-			&fp.ChunkID, &fp.SourceKind, &fp.SourcePath, &fp.Title,
-			&fp.BodyText, &fp.ContextPrefix, &fp.ValidFrom, &fp.ValidUntil,
-		); err != nil {
-			return nil, fmt.Errorf("scan stored markdown fingerprint: %w", err)
+	for _, kind := range deterministicMarkdownSourceKinds {
+		rows, err := store.DB().Query(`SELECT
+			chunk_id, source_kind, source_path, title, body_text, context_prefix, valid_from, valid_until
+			FROM vector_chunks
+			WHERE source_kind = ?
+			  AND author_type = 'deterministic'
+			  AND (language = 'markdown' OR language = '')
+			  AND source_path <> ''`, kind)
+		if err != nil {
+			return nil, fmt.Errorf("list stored deterministic markdown chunks (kind=%s): %w", kind, err)
 		}
-		out[fp.ChunkID] = fp
+		for rows.Next() {
+			var fp storedDocFingerprint
+			if err := rows.Scan(
+				&fp.ChunkID, &fp.SourceKind, &fp.SourcePath, &fp.Title,
+				&fp.BodyText, &fp.ContextPrefix, &fp.ValidFrom, &fp.ValidUntil,
+			); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan stored markdown fingerprint: %w", err)
+			}
+			out[fp.ChunkID] = fp
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
 	}
-	return out, rows.Err()
+	return out, nil
 }

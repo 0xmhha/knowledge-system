@@ -1378,3 +1378,90 @@ func TestEncodeDecode_P3bWireOptimizations(t *testing.T) {
 		}
 	})
 }
+
+func TestCompactRegexHitsRoundTrip(t *testing.T) {
+	card := Card{
+		Header: Header{
+			Tool:         "code_locate",
+			Mode:         "regex",
+			Layer:        "production",
+			Config:       "default",
+			BudgetTokens: 1600,
+		},
+		Compact: true,
+		Core: []CoreSymbol{
+			{
+				ID:         "go:github.com/example-org/knowledge-system/internal/storage/sqlite:(*Store).Checkpoint",
+				Kind:       "callable",
+				QName:      "github.com/example-org/knowledge-system/internal/storage/sqlite:(*Store).Checkpoint",
+				File:       "internal/storage/sqlite/store.go",
+				StartLine:  142,
+				EndLine:    142,
+				Authority:  0.9,
+				Provenance: "ast_structural",
+				Match:      `_, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")`,
+			},
+			{
+				ID:         "go:github.com/example-org/knowledge-system/internal/storage/sqlite:(*Store).Checkpoint",
+				Kind:       "callable",
+				QName:      "github.com/example-org/knowledge-system/internal/storage/sqlite:(*Store).Checkpoint",
+				File:       "internal/storage/sqlite/store.go",
+				Span:       "158-158",
+				Authority:  0.9,
+				Provenance: "ast_structural",
+				Match:      `return fmt.Errorf("wal_checkpoint failed: %w", err)`,
+			},
+			{
+				ID:         "file:internal/knowledge/governance.go",
+				Kind:       "file",
+				QName:      "internal/knowledge/governance.go",
+				File:       "internal/knowledge/governance.go",
+				Span:       "77-77",
+				Authority:  0.5,
+				Provenance: "ast_structural",
+				Match:      `SELECT id FROM pending_decisions WHERE status = 'pending'`,
+			},
+		},
+	}
+
+	doc := BuildCardDocument(card)
+	if len(doc.Sections) != 1 {
+		t.Fatalf("expected 1 section, got %d", len(doc.Sections))
+	}
+	sec := doc.Sections[0]
+	wantFields := []string{"file", "line", "qname", "match"}
+	if !reflect.DeepEqual(sec.Fields, wantFields) {
+		t.Fatalf("Fields = %v, want %v", sec.Fields, wantFields)
+	}
+	if sec.Rows[0][1] != "142" {
+		t.Fatalf("row 0 line = %q, want %q", sec.Rows[0][1], "142")
+	}
+	if sec.Rows[1][1] != "158" {
+		t.Fatalf("row 1 line = %q, want %q", sec.Rows[1][1], "158")
+	}
+	if sec.Rows[0][2] != "sqlite:(*Store).Checkpoint" {
+		t.Fatalf("row 0 compact qname = %q, want %q", sec.Rows[0][2], "sqlite:(*Store).Checkpoint")
+	}
+	if sec.Rows[2][2] != "governance.go" {
+		t.Fatalf("row 2 compact qname = %q, want %q", sec.Rows[2][2], "governance.go")
+	}
+
+	wireText := FormatCard(card)
+	if !strings.Contains(wireText, "CKX1 @hits\n") {
+		t.Fatalf("expected compact @hits tag in wire output:\n%s", wireText)
+	}
+	if strings.Contains(wireText, "--- BODY ") {
+		t.Fatalf("unexpected BODY block in compact regex card:\n%s", wireText)
+	}
+	if strings.Contains(wireText, "github.com/example-org/knowledge-system/internal/storage/") {
+		t.Fatalf("expected module path prefix to be stripped from @hits qname:\n%s", wireText)
+	}
+
+	decoded, err := Decode(wireText)
+	if err != nil {
+		t.Fatalf("Decode(@hits) failed: %v\nwire:\n%s", err, wireText)
+	}
+	if !reflect.DeepEqual(decoded, doc) {
+		t.Fatalf("@hits round-trip mismatch:\ngot:  %+v\nwant: %+v", decoded, doc)
+	}
+}

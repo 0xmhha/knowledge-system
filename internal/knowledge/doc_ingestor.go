@@ -447,19 +447,26 @@ func mergeUniqueLines(existing, addition string) string {
 	return strings.Join(merged, "\n")
 }
 
-// IngestMarkdownKnowledge walks markdown files under root (ADRs, incidents,
-// policies, PR notes, READMEs, etc., skipping .git/vendor/node_modules),
-// parses optional frontmatter/header metadata (Created-At, Valid-From,
-// Valid-Until, Supersedes, Linked-Symbols), auto-links mentioned symbols, and
-// emits contextual VectorChunks, ChunkSymbolLinks, and SupersedeEdges.
-func IngestMarkdownKnowledge(root string, symbols []model.Symbol) ([]model.VectorChunk, []model.ChunkSymbolLink, []SupersedeEdge) {
+type parsedMarkdownDoc struct {
+	chunkID    string
+	sourceKind string
+	relPath    string
+	title      string
+	bodyText   string
+	body       string
+	meta       mdMetadata
+	createdAt  int64
+	validFrom  int64
+}
+
+func scanMarkdownDocs(root string) []parsedMarkdownDoc {
 	root = strings.TrimSpace(root)
 	if root == "" {
-		return nil, nil, nil
+		return nil
 	}
 	info, err := os.Stat(root)
 	if err != nil || !info.IsDir() {
-		return nil, nil, nil
+		return nil
 	}
 
 	var mdFiles []string
@@ -483,22 +490,11 @@ func IngestMarkdownKnowledge(root string, symbols []model.Symbol) ([]model.Vecto
 		return nil
 	})
 	if len(mdFiles) == 0 {
-		return nil, nil, nil
+		return nil
 	}
 	sort.Strings(mdFiles)
 
-	symIndex := buildSymbolMentionIndex(symbols)
-
-	type pendingSupersede struct {
-		newChunkID string
-		atUnix     int64
-		rawRef     string
-	}
-	var chunks []model.VectorChunk
-	var links []model.ChunkSymbolLink
-	var pendingSupersedes []pendingSupersede
-	refIndex := make(map[string]string)
-
+	docs := make([]parsedMarkdownDoc, 0, len(mdFiles))
 	for _, absPath := range mdFiles {
 		raw, err := os.ReadFile(absPath)
 		if err != nil {
@@ -538,9 +534,53 @@ func IngestMarkdownKnowledge(root string, symbols []model.Symbol) ([]model.Vecto
 			validFrom = modUnix
 		}
 
-		chunkID := sourceKind + ":" + relPath
-		role := markdownLinkRole(sourceKind)
-		linkedSyms := resolveMarkdownSymbols(meta.linkedSymbols, title+"\n"+body, symIndex)
+		docs = append(docs, parsedMarkdownDoc{
+			chunkID:    sourceKind + ":" + relPath,
+			sourceKind: sourceKind,
+			relPath:    relPath,
+			title:      title,
+			bodyText:   strings.TrimSpace(string(raw)),
+			body:       body,
+			meta:       meta,
+			createdAt:  createdAt,
+			validFrom:  validFrom,
+		})
+	}
+	return docs
+}
+
+// IngestMarkdownKnowledge walks markdown files under root (ADRs, incidents,
+// policies, PR notes, READMEs, etc., skipping .git/vendor/node_modules),
+// parses optional frontmatter/header metadata (Created-At, Valid-From,
+// Valid-Until, Supersedes, Linked-Symbols), auto-links mentioned symbols, and
+// emits contextual VectorChunks, ChunkSymbolLinks, and SupersedeEdges.
+func IngestMarkdownKnowledge(root string, symbols []model.Symbol) ([]model.VectorChunk, []model.ChunkSymbolLink, []SupersedeEdge) {
+	docs := scanMarkdownDocs(root)
+	if len(docs) == 0 {
+		return nil, nil, nil
+	}
+	return buildMarkdownKnowledgeFromParsed(docs, symbols)
+}
+
+func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.Symbol) ([]model.VectorChunk, []model.ChunkSymbolLink, []SupersedeEdge) {
+	if len(docs) == 0 {
+		return nil, nil, nil
+	}
+	symIndex := buildSymbolMentionIndex(symbols)
+
+	type pendingSupersede struct {
+		newChunkID string
+		atUnix     int64
+		rawRef     string
+	}
+	chunks := make([]model.VectorChunk, 0, len(docs))
+	var links []model.ChunkSymbolLink
+	var pendingSupersedes []pendingSupersede
+	refIndex := make(map[string]string, len(docs)*3)
+
+	for _, d := range docs {
+		role := markdownLinkRole(d.sourceKind)
+		linkedSyms := resolveMarkdownSymbols(d.meta.linkedSymbols, d.title+"\n"+d.body, symIndex)
 
 		symLabels := make([]string, 0, len(linkedSyms))
 		linkSeen := make(map[string]struct{})
@@ -560,7 +600,7 @@ func IngestMarkdownKnowledge(root string, symbols []model.Symbol) ([]model.Vecto
 				symLabels = appendUniqueString(symLabels, label)
 			}
 
-			key := chunkID + "\x00" + sym.SymbolID + "\x00" + role
+			key := d.chunkID + "\x00" + sym.SymbolID + "\x00" + role
 			if _, dup := linkSeen[key]; dup {
 				continue
 			}
@@ -570,7 +610,7 @@ func IngestMarkdownKnowledge(root string, symbols []model.Symbol) ([]model.Vecto
 				weight = 1.0
 			}
 			links = append(links, model.ChunkSymbolLink{
-				ChunkID:    chunkID,
+				ChunkID:    d.chunkID,
 				SymbolID:   sym.SymbolID,
 				Role:       role,
 				Weight:     weight,
@@ -578,36 +618,36 @@ func IngestMarkdownKnowledge(root string, symbols []model.Symbol) ([]model.Vecto
 			})
 		}
 
-		ctxPrefix := formatContextPrefix(relPath, sourceKind, symLabels)
-		verified := sourceKind == "adr" || sourceKind == "policy" || sourceKind == "invariant" || sourceKind == "incident"
+		ctxPrefix := formatContextPrefix(d.relPath, d.sourceKind, symLabels)
+		verified := d.sourceKind == "adr" || d.sourceKind == "policy" || d.sourceKind == "invariant" || d.sourceKind == "incident"
 
 		chunks = append(chunks, model.VectorChunk{
-			ChunkID:       chunkID,
-			SourceKind:    sourceKind,
+			ChunkID:       d.chunkID,
+			SourceKind:    d.sourceKind,
 			Language:      "markdown",
-			Title:         title,
-			BodyText:      strings.TrimSpace(string(raw)),
+			Title:         d.title,
+			BodyText:      d.bodyText,
 			Verified:      verified,
-			CreatedAt:     createdAt,
+			CreatedAt:     d.createdAt,
 			ContextPrefix: ctxPrefix,
-			SourcePath:    relPath,
-			ValidFrom:     validFrom,
-			ValidUntil:    meta.validUntil,
-			RecordedAt:    createdAt,
+			SourcePath:    d.relPath,
+			ValidFrom:     d.validFrom,
+			ValidUntil:    d.meta.validUntil,
+			RecordedAt:    d.createdAt,
 			AuthorType:    "deterministic",
-			RationaleSlot: markdownRationaleSlot(sourceKind),
+			RationaleSlot: markdownRationaleSlot(d.sourceKind),
 			DriftStatus:   "fresh",
 		})
 
-		registerDocRefAliases(refIndex, chunkID, relPath, title)
+		registerDocRefAliases(refIndex, d.chunkID, d.relPath, d.title)
 
-		supAt := validFrom
+		supAt := d.validFrom
 		if supAt == 0 {
 			supAt = time.Now().UTC().Unix()
 		}
-		for _, ref := range meta.supersedes {
+		for _, ref := range d.meta.supersedes {
 			pendingSupersedes = append(pendingSupersedes, pendingSupersede{
-				newChunkID: chunkID,
+				newChunkID: d.chunkID,
 				atUnix:     supAt,
 				rawRef:     ref,
 			})
@@ -897,11 +937,21 @@ func markdownRationaleSlot(sourceKind string) string {
 	}
 }
 
+type anchoredNameCandidate struct {
+	rank    int
+	name    string
+	anchor2 string
+	isQName bool
+}
+
 type symbolMentionIndex struct {
-	byID     map[string]model.Symbol
-	byQName  map[string][]model.Symbol
-	bySimple map[string][]model.Symbol
-	names    []string
+	byID          map[string]model.Symbol
+	byQName       map[string][]model.Symbol
+	bySimple      map[string][]model.Symbol
+	names         []string
+	pureIdentRank map[string]int
+	anchoredByTok map[string][]anchoredNameCandidate
+	noAnchorCands []anchoredNameCandidate
 }
 
 type matchedSymbol struct {
@@ -946,6 +996,76 @@ func buildSymbolMentionIndex(symbols []model.Symbol) symbolMentionIndex {
 		}
 		return idx.names[i] < idx.names[j]
 	})
+
+	// Build O(|text|) lookup structures for resolveMarkdownSymbols:
+	// - pureIdentRank: exact O(1) lookup for pure [A-Za-z0-9_]+ names
+	// - anchoredByTok: dual rarest-token anchor index for composite/qualified names
+	//   (mathematically lossless: any containsIdentifier match must contain every
+	//   maximal [A-Za-z0-9_]+ run of name as a maximal token in text).
+	idx.pureIdentRank = make(map[string]int, len(idx.names)/2)
+	type compositeEntry struct {
+		rank int
+		name string
+		runs []string
+	}
+	var composites []compositeEntry
+	runFreq := make(map[string]int)
+
+	for rank, name := range idx.names {
+		if isPureIdent(name) {
+			idx.pureIdentRank[name] = rank
+			continue
+		}
+		runs := extractUniqueIdentRuns(name)
+		if len(runs) == 0 {
+			idx.noAnchorCands = append(idx.noAnchorCands, anchoredNameCandidate{
+				rank:    rank,
+				name:    name,
+				isQName: strings.ContainsAny(name, ".:/"),
+			})
+			continue
+		}
+		for _, r := range runs {
+			runFreq[r]++
+		}
+		composites = append(composites, compositeEntry{rank: rank, name: name, runs: runs})
+	}
+
+	if len(composites) > 0 {
+		idx.anchoredByTok = make(map[string][]anchoredNameCandidate, len(runFreq))
+		for _, c := range composites {
+			// Pick the 1st and (optional) 2nd rarest maximal ident runs as anchors.
+			best1, best2 := "", ""
+			better := func(a, b string) bool {
+				if b == "" {
+					return true
+				}
+				fa, fb := runFreq[a], runFreq[b]
+				if fa != fb {
+					return fa < fb
+				}
+				if len(a) != len(b) {
+					return len(a) > len(b)
+				}
+				return a < b
+			}
+			for _, r := range c.runs {
+				if better(r, best1) {
+					best2 = best1
+					best1 = r
+				} else if better(r, best2) {
+					best2 = r
+				}
+			}
+			idx.anchoredByTok[best1] = append(idx.anchoredByTok[best1], anchoredNameCandidate{
+				rank:    c.rank,
+				name:    c.name,
+				anchor2: best2,
+				isQName: strings.ContainsAny(c.name, ".:/"),
+			})
+		}
+	}
+
 	return idx
 }
 
@@ -979,15 +1099,47 @@ func resolveMarkdownSymbols(explicitRefs []string, text string, idx symbolMentio
 		}
 	}
 
-	for _, name := range idx.names {
+	// Single O(|text|) pass extracting all unique maximal [A-Za-z0-9_]+ tokens
+	// and whether each appeared directly wrapped in backticks (`tok`).
+	textTokens := extractTextIdentTokens(text)
+	var matchedRanks []int
+
+	for tok, isBackticked := range textTokens {
+		if rank, ok := idx.pureIdentRank[tok]; ok {
+			if len(tok) >= 3 || isBackticked {
+				matchedRanks = append(matchedRanks, rank)
+			}
+		}
+		if cands, ok := idx.anchoredByTok[tok]; ok {
+			for _, cand := range cands {
+				if cand.anchor2 != "" {
+					if _, ok2 := textTokens[cand.anchor2]; !ok2 {
+						continue
+					}
+				}
+				if !cand.isQName && len(cand.name) < 3 && !strings.Contains(text, "`"+cand.name+"`") {
+					continue
+				}
+				if containsIdentifier(text, cand.name) {
+					matchedRanks = append(matchedRanks, cand.rank)
+				}
+			}
+		}
+	}
+
+	for _, cand := range idx.noAnchorCands {
+		if !cand.isQName && len(cand.name) < 3 && !strings.Contains(text, "`"+cand.name+"`") {
+			continue
+		}
+		if containsIdentifier(text, cand.name) {
+			matchedRanks = append(matchedRanks, cand.rank)
+		}
+	}
+
+	sort.Ints(matchedRanks)
+	for _, rank := range matchedRanks {
+		name := idx.names[rank]
 		isQName := strings.ContainsAny(name, ".:/")
-		isBackticked := strings.Contains(text, "`"+name+"`")
-		if !isQName && !isBackticked && len(name) < 3 {
-			continue
-		}
-		if !containsIdentifier(text, name) {
-			continue
-		}
 		for _, sym := range idx.byQName[name] {
 			add(sym, false)
 		}
@@ -999,6 +1151,75 @@ func resolveMarkdownSymbols(explicitRefs []string, text string, idx symbolMentio
 	}
 
 	return out
+}
+
+func isPureIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isIdentChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func extractUniqueIdentRuns(s string) []string {
+	var runs []string
+	var seen map[string]struct{}
+	n := len(s)
+	i := 0
+	for i < n {
+		if !isIdentChar(s[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < n && isIdentChar(s[i]) {
+			i++
+		}
+		tok := s[start:i]
+		if len(runs) == 0 {
+			runs = append(runs, tok)
+			continue
+		}
+		if seen == nil {
+			if runs[0] == tok {
+				continue
+			}
+			seen = map[string]struct{}{runs[0]: {}, tok: {}}
+			runs = append(runs, tok)
+			continue
+		}
+		if _, dup := seen[tok]; !dup {
+			seen[tok] = struct{}{}
+			runs = append(runs, tok)
+		}
+	}
+	return runs
+}
+
+func extractTextIdentTokens(text string) map[string]bool {
+	n := len(text)
+	tokens := make(map[string]bool, 64)
+	i := 0
+	for i < n {
+		if !isIdentChar(text[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < n && isIdentChar(text[i]) {
+			i++
+		}
+		tok := text[start:i]
+		bt := start > 0 && i < n && text[start-1] == '`' && text[i] == '`'
+		if prev, exists := tokens[tok]; !exists || (bt && !prev) {
+			tokens[tok] = bt
+		}
+	}
+	return tokens
 }
 
 func containsIdentifier(text, ident string) bool {
