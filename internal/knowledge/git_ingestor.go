@@ -113,6 +113,46 @@ func IngestGitHistoryWithExistingParents(
 	return buildGitIngestResult(commits, repoRoot, symbols, existingCRIDs, false), nil
 }
 
+// hasPendingIncrementalGitCommits checks whether repoRoot has any commits
+// among the latest maxCommits whose cr_id is not yet in existingCRIDs, without
+// requiring the caller to load the full workspace symbol table first.
+func hasPendingIncrementalGitCommits(
+	ctx context.Context,
+	repoRoot string,
+	maxCommits int,
+	existingCRIDs map[string]struct{},
+) (bool, error) {
+	repoRoot = strings.TrimSpace(repoRoot)
+	if repoRoot == "" {
+		return false, nil
+	}
+	if maxCommits <= 0 {
+		maxCommits = defaultMaxGitCommits
+	}
+	if !isGitRepoWithCommits(ctx, repoRoot) {
+		return false, nil
+	}
+	if len(existingCRIDs) == 0 {
+		return true, nil
+	}
+
+	listCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "log", "-n", strconv.Itoa(maxCommits), "--format=%H")
+	listOut, err := listCmd.Output()
+	if err != nil {
+		return false, fmt.Errorf("git log shas in %s: %w", repoRoot, err)
+	}
+	for _, rawLine := range strings.Split(string(listOut), "\n") {
+		sha := strings.TrimSpace(rawLine)
+		if sha == "" {
+			continue
+		}
+		if _, exists := existingCRIDs["commit:"+shortGitSHA(sha)]; !exists {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // IngestIncrementalGitHistory inspects up to maxCommits recent commits from
 // repoRoot and ingests ONLY commits whose cr_id ("commit:<shortSHA>") is not
 // already present in existingCRIDs. Parent CR links still resolve against both

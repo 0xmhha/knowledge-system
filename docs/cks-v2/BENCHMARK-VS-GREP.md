@@ -75,3 +75,39 @@
    - **Follow-up Target #2**: Stabilize Markdown chunk ID / content-hash reconciliation in incremental knowledge sync so an unchanged repo reports `DocChunksUpdated=0, DocChunksDeleted=0` with `0` Ollama calls and completes in `< 2 s`.
 3. **Cold Vector Embedding Scope on Fixture-Heavy Monorepos**:
    - Cold graph indexing of `3,311` files took only `18.69 s`, whereas embedding all `40,486` chunks (including archived `system/eval` snapshots and non-callable symbols) took `56m 48s` on local Ollama. Excluding archived fixtures or scoping build roots cuts cold embedding time proportionally.
+
+---
+
+## 6. Post-Optimization Verification (`perf/cks-v2-regex-and-doc-sync`)
+
+Follow-up Targets #1 and #2 above were implemented and re-measured with the identical 12-task benchmark harness and live local Ollama (`qwen3-embedding:0.6b`, `1024d`):
+
+1. **Ultra-Compact Regex Locate (`CKX1 @hits`)**: Added a lossless `@hits` (`file,line,qname,match`) compact section for `code_locate(kind="regex", include_body=false)`, removing duplicated `--- BODY` blocks while preserving multiple matched lines per symbol (`include_body=true` and `json` outputs remain unchanged).
+2. **Zero-Churn Clean Incremental `cks reindex --v2` + Fast Markdown Linking**: Separated markdown vs code-comment fingerprints (`language = 'markdown'`) to eliminate spurious `decision`/`invariant` re-embeddings and false code-comment `adr`/`policy` deletions; queried `vector_chunks` per `source_kind` via `idx_vc_active_kind` (`1,431 ms -> 134 ms`); replaced $O(|D| \times |S| \times |T|)$ Markdown symbol matching with an exact $O(|D| \times |T|)$ single-pass tokenizer + dual rarest-anchor index (`40K symbols x 200 docs` in `~7 ms`); and deferred full symbol loading on clean no-op runs.
+
+### Before vs After: Clean No-Op Incremental `cks reindex --v2`
+
+| Metric | Before (`0514d997`) | After (`perf/cks-v2-regex-and-doc-sync`) | Delta |
+|---|---:|---:|---:|
+| **Total Clean Reindex Time** | `63.89 s` | **`8.24 s`** (run 1: `8.40 s`, run 2: `8.24 s`) | **-87.11% (7.76x faster)** |
+| `scope_diff` (`Route: "clean"`) | `550 ms` | **`530 ms`** | -3.6% |
+| `DocChunksUpdated` | `12` | **`0`** | **-100%** |
+| `DocChunksUnchanged` | `368` | **`384 / 384`** | **100% cache hit** |
+| `DocChunksDeleted` | `9` (false code-comment drops) | **`0`** | **0 false deletions** |
+| `LinksWritten` | `8,871` | **`0`** | **-100%** |
+| Ollama `/api/embed` Calls | `12` chunks | **`0`** | **-100%** |
+
+### Before vs After: Category B (`code_locate regex`) & 12-Task Overall
+
+| Scope / Task | Metric | Before (`0514d997`) | After | Before -> After | vs `git grep` (After) |
+|---|---|---:|---:|---:|---:|
+| `B1_regex_wal_checkpoint` | CKS (`CKX1`) Tokens | `866` | **`450`** | **-48.04%** | **-53.32%** (`450` vs `964`) |
+| `B1_regex_wal_checkpoint` | CKS (`CKX1`) p50 | `84.741 ms` | **`82.311 ms`** | -2.87% | **30.04x faster** |
+| `B2_regex_pending_decisions` | CKS (`CKX1`) Tokens | `342` | **`241`** | **-29.53%** | **-4.37%** (`241` vs `252`) |
+| `B2_regex_pending_decisions` | CKS (`CKX1`) p50 | `153.898 ms` | **`139.564 ms`** | -9.31% | **4.80x faster** |
+| **Category B Total** | CKS (`CKX1`) Tokens | `1,208` (`+6.53%` vs `git grep`) | **`691`** | **-42.80%** | **-43.17%** (`691` vs `1,216`; `-39.07%` vs old `1,134`) |
+| **Category B Total** | CKS (`CKX1`) Median p50 | `119.320 ms` | **`110.938 ms`** | -7.02% | **14.16x** (`git`) / **47.70x** (`grep`) |
+| **All 12 Tasks Total** | CKS (`CKX1`) Tokens | `7,832` (`-96.61%`) | **`7,416`** | **-5.31%** | **-96.81% (31.3x)** (`-96.85%` vs `+Read`) |
+| **Excl. Outlier `A3` (11 Tasks)** | CKS (`CKX1`) Tokens | `7,763` (`-82.71%`) | **`7,347`** | **-5.36%** | **-84.11%** (`7,347` vs `46,239`) |
+| **All 12 Tasks Median p50** | Latency | `148.559 ms` | **`139.781 ms`** | **-5.91%** | **4.88x** (`git`) / **38.80x** (`grep`) |
+| **Categories Winning Both Speed & Tokens** | Count | `4 / 5` | **`5 / 5`** | **Full sweep** | All 5 categories faster + fewer tokens |

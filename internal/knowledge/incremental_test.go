@@ -363,3 +363,116 @@ Add now computes sum via a local variable and remains side-effect free.
 		t.Fatalf("expected approved decision still intact after doc delete, got %+v err=%v", decStill, err)
 	}
 }
+
+func TestSyncWorkspaceIncremental_CleanRunZeroDocChurnAndPreservesCodeCommentADR(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+
+	writeRepoFile(t, repoDir, "go.mod", "module example.com/docchurn\n\ngo 1.25.0\n")
+	writeRepoFile(t, repoDir, "pkg/store/store.go", `package store
+
+// ADR-007: WAL checkpoints must never drop active reader snapshots.
+func Checkpoint() error {
+	return nil
+}
+`)
+	writeRepoFile(t, repoDir, "docs/adr/ADR-007.md", `# ADR-007: WAL Snapshot Isolation
+
+Linked-Symbols: Checkpoint
+
+WAL checkpoints must preserve active reader snapshots.
+`)
+	writeRepoFile(t, repoDir, "docs/decisions/DEC-001.md", `# DEC-001: Single Writer Queue
+
+Linked-Symbols: Checkpoint
+
+Serialize SQLite writes through a single queue.
+`)
+	writeRepoFile(t, repoDir, "docs/invariants/INV-001.md", `# INV-001: No Concurrent Truncate
+
+Linked-Symbols: Checkpoint
+
+Never invoke TRUNCATE while an iterator holds a read lock.
+`)
+	writeRepoFile(t, repoDir, "docs/policy/POL-001.md", `# POL-001: Durability Policy
+
+Linked-Symbols: Checkpoint
+
+All published view generations require fsync durability.
+`)
+
+	runGit(t, repoDir, "init")
+	runGit(t, repoDir, "config", "user.name", "Tester")
+	runGit(t, repoDir, "config", "user.email", "tester@example.com")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "feat: initial store with code ADR and markdown decision/invariant/policy")
+
+	st := openTestStore(t)
+	reg := spi.NewRegistry()
+	reg.RegisterFrontend(gofe.NewFrontend())
+
+	emb := &countingEmbedder{inner: vector.NewLocalHashEmbedder(64)}
+	bridge := vector.NewBridge(st, emb)
+
+	scope := buildGoScope(repoDir, "pkg/store/store.go")
+	orch := merge.NewOrchestrator(st, reg)
+	coldRep, err := orch.BuildCold(ctx, scope)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+	if _, err := knowledge.IngestWorkspace(ctx, st, bridge, knowledge.IngestOptions{
+		Root:          repoDir,
+		ViewGen:       coldRep.ViewGen,
+		MaxGitCommits: 20,
+	}); err != nil {
+		t.Fatalf("IngestWorkspace: %v", err)
+	}
+
+	// Verify code-comment ADR-007 chunk AND all 4 markdown chunks exist after cold ingest.
+	wantChunks := []string{
+		"adr:#007",
+		"adr:docs/adr/ADR-007.md",
+		"decision:docs/decisions/DEC-001.md",
+		"invariant:docs/invariants/INV-001.md",
+		"policy:docs/policy/POL-001.md",
+	}
+	gotInitial, err := st.GetVectorChunksByIDs(wantChunks)
+	if err != nil {
+		t.Fatalf("GetVectorChunksByIDs(initial): %v", err)
+	}
+	if len(gotInitial) != len(wantChunks) {
+		t.Fatalf("expected %d initial chunks (%v), got %d: %+v", len(wantChunks), wantChunks, len(gotInitial), gotInitial)
+	}
+
+	// Clean incremental sync with 0 changes must do ZERO embedding calls, ZERO doc updates,
+	// ZERO doc deletions, ZERO link writes, and preserve the Go code-comment adr:#007 chunk.
+	emb.reset()
+	cleanRep, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+		Root:          repoDir,
+		ViewGen:       coldRep.ViewGen,
+		MaxGitCommits: 20,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceIncremental(clean): %v", err)
+	}
+	if emb.calls.Load() != 0 || emb.texts.Load() != 0 {
+		t.Fatalf("expected 0 embed calls on clean sync, got calls=%d texts=%d rep=%+v",
+			emb.calls.Load(), emb.texts.Load(), cleanRep)
+	}
+	if cleanRep.DocChunksUpdated != 0 || cleanRep.DocChunksDeleted != 0 || cleanRep.LinksWritten != 0 {
+		t.Fatalf("expected zero doc churn & zero links written on clean sync, got rep=%+v", cleanRep)
+	}
+	if cleanRep.DocChunksUnchanged != 4 {
+		t.Fatalf("expected all 4 markdown docs recognized as unchanged, got %d (rep=%+v)",
+			cleanRep.DocChunksUnchanged, cleanRep)
+	}
+
+	// Verify Go code-comment ADR-007 chunk was NOT falsely deleted during clean incremental sync!
+	gotAfter, err := st.GetVectorChunksByIDs(wantChunks)
+	if err != nil {
+		t.Fatalf("GetVectorChunksByIDs(after): %v", err)
+	}
+	if len(gotAfter) != len(wantChunks) {
+		t.Fatalf("expected all %d chunks preserved after clean sync, got %d: %+v", len(wantChunks), len(gotAfter), gotAfter)
+	}
+}

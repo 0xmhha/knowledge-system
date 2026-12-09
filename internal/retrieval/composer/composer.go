@@ -501,7 +501,7 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 	}
 	isExactMode := cls.Kind == router.KindExact || strings.EqualFold(strings.TrimSpace(req.Kind), "exact")
 	modeOpts.ExactShortCircuit = isExactMode
-	compactLocate := !req.IncludeBody && !cls.IsRegex
+	compactLocate := !req.IncludeBody
 
 	recall, err := e.recallSeeds(ctx, vc, req.Query, cls, layer, modeOpts)
 	if err != nil {
@@ -540,10 +540,13 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 
 	if cls.IsRegex && len(recall.regexMatches) > 0 {
 		seenSym := make(map[int64]bool)
+		seenLine := make(map[string]bool)
 		for _, rm := range recall.regexMatches {
 			var sym model.Symbol
+			qname := ""
 			if rm.Symbol != nil {
 				sym = *rm.Symbol
+				qname = canonicalDisplayQName(sym)
 			} else {
 				sym = model.Symbol{
 					SymbolID:      fmt.Sprintf("line:%s:%d", rm.FilePath, rm.Line),
@@ -563,7 +566,25 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 				Line:     rm.Line,
 				Snippet:  rm.LineText,
 			})
-			if !seenSym[sym.SymPK] || sym.SymPK == 0 {
+			if compactLocate {
+				lineKey := fmt.Sprintf("%s:%d", rm.FilePath, rm.Line)
+				if !seenLine[lineKey] {
+					seenLine[lineKey] = true
+					matchedPKs[sym.SymPK] = true
+					cardCore = append(cardCore, wire.CoreSymbol{
+						ID:         sym.SymbolID,
+						Kind:       sym.Kind,
+						QName:      qname,
+						File:       rm.FilePath,
+						Span:       fmt.Sprintf("%d-%d", rm.Line, rm.Line),
+						StartLine:  rm.Line,
+						EndLine:    rm.Line,
+						Authority:  vc.hitsEffectiveScore(sym),
+						Provenance: sym.Provenance.String(),
+						Match:      compactRegexMatchLine(rm.LineText, 180),
+					})
+				}
+			} else if !seenSym[sym.SymPK] || sym.SymPK == 0 {
 				seenSym[sym.SymPK] = true
 				matchedPKs[sym.SymPK] = true
 				cardCore = append(cardCore, wire.CoreSymbol{
@@ -576,6 +597,7 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 					EndLine:    rm.Line,
 					Authority:  vc.hitsEffectiveScore(sym),
 					Provenance: sym.Provenance.String(),
+					Match:      compactRegexMatchLine(rm.LineText, 180),
 				})
 				bodies = append(bodies, wire.AnchorBody(rm.FilePath, rm.Line, rm.LineText))
 			}

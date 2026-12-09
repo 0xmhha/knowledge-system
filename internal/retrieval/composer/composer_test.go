@@ -3064,3 +3064,67 @@ func TestComposeContext_UnlinkedDecisionAndIncidentFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestLocateRegexCompactVsIncludeBody(t *testing.T) {
+	ctx := context.Background()
+	_, _, eng := buildSyntheticWorkspace(t)
+
+	// Pattern matches two distinct lines inside the same enclosing method
+	// (lines 15 and 16 in pkg/txpool/txpool.go: `p.mu.Lock()` and `defer p.mu.Unlock()`)
+	// plus two lines inside PromoteExecutables (lines 27 and 28).
+	compactRes, err := eng.Locate(ctx, composer.LocateRequest{
+		Query:       `p\.mu\.(Lock|Unlock)\(\)`,
+		Kind:        "regex",
+		IncludeBody: false,
+		Limit:       20,
+	})
+	if err != nil {
+		t.Fatalf("Locate(regex, include_body=false): %v", err)
+	}
+	if compactRes.Abstained {
+		t.Fatalf("unexpected abstention: %s", compactRes.AbstainReason)
+	}
+	if !strings.Contains(compactRes.CKX1, "CKX1 @hits\n") {
+		t.Fatalf("expected compact CKX1 @hits section when include_body=false:\n%s", compactRes.CKX1)
+	}
+	if strings.Contains(compactRes.CKX1, "--- BODY ") {
+		t.Fatalf("compact regex locate must not emit BODY blocks when include_body=false:\n%s", compactRes.CKX1)
+	}
+	// Verify multiple matched lines inside the same symbol are preserved.
+	if len(compactRes.Matches) < 4 {
+		t.Fatalf("expected >=4 distinct line matches across Lock/Unlock, got %d: %+v", len(compactRes.Matches), compactRes.Matches)
+	}
+	doc, err := wire.Decode(compactRes.CKX1)
+	if err != nil {
+		t.Fatalf("wire.Decode(compact regex CKX1) failed: %v\n%s", err, compactRes.CKX1)
+	}
+	if len(doc.Sections) != 1 || len(doc.Sections[0].Rows) < 4 {
+		t.Fatalf("expected >=4 rows in decoded @hits section, got %+v", doc.Sections)
+	}
+	if !strings.Contains(compactRes.CKX1, "p.mu.Lock()") || !strings.Contains(compactRes.CKX1, "defer p.mu.Unlock()") {
+		t.Fatalf("expected matched source lines inside @hits output:\n%s", compactRes.CKX1)
+	}
+
+	bodyRes, err := eng.Locate(ctx, composer.LocateRequest{
+		Query:       `p\.mu\.(Lock|Unlock)\(\)`,
+		Kind:        "regex",
+		IncludeBody: true,
+		Limit:       20,
+	})
+	if err != nil {
+		t.Fatalf("Locate(regex, include_body=true): %v", err)
+	}
+	if bodyRes.Abstained {
+		t.Fatalf("unexpected abstention with include_body=true: %s", bodyRes.AbstainReason)
+	}
+	if !strings.Contains(bodyRes.CKX1, "--- BODY pkg/txpool/txpool.go:") {
+		t.Fatalf("expected anchored BODY blocks when include_body=true:\n%s", bodyRes.CKX1)
+	}
+	if _, err := wire.Decode(bodyRes.CKX1); err != nil {
+		t.Fatalf("wire.Decode(include_body=true regex CKX1) failed: %v\n%s", err, bodyRes.CKX1)
+	}
+	if len(compactRes.CKX1) >= len(bodyRes.CKX1) {
+		t.Fatalf("expected compact regex CKX1 (%d B) to be smaller than include_body=true (%d B)",
+			len(compactRes.CKX1), len(bodyRes.CKX1))
+	}
+}

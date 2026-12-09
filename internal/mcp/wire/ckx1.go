@@ -78,6 +78,7 @@ type CoreSymbol struct {
 	EndLine    int
 	Authority  float64
 	Provenance string
+	Match      string
 }
 
 // Relation describes a neighbor edge row in the "relations" section.
@@ -172,6 +173,19 @@ func formatCoreSpan(c CoreSymbol) string {
 	return fmt.Sprintf("%d-%d", c.StartLine, end)
 }
 
+func formatCoreLine(c CoreSymbol) string {
+	if c.StartLine > 0 {
+		return strconv.Itoa(c.StartLine)
+	}
+	if c.Span != "" {
+		if before, _, ok := strings.Cut(c.Span, "-"); ok {
+			return before
+		}
+		return c.Span
+	}
+	return ""
+}
+
 // BuildCardDocument converts a Card into a CKX1 Document following the canonical
 // section layout (core + bodies at top, relations in middle, alerts/constraints/tests at bottom).
 func BuildCardDocument(card Card) Document {
@@ -184,6 +198,11 @@ func BuildCardDocument(card Card) Document {
 		rows := make([][]string, len(card.Core))
 		var fields []string
 		switch {
+		case card.Compact && card.Header.Mode == "regex":
+			fields = []string{"file", "line", "qname", "match"}
+			for i, c := range card.Core {
+				rows[i] = []string{c.File, formatCoreLine(c), compactRegexQName(c.QName), c.Match}
+			}
 		case card.Compact && card.Header.Mode == "ambiguous":
 			fields = []string{"id", "kind", "file", "span"}
 			for i, c := range card.Core {
@@ -933,9 +952,20 @@ type canonicalSectionSpec struct {
 var canonicalCompactSections = []canonicalSectionSpec{
 	{tag: "@core", name: "core", fields: []string{"id", "kind", "qname", "file", "span"}},
 	{tag: "@core4", name: "core", fields: []string{"id", "kind", "file", "span"}},
+	{tag: "@hits", name: "core", fields: []string{"file", "line", "qname", "match"}},
 	{tag: "@rel", name: "relations", fields: []string{"dir", "edge", "provenance", "from_line", "src_qname", "target_qname", "file", "span"}},
 	{tag: "@rel+l", name: "relations", fields: []string{"dir", "edge", "provenance", "from_line", "src_qname", "target_qname", "file", "span", "lines"}},
 	{tag: "@rel7", name: "relations", fields: []string{"dir", "edge", "provenance", "from_line", "target_qname", "file", "span"}},
+}
+
+func compactRegexQName(qname string) string {
+	if qname == "" {
+		return ""
+	}
+	if slash := strings.LastIndexByte(qname, '/'); slash >= 0 && slash+1 < len(qname) {
+		return qname[slash+1:]
+	}
+	return qname
 }
 
 func slicesEqual(a, b []string) bool {
