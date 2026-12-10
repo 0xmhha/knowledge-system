@@ -7,53 +7,17 @@ type edgeKey struct {
 	to   string
 }
 
-// af01TransitionalEdges enumerates the known legacy v1 pkg/ -> internal/
-// import edges allowed only while EnforceNoTransitional is false.
-// Any new pkg/ package or any new internal/ import edge has zero exceptions.
-var af01TransitionalEdges = map[edgeKey]bool{
-	{from: "pkg/graph/evidence", to: "internal/graph/persist"}:              true,
-	{from: "pkg/graph/execflow", to: "internal/graph/concfacts"}:            true,
-	{from: "pkg/graph/impact", to: "internal/graph/persist"}:                true,
-	{from: "pkg/graph/mcphandlers", to: "internal/graph/concfacts"}:         true,
-	{from: "pkg/graph/mcphandlers", to: "internal/graph/persist"}:           true,
-	{from: "pkg/graph/mcphandlers", to: "internal/logx"}:                    true,
-	{from: "pkg/graph/mcphandlers", to: "internal/retrieval/trigram"}:       true,
-	{from: "pkg/graph/smartctx", to: "internal/graph/persist"}:              true,
-	{from: "pkg/graph/store", to: "internal/graph/persist"}:                 true,
-	{from: "pkg/vector/ckv", to: "internal/vector/embed/mock"}:              true,
-	{from: "pkg/vector/ckv", to: "internal/vector/freshness"}:               true,
-	{from: "pkg/vector/ckv", to: "internal/vector/manifest"}:                true,
-	{from: "pkg/vector/ckv", to: "internal/vector/parse/markdown"}:          true,
-	{from: "pkg/vector/ckv", to: "internal/vector/query"}:                   true,
-	{from: "pkg/vector/embed/ollama", to: "internal/vector/embed/registry"}: true,
-	{from: "pkg/vector/mcp", to: "internal/vector/build"}:                   true,
-	{from: "pkg/vector/mcp", to: "internal/vector/filter"}:                  true,
-	{from: "pkg/vector/mcp", to: "internal/vector/footprint"}:               true,
-	{from: "pkg/vector/mcp", to: "internal/vector/freshness"}:               true,
-	{from: "pkg/vector/mcp", to: "internal/vector/query"}:                   true,
-	{from: "pkg/vector/mcp", to: "internal/vector/store/sqlitevec"}:         true,
-}
+// af01TransitionalEdges enumerates transitional pkg/ -> internal/ import edges.
+// Wave 5 burned down all legacy transitional edges; this map must remain empty.
+var af01TransitionalEdges = map[edgeKey]bool{}
 
-// af06TransitionalPackages enumerates the legacy v1 pkg/ packages exempt from
-// AF-06 LOC/fan-out gates while EnforceNoTransitional is false.
-var af06TransitionalPackages = map[string]bool{
-	"pkg/graph/evidence":      true,
-	"pkg/graph/execflow":      true,
-	"pkg/graph/impact":        true,
-	"pkg/graph/mcphandlers":   true,
-	"pkg/graph/smartctx":      true,
-	"pkg/graph/store":         true,
-	"pkg/vector/ckv":          true,
-	"pkg/vector/embed/ollama": true,
-	"pkg/vector/mcp":          true,
-}
+// af06TransitionalPackages enumerates pkg/ packages exempt from AF-06 gates.
+// Wave 5 burned down all legacy exemptions; this map must remain empty.
+var af06TransitionalPackages = map[string]bool{}
 
-// af02TransitionalEdges enumerates known remaining Wave 2-3 layer-order
-// transitional edges allowed only while EnforceNoTransitional is false.
-var af02TransitionalEdges = map[edgeKey]bool{
-	// Wave 2-3 orchestrator transitional coupling.
-	{from: "internal/v2build", to: "internal/knowledge"}: true,
-}
+// af02TransitionalEdges enumerates transitional layer-order edges.
+// Wave 5 burned down all transitional layer exemptions; this map must remain empty.
+var af02TransitionalEdges = map[edgeKey]bool{}
 
 // af04TransitionalEdges enumerates known legacy v1 migration edges from v2/storage
 // allowed only while EnforceNoTransitional is false.

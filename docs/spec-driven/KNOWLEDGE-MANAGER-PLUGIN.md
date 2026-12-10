@@ -68,7 +68,7 @@ KM-04의 주기 실행은 별도 명시 일정과 trigger를 가진 manager 동�
 별도 state 안에서 기본 `.cks/knowledge`와 questions의 제안 문서를 만들어 실제 CKS knowledge validate/lock 계약을 확인한다. 일반 코드 관찰을 규범 policy나 ADR로 억지 변환하지 않는다. 이는 엔진이 보관 가능한 지식 입력 초안의 구조 검증이다. 원래 source에 대한 채택·human review·DB 생성/활성화·검색 반영은 아니다. 이 연결은 KM-03.3/04에서 구현·검증한다. 수집기의 제외 정책과 원래 source 전체 DB capture의 제외는 별도 경계이며, 전체 manager는 그 연결 검증 전 완료로 표시하지 않는다.
 
 
-KM-03.2 검증 완료: 수집23개·등록 회귀14개·실제 두 프로젝트/native CKS24항목·증거 보호13개를 통과했다. 실제 Git diff는 선택한 기존 파일의 HEAD→working tree만 대상으로 별도 change origin에 보관한다. 기본64파일/256KiB·각 diff64KiB이며 삭제 파일 추적은 KM-04다. 오래된 collection/초안은 당시 근거로 재현할 수 있지만 최신 source의 검토/채택으로 승계하지 않는다. 기본/사용자 claim 초안 모두 actual validate/lock을 통과했으며 policy/ADR를 생성하지 않았다. [packet](../../system/eval/knowledge-roadmap-2026-10-15/km-03-collection/manifest.json)에 원시 명령·원문·draft seal을 보존한다. 다음은 KM-03.3의 질문·중복/상충·정확한 subject 검토·채택·회수다.
+KM-03.2 검증 완료: 수집23개·등록 회귀14개·실제 두 프로젝트/native CKS24항목·증거 보호13개를 통과했다. 실제 Git diff는 선택한 기존 파일의 HEAD→working tree만 대상으로 별도 change origin에 보관한다. 기본64파일/256KiB·각 diff64KiB이며 삭제 파일 추적은 KM-04다. 오래된 collection/초안은 당시 근거로 재현할 수 있지만 최신 source의 검토/채택으로 승계하지 않는다. 기본/사용자 claim 초안 모두 actual validate/lock을 통과했으며 policy/ADR를 생성하지 않았다(archived v1 `km-03-collection/manifest.json`에 원시 명령·원문·draft seal 기록). 다음은 KM-03.3의 질문·중복/상충·정확한 subject 검토·채택·회수다.
 
 ## KM-03.3 실행 계약: 질문·검토·채택·회수
 
@@ -80,7 +80,7 @@ review 입력은 정확한 project/draft, 예상 직전 revision, 실제 제공�
 
 채택은 검토된 claim과 수집 당시 공개 source만 별도 소유 input project에 투영한다. 원래 source 전체를 capture하지 않으며 수집 제외 자료가 이 경로로 다시 들어오지 않게 한다. 채택 시 현재 선택 source/Git 신원과 근거 byte를 다시 검사하고 변경되면 새 collection/draft/review를 요구한다. 제공 자료는 기록된 당시 보고이며 최신 사실로 자동 승격하지 않는다. 실제 native overlay validate/lock을 확인하지만 DB 게시·reader 채택은 KM-03.4다. 회수는 정확한 채택 ID와 actor/이유·예상 revision에 결속하고 미래 build 사용을 차단한다. 이미 게시된 DB의 rollback/회수는 별도 KM-02 도구 절차로 남긴다.
 
-KM-03.3을 검토35개·수집 회귀23개·등록14개·실제 CLI/native CKS24항목·증거 보호14개로 검증했다. 중단 복구는 event 이전/이후의 주입된 I/O 실패와 재실행으로 확인했으며 이 단계에서 실제 프로세스 SIGKILL을 새로 실행했다고 세지 않는다. 삭제/추가/변경/Git 신원 변경·변조·stale revision·회수 입력 재사용을 거부한다. 통제된 응답의 저장·filtered input 채택 완료이며 실제 사용자 신원 인증·DB 게시/검색/host 전체·독립 수용은 별도다. [증거](../../system/eval/knowledge-roadmap-2026-10-15/km-03-review/manifest.json)를 따른다.
+KM-03.3을 검토35개·수집 회귀23개·등록14개·실제 CLI/native CKS24항목·증거 보호14개로 검증했다. 중단 복구는 event 이전/이후의 주입된 I/O 실패와 재실행으로 확인했으며 이 단계에서 실제 프로세스 SIGKILL을 새로 실행했다고 세지 않는다. 삭제/추가/변경/Git 신원 변경·변조·stale revision·회수 입력 재사용을 거부한다. 통제된 응답의 저장·filtered input 채택 완료이며 실제 사용자 신원 인증·DB 게시/검색/host 전체·독립 수용은 별도다(archived v1 `km-03-review/manifest.json`).
 
 ## KM-03.4 실행 단계
 
@@ -91,7 +91,7 @@ KM-03.3을 검토35개·수집 회귀23개·등록14개·실제 CLI/native CKS24
 A만으로 KM-03.4 또는 KM-03 전체를 완료로 표시하지 않는다. 문서 없는 프로젝트는 매니저가 만든 검토 지식을 사용하며 사용자가 문서 파일을 먼저 작성하는 조건을 추가하지 않는다.
 
 
-KM-03.4 A 완료: `document_corpora`를 명시한 실제 profile에서 매니저가 만든 검토 지식을 구축하고 held 후보의 원문/인용을 조회했다. 별도 docs origin의 정확한 byte·제외 자료 미혼입·live 입력 삭제 후 저장 원문 보존·durable replay·3연결 EOF0을14항목으로 검증했다. 전체 Go를 새 `-count=1`로3,838사례(3,820통과·18skip), 관련6패키지 race812사례(810통과·2skip) 실행했다. 새26사례는 위 전체/race 분모에 포함하며 별도로 더하지 않는다. build/fmt/vet/lint·문서131개·증거 보호14개를 통과했다. 초기 미사용 import/임시 경로 canonical fixture/required gate 단언 실패는 [packet](../../system/eval/knowledge-roadmap-2026-10-15/km-03-document-index/manifest.json)의 initial-failures에 보존했다. 실 운영 자료나 게시 current를 수정하지 않았다.
+KM-03.4 A 완료: `document_corpora`를 명시한 실제 profile에서 매니저가 만든 검토 지식을 구축하고 held 후보의 원문/인용을 조회했다. 별도 docs origin의 정확한 byte·제외 자료 미혼입·live 입력 삭제 후 저장 원문 보존·durable replay·3연결 EOF0을14항목으로 검증했다. 전체 Go를 새 `-count=1`로3,838사례(3,820통과·18skip), 관련6패키지 race812사례(810통과·2skip) 실행했다. 새26사례는 위 전체/race 분모에 포함하며 별도로 더하지 않는다. build/fmt/vet/lint·문서131개·증거 보호14개를 통과했다. 초기 미사용 import/임시 경로 canonical fixture/required gate 단언 실패는 archived v1 `km-03-document-index/manifest.json`의 initial-failures에 기록했다. 실 운영 자료나 게시 current를 수정하지 않았다.
 
 A 검증 당시 plugin launcher는 원래 유지 보수 서버였으며 그 증거만으로 B/C를 완료로 세지 않았다. 최신 B 상태는 아래 검증 완료 기록을 따른다. C의 실제 Claude host 전체 흐름은 남는다. 전체11/28·기능2/7을 유지하고 B→C→KM-04로 진행한다.
 
@@ -103,7 +103,7 @@ B 실행 계약: plugin MCP는 `cks.dataset`4개·`cks.manager`13개·실제 sco
 `select_reader`는 현재 adoption·실제 status의 held/succeeded 후보·예상 좌표·다시 inspect한 source/input/model pin이 일치해야 한다. 초기화는 아직 조회가 아니며, 실제 응답의 좌표/인용을 확인한 때만 관찰 시점을 저장한다. 저장 selection/과거 관찰은 현재 검증 결과가 아니고 매 사용·재시작 때 다시 검사한다. 회수/대체·원문 변경·손상/삭제·타 프로젝트/후보는 fallback 없이 거부한다. `clear_reader`는 lease만 해제한다. stdout은 JSON-RPC만 사용하고 부모 EOF는 소유 CKS reader/유지 보수 child를 실제 종료한다. child EOF 실패를 정상 종료로 숨기지 않는다. B는 actual proxy 범위로 검증했으며 C 실제 Claude host·유료 모델 품질·독립 수용으로 확대하지 않는다.
 
 
-KM-03.4 B 완료: broker29·수집23·등록14·실제 stdio launcher26항목/3연결 EOF0·native strict package/skill/agent3개·증거 보호14개를 검증했다. 실제 MCP 도구로 수집→근거→초안→질문/제공 검토→filtered adoption 선택→공개 build/status→정확한 후보 reader→실제 원문/인용→재시작→회수를 연결했다. 입력/좌표 불일치·원문 변경·이미 열린 reader의 신원 손상·회수 후 재시작도 거부했다. 접수 응답 손실·불확실한 저장의 보수적 복구는 unit 주입 시험이며 실제 host kill 검증은 C다. Go1,256개·의존/fixture byte가 A와 같아 전체3820통과/18skip·race810통과/2skip을 참조했다. 이번 Go를 새로 실행한 것으로 세지 않는다. [B packet](../../system/eval/knowledge-roadmap-2026-10-15/km-03-broker/manifest.json)을 따른다.
+KM-03.4 B 완료: broker29·수집23·등록14·실제 stdio launcher26항목/3연결 EOF0·native strict package/skill/agent3개·증거 보호14개를 검증했다. 실제 MCP 도구로 수집→근거→초안→질문/제공 검토→filtered adoption 선택→공개 build/status→정확한 후보 reader→실제 원문/인용→재시작→회수를 연결했다. 입력/좌표 불일치·원문 변경·이미 열린 reader의 신원 손상·회수 후 재시작도 거부했다. 접수 응답 손실·불확실한 저장의 보수적 복구는 unit 주입 시험이며 실제 host kill 검증은 C다. Go1,256개·의존/fixture byte가 A와 같아 전체3820통과/18skip·race810통과/2skip을 참조했다. 이번 Go를 새로 실행한 것으로 세지 않는다(archived v1 `km-03-broker/manifest.json`).
 
 전체11/28·기능2/7이며 다음은 C의 실제 설치 Claude Code와 로컬 시험 응답기를 연결하는 검증이다. 실제 모델 품질·독립 수용은 별도다. KM-03.4 또는 KM-03 전체는 C 검증 전에 완료로 표시하지 않는다.
 
@@ -114,4 +114,4 @@ KM-03.4 C 완료: 실제 설치 Claude Code2.1.300을8회 실행해68개 도구 
 
 로컬 시험 응답기는 실제 host가 호출할 동작만 제공하고 MCP 결과는 실제 매니저/CKS에서 받았다. 모델 호출·비용은0이며 자율 에이전트 성능·의미 품질·독립 사람 수용을 판정하지 않았다. strict MCP fixture는 plugin 선언의 실제 launcher를 명시 연결했다. 처음의 strict discovery 설정·실제 SIGINT 종료 오류·시험 parser/retry 단언 및 test-only ResourceWarning은 initial-failures에 보존했다. 원본 source와 기존 current는 수정하지 않았다.
 
-[C packet](../../system/eval/knowledge-roadmap-2026-10-15/km-03-host/manifest.json)을 따른다. 전체12/28·기능3/7 완료다. 남은16개는 KM-04.1–4(정기/변경 갱신), KM-05.1–4(공통 개념 매핑), KM-06.1–4(비교 근거 MCP), OE-01.1–4(온톨로지 효과 평가)다. 다음은 KM-04.1의 trigger·성공 기준·변경 pin 설계다. 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도로 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋하며 이어간다.
+archived v1 C packet(`km-03-host/manifest.json`)을 기록했다. 전체12/28·기능3/7 완료다. 남은16개는 KM-04.1–4(정기/변경 갱신), KM-05.1–4(공통 개념 매핑), KM-06.1–4(비교 근거 MCP), OE-01.1–4(온톨로지 효과 평가)다. 다음은 KM-04.1의 trigger·성공 기준·변경 pin 설계다. 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도로 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋하며 이어간다.

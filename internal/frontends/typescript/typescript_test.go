@@ -451,6 +451,104 @@ export function renderResult(n) {
 	}
 }
 
+func TestTypeScriptFrontend_NamespacesClassArrowFieldsObjectMethodsDynamicImportJSX(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	writeFile(t, filepath.Join(root, "tsconfig.json"), `{"compilerOptions":{"baseUrl":"."}}`)
+	writeFile(t, filepath.Join(root, "src/badge.tsx"), `export function Badge({ label }: { label: string }) {
+  return <span>{label}</span>;
+}
+`)
+	writeFile(t, filepath.Join(root, "src/lazy.ts"), `export function lazyInit(): string {
+  return "ok";
+}
+`)
+	writeFile(t, filepath.Join(root, "src/features.tsx"), `import { Badge } from "./badge";
+
+export enum Mode {
+  Fast = 1,
+  Safe = 2,
+}
+
+export type ModeResult = { ok: boolean };
+
+export namespace Helpers {
+  export function formatTag(v: string): string {
+    return "[" + v + "]";
+  }
+}
+
+export class Widget {
+  onClick = async (id: string) => {
+    await import("./lazy");
+    return Helpers.formatTag(id);
+  };
+
+  render(): any {
+    return <Badge label="hi" />;
+  }
+}
+
+export const service = {
+  ping() {
+    return Mode.Fast;
+  },
+};
+`)
+
+	ext := tsscope.NewExtractor()
+	scope, err := ext.Extract(ctx, root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+
+	fe := tsfe.NewFrontend()
+	defer func() { _ = fe.Close() }()
+
+	unit, err := fe.EnrichSemantic(ctx, scope, nil)
+	if err != nil {
+		t.Fatalf("EnrichSemantic: %v", err)
+	}
+
+	symByID := make(map[string]model.Symbol, len(unit.Symbols))
+	for _, s := range unit.Symbols {
+		symByID[s.SymbolID] = s
+	}
+
+	for _, wantSym := range []string{
+		"ts:src/features.tsx:Mode",
+		"ts:src/features.tsx:ModeResult",
+		"ts:src/features.tsx:Helpers",
+		"ts:src/features.tsx:formatTag",
+		"ts:src/features.tsx:Widget",
+		"ts:src/features.tsx:Widget.onClick",
+		"ts:src/features.tsx:Widget.render",
+		"ts:src/features.tsx:service",
+		"ts:src/features.tsx:service.ping",
+	} {
+		if _, ok := symByID[wantSym]; !ok {
+			t.Fatalf("missing expected symbol %q", wantSym)
+		}
+	}
+
+	hasEdge := func(src string, kind model.EdgeKindID, dst string) bool {
+		for _, e := range unit.Edges {
+			if e.SrcSymbolID == src && e.KindID == kind && e.DstSymbolID == dst {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasEdge("ts:src/features.tsx:Widget.render", model.EdgeCalls, "ts:src/badge.tsx:Badge") {
+		t.Fatalf("missing JSX component call edge Widget.render -> Badge; edges=%+v", unit.Edges)
+	}
+	if !hasEdge("ts:src/features.tsx:<module>", model.EdgeImports, "ts:src/lazy.ts:<module>") {
+		t.Fatalf("missing dynamic import edge features.tsx -> lazy.ts")
+	}
+}
+
 func writeFile(t *testing.T, p, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

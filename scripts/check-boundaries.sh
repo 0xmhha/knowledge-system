@@ -29,28 +29,23 @@ check() { # <dir> <forbidden-engines-regex>
 
 # internal/setup orchestrates the engines strictly through their CLIs
 # (subprocess) and manifest files — it must not import any engine internals.
-check internal/setup   "graph|vector|system"
-check internal/buildscope "graph|vector|system"
-check cmd/buildscope "graph|vector|system"
-check internal/graph   "vector|system"
-check internal/vector  "graph|system"
-check internal/system  "graph|vector"
-check graph            "vector|system"
-check vector           "graph|system"
-check system           "graph|vector"
-check cmd/graph        "vector|system"
-check cmd/vector       "graph|system"
-check cmd/cks          "graph|vector"
+check internal/setup         "graph|vector|system"
+check internal/buildscope    "graph|vector|system"
+check cmd/buildscope         "graph|vector|system"
+check cmd/ckg                "graph|vector|system"
+check cmd/ckv                "graph|vector|system"
+check cmd/cks                "graph|vector|system"
+check cmd/cks-viewer         "graph|vector|system"
 # The filelist derivation is engine-free by design (R8): go list/git
 # subprocesses only. It lives inside the cks tree but keeps the stronger
 # guarantee; same for the eval-gate comparator, which reads JSON files.
-check cmd/cks/filelistcli "graph|vector|system"
-check cmd/cks/evalgatecli "graph|vector|system"
+check cmd/cks/filelistcli    "graph|vector|system"
+check cmd/cks/evalgatecli    "graph|vector|system"
 
 # Engines and shared code must not hardcode a specific project pack in
 # string literals — pack data reaches the engines through flags/config only.
 # (The generic "projects/" marker string is allowed; "projects/<name>" is not.)
-pack_hits=$(grep -rn --include='*.go' -E '"projects/[a-z]' cmd internal graph vector system pkg 2>/dev/null | grep -v '_test\.go:' || true)
+pack_hits=$(grep -rn --include='*.go' -E '"projects/[a-z]' cmd internal pkg 2>/dev/null | grep -v '_test\.go:' || true)
 if [ -n "$pack_hits" ]; then
   echo "boundary violation — engine/shared code references a specific project pack:"
   echo "$pack_hits"
@@ -83,7 +78,7 @@ for pack in $(ls -1 projects 2>/dev/null); do
   # Import paths are dropped too. A distribution may carry the pack's name in
   # its own module path, which would make every import of its own packages a
   # match — the repository naming itself is not the leak this looks for.
-  name_hits=$(grep -rn --include='*.go' -iE "\"[^\"]*${pack}[^\"]*\"" cmd internal graph vector system pkg 2>/dev/null \
+  name_hits=$(grep -rn --include='*.go' -iE "\"[^\"]*${pack}[^\"]*\"" cmd internal pkg 2>/dev/null \
     | grep -v '_test\.go:' | grep -vE "^[^:]+:[0-9]+:[[:space:]]*//" \
     | grep -vF "\"$MOD/" | grep -vE "^[^:]+:[0-9]+:[[:space:]]*[a-z_]* ?\"$MOD\"$" \
     | grep -vE "^($name_exempt):" || true)

@@ -11,6 +11,8 @@ import styles from './AppNav.module.css';
 const TABS = [
   { href: '/', label: 'Graph', match: (p: string) => p === '/' || p === '' },
   { href: '/atlas', label: 'Atlas', match: (p: string) => p.startsWith('/atlas') },
+  { href: '/ontology', label: 'Ontology', match: (p: string) => p.startsWith('/ontology') },
+  { href: '/governance', label: 'Governance', match: (p: string) => p.startsWith('/governance') },
 ];
 
 export default function AppNav() {

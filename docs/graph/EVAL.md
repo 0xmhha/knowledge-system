@@ -9,45 +9,30 @@
 ## Run
 
 ```bash
-make -C graph eval
+go test -count=1 -v ./eval/golden
 ```
 
-Five deterministic steps, all against a self-index of this repository
-(the corpus must stay stable so expected node IDs hold):
+Deterministic graph and multi-language linker verification runs directly against the committed fixture packs in `eval/golden/fixtures/`:
 
 | Step | Command under the hood | Output |
 |---|---|---|
-| 1. self-index | `ckg build --src=.. --files-from-main ./cmd/graph --fail-on-parse-errors` | `graph/eval/.ckg-data` (generated) |
-| 2. validate | `ckg validate --format=json` | `validate.json` (schema integrity; issue count must not rise) |
-| 3. benchmark | `ckg benchmark --format=json` | `benchmark.json` (token reduction) |
-| 4. bench-mcp | `ckg bench-mcp --depth-sweep --iterations=50` | `bench-mcp.json` (tool latency p50/p95/p99) |
-| 5. retrieval | `ckg eval-retrieval --fixtures=eval/retrieval` | `retrieval.json` (recall/precision/F1 over pinned fixtures) |
+| 1. golden suite | `go test -count=1 -v ./eval/golden` | 50-case 4-arm multi-language evaluation |
+| 2. compiler verify | `go test -count=1 ./internal/core/verify/...` | compiler ground-truth + incremental parity |
+| 3. vector recall | `go test -count=1 -v ./eval/ckvgolden/...` | deterministic recall + INT8 slab latency |
 
-Results land in the generated `graph/eval/results/latest/`; the committed baseline
-lives in `graph/eval/baseline/`.
+Results and baselines are self-contained inside `eval/golden/` (historical v1 artifacts under legacy graph eval baseline were removed in Wave 5).
 
 ## Gate (CI)
 
 ```bash
-cks eval-gate --baseline graph/eval/baseline --latest graph/eval/results/latest
+go test -count=1 -v ./eval/golden
 ```
 
-Fails when aggregate recall/precision/F1 drop below the baseline beyond
-the tolerance (default 0.02), or when the validate issue count rises.
-Improvements never fail the gate — after reviewing a genuine improvement,
-refresh the baseline:
+Fails when accuracy, recall, hallucination, or abstention metrics regress below the golden gate thresholds. The legacy v1 baseline/keyword makefile targets (eval, eval-baseline-update, eval-stablenet-keyword, eval-ckv-mirror) were retired in Wave 5.
 
-```bash
-make -C graph eval-baseline-update
-```
-
-CI runs both steps in the `eval-gate-graph` job (`.github/workflows/ci.yml`)
-with a full-history checkout — the temporal pass walks git history, so a
-shallow clone would index a different corpus.
+CI runs both `eval-gate-graph` and `eval-gate-vector` jobs in `.github/workflows/ci.yml`.
 
 ## Related
 
-- Keyword-retrieval fixtures against the stablenet pack:
-  `make -C graph eval-stablenet-keyword` (fixtures under
-  `projects/stablenet/eval/graph-keyword/`).
-- CKV-mirror comparison: `make -C graph eval-ckv-mirror`.
+- Pure-Go v2 domain-knowledge validation: `make check-domain-artifacts`.
+- Architecture boundary enforcement: `make boundaries`.

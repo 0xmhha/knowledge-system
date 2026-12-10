@@ -7,8 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/pkg/vector/embed/cache"
-	"github.com/0xmhha/knowledge-system/pkg/vector/embed/ollama"
+	"github.com/0xmhha/knowledge-system/pkg/vector/ollama"
 )
 
 const (
@@ -26,7 +25,7 @@ const (
 	// DefaultOllamaCacheSize is the default LRU embedding cache capacity.
 	DefaultOllamaCacheSize = 2048
 	// DefaultOllamaVerifyTTL is the TTL for caching successful model identity checks.
-	DefaultOllamaVerifyTTL = cache.DefaultVerifyTTL
+	DefaultOllamaVerifyTTL = ollama.DefaultVerifyTTL
 )
 
 // OllamaOptions configures OllamaEmbedderAdapter.
@@ -42,11 +41,11 @@ type OllamaOptions struct {
 	ObserveHTTP       ollama.HTTPObserver // Optional HTTP telemetry callback
 }
 
-// OllamaEmbedderAdapter wraps pkg/vector/embed/ollama.Adapter and an LRU cache
+// OllamaEmbedderAdapter wraps pkg/vector/ollama.Adapter and an LRU cache
 // with TTL-cached identity verification so repeated queries and cache hits incur
 // zero /api/tags HTTP round-trips.
 type OllamaEmbedderAdapter struct {
-	cached    *cache.Cached
+	cached    *ollama.Cached
 	inner     *ollama.Adapter
 	targetDim int
 }
@@ -93,7 +92,7 @@ func NewOllamaEmbedderAdapter(opts OllamaOptions) (*OllamaEmbedderAdapter, error
 		return nil, err
 	}
 
-	cached := cache.NewWithVerifyTTL(raw, cacheSize, verifyTTL)
+	cached := ollama.NewCacheWithVerifyTTL(raw, cacheSize, verifyTTL)
 	return &OllamaEmbedderAdapter{
 		cached:    cached,
 		inner:     raw,

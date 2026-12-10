@@ -16,10 +16,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-
-	"github.com/0xmhha/knowledge-system/internal/system/daemon"
-	cksmcp "github.com/0xmhha/knowledge-system/internal/system/mcp"
-	"github.com/0xmhha/knowledge-system/internal/system/service"
 )
 
 // installReadyTimeout bounds how long `service install` waits for the freshly
@@ -34,21 +30,11 @@ const ollamaEndpointEnv = "CKV_OLLAMA_ENDPOINT"
 // the daemon the server would have used when the config named none.
 const defaultOllamaEndpoint = "http://localhost:11434"
 
-// embedderDependency describes the embedding daemon to the recovery ladder.
-//
-// It is composed here rather than inside the service package: supervision is
-// generic, and which daemon an instance depends on is a property of this
-// deployment. The package takes probe/start seams and knows nothing about
-// Ollama.
-//
-// Start prefers the app bundle because that is what the documented install
-// produces — the brew formula ships without llama-server on Apple Silicon, so
-// the cask is what an operator has — and falls back to the CLI.
-func embedderDependency(endpoint string) *service.Dependency {
+func embedderDependency(endpoint string) *serviceDependency {
 	if endpoint == "" {
 		endpoint = defaultOllamaEndpoint
 	}
-	return &service.Dependency{
+	return &serviceDependency{
 		Name: "the embedding daemon",
 		Probe: func(ctx context.Context) bool {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet,
@@ -200,39 +186,39 @@ func newServiceCmd() *cobra.Command {
 // deployment resolves the flags into the launchd identity of one instance,
 // alongside the address its health is probed at. Everything is made absolute
 // here: a launchd job inherits no working directory or PATH.
-func (f *serviceFlags) deployment() (service.Deployment, string, error) {
+func (f *serviceFlags) deployment() (serviceDeployment, string, error) {
 	if f.config == "" {
-		return service.Deployment{}, "", fmt.Errorf("--config is required: a launchd job cannot fall back to defaults it cannot see")
+		return serviceDeployment{}, "", fmt.Errorf("--config is required: a launchd job cannot fall back to defaults it cannot see")
 	}
 	cfg, err := loadConfig(f.config)
 	if err != nil {
-		return service.Deployment{}, "", fmt.Errorf("load config: %w", err)
+		return serviceDeployment{}, "", fmt.Errorf("load config: %w", err)
 	}
 	instance := f.name
 	if instance == "" {
 		instance = cfg.Name
 	}
 	if instance == "" {
-		instance = cksmcp.DefaultInstanceName()
+		instance = defaultInstanceName()
 	}
 	addr := cfg.Listen.HTTPAddr
 	if addr == "" {
-		return service.Deployment{}, "", fmt.Errorf("config %q has no listen.http_addr — this deployment serves over HTTP", f.config)
+		return serviceDeployment{}, "", fmt.Errorf("config %q has no listen.http_addr — this deployment serves over HTTP", f.config)
 	}
 	configPath, err := filepath.Abs(f.config)
 	if err != nil {
-		return service.Deployment{}, "", fmt.Errorf("resolve config path: %w", err)
+		return serviceDeployment{}, "", fmt.Errorf("resolve config path: %w", err)
 	}
 	binary, err := os.Executable()
 	if err != nil {
-		return service.Deployment{}, "", fmt.Errorf("resolve own binary: %w", err)
+		return serviceDeployment{}, "", fmt.Errorf("resolve own binary: %w", err)
 	}
 	if resolved, err := filepath.EvalSymlinks(binary); err == nil {
 		binary = resolved
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return service.Deployment{}, "", fmt.Errorf("resolve home directory: %w", err)
+		return serviceDeployment{}, "", fmt.Errorf("resolve home directory: %w", err)
 	}
 
 	workDir := filepath.Dir(configPath)
@@ -241,7 +227,7 @@ func (f *serviceFlags) deployment() (service.Deployment, string, error) {
 		logDir = filepath.Join(workDir, "run")
 	}
 	if logDir, err = filepath.Abs(logDir); err != nil {
-		return service.Deployment{}, "", fmt.Errorf("resolve run dir: %w", err)
+		return serviceDeployment{}, "", fmt.Errorf("resolve run dir: %w", err)
 	}
 
 	env := map[string]string{}
@@ -249,7 +235,7 @@ func (f *serviceFlags) deployment() (service.Deployment, string, error) {
 		env[ollamaEndpointEnv] = v
 	}
 
-	return service.Deployment{
+	return serviceDeployment{
 		Instance:         instance,
 		Binary:           binary,
 		Config:           configPath,
@@ -264,8 +250,8 @@ func (f *serviceFlags) deployment() (service.Deployment, string, error) {
 }
 
 // controller drives launchctl in the invoking user's GUI domain.
-func controller() service.Controller {
-	return service.Controller{Runner: service.ExecRunner{}, UID: os.Getuid()}
+func controller() launchdController {
+	return launchdController{Runner: execRunner{}, UID: os.Getuid()}
 }
 
 func runServiceInstall(ctx context.Context, f *serviceFlags, out io.Writer) error {
@@ -285,7 +271,7 @@ func runServiceInstall(ctx context.Context, f *serviceFlags, out io.Writer) erro
 		return fmt.Errorf("prepare LaunchAgents dir: %w", err)
 	}
 
-	agents := []service.AgentSpec{dep.ServerAgent(), dep.WatchdogAgent(), dep.LinkAgent()}
+	agents := []agentSpec{dep.ServerAgent(), dep.WatchdogAgent(), dep.LinkAgent()}
 	for _, agent := range agents {
 		body, err := agent.Render()
 		if err != nil {
@@ -303,7 +289,7 @@ func runServiceInstall(ctx context.Context, f *serviceFlags, out io.Writer) erro
 		_, _ = fmt.Fprintf(out, "loaded %s (%s)\n", agent.Label, path)
 	}
 
-	if daemon.WaitReady(addr, installReadyTimeout, 2*time.Second) {
+	if waitReady(addr, installReadyTimeout, 2*time.Second) {
 		_, _ = fmt.Fprintf(out, "serving at %s\n", addr)
 	} else {
 		_, _ = fmt.Fprintf(out, "WARNING: not serving at %s after %s — see %s\n",
@@ -317,8 +303,8 @@ func runServiceInstall(ctx context.Context, f *serviceFlags, out io.Writer) erro
 // port: two servers on one port means launchd restart-loops against a bind
 // error. A process belonging to our own (already installed) label is fine —
 // bootout will replace it.
-func preflightPort(ctx context.Context, ctl service.Controller, dep service.Deployment, addr string, takeover bool, out io.Writer) error {
-	if !daemon.Serviceable(addr) {
+func preflightPort(ctx context.Context, ctl launchdController, dep serviceDeployment, addr string, takeover bool, out io.Writer) error {
+	if !serviceable(addr) {
 		return nil
 	}
 	loaded, err := ctl.Loaded(ctx, dep.ServerLabel())
@@ -341,7 +327,7 @@ func preflightPort(ctx context.Context, ctl service.Controller, dep service.Depl
 	}
 	_, _ = fmt.Fprintf(out, "stopped the unmanaged process on %s (pid %d)\n", addr, pid)
 	// Give the port time to be released before launchd binds it.
-	for i := 0; i < 20 && daemon.Serviceable(addr); i++ {
+	for i := 0; i < 20 && serviceable(addr); i++ {
 		time.Sleep(250 * time.Millisecond)
 	}
 	return nil
@@ -354,7 +340,7 @@ func listenerPID(ctx context.Context, addr string) int {
 	if err != nil {
 		return 0
 	}
-	out, err := service.ExecRunner{}.Run(ctx, lsofPath, "-ti", "tcp:"+port, "-sTCP:LISTEN")
+	out, err := execRunner{}.Run(ctx, lsofPath, "-ti", "tcp:"+port, "-sTCP:LISTEN")
 	if err != nil {
 		return 0
 	}
@@ -406,7 +392,7 @@ func runServiceStatus(ctx context.Context, f *serviceFlags, out io.Writer) error
 		_, _ = fmt.Fprintf(out, "%-48s %s\n", label, state)
 	}
 	serving := "NOT serving"
-	if daemon.Serviceable(addr) {
+	if serviceable(addr) {
 		serving = "serving"
 	}
 	_, _ = fmt.Fprintf(out, "%-48s %s\n", addr, serving)
@@ -430,15 +416,15 @@ func runServiceRecover(ctx context.Context, f *serviceFlags, out io.Writer) erro
 		return fmt.Errorf("%s is not loaded — install it first: cks mcp service install --config %s", label, dep.Config)
 	}
 
-	rec := service.Recoverer{
-		Probe:      daemon.Serviceable,
+	rec := serviceRecoverer{
+		Probe:      serviceable,
 		Restart:    func(ctx context.Context) error { return ctl.Kickstart(ctx, label) },
 		Timeout:    f.timeout,
 		Dependency: embedderDependency(dep.Env[ollamaEndpointEnv]),
-		StatePath:  service.RecoverStatePath(dep.LogDir),
+		StatePath:  recoverStatePath(dep.LogDir),
 	}
 	report, recErr := rec.Recover(ctx, dep.Instance, addr, f.force)
-	if f.quiet && report.Outcome == service.OutcomeHealthy {
+	if f.quiet && report.Outcome == outcomeHealthy {
 		return nil
 	}
 	if f.asJSON {
@@ -473,21 +459,21 @@ func runServiceWatchNetwork(ctx context.Context, f *serviceFlags, out io.Writer)
 	ctl := controller()
 	label := dep.ServerLabel()
 
-	watcher := service.LinkWatcher{
+	watcher := linkWatcher{
 		Instance: dep.Instance,
 		Port:     port,
-		Addrs:    service.HostAddrs,
-		Recoverer: service.Recoverer{
-			Probe:   daemon.Serviceable,
+		Addrs:    hostAddrs,
+		Recoverer: serviceRecoverer{
+			Probe:   serviceable,
 			Restart: func(ctx context.Context) error { return ctl.Kickstart(ctx, label) },
 			Timeout: f.timeout,
 		},
-		StatePath:       service.LinkStatePath(dep.LogDir),
+		StatePath:       linkStatePath(dep.LogDir),
 		Interval:        f.linkInterval,
 		DisconnectGrace: f.disconnectGrace,
 	}
 
-	show := func(c service.LinkChange) {
+	show := func(c linkChange) {
 		if f.asJSON {
 			enc := json.NewEncoder(out)
 			enc.SetIndent("", "  ")
@@ -506,7 +492,7 @@ func runServiceWatchNetwork(ctx context.Context, f *serviceFlags, out io.Writer)
 		}
 		return err
 	}
-	return watcher.Run(ctx, func(c service.LinkChange, err error) {
+	return watcher.Run(ctx, func(c linkChange, err error) {
 		show(c)
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "  ! %v\n", err)
@@ -516,12 +502,12 @@ func runServiceWatchNetwork(ctx context.Context, f *serviceFlags, out io.Writer)
 
 // printLinkChange renders one observation. The URL is the point of the whole
 // command, so it gets its own line rather than being folded into prose.
-func printLinkChange(out io.Writer, instance string, c service.LinkChange) {
+func printLinkChange(out io.Writer, instance string, c linkChange) {
 	_, _ = fmt.Fprintf(out, "%s [%s] %s", time.Now().Format(time.RFC3339), instance, c.State)
 	switch c.State {
-	case service.LinkDisconnected:
+	case linkDisconnected:
 		_, _ = fmt.Fprintf(out, " — off-network for %s; still publishing %s\n", c.DownFor, c.Published)
-	case service.LinkMoved:
+	case linkMoved:
 		_, _ = fmt.Fprintf(out, " — %s -> %s\n", c.Published, c.Current)
 	default:
 		if c.DownFor != "" {
@@ -542,12 +528,12 @@ func printLinkChange(out io.Writer, instance string, c service.LinkChange) {
 // rather than a failure: fixing it needs root, which this binary deliberately
 // does not ask for.
 func reportPower(ctx context.Context, out io.Writer) {
-	profile, err := service.ReadPowerProfile(ctx, service.ExecRunner{})
+	profile, err := readPowerProfile(ctx, execRunner{})
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "power policy: could not be read (%v)\n", err)
 		return
 	}
-	violations := service.Violations(profile)
+	violations := powerViolations(profile)
 	if len(violations) == 0 {
 		_, _ = fmt.Fprintln(out, "power policy: this host will not sleep")
 		return
@@ -556,5 +542,5 @@ func reportPower(ctx context.Context, out io.Writer) {
 	for _, v := range violations {
 		_, _ = fmt.Fprintf(out, "  - %s is %d, needs %d: %s\n", v.Setting, v.Got, v.Want, v.Why)
 	}
-	_, _ = fmt.Fprintf(out, "  fix with: %s\n", service.RemediationCommand(violations))
+	_, _ = fmt.Fprintf(out, "  fix with: %s\n", powerRemediationCommand(violations))
 }

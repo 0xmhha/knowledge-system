@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a host preview archive of ckg, ckv, and cks with integrity metadata.
+"""Build a host preview archive of ckg, ckv, cks, and cks-viewer with integrity metadata.
 
 This is one-host packaging, not a cross-platform release certification. Native
 runtime dependencies and third-party licenses still need target-host review.
@@ -26,7 +26,7 @@ from license_inventory import collect as collect_licenses
 
 
 ROOT = Path(__file__).resolve().parent.parent
-BINARIES = ("ckg", "ckv", "cks")
+BINARIES = ("ckg", "ckv", "cks", "cks-viewer")
 INSTALLATION_GUIDE = Path("docs/INSTALLATION.md")
 
 
@@ -66,38 +66,12 @@ def native_dependencies(binary: Path) -> list[str]:
 
 
 def supplementary_notices(module_info: str, module_cache: Path, go_root: Path):
-    """Bind the reviewed native notice recipe to source bytes, without legal approval."""
-    notices = []
-    versions = {parts[1]: parts[2] for line in module_info.splitlines()
-                if len(parts := line.strip().split()) >= 3 and parts[0] == "dep"}
-    module = "github.com/tree-sitter/go-tree-sitter"
-    if module in versions:
-        recipe_root = ROOT / "third-party-notices/tree-sitter"
-        recipe = json.loads((recipe_root / "provenance.json").read_text())
-        if versions[module] != recipe["version"] or module != recipe["module"]:
-            raise ValueError("native Tree-sitter notice recipe needs source/version review")
-        source_root = module_cache / (module + "@" + versions[module])
-        actual_sources = {str(p.relative_to(source_root)) for directory in ("src", "include")
-                          for p in (source_root / directory).rglob("*") if p.is_file() and p.suffix in (".c", ".h")}
-        if actual_sources != set(recipe["runtime_c_sources"]):
-            raise ValueError("native Tree-sitter source set differs from reviewed notice recipe")
-        for relative, expected in recipe["runtime_c_sources"].items():
-            if digest(source_root / relative) != expected:
-                raise ValueError("native Tree-sitter source differs from reviewed notice recipe: " + relative)
-        if digest(recipe_root / "LICENSE") != recipe["license_sha256"]:
-            raise ValueError("supplementary Tree-sitter notice differs from recipe")
-        for source in recipe.get("solidity_upstream_sources", []):
-            relative = source["path"].removeprefix("src/")
-            path = ROOT / "internal" / source["engine"] / "parse/solidity/binding" / relative
-            if digest(path) != source["local_sha256"]:
-                raise ValueError("local Solidity source differs from reviewed notice recipe")
-        notices.append(("tree-sitter-native-runtime-and-parser-notice", recipe_root, ["LICENSE"]))
+    """Collect Go toolchain and stdlib vendor notices for the Pure-Go root binaries."""
     # A conservative toolchain notice superset. This does not claim all vendor
     # packages are linked; the go list/source audit records the selected ones.
     go_notices = ["LICENSE"] + sorted(str(p.relative_to(go_root)) for p in
                                      (go_root / "src/vendor").rglob("LICENSE") if p.is_file())
-    notices.append(("go-toolchain-runtime-and-vendor-notices", go_root, go_notices))
-    return notices
+    return [("go-toolchain-runtime-and-vendor-notices", go_root, go_notices)]
 
 
 def package(out_dir: Path, allow_dirty: bool) -> Path:
@@ -146,7 +120,7 @@ def package(out_dir: Path, allow_dirty: bool) -> Path:
         metadata["installation_guide"] = copy_installation_guide(stage)
         policy = stage / "policies" / "sanitization_rules.yaml"
         policy.parent.mkdir()
-        shutil.copy2(ROOT / "system" / "policies" / "sanitization_rules.yaml", policy)
+        shutil.copy2(ROOT / "configs" / "sanitization_rules.yaml", policy)
         # Built-in Go build info lists modules actually linked into each
         # binary and works offline even when unused go.sum modules are absent.
         # Go prints its argument as the build-info heading. A random staging
@@ -159,9 +133,7 @@ def package(out_dir: Path, allow_dirty: bool) -> Path:
         module_cache = Path(run("go", "env", "GOMODCACHE"))
         metadata["third_party_license_inventory"] = collect_licenses(
             module_info, module_cache, stage,
-            [(name, ROOT / name) for name in (
-                "internal/graph/parse/solidity/binding",
-                "internal/vector/parse/solidity/binding")],
+            (),
             supplementary_notices(module_info, module_cache, Path(run("go", "env", "GOROOT"))))
         (stage / "manifest.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
         with archive.open("wb") as raw:

@@ -24,7 +24,7 @@ code in their own modules; this doc grows when they do.
 
 ## 1. `Chunk` — the indexable record
 
-Source: [`pkg/vector/types/chunk.go`](../../pkg/vector/types/chunk.go).
+Source: [pkg/vector](../../pkg/vector) (legacy v1 `Chunk` definition resided in v1 pkg/vector/types/chunk.go).
 
 A `Chunk` is one embeddable region: a function/method, a struct
 declaration, a markdown heading section, or the top-N-lines file
@@ -93,15 +93,14 @@ ID = sha256(file + "\n" + start_line + ":" + end_line + "\n" + content_sha256)
 ```
 
 Renaming the file changes the ID by design — rename tracking is the
-caller's responsibility. `internal/vector/build/reindex.go` handles git
-renames by mapping them to delete-old + add-new.
+caller's responsibility. In Wave 5 Pure-Go v2, incremental reindex is handled in `cks reindex` (`internal/v2build` / `internal/storage/vector`, replacing v1 reindex.go).
 
 `content_sha256` is the SHA-256 of the raw `Text` bytes, no whitespace
 normalization. Computed once via `types.ContentSHA256`.
 
 ### `InvariantRef` / `InvariantTier`
 
-Source: [`pkg/types/chunk.go::InvariantRef`, `::InvariantTier`](../../pkg/vector/types/chunk.go).
+Source: [pkg/vector](../../pkg/vector) (`InvariantRef`, `InvariantTier`).
 
 A source `Chunk` carries a list of `InvariantRef` back-pointers to the
 `ChunkInvariant` chunk(s) extracted from inside or near it. Kept small so
@@ -126,7 +125,7 @@ higher confidence; callers can filter by tier when noise tolerance is low):
 
 ## 2. `Citation` — what every hit cites
 
-Source: [`pkg/types/chunk.go::Citation`](../../pkg/vector/types/chunk.go).
+Source: [pkg/vector](../../pkg/vector) (`Citation`).
 
 | Field | JSON key | Type |
 |-------|----------|------|
@@ -142,7 +141,7 @@ CKG uses the same shape so hybrid responses merge without translation
 
 ## 3. `Manifest` — index identity
 
-Source: [`internal/manifest/manifest.go::Manifest`](../../internal/vector/manifest/manifest.go).
+Source: [internal/storage/sqlite](../../internal/storage/sqlite) (replacing v1 manifest.go).
 
 Written to `<out>/manifest.json` (atomic via tmp + rename) and mirrored
 into the `manifest` SQLite table so freshness checks can read either
@@ -167,7 +166,7 @@ without coordinating opens.
 Mismatch on Open between manifest and live `Embedder` is fatal:
 returns `ErrIndexUnavailable` (model/dim) or `ErrEmbedderMismatch`
 (reindex with different embedder) — see
-[`internal/vector/query/errors.go`](../../internal/vector/query/errors.go).
+[pkg/vector](../../pkg/vector).
 
 ### CKG ↔ CKV manifest compatibility
 
@@ -187,7 +186,7 @@ decide if the indexes are synchronized.
 
 ## 4. SQLite layout
 
-Source: [`internal/store/sqlitevec/store.go::initSchema`](../../internal/vector/store/sqlitevec/store.go).
+Source: [internal/storage/sqlite](../../internal/storage/sqlite) and [pkg/store/sqlite](../../pkg/store/sqlite) (replacing v1 sqlitevec/store.go).
 
 Two regular tables plus one sqlite-vec virtual table, all in
 `<out>/vector.db`:
@@ -255,31 +254,23 @@ Two mechanisms coexist:
    additions before the formal framework existed (`is_test`,
    `recent_prs`). Stays as-is for already-applied changes; new
    migrations should use the framework below.
-2. **Formal migration framework** (`internal/vector/store/sqlitevec/migrate.go`)
-   — versioned `.sql` files in `migrations/` are loaded via `go:embed`
-   and applied in lexical order. A `schema_migrations` table tracks
-   which versions have been applied along with the SHA-256 of their
-   source; editing an applied migration is refused.
+2. **Schema DDL & migrations** ([internal/storage/sqlite](../../internal/storage/sqlite))
+   — Pure-Go SQLite v2 schema (`graph_v2.db`, `WITHOUT ROWID`, INT8 slab storage) replaces the legacy v1 sqlite-vec migration files (`v1 internal/vector/store/sqlitevec/migrate.go`).
 
 Auto-apply policy:
 
-- Default: `Open()` applies pending migrations after `initSchema`. A
-  backup `<dbpath>.bak.<unix-ts>` is taken first.
-- Override: `CKV_DISABLE_AUTO_MIGRATE=1` switches to manual mode;
-  `Open()` returns `ErrMigrationRequired` and the operator must run
-  `ckv migrate --out PATH`.
+- Default: `Open()` initializes and upgrades the v2 schema cleanly.
+- Override: `CKV_DISABLE_AUTO_MIGRATE=1` switches to strict mode;
+  `Open()` returns `ErrMigrationRequired` (v1 legacy CLI ckv migrate was retired in Wave 5 in favor of rebuilding into unified `graph_v2.db`).
 
-CLI:
+Legacy v1 CLI (retired in Wave 5):
 
-```
-ckv migrate --out ./ckv-data            # apply pending
-ckv migrate --out ./ckv-data --status   # show applied vs pending
-ckv migrate --out ./ckv-data --dry-run  # preview without writing
-ckv migrate --out ./ckv-data --no-backup
+```text
+v1: ckv migrate --out ./ckv-data
+v2: cks build --mode=ckv --src . --db ./graph_v2.db --embedder=hash
 ```
 
-Authoring new migrations: see
-[`internal/vector/store/sqlitevec/migrations/README.md`](../../internal/vector/store/sqlitevec/migrations/README.md).
+Schema source: [internal/storage/sqlite](../../internal/storage/sqlite).
 
 ---
 
@@ -312,11 +303,11 @@ shim). No such bump has happened on CKV's 1.0 line.
 
 ## Cross-references
 
-- [`pkg/vector/types/chunk.go`](../../pkg/vector/types/chunk.go) — `Chunk`, `Citation`,
+- [pkg/vector](../../pkg/vector) — `Chunk`, `Citation`,
   `ChunkID`, `ContentSHA256`
-- [`internal/vector/manifest/manifest.go`](../../internal/vector/manifest/manifest.go) — `Manifest`
-- [`internal/vector/store/sqlitevec/store.go`](../../internal/vector/store/sqlitevec/store.go) — DDL + migrations
-- [`internal/vector/query/errors.go`](../../internal/vector/query/errors.go) — error model
+- [internal/storage/sqlite](../../internal/storage/sqlite) — Pure-Go v2 DDL & schema
+- [pkg/store/sqlite](../../pkg/store/sqlite) — read-only SQLite store adapters
+- [internal/storage/vector](../../internal/storage/vector) — hybrid search & constraint bridge
 - [`plan-S1-ckv.md §4`](https://github.com/0xmhha/knowledge-system/blob/9a39718807ed25a0add30405f7cd1f1ebff4a629/docs/vector/archive/plan-S1-ckv.md) — original schema design
   notes (predates some additive changes)
 - [`ADR-001`](https://github.com/0xmhha/knowledge-system/blob/9a39718807ed25a0add30405f7cd1f1ebff4a629/docs/vector/adr/001-sqlite-vec-storage.md) — *why* sqlite-vec

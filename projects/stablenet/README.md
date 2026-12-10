@@ -8,15 +8,15 @@ this repository. This pack carries curated or generated project inputs. Each sou
 
 | Path | What | Consumed by |
 |---|---|---|
-| `policies/graph.yaml` | governance policy (invariants, lock discipline, quorum rules) | `ckg build --policy-file` → `governed_by` edges |
-| `policies/vector.yaml` | chunk categorization by path + watch-outs | `ckv build --policy` |
+| `policies/graph.yaml` | governance policy (invariants, lock discipline, quorum rules) | `cks build --mode=ckg` → `governed_by` edges |
+| `policies/vector.yaml` | chunk categorization by path + watch-outs | `cks build --mode=ckv` |
 | `domain-knowledge/` | master domain-knowledge entries (source of truth; `domain-sync` derives the engine views, `domain-export` renders the corpus) | system domain tools |
 | `eval/graph/` | graph evaluation harness: tasks, ground truth, reports | pack-local harness; [current graph evaluation](../../docs/graph/EVAL.md) |
-| `eval/graph-keyword/` | keyword-retrieval fixtures + results | `ckg eval-retrieval` |
+| `eval/graph-keyword/` | keyword-retrieval fixtures + results | `go test ./eval/golden` |
 | `validate/` | Go tests that load this pack's data through the engine loaders | `go test ./projects/...` |
 | `scripts/` | dataset build helpers carrying stablenet parameters | operators |
 | `setup.yaml` | dataset build parameters for `cks setup --config` | `cks setup` |
-| `filelist.yaml` | build profile (build roots, build options, extra packages/globs) | `ckg scope` → `build-scope.json` → `ckg build --scope` |
+| `filelist.yaml` | build profile (build roots, build options, extra packages/globs) | `cks filelist` → `cks build` |
 | `mcp.yaml.example` | fused-server config template — copy to `mcp.yaml` (gitignored; endpoints stay out of git) and fill deployment values | `cks mcp --config` |
 | `generated/` (untracked) | derived outputs (domain corpus, engine policy views) — rebuild with the domain tools | build outputs |
 

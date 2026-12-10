@@ -49,4 +49,4 @@ APPROVE/REVISE/REJECT 칸은 모두 비어 있다. 실제 검토 후 `cks domain
 
 ## 검증 증거와 한계
 
-[N-13 DEV 증거](../../system/eval/b0-knowledge-system/refactoring-n13-2026-10-06/manifest.json): 무팩 누출 RED→GREEN,8매핑·필터·앵커·빈queue·구팩 호환, 잘못된 pin/의존/type/출처/경로/자료 거부, 기존 출력 보호, 실제 Darwin ARM64 CLI 비교와 관련 race. 이 검증은 새 FINAL 검색 품질이나 실제 사람/운영 승인을 대신하지 않는다.
+archived v1 N-13 DEV 증거(`refactoring-n13-2026-10-06/manifest.json`): 무팩 누출 RED→GREEN,8매핑·필터·앵커·빈queue·구팩 호환, 잘못된 pin/의존/type/출처/경로/자료 거부, 기존 출력 보호, 실제 Darwin ARM64 CLI 비교와 관련 race. 이 검증은 새 FINAL 검색 품질이나 실제 사람/운영 승인을 대신하지 않는다.

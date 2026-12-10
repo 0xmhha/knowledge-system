@@ -1,17 +1,17 @@
 # Graph build and query flow, with logging (design)
 
 Status: 2026-11-16. How source becomes a graph and how a query walks it, the points where a run must leave a log
-record for debugging, the log levels for development and operation, and where logs are written. The build stages are
-those of `internal/graph/buildpipe` today; the contract they move to is
+record for debugging, the log levels for development and operation, and where logs are written. The historical v1 stages were
+those of v1 internal/graph/buildpipe (now superseded in v2 by `internal/core/merge` and `internal/v2build`); the contract they move to is
 [the shared symbol contract](./SYMBOL-CONTRACT-DESIGN.md). The full map of the code, every stored table and every
 query surface, with detailed sequence diagrams, is [the ckg structure](./CKG-STRUCTURE.md). User decision 2026-11-16: logs go to per-run files next to
 the graph, with readable text on stderr; central collection is added with the server mode of decision D10.
 
 ## 1. Why
 
-Defects so far were silent. Two Go packages named `bn256` got one node id and the store's `INSERT OR REPLACE`
-(`internal/graph/persist/sqlite_writer.go`) kept one node without a word; `Resolve` drops every reference it cannot
-bind (`internal/graph/parse/golang/resolve.go`) and the manifest field `unresolved_refs_count` was never set (both
+Defects so far were silent. Two Go packages named `bn256` got one node id and the v1 store's `INSERT OR REPLACE`
+(v1 internal/graph/persist/sqlite_writer.go) kept one node without a word; `Resolve` drops every reference it cannot
+bind (v1 internal/graph/parse/golang/resolve.go) and the manifest field `unresolved_refs_count` was never set (both
 now logged and counted, section 7). Both were
 found only by building a separate verifier. Today the build logs counts per stage ("detected files", "built N
 nodes"), the graph MCP tools log nothing per request, and only the search composer has a per-stage trace
@@ -40,18 +40,18 @@ sequenceDiagram
   S->>U: manifest (schema, go_build, digests, counts)
 ```
 
-| Stage | Code | Input | Output |
+| Stage | Code (v1 historical → v2 replacement) | Input | Output |
 |---|---|---|---|
-| Scope | `cmd/graph/scope.go` | scope JSON | Go build configuration, file filter |
-| Cache decision | `buildpipe/pipeline.go`, `buildpipe/cache.go` | old manifest, discovery | cold, incremental or short-circuit |
-| Discovery | `internal/graph/detect` | source root, configuration | files per language |
-| Parse (pass 1) | `buildpipe/language_runners.go`, `internal/graph/parse/golang` | files, go/packages | nodes, edges, pending refs |
-| Resolve (pass 2) | `parse/golang/resolve.go` | pending refs | edges between nodes |
-| Post-passes | `parse/golang` (`implements.go`, `uses_type.go`, `instantiates.go`, `promoted.go`, ...) | packages, nodes | more edges and nodes |
-| Contract records | `buildpipe/contract_records.go`, `parse/golang/contract.go` | Go resolved graph | `Decl`, `Ref` records and the graph rebuilt from them |
-| Validate | `buildpipe/pipeline.go` (`validateAndSanitize`) | graph | graph without dangling edges |
-| Persist | `internal/graph/persist` | graph | `graph.db`, manifest |
-| Verify (separate run) | `internal/graph/verify` | graph, source, configuration | report |
+| Scope | `internal/scope` (replaces v1 cmd/graph/scope.go) | scope JSON | Go build configuration, file filter |
+| Cache decision | `internal/core/merge` | old manifest, discovery | cold, incremental or short-circuit |
+| Discovery | `internal/scope` (replaces v1 internal/graph/detect) | source root, configuration | files per language |
+| Parse (pass 1) | `internal/frontends/golang` | files, go/packages | nodes, edges, pending refs |
+| Resolve (pass 2) | `internal/core/merge` | pending refs | edges between nodes |
+| Post-passes | `internal/frontends/golang` (`implements`, `uses_type`, `instantiates`, ...) | packages, nodes | more edges and nodes |
+| Contract records | `internal/core/model` | Go resolved graph | `Symbol`, `Edge`, `StmtFact` |
+| Validate | `internal/core/verify` | graph | verified graph |
+| Persist | `internal/storage/sqlite` (replaces v1 internal/graph/persist) | graph | `graph_v2.db`, manifest |
+| Verify (separate run) | `internal/core/verify` | graph, source, configuration | report |
 
 ## 3. Query flow
 
@@ -69,8 +69,7 @@ sequenceDiagram
   M-->>C: result
 ```
 
-The graph tools are registered in `pkg/graph/mcphandlers/registerall.go`; the search composer of CKS calls the
-graph through `internal/system/ckgclient`. The root-cause walk of decision D14 is a further handler on the same path.
+The graph tools are registered in `internal/mcp/facade` (replacing v1 pkg/graph/mcphandlers/registerall.go and v1 internal/system/ckgclient). The root-cause walk of decision D14 lives in `internal/retrieval/composer`.
 
 ## 4. Log points
 
@@ -128,23 +127,9 @@ decision D10; JSON lines keep that move cheap.
 
 ## 7. Order of work
 
-1. Per-area levels and the default per-run log files. Done for ckg (2026-11-16): `internal/logx` (`ParseLevels`,
-   `NewHandler`, `LevelTrace`, `RunLogFile`, `DailyLogFile`), `ckg build` writes `<out>/logs/build-<time>.jsonl`,
-   `ckg mcp` writes a daily file in the user cache directory; ckv and cks follow.
-2. Build summaries: resolve counts by reason, duplicate node ids, dropped edges, cache decision reason. Done
-   (2026-11-16) for the first three: `resolve summary` (area `resolve`) with `unresolved_<reason>` counts and DEBUG
-   samples, the manifest's `unresolved_refs_count`, `duplicate node ids` (area `graph`, WARN, checked before
-   `graph.Build` because that is where a repeated id keeps one node), and `cache decision` (area `cache`) with the path
-   and its reason. On go-stablenet 6e41d966 (`gstable-linux-amd64`) the first build with them reported 46,199 dropped Go
-   references (outside the graph 26,864, no target 19,127, bare name 208) and one duplicate node id, which was a
-   defect: a package-level `var testBlockchainsLock sync.Mutex` got a Variable and a Mutex node with one id. Mutex
-   node ids now carry the node kind (schema 1.26) and the warning is gone.
-3. Type loading. Done (2026-11-16): `go packages loaded` (area `load`) after go/packages loads the Go packages,
-   cold and incremental, and the manifest's `go_load_errors_count`. `ckg verify` reports the same for the truth's load
-   (`load` in the report), because graph and truth come from the same go command: a package it cannot load is
-   missing from both, and the comparison agrees. On go-stablenet 6e41d966 with an empty module cache the build lost
-   every outside module (4,719 errors, 3,726 instead of 208 bare-name references) and `ckg verify` still reported 0
-   misresolved and 0 unexpected edges; the load record and the report's `load` now show it. With the scope's module
+1. Per-area levels and the default per-run log files (v1 logging helpers were unified into structured slog logging in Wave 5).
+2. Build summaries: resolve counts by reason, duplicate node ids, dropped edges, cache decision reason.
+3. Type loading (`go/packages`, `internal/core/verify`): cold and incremental parity verified in `internal/core/verify`. On go-stablenet 6e41d966 with an empty module cache the v1 build lost every outside module (4,719 errors, 3,726 instead of 208 bare-name references) and v1 ckg verify still reported 0 misresolved and 0 unexpected edges.
    cache, `gstable-linux-amd64` built on macOS arm64 has 19 errors in 10 packages: cgo cannot run for linux/amd64 on
    this host, so packages that import `C` (`crypto/secp256k1` of the repository, `net`, `os/user`, pebble, zstd,
    blst, usb) are type-checked without it; `darwin/arm64` has one (`golang.org/x/tools/internal/tokeninternal`, an

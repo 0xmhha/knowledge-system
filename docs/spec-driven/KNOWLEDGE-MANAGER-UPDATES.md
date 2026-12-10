@@ -79,7 +79,7 @@ configured gate를 통과하기 전 활성화하지 않는다. source/model/기�
 
 KM-04.1 완료: 명시 정책·수동/정기/변경 polling·clock skew/놓친 일정 합치기·등록/프로젝트/명시 corpus 범위·재시도 상한·required gate와 held/게시 성공 계약을27개 반례로 검증했다. 문서 없는 source의 자동 관찰 입력과 사람의 의미 검토를 분리하고 변경된 verified 지식의 무조건 승계를 금지했다. 이 단계는 설계/정책 판정이며 scheduler 실행·자동 DB 갱신 완료가 아니다. build/fmt/vet/lint·문서132개·증거 보호10개를 통과했다. Go/의존/fixture byte가 C와 같아3,820통과·18skip 및 race810통과·2skip의 committed 원자료를 참조했으며 새 Go 실행으로 세지 않는다.
 
-[정책 계약 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-04-contract/manifest.json)을 따른다. 전체13/28·기능3/7이다. 다음은 KM-04.2의 변경/삭제/no-op·자동 관찰 입력 구현이다. 남은15개는 KM-04.2–4, KM-05.1–4, KM-06.1–4, OE-01.1–4이며 정책 생성기·운영/독립 수용9개·선택 후속12개는 별도로 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋하며 계속한다.
+archived v1 정책 계약 packet(`km-04-contract/manifest.json`)을 기록했다. 전체13/28·기능3/7이다. 다음은 KM-04.2의 변경/삭제/no-op·자동 관찰 입력 구현이다. 남은15개는 KM-04.2–4, KM-05.1–4, KM-06.1–4, OE-01.1–4이며 정책 생성기·운영/독립 수용9개·선택 후속12개는 별도로 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋하며 계속한다.
 
 
 ## 변경·자동 관찰 입력 사용
@@ -104,7 +104,7 @@ prepare-update는 선택 원문의 immutable 관찰 입력을 만들고 변경�
 
 KM-04.2 완료: 자동 관찰 입력·선택 파일의 추가/수정/삭제·same-byte rename 후보·명시 knowledge/ontology 원문·제공 기록·검토 stale/no-op pin을 구현했다. 사용자 source에 문서를 쓰거나 review/human_response를 만들지 않고 native knowledge init/validate/lock/validate를 수행한다. 정책27·입력32·기존 manager103의162개와 실제 공개 MCP16항목·4개 held DB·82호출·11연결 EOF0·증거 보호14개를 검증했다. 실제 두 번 변경·삭제 후 최신 원문/인용과 이전 snapshot/타 프로젝트 DB 보존, 실제 inspect/status/reader가 있는 무변경 판정을 확인했다. 메타데이터/input equality만으로 DB no-op을 승인하지 않는다. 이 실행은 수동 검증이며 주기 worker 검증이 아니다. build/fmt/vet/lint·문서132개를 통과했고 Go1256개·의존/fixture byte가 C와 같아 원래3,820통과/18skip·race810통과/2skip을 참조했다. 새 Go 실행으로 세지 않는다.
 
-[관찰 입력 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-04-inputs/manifest.json)을 따른다. 전체14/28·기능3/7이며 다음은 KM-04.3의 durable intent·한 writer·재시작/retry·실제 worker와 gated 전환이다. 남은14개는 KM-04.3–4, KM-05.1–4, KM-06.1–4, OE-01.1–4다. 정책 생성기·운영/독립 수용9개·선택 후속12개는 별도 유지하며 멈추라는 요청 전까지 단계별 서명 커밋으로 계속한다.
+archived v1 관찰 입력 packet(`km-04-inputs/manifest.json`)을 기록했다. 전체14/28·기능3/7이며 다음은 KM-04.3의 durable intent·한 writer·재시작/retry·실제 worker와 gated 전환이다. 남은14개는 KM-04.3–4, KM-05.1–4, KM-06.1–4, OE-01.1–4다. 정책 생성기·운영/독립 수용9개·선택 후속12개는 별도 유지하며 멈추라는 요청 전까지 단계별 서명 커밋으로 계속한다.
 
 
 ## KM-04.3의 A/B/C 실행 구분
@@ -124,7 +124,7 @@ KM-04.3 A 원문 전환 전 확인 완료: operator profile의 선택적 source_
 
 처음에는 원문 probe가 native 접수 중의 아직 root owner가 없는 소유 journal과 충돌했다. 원문 전용 probe만 읽기 확인과 DB 소유 검증을 분리했고 기본 등록·doctor·prepare·DB 쓰기의 소유 검증은 유지했다. Native 오류의 실제 structuredContent를 읽도록 검증기도 수정했다. 최초 race의 기존 deadline 시험1회 late-writer 실패는5회 반복에서 재현되지 않았다. timer callback 도착만 가정하지 않도록 exec 직전/직후 절대 시각 확인을 보강하고 과거 deadline 거부 시험을 추가했다. 두 경계를 각각5회 확인한 뒤 최종 전체·race를 순차 실행해 실패0을 확인했다. 최초 실패의 단일 원인을 입증했다고 주장하지 않으며 initial-failures의 원자료를 보존한다.
 
-[원문 확인 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-04-source-check/manifest.json)을 따른다. 현재 소스1,707입력=Go1,258+기타449이며 승인5개는 보존했다. 직전2c03322f의 입력 검증을 동결 snapshot에서 별도 확인했다. A는 native 원문 검사 범위다. KM-04.3의 B durable worker/일정/중복/retry와 C 중단/복구 연결, KM-04.4 실제 주기 실행은 남는다. 전체14/28·기능3/7을 유지한다. 남은14개는 KM-04.3–4, KM-05.1–4, KM-06.1–4, OE-01.1–4이며 정책 생성기·운영/독립 수용9개·선택 후속12개는 별도로 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋하며 다음 B를 진행한다.
+archived v1 원문 확인 packet(`km-04-source-check/manifest.json`)을 기록했다. 현재 소스1,707입력=Go1,258+기타449이며 승인5개는 보존했다. 직전2c03322f의 입력 검증을 동결 snapshot에서 별도 확인했다. A는 native 원문 검사 범위다. KM-04.3의 B durable worker/일정/중복/retry와 C 중단/복구 연결, KM-04.4 실제 주기 실행은 남는다. 전체14/28·기능3/7을 유지한다. 남은14개는 KM-04.3–4, KM-05.1–4, KM-06.1–4, OE-01.1–4이며 정책 생성기·운영/독립 수용9개·선택 후속12개는 별도로 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋하며 다음 B를 진행한다.
 
 
 ## KM-04.3 B1 상태 저장과 설정
@@ -149,7 +149,7 @@ python3 plugins/knowledge-manager/scripts/manager.py update-status \
 
 실제 별도 프로세스에서 intent를 저장하고 SIGKILL한 뒤10개 항목으로 byte 보존·writer lease 해제·원래 intent 복구·이후 source 변경과의 분리·미확정 상태의 reviewed launcher 차단을 확인했다. CLI3회·native inspect1회/EOF0이며 native build/replay는0회로 별도 기록한다.
 
-[상태 기반 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-04-state/manifest.json)을 따른다. Go1258개·빌드/의존/fixture byte를 A와 대조해 기존3862사례(3844통과18skip)·race836(834통과2skip)을 참조하고 새 Go 실행으로 세지 않는다. 직전 A는 동결 Git snapshot에서 증거 보호14개를 재검증했다.
+archived v1 상태 기반 packet(`km-04-state/manifest.json`)을 기록했다. Go1258개·빌드/의존/fixture byte를 A와 대조해 기존3862사례(3844통과18skip)·race836(834통과2skip)을 참조하고 새 Go 실행으로 세지 않는다. 직전 A는 동결 Git snapshot에서 증거 보호14개를 재검증했다.
 
 전체14/28·기능3/7을 유지한다. 다음은 B2 실제 worker·주기/change polling·exact replay와 reader 연결이고 C 실제 강제 종료/복구 및 KM-04.4 연속 주기 검증이 남는다. 남은14개는 KM-04.3–4, KM-05.1–4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
 
@@ -176,7 +176,7 @@ worker의 시간 상한은 bounded 수집/RPC 단계 사이에 확인하고 know
 
 초기 worker20개 중2개는 기본 integrity probe의 일반 질문에서 특정 Value 원문을 기대해 실패했다. 기본 probe와 명시적인 Value 원문 조회를 분리하고 실제 body/citation을 재검증했다. 초기 실패 로그를 보존하며 원문 내용 검증을 제거하거나 구축 metadata만으로 통과시키지 않았다. 최종23개는 이 경계에 refusal 상한·CLI 보고·수집 전 budget을 더한 결과다.
 
-[실제 foreground packet](../../system/eval/knowledge-roadmap-2026-10-15/km-04-worker/manifest.json)을 따른다. native RPC 관찰은 실제 Native.request 반환을 기록한 것이며 raw stdio 전송을 별도로 녹화했다는 주장은 하지 않는다. mock embedding 결과는 품질/온톨로지 효과나 독립 수용이 아니다.
+archived v1 실제 foreground packet(`km-04-worker/manifest.json`)을 기록했다. native RPC 관찰은 실제 Native.request 반환을 기록한 것이며 raw stdio 전송을 별도로 녹화했다는 주장은 하지 않는다. mock embedding 결과는 품질/온톨로지 효과나 독립 수용이 아니다.
 
 전체14/28·기능3/7은 유지한다. 다음은 C 실제 foreground worker host 중단/SIGKILL·재시작·기한/잔여 child·MCP host와의 운영 연결이다. 그 다음 KM-04.4의 실제 지속 periodic/change와 두 번 변경·삭제/no-op·실패 복구·다른 프로젝트 불변을 종합 검증한다. 남은14개는 KM-04.3–4, KM-05.1–4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
 
@@ -185,7 +185,7 @@ worker의 시간 상한은 bounded 수집/RPC 단계 사이에 확인하고 know
 
 KM-04.3 C1 실제 foreground 프로세스 중단 검증 완료: 실제 CLI worker의 SIGTERM·SIGKILL·시간 상한3경로를21항목/CLI10회로 검증했다. 지연 중인 실제 native graph를 중단하고 원래 current·intent를 보존하며, native/graph가 실행 중이 아님을 확인하고 예정된8초 지연 쓰기 시점 이후까지 늦은 쓰기가 없음을 관찰했다. 재시작 시 원래 job의 terminal canceled/activated=false를 먼저 조회하고, 같은 input/cycle의 attempt2·새 key/version으로3건 모두 정상 게시/원문 조회에 복구했다. parent 종료 뒤 native 자식의 exit code는 직접 관측할 수 없어0으로 표시하지 않았다. 이는 실제 CLI 프로세스/자식 정리 증거이며 MCP 갱신 운영 연결과 지속 schedule 검증은 별도다. 반복 검증에서 SIGTERM이 상태 저장 중 도착하면 마지막 확인 메모리와 디스크 상태가 다를 수 있는 경계를 발견했다. 자식 종료/intent 보존 후에도 추가 write를 금지하고 last_confirmed_in_process_state·disk_state_requires_reconciliation·closed_requires_persistence_reconciliation을 명시하도록 보완했다. 실제 native 접수 뒤 fsync 중 신호를 재현하는1개를 포함해 Python248개를 새로 검증했다.
 
-[프로세스 중단 packet](../../system/eval/knowledge-roadmap-2026-10-16/km-04-worker-host/manifest.json)을 따른다. controlled graph wrapper는 실제 엔진을 실행하되 해당3회만8초 지연 후의 쓰기를 예약한다. 시험은 소유 Popen worker만 종료하며, 기록된 PID에는 ps로 상태만 조회하고 재사용/복구된 PID를 kill하지 않는다. native guardian/EOF가 소유 graph를 정리해야 통과한다. 성공 판정은 signal 전송이나 parent exit가 아니라 실제 process 상태·늦은 쓰기 부재·current 보존·원래 native job terminal 상태·재시도 게시/reader를 결합한다.
+archived v1 프로세스 중단 packet(`km-04-worker-host/manifest.json`)을 기록했다. controlled graph wrapper는 실제 엔진을 실행하되 해당3회만8초 지연 후의 쓰기를 예약한다. 시험은 소유 Popen worker만 종료하며, 기록된 PID에는 ps로 상태만 조회하고 재사용/복구된 PID를 kill하지 않는다. native guardian/EOF가 소유 graph를 정리해야 통과한다. 성공 판정은 signal 전송이나 parent exit가 아니라 실제 process 상태·늦은 쓰기 부재·current 보존·원래 native job terminal 상태·재시도 게시/reader를 결합한다.
 
 정상 SIGTERM/시간 상한의 worker 결과는 stopped+pending으로 남기고 canceled 성공으로 추정하지 않았다. SIGKILL은 실제-9이며 manager의 원래 intent를 유지했다. 회복 단계는 원래 job을 canceled로 확인하는 실행과 실제 retry 게시 실행을 분리했다. 늦은 쓰기 관찰은 각 wrapper 시작 후9초까지이며 영구적인 PID 신원/모든 미래 쓰기 불가를 주장하지 않는다. source는 의도한 fixture 변경 외에 문서/semantic review를 받지 않았다.
 
@@ -225,7 +225,7 @@ worker stdin은 owner 채널이며 이 옵션은 일반 standalone 실행에 강
 
 오래 실행 중 Python code byte가 바뀌면 새 작업/조회 실행을 거부하고 기존 owned cleanup과 pending 보존을 수행한다. package 갱신은 재시작 후 원래 요청을 조정하는 방식이다. status는 봉인된 disk의 해당 시점 관찰이며 현재 serving/실제 query 성공을 추정하지 않는다. child의 마지막 확인 memory/저장 불확실성 보고도 구분한다. 전역 OS scheduler/다른 저장소 설치는 하지 않는다.
 
-[갱신 MCP packet](../../system/eval/knowledge-roadmap-2026-10-16/km-04-updates-MCP/manifest.json)을 따른다. C2의 실제 한 session 변경과 periodic restart는 KM-04.3 통합 증거다. KM-04.4의 명시 change trigger·확장 삭제/회수·실패 복구·타 프로젝트 동시 보존 최종 시나리오는 별도로 남겨 이 packet만으로 KM-04 또는 전체 평가를 완료 처리하지 않는다.
+archived v1 갱신 MCP packet(`km-04-updates-MCP/manifest.json`)을 기록했다. C2의 실제 한 session 변경과 periodic restart는 KM-04.3 통합 증거다. KM-04.4의 명시 change trigger·확장 삭제/회수·실패 복구·타 프로젝트 동시 보존 최종 시나리오는 별도로 남겨 이 packet만으로 KM-04 또는 전체 평가를 완료 처리하지 않는다.
 
 전체15/28·기능3/7이다. 다음은 KM-04.4의 지속 periodic/change·두 번 변경·삭제/no-op·실패/복구·이전 snapshot과 다른 프로젝트 보존을 통합 확인하는 단계다. 남은13개는 KM-04.4, KM-05.1–4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도로 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
 
@@ -245,6 +245,6 @@ C2 증거 대조에서는 시험 observer가 실제 policy template 객체를 �
 
 KM-04.4 완료: 실제 두 프로젝트에서20항목·MCP221호출·정상 EOF2개를 검증했다. A는 periodic/change로7→8→9→10을 게시하고 문서·명시 ontology 원자료 root 삭제와 제공 메모 교체를 반영했다. 실제 graph 실패1건은 current/마지막 성공을 보존했고 같은 입력의 연결된 attempt2가 복구했다. no-op은 중복 job을 만들지 않았고 v1 코드/삭제된 자료의 당시 인용을 계속 조회했다. 동명 module/Value를 가진 B의 DB 전체 파일 hash·current·실제 본문/인용은 불변이었다. 비공개 자료 제외·자동 의미/사람 검토 미생성도 확인했다. 이는 mock embedding의 실제 lifecycle 검증이며 검색 품질·온톨로지 효과·독립 수용은 별도다.
 
-[원자료 packet](../../system/eval/knowledge-roadmap-2026-10-16/km-04-periodic/manifest.json)을 따른다. 기존 Python268개와 Go3862(3844통과18skip)·race836(834통과2skip)은 소스 byte가 같음을 확인하여 동결 증거를 참조하며 새 실행으로 세지 않는다. 초기 단독 대문자 식별자 질문은 본문0개였고 일반 자연어 질의에는 같은 원자료가 나타났다. 실패 조회/추가 진단을 보존하고 OE-01의 질의 해석·재현율 후보로 이관하며 개선 완료로 세지 않는다.
+archived v1 원자료 packet(`km-04-periodic/manifest.json`)을 기록했다. 기존 Python268개와 Go3862(3844통과18skip)·race836(834통과2skip)은 소스 byte가 같음을 확인하여 동결 증거를 참조하며 새 실행으로 세지 않는다. 초기 단독 대문자 식별자 질문은 본문0개였고 일반 자연어 질의에는 같은 원자료가 나타났다. 실패 조회/추가 진단을 보존하고 OE-01의 질의 해석·재현율 후보로 이관하며 개선 완료로 세지 않는다.
 
 전체16/28·기능4/7 완료다. 다음은 KM-05.1의 산업 개념·정의·별칭·포함/제외·비교 축 설계다. 남은12개는 KM-05.1–4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도로 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋하며 계속한다.

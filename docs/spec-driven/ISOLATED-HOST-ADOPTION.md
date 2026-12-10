@@ -1,6 +1,6 @@
 # 소비자 후보 채택과 격리 host 연결 검증
 
-2026-10-15. 사용자는 coding-agent·ChainBench 후보 채택과 격리 host 연결 검증을 요청했고, 후속 질문에서 로컬 연결 검증부터 진행하도록 선택했다. 이번 채택은 **owned local session** 범위다. 독립 검토, 상위 저장소 게시, 생산 설치나 전체 에이전트 흐름의 수용을 뜻하지 않는다. [manifest](../../system/eval/operational-preparation-2026-10-15/isolated-host/manifest.json)에 원자료를 기록했으며 [운영 원장](./OPERATIONAL-ACCEPTANCE-PROGRESS.json)의9개 운영·품질·독립 수용은 미실행이다.
+2026-10-15. 사용자는 coding-agent·ChainBench 후보 채택과 격리 host 연결 검증을 요청했고, 후속 질문에서 로컬 연결 검증부터 진행하도록 선택했다. 이번 채택은 **owned local session** 범위다. 독립 검토, 상위 저장소 게시, 생산 설치나 전체 에이전트 흐름의 수용을 뜻하지 않는다. archived v1 `isolated-host/manifest.json`에 원자료를 기록했으며 [운영 원장](./OPERATIONAL-ACCEPTANCE-PROGRESS.json)의9개 운영·품질·독립 수용은 미실행이다.
 
 ## 채택한 정확한 버전
 
@@ -40,7 +40,7 @@ API는 로컬 스크립트 응답기가 제공하며 실제 provider 인증·모
 
 [probe](../../scripts/operational-host-probe.py)는 --root·--case·--attempt·--claude를 받는다. root에 위 source와 binary를 먼저 복구하고 attempt는 새 디렉터리 이름을 사용한다. 로컬 fixture용이며 실제 모델 pilot launcher가 아니다. --assess는 동결 기록만 읽는다. verifier 단위 시험8개가 hook 누락·잘못된 alias·CLI0 가짜 완료·Stop 반복·강제kill·bypass 등을 검증한다.
 
-[증분 bundle](../../system/eval/operational-preparation-2026-10-15/isolated-host/coding-agent-context.bundle)은 b6e2abdc를 요구한다. [기존 복구 설명](./EVIDENCE-RECOVERY.md)과 [coding-agent 종료 후보](../../system/eval/operational-preparation-2026-10-15/coding-agent-exit/manifest.json)의 lineage로 부모를 복원한다. 새 clone에서 bundle을 fetch하여 b7e7868의 commit/tree와367개 파일을 검증했다. ChainBench는 [기존 bundle](../../system/eval/operational-preparation-2026-10-15/chainbench-stdio/manifest.json)을 유지한다. runner·source 파일 hash·원자료·검사 결과를 이번 manifest에 결속했다.
+증분 bundle(archived v1 `coding-agent-context.bundle`)은 b6e2abdc를 요구한다. [기존 복구 설명](./EVIDENCE-RECOVERY.md)과 archived v1 `coding-agent-exit/manifest.json`의 lineage로 부모를 복원한다. 새 clone에서 bundle을 fetch하여 b7e7868의 commit/tree와367개 파일을 검증했다. ChainBench는 archived v1 `chainbench-stdio/manifest.json`을 유지한다. runner·source 파일 hash·원자료·검사 결과를 이번 manifest에 결속했다.
 
 회수는 이 owned profile 사용을 멈추거나 별도 세션에서 기존 source를 로드하는 범위다. 개인 설정·다른 source checkout·생산 포인터는 변경하지 않는다. 외부push/PR·global 설치는 이번 채택에 포함하지 않는다.
 

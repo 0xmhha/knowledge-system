@@ -8,7 +8,7 @@
 
 ## 온톨로지 관측
 
-보관된 WBFT off/on 실측은13질문, arm별 warmup2·검색5·warm20·cold0으로702응답/351쌍이다. 같은 소스·데이터셋·스냅샷·실제 BGE-M3 digest/native1024·질문·설정을 사용했다. 반복을 독립 표본으로 세지 않는다. [요약](../../system/eval/b0-knowledge-system/ontology-o04-completion-2026-10-13/result-summary.json)과 [판정](../../system/eval/b0-knowledge-system/ontology-o04-completion-2026-10-13/final-verdict.json)에 당시 binary·모델·입력·원자료 좌표가 있다.
+보관된 WBFT off/on 실측은13질문, arm별 warmup2·검색5·warm20·cold0으로702응답/351쌍이다. 같은 소스·데이터셋·스냅샷·실제 BGE-M3 digest/native1024·질문·설정을 사용했다. 반복을 독립 표본으로 세지 않는다. archived v1 요약(`ontology-o04-completion-2026-10-13/result-summary.json`)과 판정(`final-verdict.json`)에 당시 binary·모델·입력·원자료 좌표를 기록했다(Wave 5에서 legacy eval 트리는 제거됨).
 
 | 관측 | off | on |
 |---|---:|---:|

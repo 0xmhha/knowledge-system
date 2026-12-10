@@ -106,15 +106,22 @@ func isAllowedLoopbackOrigin(rawOrigin string) bool {
 	return IsLoopbackHost(u.Host)
 }
 
+// ApplySecurityHeaders enforces strict browser-hardening response headers on h.
+func ApplySecurityHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	h.Set("Content-Security-Policy", contentSecurityPolicy)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+}
+
 // SecurityHeaders attaches strict browser-hardening response headers to every
 // HTTP response.
 func SecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("Content-Security-Policy", contentSecurityPolicy)
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("X-Frame-Options", "DENY")
-		h.Set("Referrer-Policy", "no-referrer")
+		ApplySecurityHeaders(w.Header())
 		if next != nil {
 			next.ServeHTTP(w, r)
 		}

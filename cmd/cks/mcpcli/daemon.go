@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/system/daemon"
-	"github.com/0xmhha/knowledge-system/internal/system/netutil"
 	flag "github.com/spf13/pflag"
 )
 
@@ -58,7 +56,7 @@ func runDaemon(args []string, stdout io.Writer) error {
 	// address this level resolved is handed down whole, so the address the
 	// supervisor records — the one `status`, `reload` and the printed URL all
 	// use — is provably the address the child binds.
-	sup := &daemon.Supervisor{RunDir: *runDir, Binary: self, Args: func(name, config, addr string) []string {
+	sup := &supervisor{RunDir: *runDir, Binary: self, Args: func(name, config, addr string) []string {
 		a := []string{"mcp", "--config", config, "--name", name}
 		if addr != "" {
 			a = append(a, "--http-addr", addr)
@@ -78,7 +76,7 @@ func runDaemon(args []string, stdout io.Writer) error {
 
 	switch sub {
 	case "up":
-		reg, err := daemon.LoadRegistry(*registry)
+		reg, err := loadDaemonRegistry(*registry)
 		if err != nil {
 			return err
 		}
@@ -87,10 +85,10 @@ func runDaemon(args []string, stdout io.Writer) error {
 		}
 		started, err := sup.Up(reg, nil)
 		for _, st := range started {
-			url := netutil.AdvertiseHostPort(st.Addr)
+			url := advertiseHostPort(st.Addr)
 			state := "running"
 			if *wait && st.Running {
-				if daemon.WaitReady(st.Addr, *waitTimeout, 500*time.Millisecond) {
+				if waitReady(st.Addr, *waitTimeout, 500*time.Millisecond) {
 					state = "ready"
 				} else {
 					state = fmt.Sprintf("running but NOT serviceable after %s", *waitTimeout)
@@ -103,7 +101,7 @@ func runDaemon(args []string, stdout io.Writer) error {
 		}
 		return err
 	case "down":
-		reg, err := daemon.LoadRegistry(*registry)
+		reg, err := loadDaemonRegistry(*registry)
 		if err != nil {
 			return err
 		}
@@ -113,7 +111,7 @@ func runDaemon(args []string, stdout io.Writer) error {
 		_, _ = fmt.Fprintf(stdout, "stopped %d instance(s) from %s\n", len(reg.Instances), *registry)
 		return nil
 	case "reload":
-		reg, err := daemon.LoadRegistry(*registry)
+		reg, err := loadDaemonRegistry(*registry)
 		if err != nil {
 			return err
 		}
@@ -204,7 +202,7 @@ func addrForPort(configuredAddr, port string) (string, error) {
 // one on the registry's default bind, which is loopback. Silently serving
 // somewhere other than where the operator asked is the failure this whole flag
 // pair exists to avoid.
-func applyUpOverrides(reg *daemon.Registry, port, httpAddr string, lan bool) error {
+func applyUpOverrides(reg *daemonRegistry, port, httpAddr string, lan bool) error {
 	if httpAddr != "" {
 		return fmt.Errorf("daemon up: --http-addr does not apply to a registry (it assigns one address per instance); " +
 			"use --lan and --port for a single instance, or set bind/port in the registry")
@@ -257,14 +255,14 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func printInstance(w io.Writer, i daemon.Instance, probeReady bool) {
+func printInstance(w io.Writer, i supervisedInstance, probeReady bool) {
 	state := "stopped"
 	if i.Running {
 		state = fmt.Sprintf("running (pid %d)", i.PID)
 		if i.Addr != "" {
-			state += fmt.Sprintf(" — http://%s/mcp", netutil.AdvertiseHostPort(i.Addr))
+			state += fmt.Sprintf(" — http://%s/mcp", advertiseHostPort(i.Addr))
 			if probeReady {
-				if daemon.Serviceable(i.Addr) {
+				if serviceable(i.Addr) {
 					state += " [serviceable]"
 				} else {
 					state += " [not serviceable]"
@@ -279,7 +277,7 @@ func printInstance(w io.Writer, i daemon.Instance, probeReady bool) {
 // named by nameFilter), reusing each running instance's recorded address and its
 // config (explicit, or the one generated under runDir). It reports per instance
 // and returns an error if any reload did not come up healthy.
-func runReload(sup *daemon.Supervisor, reg *daemon.Registry, nameFilter, runDir string, stdout io.Writer) error {
+func runReload(sup *supervisor, reg *daemonRegistry, nameFilter, runDir string, stdout io.Writer) error {
 	var firstErr error
 	matched := false
 	for _, e := range reg.Instances {
@@ -299,7 +297,7 @@ func runReload(sup *daemon.Supervisor, reg *daemon.Registry, nameFilter, runDir 
 		if cfg == "" {
 			cfg = filepath.Join(runDir, e.Name+".yaml")
 		}
-		inst, err := sup.Reload(e.Name, cfg, cur.Addr, daemon.ReloadOptions{})
+		inst, err := sup.Reload(e.Name, cfg, cur.Addr, reloadOptions{})
 		if err != nil {
 			_, _ = fmt.Fprintf(stdout, "[%s] %v\n", e.Name, err)
 			if firstErr == nil {
@@ -308,7 +306,7 @@ func runReload(sup *daemon.Supervisor, reg *daemon.Registry, nameFilter, runDir 
 			continue
 		}
 		_, _ = fmt.Fprintf(stdout, "[%s] reloaded (pid %d) — http://%s/mcp\n",
-			inst.Name, inst.PID, netutil.AdvertiseHostPort(cur.Addr))
+			inst.Name, inst.PID, advertiseHostPort(cur.Addr))
 	}
 	if nameFilter != "" && !matched {
 		return fmt.Errorf("daemon reload: no instance named %q in the registry", nameFilter)

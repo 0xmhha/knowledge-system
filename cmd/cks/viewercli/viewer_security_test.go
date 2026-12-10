@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/0xmhha/knowledge-system/internal/system/viewer"
 	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
+	"github.com/0xmhha/knowledge-system/pkg/viewerapi"
 )
 
 func TestViewerCLI_RejectsSSRFApiURLs(t *testing.T) {
@@ -83,9 +83,9 @@ func TestViewerHandler_HostOriginAndSecurityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("url.Parse: %v", err)
 	}
-	h, err := viewer.Handler(baseURL, "")
+	h, err := viewerapi.NewProxyHandler(baseURL, "")
 	if err != nil {
-		t.Fatalf("viewer.Handler: %v", err)
+		t.Fatalf("viewerapi.NewProxyHandler: %v", err)
 	}
 
 	ts := httptest.NewServer(h)

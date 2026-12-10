@@ -8,7 +8,7 @@ OE-01.1 완료: 등록 용어의 한영 표현·다른 용어·다의어(validat
 
 source commit baca2869·동일 비시험 Go882개·승인 정의4개/검토된 구현 연결0개·BGE-M3 digest790764642607…16bab/1024차원을 고정했다. 현재 로컬 Ollama0.40.4를 기록하므로 과거 서버 버전의 절대 지연을 새 관찰과 합산하지 않는다. 동일 자료/모델/모드 외 설정과 ontology mode만 바꾸는4arm, 질문별 준비1/검색2/warm5·순서 교대·총512회 계획이다. 사전 등록 단계의 새 검색/LLM 답변/유료 모델 호출은 모두0이다. 후속 실행은 소유 loopback proxy로 API 경로·해시/bytes·상태·시간·서버가 제공한 token count를 계측하고, bytes에서 token/금액을 추정하지 않는다. 작은 표본은 기술 통계로 보고한다.
 
-[사전 등록 입력](../../system/eval/knowledge-roadmap-2026-10-16/oe-01-protocol/manifest.json)을 실행 전에 서명 커밋으로 고정한다. 공개 요청에는 질문과 explain_ontology만 보내며 private 함수 기준·기대 concept/정답은 전달하지 않는다. 함수 찾기의 source-defined 유한 기준이며 일반 semantic relevance/행동 정답·독립 품질 승인과 구분한다. 실제 LLM 답변은 호출하지 않는다.
+사전 등록 입력(archived v1 `oe-01-protocol/manifest.json`)을 실행 전에 서명 커밋으로 고정한다. 공개 요청에는 질문과 explain_ontology만 보내며 private 함수 기준·기대 concept/정답은 전달하지 않는다. 함수 찾기의 source-defined 유한 기준이며 일반 semantic relevance/행동 정답·독립 품질 승인과 구분한다. 실제 LLM 답변은 호출하지 않는다.
 
 현재 로컬 로드맵은28/28·기능7/7이며, 이 문서의 이전384회 관찰과 단계별 실행 기록은 당시 범위로 구분한다. 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다.
 
@@ -16,7 +16,7 @@ source commit baca2869·동일 비시험 Go882개·승인 정의4개/검토된 �
 
 2026-10-15 기준, 현재 승인 정의로는 이번 자연어 질문의 검색 개선을 관찰하지 못했다. 고정 질문12개 ×4모드 ×8호출의384회를 모두 기록했고 실패·누락은0이다. 활성 모드288회는 모두 `no_match`였으며 off와 비교한 검색 순위 변경도0이다. 기본 off를 유지한다. 이 결과는 독립 품질 수용이나 OE-01 전체 완료가 아니다.
 
-명세는 [OE-01](./KNOWLEDGE-MANAGER-AND-COMPARISON-SPEC.md#oe-01--온톨로지-효과-평가--p0-필수-단일-프로젝트부터-시작), 진행 상태는 [전용 원장](./KNOWLEDGE-ROADMAP-PROGRESS.json), 원자료는 [manifest](../../system/eval/operational-preparation-2026-10-15/ontology-effect-dev/manifest.json)와 [재계산 요약](../../system/eval/operational-preparation-2026-10-15/ontology-effect-dev/summary.json)을 따른다.
+명세는 [OE-01](./KNOWLEDGE-MANAGER-AND-COMPARISON-SPEC.md#oe-01--온톨로지-효과-평가--p0-필수-단일-프로젝트부터-시작), 진행 상태는 [전용 원장](./KNOWLEDGE-ROADMAP-PROGRESS.json), 원자료는 archived v1 `ontology-effect-dev/{manifest,summary}.json`을 따른다.
 
 ## 자료와 비교 조건
 
@@ -45,15 +45,15 @@ warm은 모드당60개 관찰이다. p95의 off 대비 비는 concept_text1.111,
 
 ## 별도 정확 용어 진단
 
-본 결과를 본 뒤 등록된 선호 용어 `쿼럼`을 고정하고 모드별 준비1회·검색1회, 총8회를 추가했다. 이 진단은384회 분모나 품질 지표에 합치지 않는다. [별도 protocol](../../system/eval/operational-preparation-2026-10-15/ontology-effect-dev/mechanism-probe/protocol.json)에 사후 선택임을 명시했다.
+본 결과를 본 뒤 등록된 선호 용어 `쿼럼`을 고정하고 모드별 준비1회·검색1회, 총8회를 추가했다. 이 진단은384회 분모나 품질 지표에 합치지 않는다(archived v1 `mechanism-probe/protocol.json`에 사후 선택 명시).
 
 off 외3개 모드는 `wbft-quorum`1개를 매칭했다. concept_text/combined는 정의를 사용하는 추가 검색1회도 수행했다. 최종 boost는 모두0이며 적용된 구현 관계도0이다. 따라서 저장소·매칭·정의 검색 연결은 동작하지만, 이 진단도 검색 개선의 근거가 되지 않는다. `active` 응답은 기능 실행 상태이며 품질/최종 순위 변경 판정이 아니다.
 
-[현행 matcher](../../internal/system/semantic/matcher.go)는 등록된 용어를 질의 문자열에서 찾는다. 예컨대 질문의 `정족수`나 `라운드를 바꾸면`은 등록된 `쿼럼`·`라운드 변경`과 자동으로 같은 개념이 되지 않는다. 본12개 질문을 실행 뒤 변경하거나 새 별칭을 승인된 정의에 끼워 넣지 않았다. 관계 모드의 상태 조회는 `no_reviewed_implementations`를 보고하며, 정확 용어 요청에서 개념 매칭이 active여도 구현 연결이 새로 생기는 것은 아니다.
+v1 matcher(Wave 5 v2에서는 [pkg/ontology](../../pkg/ontology) / `cks ontology resolve`)는 등록된 용어를 질의 문자열에서 찾는다. 예컨대 질문의 `정족수`나 `라운드를 바꾸면`은 등록된 `쿼럼`·`라운드 변경`과 자동으로 같은 개념이 되지 않는다. 본12개 질문을 실행 뒤 변경하거나 새 별칭을 승인된 정의에 끼워 넣지 않았다. 관계 모드의 상태 조회는 `no_reviewed_implementations`를 보고하며, 정확 용어 요청에서 개념 매칭이 active여도 구현 연결이 새로 생기는 것은 아니다.
 
 ## 복제본 초기 오류와 보존
 
-최초 version 디렉터리만 복제하면서 부모 reader lease가 빠져 MCP 초기 연결이 종료됐다. 이때 검색은0회였고 의미 DB 구축만 성공했다. 표준 복구 명령은 검토 대기 후보의 활성화를 거부했다. 검토 표식은 유지하고 부모의 읽기 lease 파일을 독립 파일로 복원한 뒤, 활성화 없이 읽기 시험을 진행했다. 초기 오류와 거부·복원 경위는 [초기 시도 기록](../../system/eval/operational-preparation-2026-10-15/ontology-effect-dev/initial-attempt.json)에 남겼다. 이후52개 평가 세션의 정상 EOF 종료와 구분한다.
+최초 version 디렉터리만 복제하면서 부모 reader lease가 빠져 MCP 초기 연결이 종료됐다. 이때 검색은0회였고 의미 DB 구축만 성공했다. 표준 복구 명령은 검토 대기 후보의 활성화를 거부했다. 검토 표식은 유지하고 부모의 읽기 lease 파일을 독립 파일로 복원한 뒤, 활성화 없이 읽기 시험을 진행했다. 초기 오류와 거부·복원 경위는 archived v1 `initial-attempt.json`에 남겼다. 이후52개 평가 세션의 정상 EOF 종료와 구분한다.
 
 원래 평가 버전 및 복제본의 graph/vector DB·manifest·identity·retained source manifest·reader/review 표식8개가 전후 같은 해시임을 확인했다. semantic DB도 전후 동일하다. 큰 graph/vector DB는 임시 시험 경로에 유지하고, 작은 semantic DB·입력 좌표·사용한 원문·원시 응답은 Git 증거에 보관했다. gzip 파일은 원시 응답을 수정하지 않고 압축했으며 압축 전/후 해시를 모두 기록했다.
 
@@ -68,7 +68,7 @@ OE-01.2 완료: 사전 등록16질문×4모드×8호출=512회를 실제 로컬 
 
 인용4896개·본문4896개·원문 blob65개를 검증했고 실패/누락0이다. 실제 API 20420개를 metadata/준비/질문-arm별로 기록했다. 기본 off·quality=inconclusive와 사람/독립 gold0·실제 LLM 답변0·유료 모델0을 유지한다. 초기 off 기본값 정규화 오류와 계측 로그 전체 재작성에 따른 제어 중단을 별도로 보존했다. 초기 지연/부분 실행은 본512회 지표에 합산하지 않는다.
 
-[동결 실행 증거](../../system/eval/knowledge-roadmap-2026-10-16/oe-02-capture/manifest.json)를 따른다. 전체26/28·기능6/7이다. 다음은 OE-01.3의 고정 함수 회수 precision/recall·순위·ontology 의도 범위/unknown·warm 지연/API 호출/관측 비용 재계산이다. 남은2개는 OE-01.3 분석, OE-01.4 다중 프로젝트 매핑/오인/누락 효과 평가다. 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다.
+archived v1 동결 실행 증거(`oe-02-capture/manifest.json`)를 기록했다. 전체26/28·기능6/7이다. 다음은 OE-01.3의 고정 함수 회수 precision/recall·순위·ontology 의도 범위/unknown·warm 지연/API 호출/관측 비용 재계산이다. 남은2개는 OE-01.3 분석, OE-01.4 다중 프로젝트 매핑/오인/누락 효과 평가다. 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다.
 
 
 ## OE-01.3 확대 평가 결과
@@ -84,7 +84,7 @@ OE-01.3 완료: 고정512회 원자료에서 유한한 완전 함수 찾기 과�
 
 각 arm의 warm80개 p95는 off583.1ms, concept_text736.2ms(1.263배), relations607.4ms(1.042배), combined697.4ms(1.196배)다. capture batch embedding API는 off/relations1584개·31536서버 prompt tokens, concept_text/combined1664개·56112tokens다. 준비/모델 확인도 포함한 도구 실행 batch 비용이며8호출×16질문의512개 독립 사실이 아니다. 토큰은 서버 보고값이고 금액/전력/하드웨어 비용은 추정하지 않았다. 유료/LLM 답변0이다. 활성 모드는 의도 개념13질문 중9개를 매칭했고, scope 의도 진단3질문 중 외부 go-wemix 대상 EX-16에도 WBFT quorum을 매칭했다. relations는 검토된 구현 연결0·rank 변화0이다. 정의 검색/combined의 최종 인용 순서는32짝 중18짝에서 달랐지만 함수 회수 이득은1질문뿐이다. 작은 source-derived 개발 표본과 지연 관찰로 기본 off·quality=inconclusive를 유지한다.
 
-[재계산·원자료](../../system/eval/knowledge-roadmap-2026-10-16/oe-03-score/manifest.json)를 보존한다. 검색의 source-defined 함수 기준과 일반 질문의 의미 정답은 다르며 EX-15/16의 전체 source relevance는 미채점이다. EX-16의 용어 매칭은 선언한 의도 범위와의 불일치 관찰이며 사람 판정 false-positive율이나 실제 답변 오류로 부르지 않는다. 더 많은 정의/검토된 구현 연결·문맥 구분·독립 평가가 필요하다. 전체27/28·기능6/7이다. 다음이자 마지막 세부 작업은 OE-01.4의 실제2프로젝트 공통 개념 매핑 효과·오인/누락 평가다. 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 실제 LLM 답변·독립 정답·운영 활성화는 미실행/미승인 상태로 보존한다.
+archived v1 재계산·원자료(`oe-03-score/manifest.json`)를 기록했다. 검색의 source-defined 함수 기준과 일반 질문의 의미 정답은 다르며 EX-15/16의 전체 source relevance는 미채점이다. EX-16의 용어 매칭은 선언한 의도 범위와의 불일치 관찰이며 사람 판정 false-positive율이나 실제 답변 오류로 부르지 않는다. 더 많은 정의/검토된 구현 연결·문맥 구분·독립 평가가 필요하다. 전체27/28·기능6/7이다. 다음이자 마지막 세부 작업은 OE-01.4의 실제2프로젝트 공통 개념 매핑 효과·오인/누락 평가다. 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 실제 LLM 답변·독립 정답·운영 활성화는 미실행/미승인 상태로 보존한다.
 
 ## OE-01.4 실제 다중 프로젝트 매핑 효과 평가
 
@@ -105,4 +105,4 @@ OE-01.3 완료: 고정512회 원자료에서 유한한 완전 함수 찾기 과�
 
 매핑은 평가자가 원문을 보고 선별한 제안 입력이다. 따라서 이 결과는 **연결 주석을 추가하면 비교 가능한 원문을 구조적으로 모을 수 있다**는 제한된 관찰이며, 온톨로지 어휘 자체의 인과 효과·독립 holdout·자연어 의도 해석·LLM 답변 품질·실제 네트워크 성능 평가가 아니다. 기존 단일 프로젝트 분석과 함께 기본 off·quality=inconclusive를 유지한다. 사람의 매핑/정답 승인과 정식 독립 수용은 기록하지 않았다.
 
-[원자료와 검증](../../system/eval/knowledge-roadmap-2026-10-16/oe-04-mapping-effect/manifest.json)에 protocol·원시 요청/응답·소스·재계산/반례 시험을 보존한다. 로드맵 **28/28·기능7/7의 로컬 구현/명시된 개발 검증을 완료**했다. 정책 생성기 보완, 운영·독립 수용9개, 선택 후속12개는 별도 범위다. 유료 모델·운영 활성화·외부 게시 승인을 이 완료로 대신하지 않는다.
+archived v1 원자료와 검증(`oe-04-mapping-effect/manifest.json`)에 protocol·원시 요청/응답·소스·재계산/반례 시험을 기록했다. 로드맵 **28/28·기능7/7의 로컬 구현/명시된 개발 검증을 완료**했다. 정책 생성기 보완, 운영·독립 수용9개, 선택 후속12개는 별도 범위다. 유료 모델·운영 활성화·외부 게시 승인을 이 완료로 대신하지 않는다.

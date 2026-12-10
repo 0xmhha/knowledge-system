@@ -27,7 +27,6 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
 	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	v2vector "github.com/0xmhha/knowledge-system/internal/storage/vector"
-	"github.com/0xmhha/knowledge-system/internal/system/config"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
 )
@@ -970,12 +969,12 @@ func TestServeV2_InheritsRootPersistentModeFlag(t *testing.T) {
 func TestServeV2_LegacyV1YAMLAutoCompat(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	cfg := config.Generate(config.GenerateOptions{
+	cfg := generateConfig(generateConfigOptions{
 		DatasetDir:        filepath.Join(dir, "dataset"),
 		SanitizeRulesPath: filepath.Join(dir, "missing", "sanitization_rules.yaml"),
 	})
 	cfgPath := filepath.Join(dir, "cks.yaml")
-	if err := config.SaveNew(cfgPath, cfg); err != nil {
+	if err := saveConfigNew(cfgPath, cfg); err != nil {
 		t.Fatal(err)
 	}
 

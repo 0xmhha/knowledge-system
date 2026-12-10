@@ -220,19 +220,28 @@ func inspectDataset(report *Report, dataset string) {
 	current := filepath.Join(root, "current")
 	resolved, err := filepath.EvalSymlinks(current)
 	if err != nil {
-		report.Issues = append(report.Issues, "no active dataset; run cks setup")
-		return
+		if setup.IsV2VersionDir(root) {
+			resolved = root
+			report.DatasetVersion = "v2"
+		} else {
+			report.Issues = append(report.Issues, "no active dataset; run cks setup")
+			return
+		}
+	} else {
+		rel, err := filepath.Rel(root, resolved)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			report.Issues = append(report.Issues, "active dataset pointer escapes the dataset root")
+			return
+		}
+		report.DatasetVersion = rel
 	}
-	rel, err := filepath.Rel(root, resolved)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		report.Issues = append(report.Issues, "active dataset pointer escapes the dataset root")
-		return
-	}
-	report.DatasetVersion = rel
+	isV2 := setup.IsV2VersionDir(resolved)
 	graph, vector := filepath.Join(resolved, "graph"), filepath.Join(resolved, "vector")
-	if err := setup.VerifyAlignment(graph, vector, nil); err != nil {
-		report.Issues = append(report.Issues, "active graph/vector alignment failed: "+err.Error())
-		return
+	if !isV2 {
+		if err := setup.VerifyAlignment(graph, vector, nil); err != nil {
+			report.Issues = append(report.Issues, "active graph/vector alignment failed: "+err.Error())
+			return
+		}
 	}
 	identity, err := setup.InspectVersionIdentity(resolved)
 	if err != nil {
@@ -270,6 +279,31 @@ func inspectDataset(report *Report, dataset string) {
 				}
 			}
 		}
+	}
+	if isV2 {
+		v2ManifestPath := filepath.Join(resolved, setup.V2ManifestFilename)
+		buf, err := os.ReadFile(v2ManifestPath)
+		if err != nil {
+			if _, dbErr := os.Stat(filepath.Join(resolved, setup.V2DBFilename)); dbErr != nil {
+				report.Issues = append(report.Issues, "active v2 manifest unreadable: "+v2ManifestPath)
+			}
+			return
+		}
+		var m setup.V2Manifest
+		if err := json.Unmarshal(buf, &m); err != nil || m.Engine != "v2" || m.ViewGen <= 0 {
+			report.Issues = append(report.Issues, "active v2 manifest invalid: "+v2ManifestPath)
+			return
+		}
+		if m.SrcRoot != "" {
+			indexedRoot, err := filepath.EvalSymlinks(m.SrcRoot)
+			if err != nil || indexedRoot != report.SourceRoot {
+				report.Issues = append(report.Issues, "active index belongs to a different source root")
+			}
+		}
+		if (identity == nil || identity.Source.SourceMode == "committed") && m.SrcCommit != report.Commit {
+			report.Issues = append(report.Issues, "active index was built from a different source commit")
+		}
+		return
 	}
 	for _, path := range []string{filepath.Join(graph, "manifest.json"), filepath.Join(vector, "manifest.json")} {
 		var m struct {

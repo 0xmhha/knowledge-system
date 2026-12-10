@@ -23,11 +23,11 @@
 
 | 기반 | 현재 코드/계약 | 새로 필요한 부분 |
 |---|---|---|
-| 프로젝트와 인용 좌표 | [V2Coordinates/CitationKeyV2](../../pkg/system/contract/v2.go), [semantic Snapshot](../../internal/system/semantic/model.go) | 여러 프로젝트를 묶는 catalog, 모든 join/cache/요청의 scope 확인, 포크/동명 격리 검증 |
-| 버전 DB 구축·전환 | [coordinated setup](../../system/docs/SETUP.md), [internal/setup](../../internal/setup) | 매니저가 호출할 도구 계약과 지속 갱신 orchestration |
-| MCP 운영 도구 | [setup](../../internal/system/mcp/setup_tool.go), [reindex](../../internal/system/mcp/reindex_tool.go) | 현재 ops.setup/reindex는 legacy 대상이며 pinned v2 유지보수는 거부한다. 이를 우회하지 않고 version-aware 도구를 설계·추가해야 함 |
-| 지식 초안·검토·출처 | [팩 계약](./DOMAIN-PACK-CONTRACT-V1.md), [knowledgepack](../../internal/system/knowledgepack) | 에이전트의 자동 초안 수집, 변경 탐지, 검토 요청/상태 관리와 provenance |
-| 온톨로지 | [의미 계약](./SEMANTIC-CONTRACT.md), [조회 MCP](../../system/docs/ontology-mcp.md), [선택 팩](./DOMAIN-PACK-CONTRACT-V1.md) | 공통 산업 개념과 프로젝트별 binding, 명시적 매핑, 프로젝트별 비교 자료 조회 |
+| 프로젝트와 인용 좌표 | [V2Coordinates/CitationKeyV2](../../pkg/system/contract/v2.go), v1 semantic Snapshot (`internal/core/model` in v2) | 여러 프로젝트를 묶는 catalog, 모든 join/cache/요청의 scope 확인, 포크/동명 격리 검증 |
+| 버전 DB 구축·전환 | [설치/구축](../INSTALLATION.md), [internal/setup](../../internal/setup) | 매니저가 호출할 도구 계약과 지속 갱신 orchestration |
+| MCP 운영 도구 | [internal/mcp/facade](../../internal/mcp/facade), [plugins/knowledge-manager/scripts/v2_maintenance_bridge.py](../../plugins/knowledge-manager/scripts/v2_maintenance_bridge.py) | version-aware 유지보수 도구 계약 |
+| 지식 초안·검토·출처 | [팩 계약](./DOMAIN-PACK-CONTRACT-V1.md), [internal/knowledge](../../internal/knowledge) | 에이전트의 자동 초안 수집, 변경 탐지, 검토 요청/상태 관리와 provenance |
+| 온톨로지 | [의미 계약](./SEMANTIC-CONTRACT.md), [pkg/ontology](../../pkg/ontology), [선택 팩](./DOMAIN-PACK-CONTRACT-V1.md) | 공통 산업 개념과 프로젝트별 binding, 명시적 매핑, 프로젝트별 비교 자료 조회 |
 
 현재 소스에는 일부 격리·버전 관리와 산업 팩 기반이 이미 있다. 이를 새 미구현으로 되돌리지 않는다. 반대로 기존 프로젝트별 인용이나 semantic 조회가 있다는 사실만으로 다중 프로젝트 비교와 매니저가 완성됐다고 표시하지 않는다. graph의 짧은 qualified_name이나 canonical import path도 서로 다른 포크 사이의 전역 신원으로 단독 사용하지 않는다. [정책 연결 진단](./POLICY-REFERENCE-DIAGNOSIS.md)의 경고 없는 오연결을 격리 반례로 참고한다.
 

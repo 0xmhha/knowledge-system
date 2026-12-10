@@ -1,12 +1,11 @@
-.PHONY: all build test test-race sdk-test manager-test vet fmt fmt-check lint tidy clean vuln boundaries docs-check refactoring-check build-bins install-hooks sync-domain-artifacts check-domain-artifacts setup-tool-test golangci
+.PHONY: all build test test-race sdk-test manager-test vet fmt fmt-check lint tidy clean vuln boundaries docs-check refactoring-check build-bins install-hooks sync-domain-artifacts check-domain-artifacts golangci
 
 GO ?= go
 
 all: build
 
 # ---------------------------------------------------------------------------
-# Whole-module targets. graph/, vector/, system/ share one Go module
-# (github.com/0xmhha/knowledge-system), so these operate across all three.
+# Whole-module targets for the unified Pure-Go v2 knowledge-system module.
 # ---------------------------------------------------------------------------
 
 build:
@@ -21,7 +20,7 @@ test-race:
 # sdk-test: verify zero-CGO compilation of public pkg/ SDK surfaces and run
 # standalone external consumer integration tests (TS-01..TS-04) under -race.
 sdk-test:
-	CGO_ENABLED=0 $(GO) build ./pkg/model ./pkg/identity ./pkg/spi ./pkg/wire ./pkg/trigram ./pkg/security/... ./pkg/store/... ./pkg/analysis/... ./pkg/scope ./pkg/scope/golang ./pkg/frontend/golang ./pkg/frontend/lspbridge ./pkg/frontend/scipbridge ./pkg/frontend/toolchain ./pkg/graph ./pkg/vector ./pkg/cks ./pkg/mcpserver ./pkg/ontology ./pkg/ext ./pkg/ext/rpcplugin
+	CGO_ENABLED=0 $(GO) build ./pkg/model ./pkg/identity ./pkg/spi ./pkg/wire ./pkg/trigram ./pkg/bm25 ./pkg/sourcepath ./pkg/mcp ./pkg/security/... ./pkg/store/... ./pkg/analysis/... ./pkg/scope ./pkg/scope/golang ./pkg/frontend/golang ./pkg/frontend/lspbridge ./pkg/frontend/scipbridge ./pkg/frontend/toolchain ./pkg/graph ./pkg/vector ./pkg/vector/ollama ./pkg/cks ./pkg/mcpserver ./pkg/ontology ./pkg/ext ./pkg/ext/rpcplugin ./pkg/viewerapi ./pkg/system/...
 	(cd eval/sdkconsumer && GOWORK=off CGO_ENABLED=0 $(GO) test -count=1 -v ./...)
 	(cd eval/sdkconsumer && GOWORK=off $(GO) test -count=1 -race -v ./...)
 
@@ -45,7 +44,7 @@ vet:
 
 # Retained evaluation inputs are immutable source evidence, not formatting
 # targets. Keep the engine testdata roots in scope alongside maintained code.
-GO_FORMAT_ROOTS := cmd internal pkg graph vector testdata projects
+GO_FORMAT_ROOTS := cmd internal pkg testdata projects
 
 fmt:
 	@find $(GO_FORMAT_ROOTS) -name '*.go' -not -path '*/node_modules/*' -print0 | xargs -0 gofmt -w
@@ -72,20 +71,15 @@ golangci:
 # (scripts/check-boundaries.sh + AST-based cmd/archlint enforcing AF-01..AF-09).
 boundaries:
 	@./scripts/check-boundaries.sh
-	@$(GO) run ./cmd/archlint --root . --strict-metrics
+	@$(GO) run ./cmd/archlint --root . --strict-metrics --enforce-no-transitional
 
 # docs-check: the documentation must teach commands the binaries accept.
-# Ground truth is a --help walk of bin/{ckg,ckv,cks}, so the binaries have to
-# exist; build-bins is cheap when they are already current.
+# Ground truth is a --help walk of bin/{ckg,ckv,cks,cks-viewer}, so the binaries
+# have to exist; build-bins is cheap when they are already current.
 docs-check: build-bins
 	@python3 ./scripts/test_documentation_contract.py
 	@python3 ./scripts/test_package_notice_recipe.py
 	@python3 ./scripts/check-docs.py
-
-# setup-tool-test: unit tests for tools/setup (ks-setup), plus an end-to-end
-# run with the mock embedder against the binaries in bin/.
-setup-tool-test: build-bins
-	KS_SETUP_E2E=1 python3 -m unittest discover -s tools/setup/tests
 
 # Run before recording a completed follow-up refactoring stage. This verifies
 # committed acceptance evidence and the latest source/input binding.
@@ -104,40 +98,24 @@ install-hooks:
 	@git config core.hooksPath .githooks
 	@echo "git hooks path set to .githooks (pre-commit will run fmt-check)"
 
-# build-bins: the three engine binaries — ckg, ckv, cks — each hosting its
-# engine-side MCP server (`ckg mcp`, `ckv mcp`, `cks mcp`). Deployments can
-# stamp a tool-namespace root at build time, e.g.:
+# build-bins: the four Pure-Go binaries — ckg, ckv, cks, cks-viewer.
+# Deployments can stamp a tool-namespace root at build time, e.g.:
 #   make build-bins NAMESPACE=stablenet_knowledge
 NAMESPACE ?=
 NS_LDFLAGS = $(if $(NAMESPACE),-ldflags "-X github.com/0xmhha/knowledge-system/pkg/mcp.BuildRoot=$(NAMESPACE)",)
 build-bins:
 	@mkdir -p bin
-	$(GO) build $(NS_LDFLAGS) -o bin/ckg ./cmd/graph
-	$(GO) build $(NS_LDFLAGS) -o bin/ckv ./cmd/vector
-	$(GO) build $(NS_LDFLAGS) -o bin/cks ./cmd/cks
+	CGO_ENABLED=0 $(GO) build $(NS_LDFLAGS) -o bin/ckg ./cmd/ckg
+	CGO_ENABLED=0 $(GO) build $(NS_LDFLAGS) -o bin/ckv ./cmd/ckv
+	CGO_ENABLED=0 $(GO) build $(NS_LDFLAGS) -o bin/cks ./cmd/cks
+	CGO_ENABLED=0 $(GO) build $(NS_LDFLAGS) -o bin/cks-viewer ./cmd/cks-viewer
 
 # vuln: scan for known vulnerabilities reachable from this module's code.
-# Note: the Go vulnerability DB covers Go-level advisories; CVEs in C code
-# embedded by cgo dependencies (e.g. bundled sqlite amalgamations) are not
-# visible to this scan and need separate tracking.
 vuln:
 	$(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
 clean:
-	rm -rf graph/bin vector/bin system/bin
-
-# ---------------------------------------------------------------------------
-# Specialized targets (eval, viewer, model-fetch, dataset builds, ...) carry
-# engine-specific assumptions (Node/Next.js viewer, ONNX model downloads,
-# corpus paths, Ollama) and stay in the per-engine Makefiles. Run them via:
-#
-#   make -C graph  <target>
-#   make -C vector <target>
-#   make -C system <target>
-#
-# Paths inside those Makefiles are relative to their own directory and remain
-# valid after the consolidation.
-# ---------------------------------------------------------------------------
+	rm -rf bin
 
 # sync-domain-artifacts: refresh the committed renderings of the domain
 # entries. The dataset build derives these per run and uses the fresh copy;

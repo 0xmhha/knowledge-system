@@ -14,8 +14,8 @@
 |----|------|------|
 | **Options struct** | `pkg/graph/evidence/evidence.go::Options` (또는 동등) | 필드 추가 + godoc 한 줄 |
 | **HTTP** | `internal/graph/server/api.go::handle*` | query param 파싱 + 입력 검증 + 400 negative |
-| **MCP** | `pkg/graph/mcphandlers/<tool>.go::Register*` (public surface; `internal/graph/mcp/server.go` calls `RegisterAll`) | `mcp.WithString/Number(...)` schema + handler 매핑 |
-| **CLI** | `cmd/graph/<cmd>.go` | `cmd.Flags().*Var()` + allow-list guard + `--help` 텍스트 |
+| **MCP** | `internal/mcp/facade` (public surface via `pkg/mcpserver`) | schema + handler 매핑 |
+| **CLI** | `cmd/cks/<subcmd>cli` | `cmd.Flags().*Var()` + allow-list guard + `--help` 텍스트 |
 
 **실패 사례**: `2982864` (mode=and) — Options/HTTP/MCP/CLI 4축 모두 wired했지만 라이브는 CLI 1축만 검증. 후속 `85af082` 보강.
 
@@ -71,7 +71,7 @@
 | CLI flag 파싱 | ✅ cobra `Execute()` 직접 호출 | ✅ 1건 이상 (실제 graph) |
 | 성능 / 결정성 | bench tests | bash loop ≥3회 |
 
-**실패 사례**: `5f2cf21` (`ckg evidence`) — `--seed-qname` / `--offset` flag 라이브 미실시 (1번 항목 후속에서 보강).
+**실패 사례**: 과거 `5f2cf21` (v1 ckg evidence) — `--seed-qname` / `--offset` flag 라이브 미실시 (1번 항목 후속에서 보강).
 
 ---
 
@@ -107,4 +107,4 @@
 ## 7. 참조
 
 - 이번 세션 사례별 회고: [historical record](https://github.com/0xmhha/knowledge-system/blob/9a39718807ed25a0add30405f7cd1f1ebff4a629/docs/graph/archive/SESSION-HANDOFF-2026-05-10.md) §1
-- 평가 fixture / 회귀 안전망: `internal/graph/buildpipe/h3h4_integration_test.go`, `internal/graph/temporal/issueid_test.go::TestExtractIssueIDs_CorpusPrecisionRecall`, `pkg/graph/mcphandlers/safety_test.go` (`llmSafeStoreReader` AMBIGUOUS-drop coverage)
+- 회귀 안전망: `internal/mcp/facade`, `internal/core/verify`, `internal/analysis/rules` (`pkg/security/redact` 및 fail-closed boundary tests)

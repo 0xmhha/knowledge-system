@@ -11,8 +11,8 @@ are separate selections, not merged graphs. Only named function/method blobs are
 supported. Go is the first supported language; TS/Sol return unsupported.
 
 ```sh
-ckg build --src ./source --out ./graph --lang go
-ckg mcp --graph ./graph --namespace flow_probe
+ckg build --src ./source --out ./db --lang go
+ckg mcp --v2-db ./db/graph_v2.db
 ```
 
 Call `flow_probe.context.value_dependencies` with this input shape. Omit limits

@@ -10,8 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
 )
 
 type sourceDefinition struct {
@@ -27,7 +25,7 @@ type policySourceFile struct {
 // resolveSourcePolicies uses only declarations in the anchor's declared file.
 // A bare method is accepted only if unique; line proximity never breaks ties.
 // No changed policy is emitted until every referenced source has been checked.
-func resolveSourcePolicies(entries []inventory.Entry, output *ckgFile, codeRoot string) error {
+func resolveSourcePolicies(entries []domainEntry, output *ckgFile, codeRoot string) error {
 	root, err := filepath.Abs(codeRoot)
 	if err != nil {
 		return err
@@ -52,11 +50,11 @@ func resolveSourcePolicies(entries []inventory.Entry, output *ckgFile, codeRoot 
 				continue
 			}
 			symbol := a.Symbol
-			if a.ResolvedKind() == inventory.AnchorKindLoc {
+			if a.resolvedKind() == anchorKindLoc {
 				symbol = a.EnclosingSymbol
 			}
 			if symbol == "" {
-				if a.ResolvedKind() == inventory.AnchorKindLoc {
+				if a.resolvedKind() == anchorKindLoc {
 					return fmt.Errorf("policy %s: loc anchor requires enclosing_symbol", e.ID)
 				}
 				continue
@@ -82,7 +80,7 @@ func resolveSourcePolicies(entries []inventory.Entry, output *ckgFile, codeRoot 
 				return fmt.Errorf("policy %s anchor %s symbol %q: expected unique declaration in this file, found %d", e.ID, a.File, symbol, len(matches))
 			}
 			d := matches[0]
-			if a.ResolvedKind() == inventory.AnchorKindLoc && (a.Line < d.start || a.Line > d.end) {
+			if a.resolvedKind() == anchorKindLoc && (a.Line < d.start || a.Line > d.end) {
 				return fmt.Errorf("policy %s: loc line %d outside %s [%d,%d]", e.ID, a.Line, d.name, d.start, d.end)
 			}
 			names = append(names, d.name)

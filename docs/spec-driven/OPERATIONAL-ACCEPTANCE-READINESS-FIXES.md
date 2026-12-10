@@ -35,7 +35,7 @@
 
 ## 원자료·source와 복구
 
-[manifest](../../system/eval/operational-preparation-2026-10-15/chainbench-stdio/manifest.json)에15개 changed source의 Git blob/SHA, source tree·binary SHA/buildinfo, 명령·원요청/응답·exit/시간·실패한 시도·최종 검사·복구 결과를 기록했다. [patch](../../system/eval/operational-preparation-2026-10-15/chainbench-stdio/change.patch)와 [incremental bundle](../../system/eval/operational-preparation-2026-10-15/chainbench-stdio/chainbench.bundle)은 primary repository에 보존한다. bundle은 baseline df464d4b가 필요하며 기존 WI-4 source recovery lineage를 따른다. [기존 복구 설명](./EVIDENCE-RECOVERY.md)과 [baseline packet](../../system/eval/upper-work-items-implementation-2026-10-14/wi-4-mode9/sources/chainbench.bundle)을 유지한다.
+archived v1 `chainbench-stdio/manifest.json`에15개 changed source의 Git blob/SHA, source tree·binary SHA/buildinfo, 명령·원요청/응답·exit/시간·실패한 시도·최종 검사·복구 결과를 기록했다. `change.patch`와 `chainbench.bundle`은 archived v1 패킷에 속했었다. bundle은 baseline df464d4b가 필요하며 기존 WI-4 source recovery lineage를 따른다. [기존 복구 설명](./EVIDENCE-RECOVERY.md)과 archived v1 baseline `chainbench.bundle`을 참고한다.
 
 candidate source·artifact hash가 확인된 것은 prepared source 후보의 근거다. publication·installation·독립 수용은 not_recorded이며 source 채택과 실제 runtime의 신원·설정 재확인은 단계0/1에서 별도로 수행한다.
 
@@ -73,9 +73,7 @@ publication guard는 알려진 Bash 표기와 MCP 도구 범위의 유한 검사
 이번 시험의 model 호출·설치 host session·외부 게시 호출은 모두0이다. 실제 host hook 연결/권한·제한된 MCP/네트워크·pilot 실행은 단계0/1에서 검증한다.
 전용 격리 clone에서만 사용하고 게시가 필요한 다른 작업과 섞지 않는다. 기존 publish/default 경로는 유지한다.
 
-[manifest](../../system/eval/operational-preparation-2026-10-15/coding-agent-exit/manifest.json)에 source blob/SHA·검사·실패 로그·통제 smoke·복구를 결속했다.
-[patch](../../system/eval/operational-preparation-2026-10-15/coding-agent-exit/change.patch)와
-[bundle](../../system/eval/operational-preparation-2026-10-15/coding-agent-exit/coding-agent.bundle)을 primary에 보존한다.
+archived v1 `coding-agent-exit/manifest.json`에 source blob/SHA·검사·실패 로그·통제 smoke·복구를 결속했다(`change.patch`, `coding-agent.bundle` 포함).
 bundle은 baseline fdb4d515가 필요하며 기존 [coding-agent 복구 lineage](./EVIDENCE-RECOVERY.md)를 유지한다.
 운영/독립 수용은 여전히0/9다.
 
@@ -83,4 +81,4 @@ bundle은 baseline fdb4d515가 필요하며 기존 [coding-agent 복구 lineage]
 
 [채택·검증 명세](./ISOLATED-HOST-ADOPTION.md)에 coding-agent b7e7868·ChainBench bdf5ad27의 local session 채택과 실제 CLI2.1.300 연결을 기록했다. b7e7868은 실제 SessionStart에서 발견한 EVALUATED 재개 안내를 수정한다. hook29개·policy15개·host verdict 단위8개와 최종 CLI5개 사례를 검증했다. Stop의 false→true 입력, MCP alias·metadata 호출, 명시적인 push/정책 완화 deny, receipt 실패 유지, host143/서버0 취소와 owned PID10개 정리를 확인했다.
 
-이 결과는 로컬 스크립트 API·통제 fixture의 연결 증거다. provider 모델·실제 agent 역할/CKS·활동 노드·독립 gold 수용은 미실행이다. 원래 개발 시험과 초기 문제 기록을 보존하고 로컬 연결을9개 운영 수용으로 올리지 않는다. 새 source/runner/원자료·복구 bundle과104개 artifact는 [manifest](../../system/eval/operational-preparation-2026-10-15/isolated-host/manifest.json)를 따른다.
+이 결과는 로컬 스크립트 API·통제 fixture의 연결 증거다. provider 모델·실제 agent 역할/CKS·활동 노드·독립 gold 수용은 미실행이다. 원래 개발 시험과 초기 문제 기록을 보존하고 로컬 연결을9개 운영 수용으로 올리지 않는다. 새 source/runner/원자료·복구 bundle과104개 artifact는 archived v1 `isolated-host/manifest.json`에 기록됐다.

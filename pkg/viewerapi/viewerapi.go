@@ -1,0 +1,260 @@
+// Package viewerapi provides the Pure-Go L4 HTTP API and static asset server
+// for the CKS knowledge dashboard, backed strictly by narrow read-only SPI
+// ports and protected by pkg/security/httpguard and pkg/security/redact.
+package viewerapi
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/redact"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+)
+
+const maxRequestBodyBytes = 4 << 20 // 4 MiB
+
+// Config configures a read-only viewerapi Server.
+type Config struct {
+	Graph         spi.GraphReader
+	Vector        spi.VectorReader
+	Ontology      spi.OntologyStore
+	Governance    spi.GovernanceStore
+	QueryEmbedder spi.QueryEmbedder // optional: live query projection for vector search
+	StaticDir     string            // optional: serve static assets safely via os.OpenRoot
+	AssetsFS      fs.FS             // optional: override embedded assets when StaticDir is empty
+	DBLabel       string            // optional: sanitized display label (never raw host path)
+}
+
+// Options aliases Config for callers preferring Options naming.
+type Options = Config
+
+// Server exposes the unified /api/v2/* read-only HTTP API, backward-compatible
+// legacy endpoints, and hardened static dashboard assets.
+type Server struct {
+	cfg     Config
+	mux     *http.ServeMux
+	handler http.Handler
+	root    *os.Root
+
+	pcaMu    sync.RWMutex
+	pcaCache *cachedPCA
+}
+
+// New constructs a hardened viewerapi Server from cfg.
+func New(cfg Config) (*Server, error) {
+	s := &Server{
+		cfg: cfg,
+		mux: http.NewServeMux(),
+	}
+	if err := s.mountStatic(); err != nil {
+		return nil, err
+	}
+	s.registerRoutes()
+	s.handler = httpguard.WrapLocalServer(pathTraversalGuard(s.mux))
+	return s, nil
+}
+
+// NewHandler constructs a ready-to-serve http.Handler from cfg.
+func NewHandler(cfg Config) (http.Handler, error) {
+	return New(cfg)
+}
+
+// NewProxyHandler constructs a hardened static-asset handler that reverse-proxies
+// /api/*, /data/*, /config, and /query to apiBase (validated as loopback unless
+// explicitly allowed by the caller prior to calling NewProxyHandler).
+func NewProxyHandler(apiBase *url.URL, staticDir string) (http.Handler, error) {
+	if apiBase == nil {
+		return nil, errors.New("viewerapi: apiBase is required")
+	}
+	s := &Server{
+		cfg: Config{StaticDir: staticDir},
+		mux: http.NewServeMux(),
+	}
+	if err := s.mountStatic(); err != nil {
+		return nil, err
+	}
+	proxy := httputil.NewSingleHostReverseProxy(apiBase)
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		httpguard.ApplySecurityHeaders(resp.Header)
+		return nil
+	}
+	s.mux.Handle("/api/", proxy)
+	s.mux.Handle("/data/", proxy)
+	s.mux.Handle("/config", proxy)
+	s.mux.Handle("/query", proxy)
+	s.handler = httpguard.WrapLocalServer(pathTraversalGuard(s.mux))
+	return s, nil
+}
+
+// ServeHTTP dispatches HTTP requests through httpguard and path-traversal guards.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handler.ServeHTTP(w, r)
+}
+
+// Close releases any held static root handle. Safe to call multiple times.
+func (s *Server) Close() error {
+	if s.root != nil {
+		err := s.root.Close()
+		s.root = nil
+		return err
+	}
+	return nil
+}
+
+func (s *Server) mountStatic() error {
+	if strings.TrimSpace(s.cfg.StaticDir) != "" {
+		root, err := os.OpenRoot(s.cfg.StaticDir)
+		if err != nil {
+			return fmt.Errorf("viewerapi: open static dir: %w", redact.SanitizeError("open_static_dir", err))
+		}
+		s.root = root
+		s.mux.Handle("/", serveStaticRoot(root))
+		return nil
+	}
+
+	var fsys fs.FS
+	if s.cfg.AssetsFS != nil {
+		sub, err := activeAssets(s.cfg.AssetsFS)
+		if err != nil {
+			return err
+		}
+		fsys = sub
+	} else {
+		sub, err := EmbeddedAssets()
+		if err != nil {
+			return err
+		}
+		fsys = sub
+	}
+	s.mux.Handle("/", serveStaticFS(fsys))
+	return nil
+}
+
+func (s *Server) registerRoutes() {
+	// Unified v2 API routes.
+	s.mux.HandleFunc("GET /api/v2/manifest", s.handleManifest)
+	s.mux.HandleFunc("GET /api/v2/graph/nodes", s.handleGraphNodes)
+	s.mux.HandleFunc("POST /api/v2/graph/nodes", s.handleGraphNodesByIDs)
+	s.mux.HandleFunc("GET /api/v2/graph/edges", s.handleGraphEdges)
+	s.mux.HandleFunc("POST /api/v2/graph/edges", s.handleGraphEdges)
+	s.mux.HandleFunc("GET /api/v2/graph/edges/counts", s.handleGraphEdgeCounts)
+	s.mux.HandleFunc("GET /api/v2/graph/impact", s.handleGraphImpact)
+	s.mux.HandleFunc("GET /api/v2/graph/flow", s.handleGraphFlow)
+	s.mux.HandleFunc("GET /api/v2/graph/blob", s.handleGraphBlob)
+	s.mux.HandleFunc("GET /api/v2/graph/blob/{id...}", s.handleGraphBlob)
+
+	s.mux.HandleFunc("GET /api/v2/vector/search", s.handleVectorSearch)
+	s.mux.HandleFunc("GET /api/v2/vector/atlas-projection", s.handleAtlasProjection)
+	s.mux.HandleFunc("GET /api/v2/vector/similarity-matrix", s.handleSimilarityMatrix)
+
+	s.mux.HandleFunc("GET /api/v2/ontology/concepts", s.handleOntologyConcepts)
+	s.mux.HandleFunc("GET /api/v2/ontology/requirements", s.handleOntologyRequirements)
+	s.mux.HandleFunc("GET /api/v2/ontology/assertions", s.handleOntologyAssertions)
+	s.mux.HandleFunc("GET /api/v2/ontology/drift", s.handleOntologyDrift)
+
+	s.mux.HandleFunc("GET /api/v2/governance/pending", s.handleGovernancePending)
+	s.mux.HandleFunc("GET /api/v2/governance/audit-log", s.handleGovernanceAuditLog)
+
+	// Backward-compatible legacy route aliases.
+	s.mux.HandleFunc("GET /api/manifest", s.handleManifest)
+	s.mux.HandleFunc("GET /api/hierarchy", s.handleLegacyHierarchy)
+	s.mux.HandleFunc("GET /api/nodes", s.handleLegacyNodes)
+	s.mux.HandleFunc("GET /api/nodes/top", s.handleLegacyTopNodes)
+	s.mux.HandleFunc("GET /api/nodes/ambiguous", s.handleLegacyEmptyList)
+	s.mux.HandleFunc("POST /api/nodes-by-ids", s.handleLegacyNodesByIDs)
+	s.mux.HandleFunc("POST /api/edges", s.handleLegacyEdges)
+	s.mux.HandleFunc("GET /api/edges/counts", s.handleGraphEdgeCounts)
+	s.mux.HandleFunc("GET /api/blob", s.handleGraphBlob)
+	s.mux.HandleFunc("GET /api/blob/{id...}", s.handleGraphBlob)
+	s.mux.HandleFunc("GET /api/search", s.handleLegacySearch)
+	s.mux.HandleFunc("GET /api/impact", s.handleGraphImpact)
+	s.mux.HandleFunc("GET /api/tickets", s.handleLegacyEmptyList)
+	s.mux.HandleFunc("GET /api/evidence", s.handleLegacyEvidence)
+
+	s.mux.HandleFunc("GET /data/points.json", s.handleLegacyPointsJSON)
+	s.mux.HandleFunc("GET /config", s.handleLegacyConfig)
+	s.mux.HandleFunc("GET /query", s.handleVectorSearch)
+}
+
+func pathTraversalGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hasTraversalSegment(r.URL.Path) || hasTraversalSegment(r.URL.RawPath) || hasTraversalSegment(r.RequestURI) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func hasTraversalSegment(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if qIdx := strings.IndexByte(raw, '?'); qIdx >= 0 {
+		raw = raw[:qIdx]
+	}
+	if strings.Contains(raw, "\\") || strings.ContainsRune(raw, 0) {
+		return true
+	}
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "%2e%2e") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
+		return true
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	payload, err := json.Marshal(v)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("{\"code\":\"encode_error\",\"error\":\"failed to encode response\"}\n"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(append(payload, '\n'))
+}
+
+func writeError(w http.ResponseWriter, status int, op string, err error) {
+	safe := redact.SanitizeError(op, err)
+	writeJSON(w, status, map[string]string{
+		"code":  safe.Code,
+		"error": safe.Message,
+	})
+}
+
+func writeClientError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{
+		"code":  code,
+		"error": redact.RedactText(msg),
+	})
+}
+
+func decodeLimitedJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)).Decode(dst)
+	if err == nil {
+		return true
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeClientError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds limit")
+		return false
+	}
+	writeClientError(w, http.StatusBadRequest, "invalid_json", "malformed JSON request body")
+	return false
+}

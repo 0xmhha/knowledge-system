@@ -13,7 +13,7 @@ AI 코딩 에이전트가 복잡한 저장소를 수정할 때 가장 자주 실
 
 흥미롭게도 선행 연구는 서로 **정반대의 강점**을 가진 두 코드 지식 시스템을 마주 세워 분석하는 데서 출발했습니다.
 
-- **`knowledge-system` (CKG / CKV / CKS)**: **컴파일러·정적 분석(Compiler-First Truth)** 에 극단적으로 충실합니다. Go 컴파일러(`go/packages`, `go/types`, `SSA`, `VTA`)로 99.96%+ 정확도의 호출·인터페이스·채널·락 그래프를 만들고, `ckg verify`와 `ckg observe`로 그래프 결함까지 0으로 검증합니다.
+- **`knowledge-system` (CKG / CKV / CKS)**: **컴파일러·정적 분석(Compiler-First Truth)** 에 극단적으로 충실합니다. Go 컴파일러(`go/packages`, `go/types`, `SSA`, `VTA`)로 99.96%+ 정확도의 호출·인터페이스·채널·락 그래프를 만들고, 컴파일러/추적 기반 검증(v1 ckg verify / observe)으로 그래프 결함까지 0으로 검증합니다.
 - **`gortex`**: **시스템 엔지니어링·확장성·토큰 경제성(Scale & Agent-UX First)** 에 극단적으로 충실합니다. 257개 언어를 초고속으로 인덱싱하고, SQLite 물리 계층 튜닝·사전계산 도달성(`0.76ms`)·GCX1 탭 구분 와이어 포맷(`−27.4%` 토큰)·AST 바디 생략(`elide`)으로 서브밀리초 응답과 최소 토큰을 달성했습니다.
 
 | 비교 축 | `knowledge-system` (CKG `1.47`) | `gortex` | 결합 시 시너지 (CKS v2) |
@@ -29,7 +29,7 @@ AI 코딩 에이전트가 복잡한 저장소를 수정할 때 가장 자주 실
 
 ## 2. 실측 `dbstat`이 폭로한 As-Is 8대 병목
 
-막연한 추측이 아니라, `make -C graph eval`로 빌드한 자가 색인 `graph.db` (509개 Go 파일, Schema 1.24 기준 `97.4 MB` / `24,935` 페이지)를 `sqlite3` `dbstat`으로 직접 해부하고 에이전트 평가 로그를 교차 분석한 결과, 다음 **8대 병목**이 드러났습니다.
+막연한 추측이 아니라, 과거 v1 평가 빌드(make -C graph eval)로 빌드한 자가 색인 `graph.db` (509개 Go 파일, Schema 1.24 기준 `97.4 MB` / `24,935` 페이지)를 `sqlite3` `dbstat`으로 직접 해부하고 에이전트 평가 로그를 교차 분석한 결과, 다음 **8대 병목**이 드러났습니다.
 
 ```text
 graph.db 실측 해부 (509 Go 파일 = 97.4 MB, go-stablenet ~990 파일 = 308 MB)

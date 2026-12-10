@@ -3,11 +3,12 @@ package setup
 import (
 	"database/sql"
 	"fmt"
-	"github.com/0xmhha/knowledge-system/pkg/sourcepath"
+	"net/url"
 	"path/filepath"
 	"strings"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/0xmhha/knowledge-system/pkg/sourcepath"
+	_ "modernc.org/sqlite"
 )
 
 // VerifyEngineInputs checks that every CKG-discovered file and every CKV
@@ -64,7 +65,8 @@ func VerifyEngineInputs(versionDir string, captured CapturedSource) error {
 		vectorFiles[key] = f.SHA256
 	}
 	dbPath := filepath.Join(versionDir, "vector", "vector.db")
-	db, err := sql.Open("sqlite3", "file:"+dbPath+"?mode=ro")
+	u := url.URL{Scheme: "file", Path: dbPath}
+	db, err := sql.Open("sqlite", u.String()+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return fmt.Errorf("reconcile vector inputs: %w", err)
 	}

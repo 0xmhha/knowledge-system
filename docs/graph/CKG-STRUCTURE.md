@@ -1,8 +1,8 @@
 # ckg structure: from project source to graph.db, and every way it is queried
 
 Status: 2026-11-16, code at main 9b8d456d; section 8 records the fixes made after the first version of this page. A map of the code graph engine (ckg) as it is, with sequence diagrams:
-how `ckg build` turns a project's source into `graph.db`, what each stored table holds and who writes it, and every
-surface that reads the graph (`ckg mcp`, `ckg api`, the CLI, and the CKS search composer). The design the engine
+how `ckg build` turns a project's source into `graph_v2.db`, what each stored table holds and who writes it, and every
+surface that reads the graph (`ckg mcp`, `cks viewer`, the CLI, and the CKS search composer; v1 HTTP API was superseded by `cks viewer` / `pkg/viewerapi`). The design the engine
 moves to is [the shared symbol contract](./SYMBOL-CONTRACT-DESIGN.md); logging and the short flow summary are in
 [the build and query flow](./BUILD-AND-QUERY-FLOW.md). Section 8 lists defects found while mapping; each is marked
 as read in the code or inferred.
@@ -36,18 +36,14 @@ process through `ckgclient.NewReal`, not over MCP or HTTP.
 The scope is extracted before the graph is built, every time, from the options the build at hand uses; the graph
 then reads exactly the files the scope lists. Without a scope every file of the tree is read.
 
-```
-ckg scope --src <go-stablenet> --profile projects/stablenet/filelist.yaml \
-  [--goos linux --goarch amd64 --cgo 1 --tags urfave_cli_no_docs,ckzg] [--binary build/bin/gstable] \
-  --out <dataset>/build-scope.json
-ckg build --src <go-stablenet> --scope <dataset>/build-scope.json --out <graph dir> --no-cache
+```text
+cks filelist --config projects/stablenet/filelist.yaml --src . --out <dataset>/build-scope.json
+cks build --mode=ckg --src <go-stablenet> --out <graph dir>
 ```
 
 The profile (`projects/<pack>/filelist.yaml`) holds the project's usual build: `build_context` (goos, goarch, cgo,
 tags), `build_roots` (the entry packages), `include_package_tests`, `inclusions` and `exclude_globs`; unknown keys are
-an error. A flag given to `ckg scope` overrides the profile for that run (`--tags`, even empty, replaces the tags;
-`--entry` replaces the roots; `--include` adds globs as the inclusion `command-line`), so a build with other options
-gets the scope of that build. `cmd/buildscope` runs the same extraction (`internal/buildscope.ExtractProject`).
+an error. In v1 a legacy scope subcommand existed before Wave 5 merged scope resolution into `cks filelist` and `internal/scope`. `cmd/buildscope` runs the same extraction (`internal/buildscope.ExtractProject`).
 
 `inclusions` is the one place for exceptions: code the build does not compile that belongs to the scope because the
 compiled code cannot be understood without it, such as the system contracts of an EVM chain. Each entry has an `id`,
@@ -88,12 +84,7 @@ The binary check reads `go version -m` and compares its `GOOS`, `GOARCH`, `CGO_E
 main package with the scope's target and entry points. The scope records the profile's sha256 and every binary that
 matched.
 
-`ckg build --scope` reads only the files the scope lists, of every language, type-checks the Go files with the
-scope's target and compares the loaded modules with the scope's. `cks setup` with a `filelist:` profile runs `ckg
-scope` as its first step (`--build-goos`, `--build-goarch`, `--build-cgo`, `--build-tags`, `--build-binary` pass this
-run's options) and gives the scope to `ckg build --scope` and `ckv build --files-from`; the options are part of the
-dataset's input digest. `cks.ops.index` does the same when `backends.ckg.build_profile` is set. The scope records the
-toolchain that made it, but the build does not check it.
+In v1, `ckg build` accepted `--scope`, and `cks setup` with a `filelist:` profile ran v1 scope extraction (`--build-goos`, `--build-goarch`, `--build-cgo`, `--build-tags`, `--build-binary` pass this run's options) before building the dataset; the options are part of the dataset's input digest. In Wave 5 Pure-Go v2, `cks setup --engine v2` and `cks build` run `internal/scope` directly.
 
 The scope stops at the compiler. The linker keeps only the functions reachable from `main`: built with
 `-ldflags=-dumpdep` and inlining off, gstable keeps 7,205 of the graph's 9,498 production functions and methods
@@ -214,7 +205,7 @@ edits gave a graph different from a cold build of the same tree (up to 572 extra
 from promoted copies and cross-file calls from unchanged files), a rename of 49 files ran past 900 s twice, and an
 incremental build took 88-125 s where a cold one took 40-60 s. Two cold builds of one tree are identical.
 
-`ckg watch` and `ckg bench-index`, which depended on it, refuse to run and say so; rebuild with `ckg build`.
+v1 ckg watch and v1 ckg bench-index were removed; rebuild or incrementally update with `ckg build --incremental`.
 
 ## 5. Stored tables
 
@@ -290,7 +281,7 @@ Wrong:
   type-hierarchy link would give 2,129 interface edges; 1,605 are shared, VTA drops 524 whose types never reach a
   call and adds 92 the `implements` edges miss. SSA is built for every package without errors of its own: the
   linux/amd64 cgo build fails to type-check `runtime/cgo` on macOS, and go/packages marks every package that imports
-  it as ill-typed (362 of 469). The pass takes about 2 s of a 38 s build; graph.db grows by 0.5 MB; `ckg verify` is
+  it as ill-typed (362 of 469). The pass takes about 2 s of a 38 s build; graph.db grows by 0.5 MB; compiler verifier counts are
   unchanged.
 - Before schema 1.32 the statement nodes of a Go body (19,348 IfStmt, 4,555 LoopStmt, 414 SwitchStmt, 16,430
   ReturnStmt, 97,755 CallSite, 424 Goroutine on go-stablenet) had only a `contains` edge from their function, and
@@ -367,7 +358,7 @@ sequenceDiagram
 | `change_history` | `resolveSeed` | `node_prs` per node | `k` |
 | `evidence_for_intent` | intent text, optional seed | all nodes and edges into a hunk corpus with BM25 over commit subjects, patches and modified names | `k`, `budget_tokens` |
 
-### 6.2 `ckg api` (HTTP, loopback only)
+### 6.2 Dashboard HTTP API (`cks viewer` / `pkg/viewerapi`, replacing v1 ckg api)
 
 ```mermaid
 sequenceDiagram
@@ -387,17 +378,17 @@ Endpoints: `/api/manifest` (with staleness from git), `/api/hierarchy`, `/api/no
 `/api/nodes/ambiguous`, `/api/nodes-by-ids`, `/api/edges`, `/api/edges/counts`, `/api/blob/{id}`, `/api/search`
 (20 hits), `/api/impact`, `/api/evidence`, `/api/tickets`. Requests with a non-loopback Host header are refused.
 
-### 6.3 CLI
+### 6.3 Legacy v1 CLI commands (archived reference; replaced by `cks` v2 + `go test`)
 
-| Command | Reads |
+| v1 Command | Reads |
 |---|---|
-| `ckg query` | all nodes and edges in memory, token scoring, BFS depth 2 from 5 seeds, markdown within `--budget` |
-| `ckg path` | all nodes and edges, undirected unweighted BFS, depth 12 |
-| `ckg report`, `ckg quickstart` | manifest, nodes, edges, topic tree; quickstart builds first and then serves the API |
-| `ckg verify` | nodes and edges by type against go/types truth, with the truth's load errors |
-| `ckg validate`, `ckg audit` | nodes and edges; file paths |
-| `ckg export-json`, `export-static`, `export-postgres` | everything |
-| `ckg evidence` | the evidence pack of section 6.1 |
+| v1 ckg query | all nodes and edges in memory, token scoring, BFS depth 2 from 5 seeds |
+| v1 ckg path | all nodes and edges, undirected unweighted BFS, depth 12 |
+| v1 ckg report / quickstart | manifest, nodes, edges, topic tree |
+| v1 ckg verify | nodes and edges by type against go/types truth (replaced by `internal/core/verify`) |
+| v1 ckg validate / audit | nodes and edges; file paths (replaced by `cks doctor`) |
+| v1 ckg export-json / export-static / export-postgres | exported views (replaced by `pkg/viewerapi` and `cks build`) |
+| v1 ckg evidence | evidence packs (replaced by `cks mcp`) |
 
 ### 6.4 CKS search composer
 
@@ -453,7 +444,7 @@ hops 1, 2 and 3, where one hop returned 25.
 
 Read in the code, then fixed (2026-11-16; each fix has a test that fails without it):
 
-1. `resolveSeed` (`pkg/graph/mcphandlers/helpers.go`) turned a canonical id into its qualified name, so every node
+1. `resolveSeed` (v1 pkg/graph/mcphandlers/helpers.go) turned a canonical id into its qualified name, so every node
    sharing that name became a root, against its own comment. Fixed: a canonical id seed walks its own node only
    (`NeighborhoodByIDs`, new in the store reader); responses add `seed_id`.
 2. `ckg mcp` discarded the logger it created, so no MCP request was logged. Fixed: `LogToolCalls` writes one record
@@ -469,7 +460,7 @@ Read in the code, then fixed (2026-11-16; each fix has a test that fails without
 6. Topic rows are keyed by label (`cluster.TopicTree.ResolutionMembers`), so communities with the same label
    replaced each other. Fixed: repeated labels of one resolution are numbered (schema 1.28). On go-stablenet
    topic_tree held 117,099 rows for 191,860 nodes at three resolutions; it now holds all 575,580, with nodes and edges
-   unchanged and `ckg verify` unchanged (0 misresolved static calls). The rows show a second problem, not fixed:
+   unchanged and v1 ckg verify unchanged (0 misresolved static calls). The rows show a second problem, not fixed:
    521,933 of them (91%) are one-node communities, because Leiden sees only calls, invokes, uses_type, implements
    and extends edges, and statement, variable, constant and import nodes have none.
 

@@ -2,7 +2,7 @@
 
 | Need | Current reference |
 |---|---|
-| Engine use | [vector README](../../vector/README.md) |
+| Engine use | [INSTALLATION.md](../INSTALLATION.md) (`ckv`, `cks build --mode=ckv`) |
 | Packages and pipelines | [ARCHITECTURE.md](./ARCHITECTURE.md) |
 | Chunk/citation/manifest/storage contracts | [SCHEMA.md](./SCHEMA.md) |
 | MCP tools | [mcp-tools.md](./mcp-tools.md) |

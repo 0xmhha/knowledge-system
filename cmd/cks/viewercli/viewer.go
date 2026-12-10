@@ -1,17 +1,13 @@
-// Package viewercli is the `cks viewer` command group: the unified
-// graph+vector dashboard, served by the composition engine.
-//
-// The dashboard UI (tools/viewer) is a cross-engine artifact — its Atlas
-// page is the vector viewer — so it lives here rather than inside one
-// engine's server. Engine data stays behind engine APIs: /api/* is
-// reverse-proxied to a `ckg api` backend, either spawned as a sibling
-// subprocess (--graph) or already running elsewhere (--api-url).
+// Package viewercli implements the `cks viewer` command group, serving the
+// unified Pure-Go knowledge dashboard directly over a read-only SQLite v2
+// database (--db / --graph) or reverse-proxying an existing loopback API (--api-url).
 package viewercli
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -19,112 +15,98 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/0xmhha/knowledge-system/internal/system/viewer"
 	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/vector"
+	"github.com/0xmhha/knowledge-system/pkg/viewerapi"
 )
 
 // NewCmd builds the `cks viewer` command group.
 func NewCmd() *cobra.Command {
-	var graph, apiURL string
+	var dbPath, graphPath, apiURL, staticDir string
 	var port int
-	var open bool
-	var allowRemoteAPI bool
+	var open, allowRemoteAPI bool
+
 	cmd := &cobra.Command{
 		Use:   "viewer",
-		Short: "Serve the unified dashboard (graph + vector UI)",
+		Short: "Serve the unified dashboard (graph + vector + ontology + governance UI)",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if (graph == "") == (apiURL == "") {
-				return fmt.Errorf("exactly one of --graph or --api-url is required")
-			}
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer cancel()
-			return runViewerWithOptions(ctx, graph, apiURL, port, open, allowRemoteAPI, cmd.ErrOrStderr())
+			return runViewerWithConfig(ctx, viewerConfig{
+				dbPath:         dbPath,
+				graphPath:      graphPath,
+				apiURL:         apiURL,
+				staticDir:      staticDir,
+				port:           port,
+				open:           open,
+				allowRemoteAPI: allowRemoteAPI,
+			}, cmd.ErrOrStderr())
 		},
 	}
-	cmd.Flags().StringVar(&graph, "graph", "", "graph directory containing graph.db — spawns a sibling 'ckg api' backend")
-	cmd.Flags().StringVar(&apiURL, "api-url", "", "already-running graph API base URL (e.g. http://127.0.0.1:8081) — no backend is spawned")
+
+	cmd.Flags().StringVar(&dbPath, "db", "", "path to v2 SQLite knowledge database (served directly in-process)")
+	cmd.Flags().StringVar(&graphPath, "graph", "", "path to v2 SQLite database or directory containing knowledge.db")
+	cmd.Flags().StringVar(&apiURL, "api-url", "", "already-running viewer/API base URL (e.g. http://127.0.0.1:8081)")
 	cmd.Flags().IntVar(&port, "port", 8080, "dashboard HTTP port")
 	cmd.Flags().BoolVar(&open, "open", false, "open browser on start")
+	cmd.Flags().StringVar(&staticDir, "static-dir", os.Getenv("CKS_DEV_VIEWER_DIR"), "override embedded static assets directory")
 	cmd.Flags().BoolVar(&allowRemoteAPI, "allow-remote-api", false, "allow --api-url to target non-loopback hosts (unsafe on untrusted networks)")
 	cmd.AddCommand(newExportCmd())
 	return cmd
 }
 
-type backendLauncher func(context.Context, string, int, interface{ Write([]byte) (int, error) }) (*graphBackend, error)
-
-func runViewer(ctx context.Context, graph, apiURL string, port int, open bool, stderr interface{ Write([]byte) (int, error) }) error {
-	return runViewerWithOptions(ctx, graph, apiURL, port, open, false, stderr)
+type viewerConfig struct {
+	dbPath         string
+	graphPath      string
+	apiURL         string
+	staticDir      string
+	port           int
+	open           bool
+	allowRemoteAPI bool
 }
 
-func runViewerWithOptions(ctx context.Context, graph, apiURL string, port int, open, allowRemoteAPI bool, stderr interface{ Write([]byte) (int, error) }) error {
-	return runViewerWithBackendOptions(ctx, graph, apiURL, port, open, allowRemoteAPI, stderr, func(ctx context.Context, graph string, port int, stderr interface{ Write([]byte) (int, error) }) (*graphBackend, error) {
-		return startGraphBackend(ctx, siblingCkg(), []string{"api", "--graph", graph, "--port", fmt.Sprint(port)}, stderr, 5*time.Second)
-	})
+func runViewerWithOptions(ctx context.Context, graph, apiURL string, port int, open, allowRemoteAPI bool, stderr io.Writer) error {
+	return runViewerWithConfig(ctx, viewerConfig{
+		graphPath:      graph,
+		apiURL:         apiURL,
+		staticDir:      os.Getenv("CKS_DEV_VIEWER_DIR"),
+		port:           port,
+		open:           open,
+		allowRemoteAPI: allowRemoteAPI,
+	}, stderr)
 }
 
-func runViewerWithBackend(parent context.Context, graph, apiURL string, port int, open bool, stderr interface{ Write([]byte) (int, error) }, launch backendLauncher) (resultErr error) {
-	return runViewerWithBackendOptions(parent, graph, apiURL, port, open, false, stderr, launch)
-}
-
-func runViewerWithBackendOptions(parent context.Context, graph, apiURL string, port int, open, allowRemoteAPI bool, stderr interface{ Write([]byte) (int, error) }, launch backendLauncher) (resultErr error) {
-	if graph == "" {
-		if _, err := httpguard.ValidateLoopbackURL(apiURL, allowRemoteAPI); err != nil {
-			if errors.Is(err, httpguard.ErrNonLoopbackURL) {
-				return fmt.Errorf("--api-url: %w (pass --allow-remote-api to allow non-loopback targets)", err)
-			}
-			return fmt.Errorf("--api-url: %w", err)
-		}
-	}
-
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-	base := apiURL
-	var ownedBackend *graphBackend
-	if graph != "" {
-		// Spawn the graph engine's API server as a sibling subprocess on a
-		// free loopback port — the same engine-CLI contract cks setup uses.
-		apiPort, err := freePort()
-		if err != nil {
-			return err
-		}
-		child, err := launch(ctx, graph, apiPort, stderr)
-		if err != nil {
-			return fmt.Errorf("spawn graph API: %w", err)
-		}
-		defer func() {
-			if err := child.stopError(); err != nil {
-				resultErr = errors.Join(resultErr, err)
-			}
-		}()
-		ownedBackend = child
-		base = fmt.Sprintf("http://127.0.0.1:%d", apiPort)
-		if err := waitReady(ctx, base+"/api/manifest", 30*time.Second, child); err != nil {
-			return fmt.Errorf("graph API backend not ready: %w", err)
-		}
-	}
-
-	baseURL, err := httpguard.ValidateLoopbackURL(base, allowRemoteAPI)
-	if err != nil {
-		return fmt.Errorf("--api-url: %w", err)
-	}
-	h, err := viewer.Handler(baseURL, os.Getenv("CKS_DEV_VIEWER_DIR"))
+func runViewerWithConfig(ctx context.Context, cfg viewerConfig, stderr io.Writer) error {
+	h, cleanup, desc, err := buildViewerHandler(cfg)
 	if err != nil {
 		return err
 	}
+	defer cleanup()
 
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	_, _ = fmt.Fprintf(stderr, "cks viewer: dashboard on http://%s (api backend %s)\n", addr, base)
-	if open {
-		go openBrowser("http://" + addr)
+	addr := fmt.Sprintf("127.0.0.1:%d", cfg.port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", addr, err)
+	}
+	actualAddr := ln.Addr().String()
+	_, _ = fmt.Fprintf(stderr, "cks viewer: dashboard on http://%s (%s)\n", actualAddr, desc)
+	if cfg.open {
+		go openBrowser("http://" + actualAddr)
 	}
 
-	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -133,131 +115,130 @@ func runViewerWithBackendOptions(parent context.Context, graph, apiURL string, p
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}()
-	watched := make(chan struct{})
-	go func() {
-		defer close(watched)
-		if ownedBackend == nil {
-			<-ctx.Done()
-			return
-		}
-		select {
-		case <-ctx.Done():
-		case <-ownedBackend.done:
-			cancel()
-		}
-	}()
-	defer func() { cancel(); <-stopped; <-watched }()
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+
+	err = srv.Serve(ln)
+	<-stopped
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
-	}
-	if ownedBackend != nil && parent.Err() == nil {
-		select {
-		case <-ownedBackend.done:
-			return fmt.Errorf("graph API exited while serving: %v", ownedBackend.err)
-		default:
-		}
 	}
 	return nil
 }
 
-// newExportCmd lays the embedded dashboard assets over a `ckg
-// export-static` data bundle, completing a self-contained static site.
+func buildViewerHandler(cfg viewerConfig) (http.Handler, func(), string, error) {
+	dbArg := strings.TrimSpace(cfg.dbPath)
+	graphArg := strings.TrimSpace(cfg.graphPath)
+	apiArg := strings.TrimSpace(cfg.apiURL)
+
+	if dbArg != "" && graphArg != "" && filepath.Clean(dbArg) != filepath.Clean(graphArg) {
+		return nil, func() {}, "", errors.New("--db and --graph conflict; specify only one")
+	}
+	if dbArg == "" {
+		dbArg = graphArg
+	}
+	if (dbArg == "") == (apiArg == "") {
+		return nil, func() {}, "", errors.New("exactly one of --db/--graph or --api-url is required")
+	}
+
+	if apiArg != "" {
+		baseURL, err := httpguard.ValidateLoopbackURL(apiArg, cfg.allowRemoteAPI)
+		if err != nil {
+			if errors.Is(err, httpguard.ErrNonLoopbackURL) {
+				return nil, func() {}, "", fmt.Errorf("--api-url: %w (pass --allow-remote-api to allow non-loopback targets)", err)
+			}
+			return nil, func() {}, "", fmt.Errorf("--api-url: %w", err)
+		}
+		h, err := viewerapi.NewProxyHandler(baseURL, cfg.staticDir)
+		if err != nil {
+			return nil, func() {}, "", err
+		}
+		return h, func() {}, "api backend " + baseURL.Redacted(), nil
+	}
+
+	resolvedDB, err := resolveDBPath(dbArg)
+	if err != nil {
+		return nil, func() {}, "", err
+	}
+	st, err := sqlite.OpenReadOnly(resolvedDB)
+	if err != nil {
+		return nil, func() {}, "", fmt.Errorf("open read-only database: %w", err)
+	}
+
+	var queryEmbedder spi.QueryEmbedder
+	if embedModel, dims, _, err := st.DetectVectorEmbedConfig(); err == nil {
+		if strings.HasPrefix(embedModel, "local-hash-") && dims > 0 {
+			queryEmbedder = vector.NewLocalHashEmbedder(dims)
+		}
+	}
+
+	srv, err := viewerapi.New(viewerapi.Config{
+		Graph:         st.Graph(),
+		Vector:        st.Vector(),
+		Ontology:      st.Ontology(),
+		Governance:    st.Governance(),
+		QueryEmbedder: queryEmbedder,
+		StaticDir:     cfg.staticDir,
+		DBLabel:       filepath.Base(resolvedDB),
+	})
+	if err != nil {
+		_ = st.Close()
+		return nil, func() {}, "", err
+	}
+
+	cleanup := func() {
+		_ = srv.Close()
+		_ = st.Close()
+	}
+	return srv, cleanup, "db " + filepath.Base(resolvedDB), nil
+}
+
+func resolveDBPath(raw string) (string, error) {
+	info, err := os.Stat(raw)
+	if err != nil {
+		return "", fmt.Errorf("stat database path: %w", err)
+	}
+	if !info.IsDir() {
+		return raw, nil
+	}
+	for _, name := range []string{"knowledge.db", "graph_v2.db", "graph.db"} {
+		candidate := filepath.Join(raw, name)
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("no SQLite database found in directory %q", filepath.Base(raw))
+}
+
+// newExportCmd materializes the embedded dashboard assets onto disk under --out.
 func newExportCmd() *cobra.Command {
 	var out string
 	cmd := &cobra.Command{
 		Use:   "export",
-		Short: "Copy the dashboard assets into a static export bundle",
+		Short: "Copy the dashboard assets into a static export directory",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if out == "" {
-				return fmt.Errorf("--out is required")
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if strings.TrimSpace(out) == "" {
+				return errors.New("--out is required")
 			}
-			if err := viewer.CopyAssetsTo(out); err != nil {
+			if err := viewerapi.CopyAssetsTo(out); err != nil {
 				return err
 			}
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "cks viewer export: dashboard assets copied to %s\n", out)
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&out, "out", "", "static export directory (a 'ckg export-static' bundle)")
+	cmd.Flags().StringVar(&out, "out", "", "static export directory")
 	return cmd
 }
 
-// siblingCkg prefers the ckg binary sitting next to the running cks
-// executable, falling back to PATH resolution.
-func siblingCkg() string {
-	if exe, err := os.Executable(); err == nil {
-		p := filepath.Join(filepath.Dir(exe), "ckg")
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
-		}
-	}
-	return "ckg"
-}
-
-func freePort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port, nil
-}
-
-func waitReady(parent context.Context, probeURL string, timeout time.Duration, backend *graphBackend) error {
-	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
-	ticker := time.NewTicker(300 * time.Millisecond)
-	defer ticker.Stop()
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-	var exited <-chan struct{}
-	if backend != nil {
-		exited = backend.done
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := backend.exited(); err != nil {
-			return err
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
-		if err != nil {
-			return err
-		}
-		res, err := client.Do(req)
-		if err == nil {
-			_ = res.Body.Close()
-			if ctx.Err() == nil && res.StatusCode == http.StatusOK {
-				if err := backend.exited(); err != nil {
-					return err
-				}
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-exited:
-			return backend.exited()
-		case <-ticker.C:
-		}
-	}
-}
-
-// openBrowser launches the platform's default URL handler. The child
-// launcher is reaped in the existing asynchronous caller. The user's browser
-// remains independent and may outlive `cks viewer`.
-func openBrowser(url string) {
+func openBrowser(targetURL string) {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", url)
+		cmd = exec.Command("open", targetURL)
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
 	default:
-		cmd = exec.Command("xdg-open", url)
+		cmd = exec.Command("xdg-open", targetURL)
 	}
 	_ = cmd.Run()
 }

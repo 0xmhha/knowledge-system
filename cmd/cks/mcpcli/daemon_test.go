@@ -3,8 +3,6 @@ package mcpcli
 import (
 	"strings"
 	"testing"
-
-	"github.com/0xmhha/knowledge-system/internal/system/daemon"
 )
 
 // TestApplyUpOverrides covers the reachability flags on `daemon up`. The case
@@ -14,12 +12,12 @@ import (
 // registry's default bind — loopback — and no output said so.
 func TestApplyUpOverrides(t *testing.T) {
 	t.Parallel()
-	single := func() *daemon.Registry {
-		return &daemon.Registry{Instances: []daemon.RegistryEntry{{Name: "one", Dataset: "/d"}}}
+	single := func() *daemonRegistry {
+		return &daemonRegistry{Instances: []daemonRegistryEntry{{Name: "one", Dataset: "/d"}}}
 	}
 	cases := []struct {
 		name      string
-		reg       *daemon.Registry
+		reg       *daemonRegistry
 		port      string
 		httpAddr  string
 		lan       bool
@@ -45,7 +43,7 @@ func TestApplyUpOverrides(t *testing.T) {
 		},
 		{
 			name: "port against several instances is refused, not silently applied",
-			reg: &daemon.Registry{Instances: []daemon.RegistryEntry{
+			reg: &daemonRegistry{Instances: []daemonRegistryEntry{
 				{Name: "a", Dataset: "/a"}, {Name: "b", Dataset: "/b"},
 			}},
 			port:    "8930",

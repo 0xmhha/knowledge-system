@@ -10,7 +10,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/0xmhha/knowledge-system/internal/graph/verify"
+	coreverify "github.com/0xmhha/knowledge-system/internal/core/verify"
 )
 
 // GraphTruth holds Axis 1 compiler-verified graph accuracy metrics.
@@ -128,20 +128,12 @@ type EfficiencyInput struct {
 	ContentBothRatio float64
 }
 
-// GraphTruthFromVerify converts a compiler verify.Report into Axis 1 GraphTruth.
-func GraphTruthFromVerify(rep verify.Report, incColdDiff int) GraphTruth {
-	truthTotal := (rep.StaticCalls.Truth - rep.StaticCalls.EndpointMissing) +
-		(rep.InterfaceCalls.Truth - rep.InterfaceCalls.EndpointMissing) +
-		(rep.OutsideCalls.Truth - rep.OutsideCalls.EndpointMissing)
-	matchedTotal := rep.StaticCalls.Matched + rep.InterfaceCalls.Matched + rep.OutsideCalls.Matched
-	callRecall := 0.0
-	if truthTotal > 0 {
-		callRecall = float64(matchedTotal) / float64(truthTotal)
-	}
+// GraphTruthFromVerify converts a compiler coreverify.VerifyReport into Axis 1 GraphTruth.
+func GraphTruthFromVerify(rep coreverify.VerifyReport, incColdDiff int) GraphTruth {
 	return GraphTruth{
-		Misresolved: rep.StaticCalls.Misresolved + rep.InterfaceCalls.Misresolved + rep.OutsideCalls.Misresolved,
-		MissingDecl: rep.Decls.Missing,
-		CallRecall:  round4(callRecall),
+		Misresolved: rep.Misresolved,
+		MissingDecl: len(rep.MissingDecls),
+		CallRecall:  round4(rep.CallRecall),
 		IncColdDiff: incColdDiff,
 	}
 }

@@ -253,7 +253,7 @@ engines, insufficient evidence, normal stop during a build and killed-host
 recovery. SIGINT/SIGTERM close owned children gracefully; a failed child exit
 remains a failure. Run `make manager-test` for 103 current unit regressions.
 This target is wired into CI; the checkpoint records its local execution.
-See the [host packet](../../system/eval/knowledge-roadmap-2026-10-15/km-03-host/manifest.json).
+See the [broker test suite](../../scripts/test_knowledge_manager_broker.py).
 No real-model call, semantic approval or automatic publication is inferred.
 
 

@@ -19,7 +19,7 @@ func TestEngineInputReconciliationRejectsUnknownAndAlteredSources(t *testing.T) 
 		t.Fatal(err)
 	}
 	commit := strings.Repeat("a", 40)
-	db, err := sql.Open("sqlite3", filepath.Join(vectorDir, "vector.db"))
+	db, err := sql.Open("sqlite", filepath.Join(vectorDir, "vector.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

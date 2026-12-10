@@ -6,7 +6,7 @@
 
 공통 개념과 비교 축을 선택해 프로젝트별 코드·문서·설정/정책·시험의 근거를 모은다. 프로젝트 신원·구현·정책은 각각 유지한다. LLM/사용자는 반환된 원문·인용·매핑 이유·조건·누락을 검토해 최종 해석을 내린다. 코드 열람만으로 TPS·보안성·우월성이나 실제 네트워크 동작을 판정하지 않는다.
 
-실행은 `cks mcp comparison --profile /absolute/profile.json`이다. 이 독립 stdio 서버는 cks.comparison.describe와 cks.comparison.extract2도구만 등록한다. 두 도구 모두 readOnly=true, destructive=false, idempotent=true, openWorld=false다. 기본 composer·maintenance·쓰기·current 전환·job 접수를 등록하지 않는다. manager plugin0.6.0의 reviewed18/updates6도구에 이 두 도구가 자동 proxy된 것으로 세지 않는다.
+과거 v1 실행은 (v1 cks mcp comparison --profile /absolute/profile.json)을 사용했다(Wave 5에서 통합 `cks mcp`로 정리됨). 이 독립 stdio 서버는 cks.comparison.describe와 cks.comparison.extract 2도구만 등록한다. 두 도구 모두 readOnly=true, destructive=false, idempotent=true, openWorld=false다. 기본 composer·maintenance·쓰기·current 전환·job 접수를 등록하지 않는다. manager plugin0.6.0의 reviewed18/updates6도구에 이 두 도구가 자동 proxy된 것으로 세지 않는다.
 
 - describe: 고정 profile/catalog pin·등록 scope·공통 개념/별칭/축·retained-source capability·최대 예산을 반환한다. state=configured, source_readiness=not_checked이므로 설정 읽기를 원문 조회 준비 완료로 표현하지 않는다. 로컬 설정/DB 경로를 노출하지 않는다.
 - extract: 명시적인 참여 scope·개념/축에 따라 프로젝트별 source 행렬과 구조화 bundle을 반환한다. 구현 대상이 필요하면 기존 collection 구현 모드를 사용하며, 비교 요청은 patch target을 받지 않는다.
@@ -47,14 +47,14 @@ body 예산은 출력 셀의 source 본문 byte 합계다. citation 예산은 �
 
 ## 실제 검증과 사용 범위
 
-[최종 동결 증거](../../system/eval/knowledge-roadmap-2026-10-16/km-06-real-projects/manifest.json)와 [검토용 행렬](../../system/eval/knowledge-roadmap-2026-10-16/km-06-real-projects/runtime/review.md)을 보존한다.
+최종 동결 증거(archived v1 `km-06-real-projects/manifest.json`)와 검토용 행렬(archived v1 `km-06-real-projects/runtime/review.md`)을 기록 참조용으로 남긴다(원본 system eval 트리는 Wave 5에서 제거됨).
 
 | 프로젝트 | 고정 원문과 캡처 범위 | 결과 |
 |---|---|---|
 | go-stablenet | 0bf2f4d1bfeb6605006d556957ef8c045d8f8ed8, committed | 실제 graph/vector·보관 원문2,224파일 |
 | go-wemix | 1350376a680489298b3203a44d9ebddb7747f9cc, working-tree | 실제 graph/vector·보관 원문2,019파일; 소유 복제본의 cmd/gwemix→geth alias만 제외 |
 
-원본 저장소는 변경하지 않았다. go-wemix의 BaseCommit·제외 목록·준비 상태를 기록했으며 cmd/geth의 정규 소스는 포함한다. 비교하는7개 Go 파일은 원본 커밋과 byte가 같다. 초기 매니저 수집 상한과 committed symlink 거부는 [준비 이력](../../system/eval/knowledge-roadmap-2026-10-16/km-06-real-preparation/preparation.json)과 최종 packet의 initial-preparation에 보존했다. 전체 원본이 순수 committed 캡처인 것으로 표현하지 않는다.
+원본 저장소는 변경하지 않았다. go-wemix의 BaseCommit·제외 목록·준비 상태를 기록했으며 cmd/geth의 정규 소스는 포함한다. 비교하는7개 Go 파일은 원본 커밋과 byte가 같다. 초기 매니저 수집 상한과 committed symlink 거부는 archived v1 준비 이력(`km-06-real-preparation/preparation.json`)과 최종 packet의 initial-preparation에 기록했다. 전체 원본이 순수 committed 캡처인 것으로 표현하지 않는다.
 
 선택한 WBFT/Clique source excerpt와6개 개념(staking/staking-policy/consensus/finality/mempool-admission/transaction-ordering)·40셀을 조회했다.7개similar·18개unknown·15개not_collected는 미검토 매핑의 관찰이다. 실제 network/config를 실행하지 않았으며 staking 존재/부재, 블록 조립의 Finalize와 합의 finality, L2 settlement·공정성·검열 저항을 추정하지 않는다.
 

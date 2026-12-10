@@ -20,10 +20,7 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
-	"github.com/0xmhha/knowledge-system/internal/system/domainexport"
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
-	"github.com/0xmhha/knowledge-system/internal/system/knowledgepack"
-	"github.com/0xmhha/knowledge-system/internal/system/vocab"
+	"github.com/0xmhha/knowledge-system/internal/setup"
 )
 
 // NewCmd builds the `cks domain` command group.
@@ -67,14 +64,14 @@ func newExportCmd(project *string) *cobra.Command {
 			if outDir == "" {
 				return fmt.Errorf("--out is required")
 			}
-			p, err := inventory.LoadProject(*project)
+			p, err := loadDomainProject(*project)
 			if err != nil {
 				return err
 			}
 			if codeRoot != "" {
 				p.CodeRoot = codeRoot
 			}
-			res, err := domainexport.Export(p, outDir)
+			res, err := exportDomainProject(p, outDir)
 			if err != nil {
 				return err
 			}
@@ -179,19 +176,8 @@ func runGlossaryGen(projectDir, outPath, statusGate string, dryRun bool, stderr 
 
 	_, _ = fmt.Fprintf(stderr, "domain glossary-gen: included=%d skipped=%d (gate=%s)\n", included, skipped, statusGate)
 
-	// Round-trip validate: feed the result through vocab.New so any
-	// generator bug that produces a malformed glossary surfaces here,
-	// not at the next server boot.
-	check := vocab.Glossary{Version: out.Version}
-	for _, ge := range out.Entries {
-		check.Entries = append(check.Entries, vocab.Entry{
-			Aliases:      ge.Aliases,
-			Canonical:    ge.Canonical,
-			CodeKeywords: ge.CodeKeywords,
-		})
-	}
-	if _, err := vocab.New(check); err != nil {
-		return fmt.Errorf("vocab.New round-trip failed: %w", err)
+	if err := validateGlossarySchema(out); err != nil {
+		return fmt.Errorf("glossary validation failed: %w", err)
 	}
 
 	if dryRun {
@@ -245,7 +231,7 @@ func newVerifyCmd(project *string) *cobra.Command {
 }
 
 func runVerify(projectDir, entryRef, reviewer, date string, skipInventory bool, stderr io.Writer) error {
-	p, err := inventory.LoadProject(projectDir)
+	p, err := loadDomainProject(projectDir)
 	if err != nil {
 		return err
 	}
@@ -261,24 +247,24 @@ func runVerify(projectDir, entryRef, reviewer, date string, skipInventory bool, 
 	mutated.LastVerifiedAt = date
 	mutated.VerifiedBy = reviewer
 
-	// Simulate the post-promotion project so ValidateEntry sees the
+	// Simulate the post-promotion project so validateDomainEntry sees the
 	// new fields. Subsystems and other entries are shared with p, so
 	// cross-reference resolution works the same.
 	simulated := *p
-	simulated.Entries = make(map[string]inventory.Entry, len(p.Entries))
+	simulated.Entries = make(map[string]domainEntry, len(p.Entries))
 	for k, v := range p.Entries {
 		simulated.Entries[k] = v
 	}
 	simulated.Entries[entryID] = mutated
 
-	issues := inventory.ValidateEntry(&simulated, mutated)
+	issues := validateDomainEntry(&simulated, mutated)
 	errCount := 0
 	for _, iss := range issues {
 		switch iss.Severity {
-		case inventory.SeverityError:
+		case severityError:
 			errCount++
 			_, _ = fmt.Fprintf(stderr, "%s: error: %s: %s\n", iss.File, iss.EntryID, iss.Message)
-		case inventory.SeverityWarning:
+		case severityWarning:
 			_, _ = fmt.Fprintf(stderr, "%s: warning: %s: %s\n", iss.File, iss.EntryID, iss.Message)
 		}
 	}
@@ -286,7 +272,7 @@ func runVerify(projectDir, entryRef, reviewer, date string, skipInventory bool, 
 		return fmt.Errorf("%d errors blocking verified transition; entry unchanged", errCount)
 	}
 
-	if err := inventory.MarkVerified(sourcePath, date, reviewer); err != nil {
+	if err := markEntryVerified(sourcePath, date, reviewer); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(stderr, "domain verify: %s -> verified (by=%s date=%s)\n", entryID, reviewer, date)
@@ -294,15 +280,12 @@ func runVerify(projectDir, entryRef, reviewer, date string, skipInventory bool, 
 	if skipInventory {
 		return nil
 	}
-	// Reload so the inventory.md update sees the new status. This is
-	// cheap (small file count) and avoids any risk of stale in-memory
-	// state lagging behind disk after MarkVerified.
-	p2, err := inventory.LoadProject(projectDir)
+	p2, err := loadDomainProject(projectDir)
 	if err != nil {
 		return fmt.Errorf("reload project: %w", err)
 	}
 	invPath := filepath.Join(p2.Dir, "inventory.md")
-	if err := inventory.UpdateInventoryCounts(invPath, p2); err != nil {
+	if err := updateInventoryCounts(invPath, p2); err != nil {
 		return fmt.Errorf("update inventory.md: %w", err)
 	}
 	_, _ = fmt.Fprintf(stderr, "domain verify: refreshed %s\n", invPath)
@@ -329,18 +312,14 @@ func newCheckCmd(project *string) *cobra.Command {
 }
 
 func runCheck(projectDir string, updateInventory bool, graphPath string) error {
-	p, err := inventory.LoadProject(projectDir)
+	p, err := loadDomainProject(projectDir)
 	if err != nil {
 		return err
 	}
 
-	issues := inventory.ValidateProject(p)
+	issues := validateDomainProject(p)
 	errCount, warnCount := reportIssues(os.Stderr, issues)
 
-	// When a ckg graph is provided, assert every def anchor's symbol
-	// resolves to exactly one definition. def anchors promise a uniquely
-	// resolvable symbol; a 0- or multi-match means the symbol is wrong or
-	// too short and would resolve ambiguously at query time.
 	if graphPath != "" {
 		de, dw := checkDefAnchorResolution(os.Stderr, p, graphPath)
 		errCount += de
@@ -352,7 +331,7 @@ func runCheck(projectDir string, updateInventory bool, graphPath string) error {
 
 	if updateInventory && errCount == 0 {
 		invPath := filepath.Join(p.Dir, "inventory.md")
-		if err := inventory.UpdateInventoryCounts(invPath, p); err != nil {
+		if err := updateInventoryCounts(invPath, p); err != nil {
 			return fmt.Errorf("update inventory.md: %w", err)
 		}
 		fmt.Fprintf(os.Stderr, "domain check: updated %s\n", invPath)
@@ -400,15 +379,15 @@ func newWorksheetCmd(project *string) *cobra.Command {
 			if err := requireProject(project); err != nil {
 				return err
 			}
-			p, err := inventory.LoadProject(*project)
+			p, err := loadDomainProject(*project)
 			if err != nil {
 				return err
 			}
-			selections := make([]knowledgepack.Selection, 0, len(p.WorksheetPacks))
+			selections := make([]setup.KnowledgeSelection, 0, len(p.WorksheetPacks))
 			for _, selected := range p.WorksheetPacks {
-				selections = append(selections, knowledgepack.Selection{PackID: selected.PackID, Version: selected.Version, Source: selected.Source, SHA256: selected.SHA256})
+				selections = append(selections, setup.KnowledgeSelection{PackID: selected.PackID, Version: selected.Version, Source: selected.Source, SHA256: selected.SHA256})
 			}
-			catalogs, err := knowledgepack.LoadWorksheetCatalogs(p.Dir, selections)
+			catalogs, err := setup.LoadWorksheetCatalogs(p.Dir, selections)
 			if err != nil {
 				return err
 			}

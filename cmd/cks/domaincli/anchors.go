@@ -23,16 +23,11 @@ package domaincli
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"fmt"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/0xmhha/knowledge-system/internal/system/ckgclient"
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
-	"github.com/0xmhha/knowledge-system/pkg/system/contract"
 )
 
 // lineUpdate is a single anchor whose line must change, keyed by (file, symbol)
@@ -43,16 +38,15 @@ type lineUpdate struct {
 }
 
 func runAnchors(projectDir, graphPath string, check bool, maxShift int) error {
-	proj, err := inventory.LoadProject(projectDir)
+	proj, err := loadDomainProject(projectDir)
 	if err != nil {
 		return fmt.Errorf("load project: %w", err)
 	}
-	cli, err := ckgclient.NewReal(graphPath)
+	idx, err := openDomainSymbolIndex(graphPath)
 	if err != nil {
 		return fmt.Errorf("open graph %q: %w", graphPath, err)
 	}
-	defer func() { _ = cli.Close() }() // read-only graph handle; nothing to flush
-	ctx := context.Background()
+	defer func() { _ = idx.close() }() // read-only graph handle; nothing to flush
 
 	// Deterministic order: entries by id.
 	ids := make([]string, 0, len(proj.Entries))
@@ -67,7 +61,7 @@ func runAnchors(projectDir, graphPath string, check bool, maxShift int) error {
 	for _, id := range ids {
 		e := proj.Entries[id]
 		for _, a := range e.CodeAnchors {
-			if a.ResolvedKind() == inventory.AnchorKindLoc {
+			if a.resolvedKind() == anchorKindLoc {
 				// loc anchors point at an arbitrary line inside enclosing_symbol
 				// by design (a call site / gate / branch); refreshing them to a
 				// definition line would corrupt the author's intent. Never
@@ -80,7 +74,7 @@ func runAnchors(projectDir, graphPath string, check bool, maxShift int) error {
 				continue // line is not symbol-derived; nothing to refresh
 			}
 			checked++
-			cits, err := cli.FindSymbol(ctx, a.Symbol, ckgclient.SymbolOpts{})
+			cits, err := idx.findSymbol(a.Symbol)
 			if err != nil {
 				return fmt.Errorf("%s: FindSymbol %q: %w", id, a.Symbol, err)
 			}
@@ -149,7 +143,7 @@ func runAnchors(projectDir, graphPath string, check bool, maxShift int) error {
 // share the file (overloads / same-named symbols), the one whose start line is
 // closest to the recorded line wins, so a refresh never jumps to an unrelated
 // same-named symbol.
-func resolveInFile(cits []contract.Citation, file string, recordedLine int) (int, bool) {
+func resolveInFile(cits []symbolLocation, file string, recordedLine int) (int, bool) {
 	best, bestDelta, found := 0, 0, false
 	for _, c := range cits {
 		if c.File != file {

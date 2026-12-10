@@ -11,7 +11,7 @@
 | **Engine Boundaries** | `./scripts/check-boundaries.sh` | **PASS** | `engine boundaries: OK` (0 cross-engine violations, 0 pack-name leaks) |
 | **Static Analysis & Format** | `make fmt-check`, `make vet`, `make golangci` | **PASS** | 0 `gofmt` drift, 0 `go vet` warnings, 0 `golangci-lint` issues |
 | **Documentation Contract** | `make docs-check` | **PASS** | Contract tests + CLI `--help` walk across live documents clean |
-| **Guided Setup E2E (v1 & v2)** | `make setup-tool-test` | **PASS** | 31/31 tests including full blue-green v1 and v2 E2E round-trips |
+| **Domain Artifacts Freshness** | `make check-domain-artifacts` | **PASS** | Committed policy/glossary renderings match domain entries |
 | **Knowledge Manager Suites** | `make manager-test` | **PASS** | 10/10 suites including v2 `register`/`v2-sync`/`v2-status`/`doctor --connect` governance preservation |
 | **Whole-Module Go Tests** | `make test` & `go test -race` | **PASS** | All Go packages pass with 0 data races |
 | **7-Tool MCP Schema Budget** | `TestFacade_7ToolsSchemaSizeAndReadOnlyAnnotations` | **PASS** | `3,410 bytes` (`<= 3,500 B`), 7 read-only tools |
@@ -42,7 +42,7 @@ Measured via `TestFinal50Case4ArmReleaseEval` across 7 languages + cross-languag
 
 ## 3. 60-Case Unbiased Vector+System Golden Suite (`eval/ckvgolden`)
 
-Evaluated over 5 unbiased non-blockchain domains (45 artifacts, 60 queries: `dev 12 / tune 24 / holdout 24`) via `cks eval ckv-compare`.
+Evaluated over 5 unbiased non-blockchain domains (45 artifacts, 60 queries: `dev 12 / tune 24 / holdout 24`) via `go test ./eval/ckvgolden/...`.
 
 ### 3.1 Stage Progression (`dev+tune` 36 cases)
 
