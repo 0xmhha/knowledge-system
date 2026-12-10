@@ -477,12 +477,12 @@ func buildPlan(o Options, captured *CapturedSource) (Plan, error) {
 //
 //  1. build-scope      (optional, when FilelistConfig is set)
 //  2. vector-preflight (optional, when !SkipVector and embedder is ollama)
-//  3. v2-build         — <graph-bin> build --v2 --src SRC --out OUT [--with-knowledge ...]
+//  3. v2-build         — <cks-bin> build --mode=cks|ckg --src SRC --out OUT [...]
 //  4. verify-v2        — checkpoint & verify OUT/graph_v2.db and write OUT/v2-manifest.json
 func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
-	graphBin := o.GraphBin
-	if graphBin == "" {
-		graphBin = "ckg"
+	cksBin := o.CksBin
+	if cksBin == "" {
+		cksBin = "cks"
 	}
 
 	var steps []Step
@@ -490,18 +490,22 @@ func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
 		steps = append(steps, Step{
 			ID:    "build-scope",
 			Title: "Extract the build scope",
-			Cmd: append([]string{graphBin, "scope",
+			Cmd: []string{cksBin, "filelist",
 				"--src", o.Src,
-				"--profile", o.FilelistConfig,
-				"--out", o.ScopePath()}, o.BuildOptions.scopeArgs()...),
+				"--config", o.FilelistConfig,
+				"--out", o.ScopePath()},
 		})
 	} else if o.BuildOptions.set() || len(o.BuildOptions.Binaries) > 0 {
 		return Plan{}, fmt.Errorf("setup: build options need a build profile (filelist)")
 	}
 
-	v2Cmd := []string{graphBin, "build", "--v2", "--src", o.Src, "--out", o.Out}
-	if o.FilelistConfig != "" {
-		v2Cmd = append(v2Cmd, "--scope", o.ScopePath())
+	mode := "cks"
+	if o.SkipVector {
+		mode = "ckg"
+	}
+	v2Cmd := []string{cksBin, "build", "--mode=" + mode, "--src", o.Src, "--out", o.Out}
+	if len(o.BuildOptions.Tags) > 0 {
+		v2Cmd = append(v2Cmd, "--build-tags="+strings.Join(o.BuildOptions.Tags, ","))
 	}
 	if !o.SkipVector {
 		backend, err := NormalizeV2Embedder(o.Embedder)
@@ -522,7 +526,7 @@ func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
 				},
 			})
 		}
-		v2Cmd = append(v2Cmd, "--with-knowledge", "--embedder="+backend)
+		v2Cmd = append(v2Cmd, "--embedder="+backend)
 		if strings.TrimSpace(o.ModelName) != "" && backend == "ollama" {
 			v2Cmd = append(v2Cmd, "--embed-model="+strings.TrimSpace(o.ModelName))
 		}

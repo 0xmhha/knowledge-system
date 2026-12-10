@@ -6,9 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	sitter "github.com/tree-sitter/go-tree-sitter"
-
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
+	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
 )
 
 const (
@@ -82,8 +81,8 @@ func checkUnawaitedPromises(
 	awaitedVars := make(map[string]bool)
 	collectHandledPromiseVars(fn.bodyNode, pf.src, awaitedVars)
 
-	var walk func(n *sitter.Node)
-	walk = func(n *sitter.Node) {
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
 		if n == nil {
 			return
 		}
@@ -122,9 +121,9 @@ func checkUnawaitedPromises(
 	walk(fn.bodyNode)
 }
 
-func collectHandledPromiseVars(body *sitter.Node, src []byte, handled map[string]bool) {
-	var walk func(n *sitter.Node)
-	walk = func(n *sitter.Node) {
+func collectHandledPromiseVars(body *treesitter.Node, src []byte, handled map[string]bool) {
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
 		if n == nil {
 			return
 		}
@@ -166,7 +165,7 @@ func collectHandledPromiseVars(body *sitter.Node, src []byte, handled map[string
 	walk(body)
 }
 
-func collectIdentsInNode(n *sitter.Node, src []byte, out map[string]bool) {
+func collectIdentsInNode(n *treesitter.Node, src []byte, out map[string]bool) {
 	if n == nil {
 		return
 	}
@@ -179,7 +178,7 @@ func collectIdentsInNode(n *sitter.Node, src []byte, out map[string]bool) {
 	}
 }
 
-func isCallAsync(pf *parsedFile, fn *parsedFunc, callNode *sitter.Node, calleeName string, asyncIdx asyncIndex) bool {
+func isCallAsync(pf *parsedFile, fn *parsedFunc, callNode *treesitter.Node, calleeName string, asyncIdx asyncIndex) bool {
 	if calleeName == "" {
 		return false
 	}
@@ -210,7 +209,7 @@ func isCallAsync(pf *parsedFile, fn *parsedFunc, callNode *sitter.Node, calleeNa
 	return asyncIdx.bySimple[simple]
 }
 
-func isCallPromiseHandled(callNode *sitter.Node, src []byte, handledVars map[string]bool) bool {
+func isCallPromiseHandled(callNode *treesitter.Node, src []byte, handledVars map[string]bool) bool {
 	p := callNode.Parent()
 	for p != nil {
 		switch p.Kind() {
@@ -294,8 +293,8 @@ func checkTaintAndProtoPollution(
 		strings.Contains(fnText, "Object.hasOwn") ||
 		strings.Contains(fnText, "hasOwnProperty")
 
-	var walk func(n *sitter.Node)
-	walk = func(n *sitter.Node) {
+	var walk func(n *treesitter.Node)
+	walk = func(n *treesitter.Node) {
 		if n == nil {
 			return
 		}
@@ -443,7 +442,7 @@ func isUntrustedParamName(name string) bool {
 	return false
 }
 
-func exprTaintSource(n *sitter.Node, src []byte, tainted map[string]string) (string, bool) {
+func exprTaintSource(n *treesitter.Node, src []byte, tainted map[string]string) (string, bool) {
 	if n == nil {
 		return "", false
 	}
@@ -462,8 +461,8 @@ func exprTaintSource(n *sitter.Node, src []byte, tainted map[string]string) (str
 		}
 	}
 	var found string
-	var scan func(cur *sitter.Node)
-	scan = func(cur *sitter.Node) {
+	var scan func(cur *treesitter.Node)
+	scan = func(cur *treesitter.Node) {
 		if cur == nil || found != "" {
 			return
 		}
@@ -485,7 +484,7 @@ func exprTaintSource(n *sitter.Node, src []byte, tainted map[string]string) (str
 	return "", false
 }
 
-func isSanitizedExpr(n *sitter.Node, src []byte) bool {
+func isSanitizedExpr(n *treesitter.Node, src []byte) bool {
 	txt := strings.ToLower(nodeSlice(n, src))
 	for _, san := range []string{"dompurify.sanitize(", "sanitizehtml(", "escapehtml(", "encodeuricomponent(", "sanitize("} {
 		if strings.Contains(txt, san) {
@@ -495,7 +494,7 @@ func isSanitizedExpr(n *sitter.Node, src []byte) bool {
 	return false
 }
 
-func collectPatternIdents(n *sitter.Node, src []byte, label string, tainted map[string]string) {
+func collectPatternIdents(n *treesitter.Node, src []byte, label string, tainted map[string]string) {
 	if n == nil {
 		return
 	}
@@ -515,7 +514,7 @@ func isSafeConstantKey(keyName string) bool {
 	return keyName == "i" || keyName == "idx" || keyName == "index"
 }
 
-func isInLoopOrMerge(n *sitter.Node, fnName string) bool {
+func isInLoopOrMerge(n *treesitter.Node, fnName string) bool {
 	lowName := strings.ToLower(fnName)
 	if strings.Contains(lowName, "merge") || strings.Contains(lowName, "assign") || strings.Contains(lowName, "extend") || strings.Contains(lowName, "clone") || strings.Contains(lowName, "set") {
 		return true

@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	sitter "github.com/tree-sitter/go-tree-sitter"
 )
 
 func TestPool_ConcurrentParsingAndHeavyGate(t *testing.T) {
@@ -48,7 +46,7 @@ func TestPool_ConcurrentParsingAndHeavyGate(t *testing.T) {
 					// Exceed LargeFileBytes to exercise heavyGate semaphore concurrently.
 					payload = payload + "\n" + strings.Repeat("const x_"+fmt.Sprint(i)+" = 1;\n", 120)
 				}
-				err := pool.ParseWith(context.Background(), s.lang, []byte(payload), func(tree *sitter.Tree) error {
+				err := pool.ParseWith(context.Background(), s.lang, []byte(payload), func(tree *Tree) error {
 					if tree == nil || tree.RootNode() == nil {
 						return errors.New("nil root node")
 					}
@@ -81,7 +79,7 @@ func TestPool_CrashIsolationPanicRecoveryAndTimeout(t *testing.T) {
 	defer pool.Close()
 
 	// 1. Callback panic is recovered and parser is discarded safely without poisoning pool.
-	err := pool.ParseWith(context.Background(), "ts", []byte("export const a = 1;"), func(_ *sitter.Tree) error {
+	err := pool.ParseWith(context.Background(), "ts", []byte("export const a = 1;"), func(_ *Tree) error {
 		panic("simulated parser/visitor crash")
 	})
 	if err == nil || !strings.Contains(err.Error(), "recovered panic") {
@@ -97,7 +95,7 @@ func TestPool_CrashIsolationPanicRecoveryAndTimeout(t *testing.T) {
 	}
 	pool.mu.Unlock()
 
-	err = pool.ParseWith(context.Background(), "js", []byte("function ok() {}"), func(_ *sitter.Tree) error {
+	err = pool.ParseWith(context.Background(), "js", []byte("function ok() {}"), func(_ *Tree) error {
 		return nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "recovered panic") {

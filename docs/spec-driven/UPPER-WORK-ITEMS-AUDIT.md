@@ -22,7 +22,7 @@
 
 ## 입력과 증거
 
-원 입력은 `/Users/kevin/work/github/0xmhha/auto-coding/seminar/`의 `12-master-workplan.md`, `07-cks-codingagent-improvements.md`, `11-symptom-suspect-labeling-contract.md`, `10-learning-direction.md`다. [증거 패킷](../../system/eval/upper-work-items-audit-2026-10-14/)에 원문 사본·SHA256·시험 원자료·MCP 응답을 보존했다.
+원 입력은 `/Users/kevin/work/github/0xmhha/auto-coding/seminar/`의 `12-master-workplan.md`, `07-cks-codingagent-improvements.md`, `11-symptom-suspect-labeling-contract.md`, `10-learning-direction.md`다(archived v1 증거 패킷 `upper-work-items-audit-2026-10-14/`에 원문 사본·SHA256 기록).
 
 | 담당 | 감사한 revision | 범위·최신성 |
 |---|---|---|
@@ -32,7 +32,7 @@
 | Buddy, 관련 후보 | `dbeed22b6fef7ae0f18b2a9df60c5343a4592d03` | 동일 담당이라고 추정하지 않음 |
 | 학습 ingest·관리 플러그인 | 미확보 | 저장소 지정 필요. 대화 검색 프로젝트를 대신 완료 처리하지 않음 |
 
-지식 시스템 관련 소스404개, coding-agent32개, ChainBench10개의 내용 hash를 [source-inventory.json](../../system/eval/upper-work-items-audit-2026-10-14/source-inventory.json)에 고정했다. 모든 외부 저장소 전체를 시험했다는 의미가 아니다. 원격 최신성은 감사 시점의 관찰이며 미래 자동 동기화 약속이 아니다.
+지식 시스템 관련 소스404개, coding-agent32개, ChainBench10개의 내용 hash를 archived v1 `source-inventory.json`에 고정했다. 모든 외부 저장소 전체를 시험했다는 의미가 아니다. 원격 최신성은 감사 시점의 관찰이며 미래 자동 동기화 약속이 아니다.
 
 ## 감사 작업표와 전체 잔여 기능
 
@@ -71,7 +71,7 @@ analyzer §4/§6의 경쟁 원인 A/B discriminator와 runtime probe, planner §
 
 ### WI-3 — 증상에서 제한된 후보와 객관 라벨
 
-CKS `internal/system/mcp/graph.go`, `analysis.go`, `flow.go`, `search.go`, `pkg/system/contract/{hit,pack,history}.go`는 검색 rank/source/score, 관계·거리, 영향 범주·동시성·변경 이력의 개별 근거를 제공한다. stage3의 후보 cap·거리 감쇠·출처 문자열과 coding-agent의 `related-code.json`/`affected_sites`·candidate/confirmed/refuted 원인 라벨도 확인했다.
+CKS v1 MCP 핸들러(v2에서는 `internal/mcp/facade`)와 `pkg/system/contract`는 검색 rank/source/score, 관계·거리, 영향 범주·동시성·변경 이력의 개별 근거를 제공한다. stage3의 후보 cap·거리 감쇠·출처 문자열과 coding-agent의 `related-code.json`/`affected_sites`·candidate/confirmed/refuted 원인 라벨도 확인했다.
 
 원 계약의 모든 객관 신호를 한 후보 schema로 합성하여, 신호별 source/revision·값 미확보의 null·LLM 증상 판단을 분리하고 제한된 후보를 반복 확장하는 전체 경로는 완료 근거가 없다. 특히 변경 이력 존재와 ‘최근성’의 공통 수치 계약은 다르며 수동 태그·값 의존 없는 신호를 0으로 채워서는 안 된다.
 
@@ -85,19 +85,19 @@ ChainBench [internal/testhelper/fault.go](https://github.com/0xmhha/chainbench/b
 
 ### WI-1 — CFG/PDG와 값 흐름
 
-CKG `pkg/graph/types/enums.go`, `internal/graph/parse/golang/{parser,resolve,field_access}.go`와 생산 파서 경로를 확인했다. AST 문장·호출·field reads/writes·동시성·분산 관계는 존재하지만, CFG basic block/control successor, SSA/def-use, control/data dependence를 위한 제품 schema·계산 경로는 확보하지 못했다. 로컬 변수 `cfg`(packages.Config)나 curated flow를 CFG 구현 근거로 사용하지 않는다.
+CKG v1 열거형/파서(v2에서는 `internal/core/model`, `internal/frontends/golang`)와 생산 파서 경로를 확인했다. AST 문장·호출·field reads/writes·동시성·분산 관계는 존재하지만, 감사 시점에는 CFG basic block/control successor, SSA/def-use, control/data dependence를 위한 제품 schema·계산 경로를 확보하지 못했었다(v2에서 `internal/analysis/cfg`, `internal/analysis/rules`로 구현됨). 로컬 변수 `cfg`(packages.Config)나 curated flow를 CFG 구현 근거로 사용하지 않는다.
 
 Go 우선인지 다른 언어도 포함하는지, on-demand/full 계산, 포인터·별칭·콜백·외부 호출의 불확실성, interprocedural 범위·캐시·비용 한계, 정확도 반례를 먼저 고정한다. 현재 호출 그래프 시험 성공은 값 흐름 정확도 시험을 대신하지 않는다.
 
 ### WI-2 — 결정론 규칙과 취약점 탐지
 
-`pkg/graph/policy/policy.go`, `pkg/graph/security/security.go`, `internal/graph/buildpipe`의 loader는 수동 YAML의 governs/matches를 resolve한다. 입력 ID·중복·severity·없는 symbol의 기존 시험은 통과했다. 자동 source→sink 흐름 탐지·taint propagation·언어별 결정론 룰 엔진은 확인하지 못했다.
+v1 policy/security loader(Wave 5에서 `internal/analysis/rules` 및 `configs/sanitization_rules.yaml`로 통합됨)는 수동 YAML의 governs/matches를 resolve한다. 입력 ID·중복·severity·없는 symbol의 기존 시험은 통과했다. 감사 당시에는 자동 source→sink 흐름 탐지·taint propagation·언어별 결정론 룰 엔진은 확인하지 못했었다.
 
 수동 annotation의 `EXTRACTED`는 행 추출 신뢰도이며 취약점이 기계적으로 검증되었다는 뜻이 아니다. 다음 설계는 수동/자동 생성 구분, rule ID/version·source/sink·경로/불확실성·provenance, 양성/음성·오탐/미탐·비용 기준을 포함해야 한다. 위협 평가나 보안 성공 판정으로 확대하지 않는다.
 
 ### WI-C — 깊은 코드리뷰 산출물
 
-coding-agent analyzer §7은 light review, planner §7은 위치·설명·권고·severity·최대30개 findings와 code-quality 요약을 생성한다. CKS `internal/system/mcp/review.go`는 함수의 code/calls/dynamic/history 섹션과 지원 한계를 제공한다. 도구와 기본 리뷰 경로는 존재한다.
+coding-agent analyzer §7은 light review, planner §7은 위치·설명·권고·severity·최대30개 findings와 code-quality 요약을 생성한다. CKS v1 review 핸들러(v2에서는 `internal/mcp/facade`)는 함수의 code/calls/dynamic/history 섹션과 지원 한계를 제공한다. 도구와 기본 리뷰 경로는 존재한다.
 
 원 계획의 sequence/module view, 실제 값·상태 변화, guard/exception 경로, 연산·메모리·I/O 비용, 우선순위/트레이드오프를 모두 필수 구조로 요구하는 깊은 리뷰 산출물·독립 검토는 확보하지 못했다. 실제 CKS는28도구를 등록하지만 coding-agent 계약은19개 CKS 도구이며 review_function과 온톨로지 읽기 도구가 포함되지 않는다. 새 도구를 모두 강제 사용해야 한다는 뜻은 아니지만 이 리뷰 경로의 연결·수용 증거는 없다. 단순 리뷰 명령은 기존 PR 코멘트 수집·반영을 뜻하므로 깊은 리뷰 생성과 혼동하지 않는다.
 

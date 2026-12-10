@@ -8,13 +8,13 @@
 
 |모델|방식|hit@1|hit@3|MRR|오류|
 |---|---|---|---|---|---|
-|qwen3-embedding:4b|CKS (`cks eval` 그대로)|0.07|0.11|0.107|0|
+|qwen3-embedding:4b|CKS (v1 cks eval 그대로)|0.07|0.11|0.107|0|
 |qwen3-embedding:4b|CKS (커밋 필터 없이 다시 채점)|0.14|0.19|0.189|0|
 |qwen3-embedding:4b|벡터만|0.24|0.32|0.292|0|
 |qwen3-embedding:4b|벡터와 BM25 재정렬|0.18|0.29|0.258|0|
 |qwen3-embedding:4b|그래프 낱말 검색|0.02|0.03|0.040|23|
 |qwen3-embedding:4b|grep|0.14|0.26|0.201|0|
-|bge-m3|CKS (`cks eval` 그대로)|0.03|0.13|0.088|0|
+|bge-m3|CKS (v1 cks eval 그대로)|0.03|0.13|0.088|0|
 |bge-m3|CKS (커밋 필터 없이 다시 채점)|0.11|0.26|0.209|0|
 |bge-m3|벡터만|0.20|0.34|0.291|0|
 |bge-m3|벡터와 BM25 재정렬|0.14|0.28|0.241|0|
@@ -34,12 +34,12 @@ CKS 의도 정확도는 qwen3-embedding:4b가 0/100, bge-m3가 14/100이다. 대
 
 ## 2. CKS 수치를 두 줄로 낸 이유
 
-`cks eval`은 시나리오의 스냅샷 커밋과 다른 커밋이 붙은 인용을 순위를 매기기 전에 뺀다(`internal/system/eval/runner.go`). 두 번째 스냅샷부터는 앞 색인을 복사해 `ckv reindex`로 바뀐 파일만 다시 임베딩했기 때문에, 바뀌지 않은 파일의 청크에는 처음 임베딩한 커밋이 그대로 남는다. 그래서 CKS 인용 대부분이 빠졌다(qwen3 100건 중 84건, bge-m3 84건이 `snapshot_state: conflict`). 비교 대상은 이 필터를 거치지 않으므로, `cks eval` 그대로의 수치는 CKS에 불리하다.
+(v1 cks eval)은 시나리오의 스냅샷 커밋과 다른 커밋이 붙은 인용을 순위를 매기기 전에 뺐다(v1 runner.go; v2 평가기는 `eval/golden` 및 `eval/ckvgolden`). 두 번째 스냅샷부터는 앞 색인을 복사해 `ckv reindex`로 바뀐 파일만 다시 임베딩했기 때문에, 바뀌지 않은 파일의 청크에는 처음 임베딩한 커밋이 그대로 남는다. 그래서 CKS 인용 대부분이 빠졌다(qwen3 100건 중 84건, bge-m3 84건이 `snapshot_state: conflict`). 비교 대상은 이 필터를 거치지 않으므로, (v1 cks eval) 그대로의 수치는 CKS에 불리하다.
 
 다시 채점한 줄은 녹화한 응답(`--record-responses`)의 인용을 같은 겹침 규칙으로 커밋 필터 없이 다시 순위 매긴 것이다(`scripts/retrieval_eval_summary.py`의 `cks_any_commit`). 이렇게 확인했다.
 
 - 다른 커밋이 붙은 인용(qwen3 604개, bge-m3 590개)의 파일은 모두 그 커밋과 스냅샷 사이에 바뀌지 않았다(`git diff --name-only`로 확인, 바뀐 것 0개). 줄 위치가 스냅샷에서도 그대로라는 뜻이다.
-- 필터가 아무것도 빼지 않은 시나리오 32건에서는 다시 채점한 순위가 `cks eval`의 순위와 모두 같다.
+- 필터가 아무것도 빼지 않은 시나리오 32건에서는 다시 채점한 순위가 (v1 cks eval)의 순위와 모두 같다.
 - 필터 영향이 없는 첫 스냅샷(16건)만 보면 qwen3에서 CKS hit@1 0.25, 벡터만 0.50, bge-m3에서 CKS 0.0625, 벡터만 0.3125다.
 
 다시 채점해도 CKS는 벡터만 쓴 검색보다 낮다. 이 결과를 보고 검색 로직을 고치는 것은 별도 작업이다.
@@ -65,16 +65,16 @@ CKS 의도 정확도는 qwen3-embedding:4b가 0/100, bge-m3가 14/100이다. 대
 
 ## 5. 아직 판단하지 않은 것
 
-- 의도 분류기의 `unknown` 기준값 0.55는 bge-m3에 맞춘 값이다(`internal/system/composer/intent/classifier.go`). qwen3에서 거의 모두 `unknown`인 것이 이 기준값 때문인지, 한국어 질문과 영어 기준 문장의 거리 때문인지는 재지 않았다.
-- 스냅샷 커밋 판정을 어떻게 고칠지(색인을 전체로 다시 만들지, `cks eval`이 바뀌지 않은 파일의 인용을 받아들이게 할지)는 정하지 않았다.
+- 의도 분류기의 `unknown` 기준값 0.55는 bge-m3에 맞춘 값이다(v1 classifier.go; v2에서는 `internal/retrieval/router`). qwen3에서 거의 모두 `unknown`인 것이 이 기준값 때문인지, 한국어 질문과 영어 기준 문장의 거리 때문인지는 재지 않았다.
+- 스냅샷 커밋 판정을 어떻게 고칠지(색인을 전체로 다시 만들지, v1 cks eval이 바뀌지 않은 파일의 인용을 받아들이게 할지)는 정하지 않았다.
 - 그래프 낱말 검색이 한국어 질문을 처리하지 못하는 문제는 고치지 않았다.
 
 ## 6. 파일
 
 - `summary.json`: 위 표의 원자료. `scripts/retrieval_eval_summary.py`로 만든다
-- `runs/<모델>/<스냅샷>/cks.json`: 녹화한 응답을 포함한 `cks eval` 보고서
+- `runs/<모델>/<스냅샷>/cks.json`: 녹화한 응답을 포함한 v1 cks eval 보고서
 - `runs/<모델>/<스냅샷>/baselines.json`: 비교 대상 네 개의 순위와 토큰
-- `runs/<모델>/<스냅샷>/cks-exit.txt`: `cks eval` 종료 코드. 스냅샷 충돌이 있으면 1이다
+- `runs/<모델>/<스냅샷>/cks-exit.txt`: v1 cks eval 종료 코드. 스냅샷 충돌이 있으면 1이다
 - `index/`: 색인 기록, 바이너리 해시, 색인 원장 수정 스크립트와 그 기록
 - `manifest.json`: 위 파일, 도구, 커밋의 해시
 

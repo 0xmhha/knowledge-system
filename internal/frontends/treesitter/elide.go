@@ -3,17 +3,13 @@
 package treesitter
 
 import (
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"strings"
 	"unicode"
-	"unsafe"
-
-	sitter "github.com/tree-sitter/go-tree-sitter"
-	jsbind "github.com/tree-sitter/tree-sitter-javascript/bindings/go"
-	tsbind "github.com/tree-sitter/tree-sitter-typescript/bindings/go"
 )
 
 const minUnelidedLines = 8
@@ -627,37 +623,25 @@ func isMutatorMethodName(name string) bool {
 }
 
 // ---------------------------------------------------------------------------
-// TypeScript / JavaScript Tree-Sitter CST Elider
+// TypeScript / JavaScript Pure-Go CST Elider
 // ---------------------------------------------------------------------------
 
 func markTreeSitterTSSalient(normLang, src string, lines []string, opts ElideOptions, keep []bool) bool {
-	parser := sitter.NewParser()
-	defer parser.Close()
-
-	var tsLang *sitter.Language
-	switch normLang {
-	case "tsx":
-		tsLang = sitter.NewLanguage(unsafe.Pointer(tsbind.LanguageTSX()))
-	case "js":
-		tsLang = sitter.NewLanguage(unsafe.Pointer(jsbind.Language()))
-	case "jsx":
-		tsLang = sitter.NewLanguage(unsafe.Pointer(jsbind.Language()))
-	default:
-		tsLang = sitter.NewLanguage(unsafe.Pointer(tsbind.LanguageTypescript()))
-	}
-	if err := parser.SetLanguage(tsLang); err != nil {
+	parser, err := NewPureGoTSBackend().NewParser(normLang)
+	if err != nil {
 		return false
 	}
+	defer parser.Close()
 
 	parseBytes := []byte(src)
 	lineBias := 0
-	tree := parser.Parse(parseBytes, nil)
-	if tree == nil {
+	tree, err := parser.Parse(context.Background(), parseBytes)
+	if err != nil || tree == nil {
 		return false
 	}
 	if tree.RootNode().HasError() {
 		wrapped := "class _Wrap {\n" + src + "\n}"
-		if wTree := parser.Parse([]byte(wrapped), nil); wTree != nil {
+		if wTree, wErr := parser.Parse(context.Background(), []byte(wrapped)); wErr == nil && wTree != nil {
 			if !wTree.RootNode().HasError() {
 				tree.Close()
 				tree = wTree
@@ -690,7 +674,7 @@ func markTreeSitterTSSalient(normLang, src string, lines []string, opts ElideOpt
 		return idx
 	}
 
-	nodeText := func(n *sitter.Node) string {
+	nodeText := func(n *Node) string {
 		a, b := n.StartByte(), n.EndByte()
 		if int(b) > len(parseBytes) || a > b {
 			return ""
@@ -698,8 +682,8 @@ func markTreeSitterTSSalient(normLang, src string, lines []string, opts ElideOpt
 		return string(parseBytes[a:b])
 	}
 
-	var walk func(n *sitter.Node)
-	walk = func(n *sitter.Node) {
+	var walk func(n *Node)
+	walk = func(n *Node) {
 		if n == nil {
 			return
 		}
@@ -876,7 +860,7 @@ func markTreeSitterTSSalient(normLang, src string, lines []string, opts ElideOpt
 	return true
 }
 
-func enclosingTSStatement(n *sitter.Node) *sitter.Node {
+func enclosingTSStatement(n *Node) *Node {
 	for cur := n; cur != nil; cur = cur.Parent() {
 		switch cur.Kind() {
 		case "expression_statement", "lexical_declaration", "variable_declaration", "return_statement":

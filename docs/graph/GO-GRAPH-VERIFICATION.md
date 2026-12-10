@@ -1,6 +1,6 @@
 # Go graph verification against go/types
 
-This page records what `ckg verify` measures and what it found on the go-stablenet graphs. Keep the "Results"
+This page records what compiler-backed verification (v1 ckg verify; v2 `internal/core/verify`) measures and what it found on the go-stablenet graphs. Keep the "Results"
 section current when the parser changes; add a row instead of rewriting an old one.
 
 ## Why
@@ -8,13 +8,12 @@ section current when the parser changes; add a row instead of rewriting an old o
 Every retrieval result rests on the graph: a wrong call edge sends Stage 3 to the wrong neighbour, and a wrong
 type edge attaches knowledge to the wrong declaration. The published code-graph systems we compared (LocAgent,
 CodexGraph, RepoGraph, GraphCoder) judge their graphs only through a downstream task score; none measures the
-graph itself against a reference. For Go a reference exists: the compiler front end. `ckg verify` compares the
+graph itself against a reference. For Go a reference exists: the compiler front end. The Go verifier (`internal/core/verify` / `internal/frontends/golang`) compares the
 graph with it, so graph defects can be counted, fixed and kept fixed without an LLM or human labels.
 
 ## What it compares
 
-`ckg verify --src <source root> --graph <graph dir> [--format text|json] [--samples N]`
-(`internal/graph/verify`). It loads the source with go/packages and go/types (tests included) and checks only the
+Historical v1 invocation: v1 ckg verify --src <source root> --graph <graph dir> (superseded in Wave 5 by `go test ./internal/core/verify/...` and `go test ./eval/golden`). It loads the source with go/packages and go/types (tests included) and checks only the
 Go files recorded in the graph.
 
 | relation | truth (go/types) | graph |
@@ -41,7 +40,7 @@ in text). A clean comparison with load errors is not a clean graph.
 
 ## Results
 
-go-stablenet, graphs of the 11 evaluation base commits built with `ckg build --files-from-main ./cmd/gstable`
+go-stablenet, graphs of the 11 evaluation base commits built with v1 ckg build --files-from-main ./cmd/gstable
 (knowledge-system 1d5659cd), about 1,005 to 1,010 Go files each. The numbers barely move between commits; the
 row is PR 74's base (319b84d1).
 
@@ -85,8 +84,8 @@ package-level declaration: 123.
 
 ### Defect classes
 
-1. **Same short package name resolves to the wrong package** (misresolved calls). Calls are recorded by the short
-   name `pkg.Func` and resolved in `internal/graph/parse/golang/resolve.go` through one map keyed by that name, so
+1. **Same short package name resolves to the wrong package** (misresolved calls). Calls were recorded by the short
+   name `pkg.Func` and resolved in v1 (v1 resolve.go; replaced in v2 by `internal/frontends/golang`) through one map keyed by that name, so
    when two packages share a name the last one indexed wins. Confirmed in the source:
    - `core/vm.runBn256Pairing` calls `crypto/bn256.PairingCheck`; the graph points to
      `crypto/bn256/cloudflare.PairingCheck`.
@@ -185,8 +184,8 @@ Every unexpected edge the corrected verifier reported on this commit was one of 
 
 ### Built from a build scope (2026-11-15)
 
-`ckg build --scope` reads only the Go files a build scope lists (`cmd/buildscope`) and type-checks them with the
-scope's GOOS, GOARCH, cgo setting and tags; `ckg verify --scope` type-checks the truth the same way. Same commit,
+v1 ckg build --scope read only the Go files a build scope lists (`cmd/buildscope`) and type-checked them with the
+scope's GOOS, GOARCH, cgo setting and tags; v1 ckg verify --scope type-checked the truth the same way. Same commit,
 `./cmd/gstable` with cgo on:
 
 | configuration | Go files | static | interface | type refs | misresolved | unexpected (calls, types) | missing decls |
@@ -206,7 +205,7 @@ without cgo errors needs a Linux host or a cross C compiler. Type-reference reca
 
 ### Statement links and runtime links (2026-11-18)
 
-`ckg verify` also checks the statement links of schema 1.32 (`internal/graph/verify/statements.go`). The truth is
+v1 ckg verify also checked the statement links of schema 1.32 (v1 verify statements.go; superseded in v2 by `internal/core/verify`). The truth is
 computed another way than the build: one flat walk keeps the stack of syntax nodes above each node and reads the
 innermost control statement and its part (cond, then, else, body, case, go) off that stack; the build walks body
 regions recursively. A fact is matched, missing, has a statement without a node, has a value or callee without a
@@ -233,10 +232,10 @@ The first run found, and the fixes removed:
 - in the verifier: methods of alias types (no canonical id) were skipped, and a function literal passed as an
   argument of a go statement was taken for the goroutine's body.
 
-Runtime links are checked by observation (`internal/graph/verify/observe`, decision D3 option C as the precision
-check). `ckg observe --src S --scope F --out COPY` copies the tree and inserts, on the same line, a call at the start
+Runtime links were checked by observation (v1 verify observe, decision D3 option C as the precision
+check). v1 ckg observe --src S --scope F --out COPY copied the tree and inserted, on the same line, a call at the start
 of every function body that records the caller, call line and callee, and a call before every channel operation on a
-named channel that records the channel pointer; `ckg verify --observed DIR` compares the records of a test run in
+named channel that records the channel pointer; v1 ckg verify --observed DIR compared the records of a test run in
 the copy. Observation shows what ran, so it measures recall, not precision.
 
 go-stablenet `0bf2f4d1`, tests (`-short`) of consensus/wbft, core/txpool, eth/gasprice, miner, event, core/types,
@@ -286,4 +285,4 @@ By expected effect on retrieval, cheapest first:
 3. Record calls inside function literals and calls to generic methods (use `Origin()`). Fixes classes 4 and 5.
 4. Emit type references from all positions, then `reads_field` and `references`.
 
-Each fix is judged by `ckg verify` first, then by the change in evidence packs on the go-stablenet cases.
+Each fix is judged by `internal/core/verify` (v1 ckg verify) first, then by the change in evidence packs on the go-stablenet cases.

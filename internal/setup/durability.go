@@ -78,7 +78,7 @@ func sqliteArtifact(path string) (bool, error) {
 func checkpointArtifactContext(ctx context.Context, path string) error {
 	// Only mutable SQLite database artifacts, never retained source blobs, reach here.
 	u := url.URL{Scheme: "file", Path: path}
-	db, err := sql.Open("sqlite3", u.String()+"?mode=rw&_busy_timeout=100")
+	db, err := sql.Open("sqlite", u.String()+"?mode=rw&_pragma=busy_timeout(100)")
 	if err != nil {
 		return err
 	}

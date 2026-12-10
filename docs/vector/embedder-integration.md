@@ -81,7 +81,7 @@ func main() {
 
 ## 2. Ollama consumer integration
 
-The ordinary CLI defaults to Ollama/BGE-M3. The public Go adapter is [pkg/vector/embed/ollama](../../pkg/vector/embed/ollama); Open pins the model tag/digest and probes its dimension. Query-time identity must match the built index. Explicitly select the same model, dimension and prefix policy for build and query. A mock index cannot be meaningfully queried with BGE-M3.
+The ordinary CLI defaults to Ollama/Qwen3 (`qwen3-embedding:0.6b`). The public Go adapter is [pkg/vector/ollama](../../pkg/vector/ollama); Open pins the model tag/digest and probes its dimension. Query-time identity must match the built index. Explicitly select the same model, dimension and prefix policy for build and query. A mock/hash index cannot be meaningfully queried with Ollama models.
 
 ```go
 adapter, err := ollama.Open(ollama.Options{ModelName: "bge-m3"})
@@ -91,33 +91,33 @@ if err != nil { return err }
 defer func() { _ = engine.Close() }()
 ```
 
-Import `github.com/0xmhha/knowledge-system/pkg/vector/embed/ollama` and the public ckv package shown above. This fragment assumes an error-returning function and a prebuilt indexPath. Ollama manages the model process; callers must keep the endpoint available. A configured real backend failure must not be treated as a successful mock fallback.
+Import `github.com/0xmhha/knowledge-system/pkg/vector/ollama` and the public ckv package shown above. This fragment assumes an error-returning function and a prebuilt indexPath. Ollama manages the model process; callers must keep the endpoint available. A configured real backend failure must not be treated as a successful mock fallback.
 
-## 3. Optional ONNX and CoreML
+## 3. Optional external native adapters
 
-`bgeonnx` is an internal package available to this module. External modules cannot bypass Go internal visibility by vendoring it. There is no public native factory; use the CLI subprocess or implement the public [Embedder interface](../../pkg/vector/types/embed.go) with a supported adapter.
+In Wave 5 Pure-Go v2, the root module builds with `CGO_ENABLED=0`. External modules implement the public [pkg/vector](../../pkg/vector) Embedder interface or run the CLI/MCP subprocess.
 
-ONNX uses `-tags bgeonnx`, matching native libraries and model files. See [native preparation](./d1-installation-guide.md). The direct `internal/vector/embed/coreml` adapter uses darwin/tokenizers gates but is not wired into ordinary CLI embedder selection. ONNX's optional CoreML execution provider is a different path.
+The historical CGO ONNX/CoreML adapters (v1 internal/vector/embed/bgeonnx and v1 internal/vector/embed/coreml) were removed from the Pure-Go root module in Wave 5.
 
 ## 4. Subprocess MCP
 
 ```bash
-ckv mcp --out=.ckv-data --embedder=mock
+ckv mcp --v2-db=.cks-data/graph_v2.db --embedder=hash
 ```
 
-For an Ollama index, use `--embedder=ollama --model-name=bge-m3` instead. MCP runs over stdio; [the 19-tool reference](./mcp-tools.md) defines names and arguments. Response wrapper schema is currently 1.1; storage schema is a separate contract. Consumers must reject unsupported major schemas rather than guess that an incompatible parser is safe. In-process callers avoid subprocess lifecycle overhead; no old machine timing is a current speed guarantee.
+For an Ollama index, use `--embedder=ollama --embed-model=qwen3-embedding:0.6b` instead. MCP runs over stdio; [the tool reference](./mcp-tools.md) defines names and arguments. Response wrapper schema is currently 1.1; storage schema is a separate contract. Consumers must reject unsupported major schemas rather than guess that an incompatible parser is safe. In-process callers avoid subprocess lifecycle overhead; no old machine timing is a current speed guarantee.
 
 ## 5. Optional process-local embedding cache
 
-Caching is disabled by default. A long-lived CKV process can enable a bounded LRU:
+Caching is configured via runtime options in v2:
 
 ```bash
-ckv mcp --out=.ckv-data --embedder=ollama --model-name=bge-m3 --embedding-cache-entries=1024
+ckv mcp --v2-db=.cks-data/graph_v2.db --embedder=ollama --embed-model=qwen3-embedding:0.6b
 ```
 
 For CKS, set `backends.ckv.embedding_cache_entries: 1024` in the existing configuration. Accepted values are 0..65536; zero disables caching. CKS shares the selected embedder between retrieval and intent embedding and reports a nonzero configured capacity as `backends.vector.embedding_cache_entries` in health.
 
-In-process consumers can wrap their adapter with [pkg/vector/embed/cache](../../pkg/vector/embed/cache/lru.go). Validate a configured capacity with `ValidateSize`, keep zero as disabled, and call `New` for a positive capacity. The constructor retains its historical nonpositive default of 1024. Keep the original adapter's cleanup responsibility. The cache belongs to one process and adapter instance; restarting clears it. It preserves embedding identity and query-specific preprocessing, with separate query/passage entries for asymmetric adapters. Returned vectors are copied so caller mutation cannot corrupt later results. Provider failures, malformed batches, invalid dimensions and nonfinite vectors are rejected without inserting the failed batch. Cancellation is checked before provider work and cache insertion.
+In-process callers manage caching in their own [pkg/vector](../../pkg/vector) Embedder wrapper or rely on [pkg/vector/ollama](../../pkg/vector/ollama), preserving embedding identity and query-specific preprocessing across query/passage modes. Provider failures, malformed batches, invalid dimensions and nonfinite vectors are rejected without caching failed batches. Cancellation is checked before provider work and cache insertion.
 
 The local BGE-M3 trial observed two repeated CKS searches making two query embedding HTTP calls with caching disabled and one with caching enabled, while preserving the returned search result and source. This establishes the tested connection and repeated-input behavior; it does not establish retrieval-quality improvement, general latency acceptance or a larger-corpus result.
 
@@ -125,6 +125,6 @@ Model identity verification still runs for cached reads, so a cache hit can avoi
 
 ## 6. Runtime settings and verification
 
-Ollama uses CKV_OLLAMA_ENDPOINT when Endpoint is unset, with a default per-request timeout of 60 seconds. Optional ONNX environment settings are defined in [session_impl.go](../../internal/vector/embed/bgeonnx/session_impl.go); CoreML tuning and ORT thread choices need measurements on the target model and machine. The memory guard is defined in [build/memory.go](../../internal/vector/build/memory.go); it does not establish large-corpus throughput acceptance.
+Ollama uses CKV_OLLAMA_ENDPOINT / `--ollama-url` when Endpoint is unset, with a default per-request timeout of 60 seconds. Historical v1 ONNX/CoreML session and memory-guard files were removed in the Wave 5 Pure-Go transition; v2 deterministic recall and INT8 slab latency are gated in [eval/ckvgolden](../../eval/ckvgolden).
 
 Tests should distinguish package/CLI wiring from semantic quality and native compatibility. Mock consumer smoke tests prove neither real-model recall nor ONNX/CoreML operation. [Evaluation status](../spec-driven/EVALUATION-STATUS.md) records frozen observations and remaining limits.

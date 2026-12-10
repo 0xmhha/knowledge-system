@@ -9,15 +9,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
-	"github.com/0xmhha/knowledge-system/internal/system/knowledgepack"
+	"github.com/0xmhha/knowledge-system/internal/setup"
 )
 
 func TestWorksheetWithoutPackHasNoOrganizationCatalog(t *testing.T) {
-	p := &inventory.Project{ID: "generic-example", Dir: t.TempDir(), Subsystems: map[string]inventory.Subsystem{}}
+	p := &domainProject{ID: "generic-example", Dir: t.TempDir(), Subsystems: map[string]domainSubsystem{}}
 	var out bytes.Buffer
 	renderHeader(&out, p, "needs_verification", "", 1)
-	renderEntry(&out, p, inventory.Entry{ID: "example", Title: "Concurrency lock review", Status: "needs_verification", Invariants: []string{"Hold the lock."}})
+	renderEntry(&out, p, domainEntry{ID: "example", Title: "Concurrency lock review", Status: "needs_verification", Invariants: []string{"Hold the lock."}})
 	renderFooter(&out, p)
 	for _, privateDomain := range []string{"07 §9", "StableNet", "coding-agent/docs/r1-refactor/", "stake-weighted", "Core.current"} {
 		if strings.Contains(out.String(), privateDomain) {
@@ -34,17 +33,17 @@ func TestWorksheetSelectedLegacyCatalogAllEightMappings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := inventory.LoadProject(root)
+	p, err := loadDomainProject(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	selected := p.WorksheetPacks[0]
-	catalogs, err := knowledgepack.LoadWorksheetCatalogs(root, []knowledgepack.Selection{{PackID: selected.PackID, Version: selected.Version, Source: selected.Source, SHA256: selected.SHA256}})
+	catalogs, err := setup.LoadWorksheetCatalogs(root, []setup.KnowledgeSelection{{PackID: selected.PackID, Version: selected.Version, Source: selected.Source, SHA256: selected.SHA256}})
 	if err != nil || len(catalogs) != 1 || len(catalogs[0].Items) != 8 {
 		t.Fatalf("legacy selection: %v", err)
 	}
 	for _, risk := range catalogs[0].Items {
-		e := inventory.Entry{Title: strings.Join(risk.Keywords, " ")}
+		e := domainEntry{Title: strings.Join(risk.Keywords, " ")}
 		mapped, _ := mapToCatalog(e, catalogs)
 		if !strings.HasPrefix(mapped, "**"+risk.MappingLabel+"** ("+risk.Label+")") || !strings.Contains(mapped, risk.Source.ContentSHA256) {
 			t.Fatalf("lost mapping %s: %s", risk.ID, mapped)

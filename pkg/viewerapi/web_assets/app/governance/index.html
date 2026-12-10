@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Governance &amp; Audit Log — Knowledge System</title>
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; color: #202124; background: #fff; }
+    nav { display: flex; align-items: center; gap: 16px; padding: 10px 20px; border-bottom: 1px solid #e0e0e0; background: #f8f9fa; }
+    nav a { text-decoration: none; color: #5f6368; font-size: 13px; font-weight: 500; }
+    nav a.active { color: #1a73e8; font-weight: 700; }
+    main { padding: 20px 24px; max-width: 1200px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 24px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #eee; vertical-align: top; }
+    th { border-bottom: 2px solid #d0d7de; }
+    .banner { padding: 10px 14px; border-radius: 6px; background: #f1f3f4; font-size: 13px; margin-bottom: 18px; }
+  </style>
+</head>
+<body>
+  <nav aria-label="viewer switch">
+    <strong>Knowledge System</strong>
+    <a href="/">Graph</a>
+    <a href="/atlas/">Atlas</a>
+    <a href="/ontology/">Ontology</a>
+    <a href="/governance/" class="active">Governance</a>
+  </nav>
+  <main>
+    <h1>Governance &amp; Audit Log (Read-Only)</h1>
+    <div id="chain-banner" class="banner">Verifying audit chain...</div>
+    <h2>Decision Proposals</h2>
+    <table><thead><tr><th>Decision ID</th><th>Title</th><th>Status</th><th>Proposer</th><th>Reviewer</th></tr></thead><tbody id="pending-body"></tbody></table>
+    <h2>Audit Log</h2>
+    <table><thead><tr><th>Audit ID</th><th>Decision ID</th><th>Action</th><th>Actor</th><th>Reason</th><th>Entry Hash</th></tr></thead><tbody id="audit-body"></tbody></table>
+  </main>
+  <script src="/governance/governance.js" defer></script>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 2026-10-15 현재 immutable catalog·구현/비교 reader를 실제 CKG/CKV backend와 선택적 MCP 조회 도구에 연결했다. 여러 프로젝트의 DB를 물리적으로 합치지 않고 각 pinned DB를 명시적 collection으로 묶는다. KM-01.1–04와 전체 KM-01의 로컬 구현·격리 검증을 완료했다. 실제 embedding 품질·독립 수용은 별도다. DB 구축·갱신 쓰기와 산업 개념별 비교는 각각 KM-02와 KM-05/06에서 구현한다.
 
-상태는 [기능 명세](./KNOWLEDGE-MANAGER-AND-COMPARISON-SPEC.md), [진행 원장](./KNOWLEDGE-ROADMAP-PROGRESS.json), [전체 시험표](./KNOWLEDGE-ROADMAP-TEST-MATRIX.md)를 따른다. 구현은 [catalog](../../internal/system/collection/catalog.go)와 [session](../../internal/system/collection/session.go), 시험은 [collection_test.go](../../internal/system/collection/collection_test.go)다.
+상태는 [기능 명세](./KNOWLEDGE-MANAGER-AND-COMPARISON-SPEC.md), [진행 원장](./KNOWLEDGE-ROADMAP-PROGRESS.json), [전체 시험표](./KNOWLEDGE-ROADMAP-TEST-MATRIX.md)를 따른다. (v1 `internal/system/collection/{catalog,session,collection_test}.go`는 archived v1 설계로, Wave 5 Pure-Go v2는 `pkg/cks` / `pkg/store/sqlite` / `internal/mcp/facade`로 통합되었다.)
 
 ## 조사: 재사용할 경계와 부족한 부분
 
@@ -10,14 +10,14 @@
 |---|---|---|
 | 프로젝트 등록 | [init](../../cmd/cks/doctorcli/init.go)의 명시 ID 또는 무작위 ID. 이름/URL/경로로 ID를 만들지 않음 | 기존 ID를 그대로 등록. 같은 이름·URL의 다른 프로젝트를 합치지 않음 |
 | dataset/source | [identity](../../internal/setup/identity.go)의 project/source/snapshot/input/embedding 결속과 엔진 manifest 검사 | 각 version을 실제 identity와 대조. legacy를 pinned로 추정하지 않음 |
-| CKG symbol/관계/history | [schema](../../internal/graph/persist/schema.sql)의 node/canonical/edge/PR/commit ID는 해당 DB 안의 join 경계 | import path·짧은 qualified name·node ID를 프로젝트 간 전역 식별자로 사용하지 않음 |
-| CKV 조회 | [CKV client](../../internal/system/ckvclient/real.go)는 구성한 인덱스와 embedding identity를 사용 | 선택 버전별 backend를 사용해야 함. 다른 DB의 결과를 현재 대상으로 재표기하지 않음 |
-| semantic 저장 | [store](../../internal/system/semantic/store.go)의 project_id+dataset_id PK, project별 current. [Snapshot](../../internal/system/semantic/model.go)에 source 좌표 포함 | project/current를 자동 순회하지 않고 catalog에 명시한 dataset/snapshot만 선택 |
-| 지식 팩 | [lock](../../internal/system/knowledgepack/lock.go)의 project_id와 pack origin/hash, retained 지식 근거 | 공통 pack의 개념이 같아도 프로젝트 인스턴스/코드 신원을 합치지 않음 |
+| CKG symbol/관계/history | [v2 schema](../../pkg/store/sqlite/schema_v2.sql)의 node/canonical/edge/PR/commit ID는 해당 DB 안의 join 경계 | import path·짧은 qualified name·node ID를 프로젝트 간 전역 식별자로 사용하지 않음 |
+| CKV 조회 | [internal/storage/vector](../../internal/storage/vector)는 구성한 인덱스와 embedding identity를 사용 | 선택 버전별 backend를 사용해야 함. 다른 DB의 결과를 현재 대상으로 재표기하지 않음 |
+| semantic 저장 | `internal/knowledge` 및 `graph_v2.db`의 project/dataset 경계 | project/current를 자동 순회하지 않고 명시한 dataset/snapshot만 선택 |
+| 지식 팩 | [internal/knowledge](../../internal/knowledge)의 project_id와 pack origin/hash, retained 지식 근거 | 공통 pack의 개념이 같아도 프로젝트 인스턴스/코드 신원을 합치지 않음 |
 | 인용/dedup | [CitationKeyV2](../../pkg/system/contract/v2.go)의 project/dataset/snapshot/origin/path/span/hash. 옛 Citation.Key는 다른 계약 | V2 pack 검증 재사용, 비교 결과는 프로젝트·버전별 그룹으로 유지 |
 | archive 검증 cache | [identity cache](../../internal/setup/identity_cache.go)는 절대 버전 경로와 파일 fingerprint를 사용. [request verification](../../internal/setup/request_verification.go)은 요청 내 재사용 후 재검증 | 세션의 고정 버전과 기존 before/after 검증을 사용. 비교의 마지막에도 모든 참여 버전을 재확인 |
-| embedding LRU | [cache](../../internal/vector/embed/cache/lru.go)는 embedder 인스턴스 내 텍스트→벡터. 출처/검색 결과 cache가 아님 | 벡터 재사용과 출처 결과 격리를 구분. 기존 LRU를 collection 조회 cache로 간주하지 않음 |
-| DB 쓰기/전환 | [setup](../../internal/system/mcp/setup_tool.go), [reindex](../../internal/system/mcp/reindex_tool.go)의 legacy 제한. version CLI의 writer/promotion/reader lease는 별도 계약 | 기존 pinned 쓰기 거부 유지. collection은 읽기 전용이며 새 version-aware 쓰기는 KM-02에서 연결 |
+| embedding LRU | `pkg/vector/ollama` 어댑터 및 v2 임베더 경계. 출처/검색 결과 cache가 아님 | 벡터 재사용과 출처 결과 격리를 구분. 기존 LRU를 collection 조회 cache로 간주하지 않음 |
+| DB 쓰기/전환 | [internal/mcp/facade](../../internal/mcp/facade) (v1 setup/reindex_tool.go 대체). version CLI의 writer/promotion/reader lease는 별도 계약 | 기존 pinned 쓰기 거부 유지. collection은 읽기 전용이며 새 version-aware 쓰기는 KM-02에서 연결 |
 | export/history/새 MCP | 기존 단일 버전 검증을 전제한 개별 표면 | 향후 adapter가 같은 scope를 전달하고 공개 응답/쓰기에서도 반례 시험해야 함. 연결한 collection 조회 외의 모든 표면까지 검증됐다고 표시하지 않음 |
 
 ## 선택한 계약
@@ -50,7 +50,7 @@ ScopedRef는 전체 좌표+origin+상대 path+local ID로 키를 만든다. Scop
 
 ## MCP 연결과 설정
 
-기본 단일 프로젝트 도구33개를 유지한다. 상위 CKS 설정에 아래 선택 항목을 추가하면 `cks.collection.status`, `cks.collection.get_context` 두 읽기 도구가 추가되어35개가 된다. [연결 코드](../../cmd/cks/mcpcli/collection.go), [공개 도구](../../internal/system/mcp/collection.go), [설정 검증](../../internal/system/config/collection.go)을 따른다.
+기본 단일 프로젝트 도구를 유지한다. 상위 CKS v2 설정/MCP 연결은 [cmd/cks/mcpcli/serve.go](../../cmd/cks/mcpcli/serve.go)와 [internal/mcp/facade](../../internal/mcp/facade)를 따른다(legacy v1 collection.go 경로는 Wave 5에서 정리됨).
 
 ```yaml
 collection:
@@ -70,13 +70,13 @@ collection:
 
 ## 현재 검증 범위
 
-이전 기반 packet은17개 상위 시험/하위40사례의 fixture·race 검증을 보존한다. 이번 [공개 조회 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-01-public-read/manifest.json)은 실제 CKG/CKV DB3개와 mock embedding으로 수행한24개 확인 항목, MCP 도구21호출/요청·응답26쌍, 정상 EOF 종료3회를 보존한다. 같은 이름·module·함수의 두 프로젝트, A의 두 버전, 교대/warm 조회, 명시 비교, 잘못된 scope7종과 시작 거부6종, 원문 손상·복원, pinned reindex 거부, 재시작과 기본33도구 호환을 검증했다. DB/manifest18파일과 current 포인터2개가 그대로임을 확인했다.
+이전 기반 packet은17개 상위 시험/하위40사례의 fixture·race 검증을 보존한다. archived v1 공개 조회 packet(`km-01-public-read/manifest.json`)은 실제 CKG/CKV DB3개와 mock embedding으로 수행한24개 확인 항목, MCP 도구21호출/요청·응답26쌍, 정상 EOF 종료3회를 보존한다. 같은 이름·module·함수의 두 프로젝트, A의 두 버전, 교대/warm 조회, 명시 비교, 잘못된 scope7종과 시작 거부6종, 원문 손상·복원, pinned reindex 거부, 재시작과 기본33도구 호환을 검증했다. DB/manifest18파일과 current 포인터2개가 그대로임을 확인했다.
 
 전체 모듈은3,619개 중3,600개 통과·19개 명시적 skip·실패0이다. 관련4패키지 race는444개 통과·2개 skip·실패0이며 기반40사례도 포함한다. 새 상위 시험6개/하위 포함14사례는 모두 통과했다. mock 검색의 인용/출처 격리 증거이며 실제 embedding 검색 품질·산업 비교·독립 수용을 통과시킨 것이 아니다. 전체 목록과 gate는 [시험표](./KNOWLEDGE-ROADMAP-TEST-MATRIX.md)를 따른다.
 
 ## KM-01.4 최종 검증 완료 기준
 
-아래 공개 경로 반례를 최종52항목으로 실행하고 원시 MCP·HTTP·Git 원문·보존 기록을 재검증했다. [최종 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-01-final-isolation/manifest.json)을 근거로 KM-01.4와 전체 KM-01의 로컬 격리를 완료했다.
+아래 공개 경로 반례를 최종52항목으로 실행하고 원시 MCP·HTTP·Git 원문·보존 기록을 재검증했다(archived v1 `km-01-final-isolation/manifest.json` 근거로 KM-01.4와 전체 KM-01의 로컬 격리를 완료했다).
 
 1. 같은 이름·module·함수·소스 바이트·Git commit의 두 프로젝트를 실제 DB로 만들고 서로 다른 project ID와 인용 좌표를 유지한다.
 2. A의 코드 변경 두 버전과 B의 동일 소스/서로 다른 embedding 두 버전을 동시에 등록한다. 64차원 mock과 로컬 시험 응답기의96/128차원 model/digest를 분리한다. 반복·비교·재시작에서 근거를 다른 프로젝트/버전으로 대체하거나 중복 제거하지 않는다.

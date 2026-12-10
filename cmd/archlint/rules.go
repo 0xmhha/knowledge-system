@@ -171,7 +171,7 @@ func Run(cfg Config) (*Report, error) {
 	report.Violations = append(report.Violations, checkAF05(modPath, loaded)...)
 	report.Violations = append(report.Violations, checkAF06(loaded, normCfg)...)
 	report.Violations = append(report.Violations, checkAF07(normCfg.RootDir, fset, loaded, packNames, normCfg)...)
-	report.Violations = append(report.Violations, checkAF08(loaded)...)
+	report.Violations = append(report.Violations, checkAF08(normCfg.RootDir, loaded)...)
 	report.Violations = append(report.Violations, checkEngineBoundaries(modPath, loaded)...)
 
 	sort.Slice(report.Metrics, func(i, j int) bool {
@@ -354,6 +354,7 @@ var layerDefs = []struct {
 		num:  1,
 		patterns: []string{
 			"pkg/store/*",
+			"pkg/vector/ollama",
 			"internal/storage/*",
 		},
 	},
@@ -365,12 +366,11 @@ var layerDefs = []struct {
 			"pkg/frontend/*",
 			"pkg/analysis/*",
 			"pkg/graph",
-			"pkg/vector",
+			"pkg/vector/*",
 			"internal/core/*",
 			"internal/scope/*",
 			"internal/frontends/*",
 			"internal/analysis/*",
-			"internal/v2build",
 		},
 	},
 	{
@@ -383,6 +383,7 @@ var layerDefs = []struct {
 			"pkg/cks/*",
 			"internal/knowledge",
 			"internal/retrieval/*",
+			"internal/v2build",
 		},
 	},
 	{
@@ -922,28 +923,13 @@ func checkAF07(rootDir string, fset *token.FileSet, pkgs []loadedPkg, packNames 
 	return out
 }
 
-// checkAF08 forbids CGO SQLite drivers in pure-Go core and storage packages.
-func checkAF08(pkgs []loadedPkg) []Violation {
-	targetPatterns := []string{
-		"pkg/security/*",
-		"pkg/graph",
-		"pkg/vector",
-		"pkg/store/*",
-		"internal/storage/sqlite",
-		"internal/core/*",
-		"internal/knowledge",
-		"internal/retrieval/*",
-		"internal/mcp/*",
-	}
+// checkAF08 forbids CGO SQLite drivers across all module packages (cmd/...,
+// pkg/..., internal/...) and in go.mod.
+func checkAF08(rootDir string, pkgs []loadedPkg) []Violation {
 	var out []Violation
 	for _, lp := range pkgs {
-		if !matchAny(lp.relPath, targetPatterns) {
-			continue
-		}
 		for _, imp := range lp.imports {
-			if imp.path == "github.com/mattn/go-sqlite3" ||
-				imp.path == "github.com/asg017/sqlite-vec-go-bindings" ||
-				strings.HasPrefix(imp.path, "github.com/asg017/sqlite-vec-go-bindings/") {
+			if isForbiddenCGOSQLiteImport(imp.path) {
 				out = append(out, Violation{
 					RuleID:   "AF-08",
 					Severity: "error",
@@ -955,7 +941,42 @@ func checkAF08(pkgs []loadedPkg) []Violation {
 			}
 		}
 	}
+
+	goModPath := filepath.Join(rootDir, "go.mod")
+	if data, err := os.ReadFile(goModPath); err == nil {
+		for i, rawLine := range strings.Split(string(data), "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || strings.HasPrefix(line, "//") {
+				continue
+			}
+			if idx := strings.Index(line, "//"); idx >= 0 {
+				line = strings.TrimSpace(line[:idx])
+			}
+			for _, mod := range []string{
+				"github.com/mattn/go-sqlite3",
+				"github.com/asg017/sqlite-vec-go-bindings",
+			} {
+				if strings.Contains(line, mod) {
+					out = append(out, Violation{
+						RuleID:   "AF-08",
+						Severity: "error",
+						Package:  ".",
+						File:     "go.mod",
+						Line:     i + 1,
+						Detail:   fmt.Sprintf("go.mod must not require CGO SQLite driver %s", mod),
+					})
+				}
+			}
+		}
+	}
+
 	return out
+}
+
+func isForbiddenCGOSQLiteImport(impPath string) bool {
+	return impPath == "github.com/mattn/go-sqlite3" ||
+		impPath == "github.com/asg017/sqlite-vec-go-bindings" ||
+		strings.HasPrefix(impPath, "github.com/asg017/sqlite-vec-go-bindings/")
 }
 
 // checkEngineBoundaries subsumes scripts/check-boundaries.sh cross-engine

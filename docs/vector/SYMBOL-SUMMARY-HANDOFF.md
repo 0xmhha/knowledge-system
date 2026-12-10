@@ -7,13 +7,12 @@ made.
 
 ## 1. Code
 
-- Package `internal/vector/summary`: prompt (`BuildPrompt`, `PromptVersion` v1), eligibility (`Eligible`: symbol
+- Historical v1 package (v1 internal/vector/summary): prompt (`BuildPrompt`, `PromptVersion` v1), eligibility (`Eligible`: symbol
   chunk with a span, not a test, not markdown, at least the minimum lines), validation (`Validate`) and the disk
   cache (key: prompt version, model, symbol name, body; an empty file is a cached rejection; generation errors are
   not cached).
-- Wiring: `internal/vector/build/pipeline.go` (`resolveSummarizer`, `reportSummaryStats`),
-  `internal/vector/build/builder.go` and `internal/vector/build/reindex.go` (summaries are added per file before
-  embedding).
+- Historical v1 wiring (v1 internal/vector/build/pipeline.go, builder.go, reindex.go): summaries were added per file before
+  embedding in v1; Wave 5 unified Pure-Go vector builds live in `pkg/vector`, `internal/storage/vector`, and `internal/v2build`.
 - Flags on `ckv build` and `ckv reindex`: `--llm-summary-model` (empty disables) and `--llm-summary-min-lines`
   (default 3). The cache lives in `.ckv-summary-cache` under the output directory.
 - The query path does not call the summary model; only the embedding model embeds the question.

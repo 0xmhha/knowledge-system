@@ -1,5 +1,5 @@
 // Package typescript implements the TypeScript/JavaScript SPI LanguageFrontend,
-// OnDemandAnalyzer, and LanguageVerifier using go-tree-sitter (via
+// OnDemandAnalyzer, and LanguageVerifier using Pure-Go CST parsing (via
 // treesitter.Pool), tsconfig.json path alias & barrel re-export resolution,
 // deterministic safety/security rules, and optional SCIP/LSP Tier-B enrichment.
 package typescript
@@ -13,8 +13,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	sitter "github.com/tree-sitter/go-tree-sitter"
 
 	"github.com/0xmhha/knowledge-system/internal/analysis/cfg"
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
@@ -528,7 +526,7 @@ type parsedFunc struct {
 	isAsync                  bool
 	returnsPromise           bool
 	params                   []string
-	bodyNode                 *sitter.Node
+	bodyNode                 *treesitter.Node
 	calls                    []callSite
 	varTypes                 map[string]string // varName -> ClassName
 	fieldWrites              []callSite        // callee field = fieldName
@@ -539,8 +537,8 @@ type parsedFile struct {
 	file          spi.ScopedFile
 	langPrefix    string // "ts" or "js"
 	src           []byte
-	tree          *sitter.Tree // closed immediately after parsing? No, rules walk bodyNode, so keep until EnrichSemantic finishes OR parse synchronously in Callback!
-	root          *sitter.Node
+	tree          *treesitter.Tree // closed immediately after parsing? No, rules walk bodyNode, so keep until EnrichSemantic finishes OR parse synchronously in Callback!
+	root          *treesitter.Node
 	moduleSymID   string
 	symbols       []model.Symbol
 	declByName    map[string]model.Symbol
@@ -654,9 +652,9 @@ func (pf *parsedFile) extractProgram() {
 }
 
 func (pf *parsedFile) extractTopLevelNode(
-	node *sitter.Node,
+	node *treesitter.Node,
 	exported bool,
-	spanNode *sitter.Node,
+	spanNode *treesitter.Node,
 	addSym func(model.Symbol),
 ) {
 	switch node.Kind() {
@@ -806,6 +804,43 @@ func (pf *parsedFile) extractTopLevelNode(
 			IsReachable:   true,
 		})
 
+	case "internal_module", "module":
+		nameNode := node.ChildByFieldName("name")
+		if nameNode == nil {
+			return
+		}
+		nsName := unquoteString(nodeSlice(nameNode, pf.src))
+		if exported {
+			pf.exports[nsName] = nsName
+		}
+		sl, el, sb, eb := spanOf(spanNode)
+		addSym(model.Symbol{
+			SymbolID:      pf.makeSymbolID(nsName),
+			Language:      pf.langPrefix,
+			Kind:          "type",
+			LangKind:      "Namespace",
+			Name:          nsName,
+			SimpleName:    nsName,
+			QualifiedName: pf.file.Path + ":" + nsName,
+			FilePath:      pf.file.Path,
+			StartLine:     sl,
+			EndLine:       el,
+			StartByte:     sb,
+			EndByte:       eb,
+			Layer:         pf.file.Layer,
+			Visibility:    visibilityStr(exported),
+			Signature:     firstLineSig(node, pf.src),
+			Provenance:    spi.TierASTStructural,
+			IsReachable:   true,
+		})
+		if body := node.ChildByFieldName("body"); body != nil {
+			for i := uint(0); i < body.ChildCount(); i++ {
+				if ch := body.Child(i); ch != nil {
+					pf.extractTopLevelNode(ch, exported, ch, addSym)
+				}
+			}
+		}
+
 	case "lexical_declaration", "variable_declaration":
 		for i := uint(0); i < node.ChildCount(); i++ {
 			decl := node.Child(i)
@@ -850,6 +885,9 @@ func (pf *parsedFile) extractTopLevelNode(
 					Provenance:    spi.TierASTStructural,
 					IsReachable:   true,
 				})
+				if valNode != nil && valNode.Kind() == "object" {
+					pf.extractObjectLiteralMethods(name, valNode, exported, addSym)
+				}
 			}
 		}
 
@@ -861,8 +899,8 @@ func (pf *parsedFile) extractTopLevelNode(
 func (pf *parsedFile) addCallableSymbol(
 	name string,
 	className string,
-	fnNode *sitter.Node,
-	spanNode *sitter.Node,
+	fnNode *treesitter.Node,
+	spanNode *treesitter.Node,
 	exported bool,
 	addSym func(model.Symbol),
 ) {
@@ -923,10 +961,10 @@ func (pf *parsedFile) addCallableSymbol(
 	pf.functions = append(pf.functions, pfunc)
 }
 
-func (pf *parsedFile) scanFuncBody(pfunc *parsedFunc, body *sitter.Node) {
+func (pf *parsedFile) scanFuncBody(pfunc *parsedFunc, body *treesitter.Node) {
 	ord := 0
-	var walk func(n *sitter.Node, parentOrd int, flags uint32)
-	walk = func(n *sitter.Node, parentOrd int, flags uint32) {
+	var walk func(n *treesitter.Node, parentOrd int, flags uint32)
+	walk = func(n *treesitter.Node, parentOrd int, flags uint32) {
 		if n == nil {
 			return
 		}
@@ -1012,7 +1050,21 @@ func (pf *parsedFile) scanFuncBody(pfunc *parsedFunc, body *sitter.Node) {
 				}
 			}
 		case "call_expression":
-			callee := extractCalleeText(n.ChildByFieldName("function"), pf.src)
+			fnNode := n.ChildByFieldName("function")
+			if fnNode != nil && fnNode.Kind() == "import" {
+				if args := n.ChildByFieldName("arguments"); args != nil {
+					for i := uint(0); i < args.ChildCount(); i++ {
+						if arg := args.Child(i); arg != nil && arg.Kind() == "string" {
+							if source := unquoteString(nodeSlice(arg, pf.src)); source != "" {
+								pf.rawImports = append(pf.rawImports, source)
+								pf.imports = append(pf.imports, importSpec{source: source, named: make(map[string]string)})
+							}
+							break
+						}
+					}
+				}
+			}
+			callee := extractCalleeText(fnNode, pf.src)
 			if callee != "" {
 				pfunc.calls = append(pfunc.calls, callSite{callee: callee, line: line})
 				ord++
@@ -1027,6 +1079,24 @@ func (pf *parsedFile) scanFuncBody(pfunc *parsedFunc, body *sitter.Node) {
 					MetaTag:       callee,
 				})
 			}
+		case "jsx_opening_element", "jsx_self_closing_element":
+			if nameNode := n.ChildByFieldName("name"); nameNode != nil {
+				tag := nodeSlice(nameNode, pf.src)
+				if tag != "" && tag[0] >= 'A' && tag[0] <= 'Z' {
+					pfunc.calls = append(pfunc.calls, callSite{callee: tag, line: line})
+					ord++
+					pf.stmtFacts = append(pf.stmtFacts, spi.StmtFactSpec{
+						OwnerSymbolID: pfunc.sym.SymbolID,
+						StmtOrd:       ord,
+						ParentOrd:     parentOrd,
+						FactKind:      model.FactCallSite,
+						StartLine:     line,
+						EndLine:       endLine,
+						Flags:         flags,
+						MetaTag:       tag,
+					})
+				}
+			}
 		}
 
 		for i := uint(0); i < n.ChildCount(); i++ {
@@ -1036,7 +1106,7 @@ func (pf *parsedFile) scanFuncBody(pfunc *parsedFunc, body *sitter.Node) {
 	walk(body, 0, 0)
 }
 
-func (pf *parsedFile) extractClassHeritage(clsID string, clsNode *sitter.Node) {
+func (pf *parsedFile) extractClassHeritage(clsID string, clsNode *treesitter.Node) {
 	line := int(clsNode.StartPosition().Row) + 1
 	for i := uint(0); i < clsNode.ChildCount(); i++ {
 		ch := clsNode.Child(i)
@@ -1084,7 +1154,7 @@ func (pf *parsedFile) extractClassHeritage(clsID string, clsNode *sitter.Node) {
 	}
 }
 
-func (pf *parsedFile) extractClassMembers(clsName, clsID string, body *sitter.Node, addSym func(model.Symbol)) {
+func (pf *parsedFile) extractClassMembers(clsName, clsID string, body *treesitter.Node, addSym func(model.Symbol)) {
 	for i := uint(0); i < body.ChildCount(); i++ {
 		mem := body.Child(i)
 		if mem == nil {
@@ -1104,6 +1174,11 @@ func (pf *parsedFile) extractClassMembers(clsName, clsID string, body *sitter.No
 				continue
 			}
 			fName := nodeSlice(nameNode, pf.src)
+			if val := mem.ChildByFieldName("value"); val != nil && (val.Kind() == "arrow_function" || val.Kind() == "function_expression") {
+				pf.addCallableSymbol(fName, clsName, val, mem, true, addSym)
+				_ = clsID
+				continue
+			}
 			sl, el, sb, eb := spanOf(mem)
 			fPath := clsName + "." + fName
 			sym := model.Symbol{
@@ -1131,7 +1206,7 @@ func (pf *parsedFile) extractClassMembers(clsName, clsID string, body *sitter.No
 	}
 }
 
-func (pf *parsedFile) extractInterfaceMembers(ifaceName string, body *sitter.Node, addSym func(model.Symbol)) {
+func (pf *parsedFile) extractInterfaceMembers(ifaceName string, body *treesitter.Node, addSym func(model.Symbol)) {
 	for i := uint(0); i < body.ChildCount(); i++ {
 		mem := body.Child(i)
 		if mem == nil {
@@ -1175,7 +1250,34 @@ func (pf *parsedFile) extractInterfaceMembers(ifaceName string, body *sitter.Nod
 	}
 }
 
-func (pf *parsedFile) parseImportStatement(node *sitter.Node) {
+func (pf *parsedFile) extractObjectLiteralMethods(objName string, objNode *treesitter.Node, exported bool, addSym func(model.Symbol)) {
+	for i := uint(0); i < objNode.ChildCount(); i++ {
+		ch := objNode.Child(i)
+		if ch == nil {
+			continue
+		}
+		switch ch.Kind() {
+		case "method_definition":
+			if nameNode := ch.ChildByFieldName("name"); nameNode != nil {
+				mName := unquoteString(nodeSlice(nameNode, pf.src))
+				if mName != "" {
+					pf.addCallableSymbol(mName, objName, ch, ch, exported, addSym)
+				}
+			}
+		case "pair":
+			key := ch.ChildByFieldName("key")
+			val := ch.ChildByFieldName("value")
+			if key != nil && val != nil && (val.Kind() == "arrow_function" || val.Kind() == "function_expression") {
+				mName := unquoteString(nodeSlice(key, pf.src))
+				if mName != "" {
+					pf.addCallableSymbol(mName, objName, val, ch, exported, addSym)
+				}
+			}
+		}
+	}
+}
+
+func (pf *parsedFile) parseImportStatement(node *treesitter.Node) {
 	srcNode := node.ChildByFieldName("source")
 	if srcNode == nil {
 		return
@@ -1233,7 +1335,7 @@ func (pf *parsedFile) parseImportStatement(node *sitter.Node) {
 	pf.imports = append(pf.imports, imp)
 }
 
-func (pf *parsedFile) parseExportStatement(node *sitter.Node, addSym func(model.Symbol)) {
+func (pf *parsedFile) parseExportStatement(node *treesitter.Node, addSym func(model.Symbol)) {
 	if decl := node.ChildByFieldName("declaration"); decl != nil {
 		pf.extractTopLevelNode(decl, true, node, addSym)
 		return
@@ -1292,6 +1394,9 @@ func (pf *parsedFile) parseExportStatement(node *sitter.Node, addSym func(model.
 		if isDefault {
 			if ch.Kind() == "function_declaration" || ch.Kind() == "class_declaration" ||
 				ch.Kind() == "function_expression" || ch.Kind() == "arrow_function" {
+				if nameNode := ch.ChildByFieldName("name"); nameNode != nil {
+					pf.defaultExp = nodeSlice(nameNode, pf.src)
+				}
 				pf.extractTopLevelNode(ch, true, node, addSym)
 				return
 			}
@@ -1576,6 +1681,9 @@ func resolveCallTarget(
 			return id
 		}
 	}
+	if s, ok := pf.declByName[callee]; ok {
+		return s.SymbolID
+	}
 	return ""
 }
 
@@ -1778,7 +1886,7 @@ func ensureOutsideModuleSym(lang, pkg string, outside map[string]model.Symbol) s
 
 // --- CommonJS require(...) & module.exports support ---
 
-func (pf *parsedFile) parseRequireDeclarator(nameNode, valNode *sitter.Node) bool {
+func (pf *parsedFile) parseRequireDeclarator(nameNode, valNode *treesitter.Node) bool {
 	// Direct `const foo = require("./bar")` or `const { a, b: c } = require("./bar")`
 	if source := pf.extractRequireSource(valNode); source != "" {
 		pf.rawImports = append(pf.rawImports, source)
@@ -1816,7 +1924,7 @@ func (pf *parsedFile) parseRequireDeclarator(nameNode, valNode *sitter.Node) boo
 	return false
 }
 
-func (pf *parsedFile) collectRequireDestructure(pat *sitter.Node, named map[string]string) {
+func (pf *parsedFile) collectRequireDestructure(pat *treesitter.Node, named map[string]string) {
 	for i := uint(0); i < pat.ChildCount(); i++ {
 		ch := pat.Child(i)
 		if ch == nil {
@@ -1838,7 +1946,7 @@ func (pf *parsedFile) collectRequireDestructure(pat *sitter.Node, named map[stri
 	}
 }
 
-func (pf *parsedFile) extractRequireSource(n *sitter.Node) string {
+func (pf *parsedFile) extractRequireSource(n *treesitter.Node) string {
 	if n == nil || n.Kind() != "call_expression" {
 		return ""
 	}
@@ -1859,7 +1967,7 @@ func (pf *parsedFile) extractRequireSource(n *sitter.Node) string {
 	return ""
 }
 
-func (pf *parsedFile) parseCommonJSStatement(stmt *sitter.Node, addSym func(model.Symbol)) {
+func (pf *parsedFile) parseCommonJSStatement(stmt *treesitter.Node, addSym func(model.Symbol)) {
 	for i := uint(0); i < stmt.ChildCount(); i++ {
 		expr := stmt.Child(i)
 		if expr == nil {
@@ -1898,7 +2006,7 @@ func (pf *parsedFile) parseCommonJSStatement(stmt *sitter.Node, addSym func(mode
 	}
 }
 
-func (pf *parsedFile) parseCommonJSModuleExports(spanNode, right *sitter.Node, addSym func(model.Symbol)) {
+func (pf *parsedFile) parseCommonJSModuleExports(spanNode, right *treesitter.Node, addSym func(model.Symbol)) {
 	switch right.Kind() {
 	case "identifier":
 		ident := nodeSlice(right, pf.src)
@@ -1917,6 +2025,14 @@ func (pf *parsedFile) parseCommonJSModuleExports(spanNode, right *sitter.Node, a
 				name := nodeSlice(ch, pf.src)
 				if name != "" {
 					pf.exports[name] = name
+				}
+			case "method_definition":
+				if nameNode := ch.ChildByFieldName("name"); nameNode != nil {
+					mName := unquoteString(nodeSlice(nameNode, pf.src))
+					if mName != "" {
+						pf.addCallableSymbol(mName, "", ch, ch, true, addSym)
+						pf.exports[mName] = mName
+					}
 				}
 			case "pair":
 				key := ch.ChildByFieldName("key")
@@ -1943,7 +2059,7 @@ func (pf *parsedFile) parseCommonJSModuleExports(spanNode, right *sitter.Node, a
 	}
 }
 
-func (pf *parsedFile) bindCommonJSNamedExport(expName string, spanNode, val *sitter.Node, addSym func(model.Symbol)) {
+func (pf *parsedFile) bindCommonJSNamedExport(expName string, spanNode, val *treesitter.Node, addSym func(model.Symbol)) {
 	switch val.Kind() {
 	case "identifier":
 		if localName := nodeSlice(val, pf.src); localName != "" {
@@ -2093,7 +2209,7 @@ func isFunctionNodeKind(kind string) bool {
 	}
 }
 
-func hasAsyncModifier(fnNode *sitter.Node, src []byte) bool {
+func hasAsyncModifier(fnNode *treesitter.Node, src []byte) bool {
 	for i := uint(0); i < fnNode.ChildCount(); i++ {
 		ch := fnNode.Child(i)
 		if ch == nil {
@@ -2109,7 +2225,7 @@ func hasAsyncModifier(fnNode *sitter.Node, src []byte) bool {
 	return false
 }
 
-func extractParamsAndTypes(fnNode *sitter.Node, src []byte) ([]string, map[string]string) {
+func extractParamsAndTypes(fnNode *treesitter.Node, src []byte) ([]string, map[string]string) {
 	var params []string
 	varTypes := make(map[string]string)
 	pnode := fnNode.ChildByFieldName("parameters")
@@ -2146,7 +2262,7 @@ func extractParamsAndTypes(fnNode *sitter.Node, src []byte) ([]string, map[strin
 	return params, varTypes
 }
 
-func extractCalleeText(n *sitter.Node, src []byte) string {
+func extractCalleeText(n *treesitter.Node, src []byte) string {
 	if n == nil {
 		return ""
 	}
@@ -2166,14 +2282,14 @@ func extractCalleeText(n *sitter.Node, src []byte) string {
 	return ""
 }
 
-func spanOf(n *sitter.Node) (startLine, endLine, startByte, endByte int) {
+func spanOf(n *treesitter.Node) (startLine, endLine, startByte, endByte int) {
 	if n == nil {
 		return 1, 1, 0, 0
 	}
 	return int(n.StartPosition().Row) + 1, int(n.EndPosition().Row) + 1, int(n.StartByte()), int(n.EndByte())
 }
 
-func nodeSlice(n *sitter.Node, src []byte) string {
+func nodeSlice(n *treesitter.Node, src []byte) string {
 	if n == nil {
 		return ""
 	}
@@ -2184,7 +2300,7 @@ func nodeSlice(n *sitter.Node, src []byte) string {
 	return string(src[a:b])
 }
 
-func firstLineSig(n *sitter.Node, src []byte) string {
+func firstLineSig(n *treesitter.Node, src []byte) string {
 	txt := strings.TrimSpace(nodeSlice(n, src))
 	if nl := strings.IndexByte(txt, '\n'); nl >= 0 {
 		txt = strings.TrimSpace(txt[:nl])

@@ -6,14 +6,9 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"github.com/0xmhha/knowledge-system/pkg/scope"
-	sitter "github.com/tree-sitter/go-tree-sitter"
-	jsbind "github.com/tree-sitter/tree-sitter-javascript/bindings/go"
-	tsbind "github.com/tree-sitter/tree-sitter-typescript/bindings/go"
 )
 
 const (
@@ -47,12 +42,26 @@ var (
 	ErrParseTimedOut = errors.New("treesitter: parse aborted or timed out")
 )
 
-// PoolOptions configures a crash-isolated Tree-sitter Parser Pool.
+// PoolOptions configures a crash-isolated CST Parser Pool.
 type PoolOptions struct {
 	MaxParsersPerLang int
 	HeavyGateLimit    int
 	LargeFileBytes    int
 	DefaultTimeout    time.Duration
+	Backend           CSTBackend
+}
+
+// PoolOption customizes PoolOptions passed to NewPool.
+type PoolOption func(*PoolOptions)
+
+// WithCSTBackend injects an external CSTBackend (such as an optional CGO
+// adapter) into PoolOptions. When unset, NewPool uses NewPureGoTSBackend().
+func WithCSTBackend(backend CSTBackend) PoolOption {
+	return func(o *PoolOptions) {
+		if backend != nil {
+			o.Backend = backend
+		}
+	}
 }
 
 // DefaultPoolOptions returns production defaults for Pool.
@@ -66,17 +75,18 @@ func DefaultPoolOptions() PoolOptions {
 }
 
 type langBucket struct {
+	lang string
 	sem  chan struct{}
 	mu   sync.Mutex
-	idle []*sitter.Parser
-	lang *sitter.Language
+	idle []CSTParser
 }
 
-// Pool manages bounded, reusable go-tree-sitter *Parser instances per grammar
-// with heavy-file concurrency gating, per-parse timeout cancellation, and panic
+// Pool manages bounded, reusable CSTParser instances per grammar with
+// heavy-file concurrency gating, per-parse timeout cancellation, and panic
 // recovery (crash isolation).
 type Pool struct {
 	opts      PoolOptions
+	backend   CSTBackend
 	heavyGate chan struct{}
 	buckets   map[string]*langBucket
 
@@ -84,13 +94,19 @@ type Pool struct {
 	closed bool
 
 	// testHook is an optional callback invoked under panic recovery inside
-	// parseWithHook for deterministic crash-isolation unit testing.
+	// parseInternal for deterministic crash-isolation unit testing.
 	testHook func(lang string, src []byte)
 }
 
-// NewPool creates a new Tree-sitter Pool with the supplied options (or defaults
-// for zero-valued fields).
-func NewPool(opts PoolOptions) *Pool {
+// NewPool creates a new CST Pool with the supplied options (or defaults for
+// zero-valued fields) and optional PoolOption modifiers.
+func NewPool(opts PoolOptions, extra ...PoolOption) *Pool {
+	for _, fn := range extra {
+		if fn != nil {
+			fn(&opts)
+		}
+	}
+
 	def := DefaultPoolOptions()
 	if opts.MaxParsersPerLang <= 0 {
 		opts.MaxParsersPerLang = def.MaxParsersPerLang
@@ -104,24 +120,24 @@ func NewPool(opts PoolOptions) *Pool {
 	if opts.DefaultTimeout <= 0 {
 		opts.DefaultTimeout = def.DefaultTimeout
 	}
-
-	grammars := map[string]*sitter.Language{
-		"ts":  sitter.NewLanguage(unsafe.Pointer(tsbind.LanguageTypescript())),
-		"tsx": sitter.NewLanguage(unsafe.Pointer(tsbind.LanguageTSX())),
-		"js":  sitter.NewLanguage(unsafe.Pointer(jsbind.Language())),
-		"jsx": sitter.NewLanguage(unsafe.Pointer(jsbind.Language())),
+	if opts.Backend == nil {
+		opts.Backend = NewPureGoTSBackend()
 	}
 
+	grammars := []string{"ts", "tsx", "js", "jsx"}
 	buckets := make(map[string]*langBucket, len(grammars))
-	for name, langPtr := range grammars {
-		buckets[name] = &langBucket{
-			sem:  make(chan struct{}, opts.MaxParsersPerLang),
-			lang: langPtr,
+	for _, name := range grammars {
+		if opts.Backend.Supports(name) {
+			buckets[name] = &langBucket{
+				lang: name,
+				sem:  make(chan struct{}, opts.MaxParsersPerLang),
+			}
 		}
 	}
 
 	return &Pool{
 		opts:      opts,
+		backend:   opts.Backend,
 		heavyGate: make(chan struct{}, opts.HeavyGateLimit),
 		buckets:   buckets,
 	}
@@ -163,9 +179,9 @@ func (p *Pool) Supports(lang string) bool {
 
 // Parse parses src using a pooled parser for lang under timeout & panic
 // isolation. Callers MUST invoke tree.Close() when done.
-func (p *Pool) Parse(ctx context.Context, lang string, src []byte) (*sitter.Tree, error) {
-	var out *sitter.Tree
-	err := p.parseInternal(ctx, lang, src, false, func(t *sitter.Tree) error {
+func (p *Pool) Parse(ctx context.Context, lang string, src []byte) (*Tree, error) {
+	var out *Tree
+	err := p.parseInternal(ctx, lang, src, false, func(t *Tree) error {
 		out = t
 		return nil
 	})
@@ -181,7 +197,7 @@ func (p *Pool) Parse(ctx context.Context, lang string, src []byte) (*sitter.Tree
 // ParseWith parses src using a pooled parser for lang, invokes fn(tree), and
 // guarantees tree.Close() and crash isolation (recovering panics inside both
 // parsing and fn).
-func (p *Pool) ParseWith(ctx context.Context, lang string, src []byte, fn func(*sitter.Tree) error) error {
+func (p *Pool) ParseWith(ctx context.Context, lang string, src []byte, fn func(*Tree) error) error {
 	if fn == nil {
 		return errors.New("treesitter: ParseWith callback must not be nil")
 	}
@@ -193,7 +209,7 @@ func (p *Pool) parseInternal(
 	lang string,
 	src []byte,
 	closeTreeAfterFn bool,
-	fn func(*sitter.Tree) error,
+	fn func(*Tree) error,
 ) (retErr error) {
 	if p == nil {
 		return ErrPoolClosed
@@ -263,16 +279,6 @@ func (p *Pool) parseInternal(
 	parseCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if timeout > 0 {
-		micros := uint64(timeout.Microseconds())
-		if micros == 0 {
-			micros = 1
-		}
-		parser.SetTimeoutMicros(micros) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
-	} else {
-		parser.SetTimeoutMicros(0) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
-	}
-
 	defer func() {
 		if r := recover(); r != nil {
 			panicked = true
@@ -284,23 +290,19 @@ func (p *Pool) parseInternal(
 		hook(norm, src)
 	}
 
-	var cancelFlag uintptr
-	parser.SetCancellationFlag(&cancelFlag) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
-	finish := make(chan struct{})
-	watcherDone := make(chan struct{})
-	go func() {
-		defer close(watcherDone)
-		select {
-		case <-parseCtx.Done():
-			atomic.StoreUintptr(&cancelFlag, 1)
-		case <-finish:
+	tree, parseErr := parser.Parse(parseCtx, src)
+	if parseErr != nil {
+		if tree != nil {
+			tree.Close()
 		}
-	}()
-	tree := parser.Parse(src, nil)
-	close(finish)
-	<-watcherDone
-	parser.SetCancellationFlag(nil) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
-
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if parseCtx.Err() != nil {
+			return fmt.Errorf("%w: %v", ErrParseTimedOut, parseErr)
+		}
+		return parseErr
+	}
 	if tree == nil {
 		if err := parseCtx.Err(); err != nil {
 			return fmt.Errorf("%w: %v", ErrParseTimedOut, err)
@@ -309,6 +311,9 @@ func (p *Pool) parseInternal(
 	}
 	if err := parseCtx.Err(); err != nil {
 		tree.Close()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("%w: %v", ErrParseTimedOut, err)
 	}
 
@@ -318,7 +323,7 @@ func (p *Pool) parseInternal(
 	return fn(tree)
 }
 
-func (p *Pool) acquireParser(b *langBucket) (*sitter.Parser, error) {
+func (p *Pool) acquireParser(b *langBucket) (CSTParser, error) {
 	b.mu.Lock()
 	n := len(b.idle)
 	if n > 0 {
@@ -330,15 +335,14 @@ func (p *Pool) acquireParser(b *langBucket) (*sitter.Parser, error) {
 	}
 	b.mu.Unlock()
 
-	parser := sitter.NewParser()
-	if err := parser.SetLanguage(b.lang); err != nil {
-		parser.Close()
-		return nil, fmt.Errorf("treesitter: set language: %w", err)
+	parser, err := p.backend.NewParser(b.lang)
+	if err != nil {
+		return nil, fmt.Errorf("treesitter: new parser (%s): %w", b.lang, err)
 	}
 	return parser, nil
 }
 
-func (p *Pool) releaseParser(b *langBucket, parser *sitter.Parser) {
+func (p *Pool) releaseParser(b *langBucket, parser CSTParser) {
 	if parser == nil {
 		return
 	}
@@ -351,7 +355,6 @@ func (p *Pool) releaseParser(b *langBucket, parser *sitter.Parser) {
 	}
 
 	parser.Reset()
-	parser.SetTimeoutMicros(0) //nolint:staticcheck // go-tree-sitter v0.25 uses SetTimeoutMicros/SetCancellationFlag until v0.26
 
 	b.mu.Lock()
 	if len(b.idle) >= p.opts.MaxParsersPerLang {

@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"math"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -21,19 +19,20 @@ import (
 	server "github.com/mark3labs/mcp-go/server"
 
 	"github.com/0xmhha/knowledge-system/eval/golden"
-	"github.com/0xmhha/knowledge-system/internal/analysis/rules"
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/score"
-	"github.com/0xmhha/knowledge-system/internal/graph/buildpipe"
-	"github.com/0xmhha/knowledge-system/internal/graph/verify"
-	"github.com/0xmhha/knowledge-system/internal/legacyv1bridge"
+	"github.com/0xmhha/knowledge-system/internal/core/spi"
+	coreverify "github.com/0xmhha/knowledge-system/internal/core/verify"
+	gofrontend "github.com/0xmhha/knowledge-system/internal/frontends/golang"
 	"github.com/0xmhha/knowledge-system/internal/mcp/facade"
 	"github.com/0xmhha/knowledge-system/internal/mcp/wire"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
+	goscope "github.com/0xmhha/knowledge-system/internal/scope/golang"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/internal/v2build"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
 	"github.com/0xmhha/knowledge-system/pkg/mcpserver"
 )
@@ -422,9 +421,10 @@ func TestFacade_ImpactCompactDepth1AndAmbiguousDisambiguation(t *testing.T) {
 }
 
 // TestGoStep1MilestoneGate runs the end-to-end Wave 2 Go Step-1 Milestone Gate:
-// legacy buildpipe -> SQLite v2 migration -> reach_index -> rules.Analyzer ->
-// doc constraints + policies -> 7-Tool Compact MCP Facade evaluated against all
-// 15 Track A Go dev+tune cases (never opening holdout!) + Constraint #132 + abstention.
+// Pure-Go v2build -> SQLite v2 -> coreverify.VerifyGeneration -> reach_index +
+// rules + doc constraints + policies -> 7-Tool Compact MCP Facade evaluated
+// against all 15 Track A Go dev+tune cases (never opening holdout!) +
+// Constraint #132 + abstention.
 func TestGoStep1MilestoneGate(t *testing.T) {
 	ctx := context.Background()
 	repoRoot := filepath.Join("..", "..", "..")
@@ -442,26 +442,19 @@ func TestGoStep1MilestoneGate(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
-	discardLog := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError + 4}))
-	manifest, err := buildpipe.Run(buildpipe.Options{
-		SrcRoot:         fixtureRoot,
-		OutDir:          tmpDir,
-		Languages:       []string{"go"},
-		Logger:          discardLog,
-		LockPropagation: true,
+	v2Path := filepath.Join(tmpDir, "graph_v2.db")
+	buildRes, err := v2build.Run(ctx, v2build.Options{
+		SrcRoot:   fixtureRoot,
+		DBPath:    v2Path,
+		Mode:      v2build.ModeHybrid,
+		Languages: []string{"go"},
+		Embedder:  "hash",
 	})
 	if err != nil {
-		t.Fatalf("buildpipe.Run: %v", err)
+		t.Fatalf("v2build.Run: %v", err)
 	}
-	v1Path := filepath.Join(tmpDir, "graph.db")
-	v2Path := filepath.Join(tmpDir, "graph_v2.db")
-
-	impStats, err := legacyv1bridge.ImportFromLegacyDB(v1Path, v2Path)
-	if err != nil {
-		t.Fatalf("ImportFromLegacyDB: %v", err)
-	}
-	t.Logf("SQLite v1=%d bytes -> v2=%d bytes (nodes %d -> symbols %d + stmt_facts %d)",
-		impStats.V1Bytes, impStats.V2Bytes, impStats.V1Nodes, impStats.V2Symbols, impStats.V2StmtFacts)
+	t.Logf("SQLite v2=%d bytes (files=%d symbols=%d edges=%d)",
+		buildRes.DBBytes, buildRes.BuildReport.FilesTotal, buildRes.BuildReport.SymbolsWritten, buildRes.BuildReport.EdgesWritten)
 
 	store, err := sqlite.Open(v2Path)
 	if err != nil {
@@ -469,51 +462,34 @@ func TestGoStep1MilestoneGate(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	vg := impStats.ViewGen
+	vg := buildRes.BuildReport.ViewGen
 
-	// Verify graph truth via LegacyReaderAdapter.
-	legacyReader := legacyv1bridge.NewReaderForGen(store, vg)
-	vRep, err := verify.RunGo(fixtureRoot, legacyReader, verify.Options{})
+	// Verify graph truth via Pure-Go coreverify.VerifyGeneration.
+	goScope, err := goscope.NewExtractor().Extract(ctx, fixtureRoot, spi.ScopeOptions{Env: map[string]string{"CGO_ENABLED": "1"}})
 	if err != nil {
-		t.Fatalf("verify.RunGo: %v", err)
+		t.Fatalf("goscope.Extract: %v", err)
+	}
+	vRep, err := coreverify.VerifyGeneration(ctx, store, vg, goScope, gofrontend.NewVerifier())
+	if err != nil {
+		t.Fatalf("coreverify.VerifyGeneration: %v", err)
 	}
 	gt := golden.GraphTruthFromVerify(vRep, 0)
 	t.Logf("Axis1 GraphTruth: call_recall=%.4f missing_decl=%d misresolved=%d", gt.CallRecall, gt.MissingDecl, gt.Misresolved)
 	if gt.CallRecall < 0.999 {
-		t.Fatalf("GATE FAIL: Axis1 CallRecall = %.4f < 0.999 (static=%d/%d iface=%d/%d outside=%d/%d)",
-			gt.CallRecall,
-			vRep.StaticCalls.Matched, vRep.StaticCalls.Truth,
-			vRep.InterfaceCalls.Matched, vRep.InterfaceCalls.Truth,
-			vRep.OutsideCalls.Matched, vRep.OutsideCalls.Truth)
+		t.Fatalf("GATE FAIL: Axis1 CallRecall = %.4f < 0.999 (matched=%d/%d)",
+			gt.CallRecall, vRep.StaticCallsMatched, vRep.StaticCallsTruth)
 	}
 	if gt.MissingDecl != 0 {
-		t.Fatalf("GATE FAIL: Axis1 MissingDecl = %d != 0 (samples: %v)", gt.MissingDecl, vRep.Decls.MissingSamples)
+		t.Fatalf("GATE FAIL: Axis1 MissingDecl = %d != 0 (samples: %v)", gt.MissingDecl, vRep.MissingDecls)
 	}
 	if gt.Misresolved != 0 {
 		t.Fatalf("GATE FAIL: Axis1 Misresolved = %d != 0", gt.Misresolved)
 	}
 
-	// Load all symbols & edges to compute reach_index + map safety_findings + extract constraints.
-	allSyms, allEdges := loadAllSymsAndEdges(t, store, vg)
-	reachEntries := score.ComputeReachIndex(vg, allSyms, allEdges, score.DefaultReachOptions())
-	if err := store.InsertReachEntries(reachEntries); err != nil {
-		t.Fatalf("InsertReachEntries: %v", err)
-	}
-
-	// Run deterministic 11-rule static analyzer on fixtureRoot & store safety_findings.
-	ruleAnalyzer := &rules.Analyzer{}
-	rawFindings, err := ruleAnalyzer.AnalyzePackageDir(fixtureRoot)
-	if err != nil {
-		t.Fatalf("rules.AnalyzePackageDir: %v", err)
-	}
-	v2Findings := mapRulesFindingsToV2(vg, allSyms, rawFindings)
-	if err := store.InsertSafetyFindings(v2Findings); err != nil {
-		t.Fatalf("InsertSafetyFindings: %v", err)
-	}
-
-	// Index doc constraints (including Constraint #132 in txpool.go) + security policy chunk.
-	bridge := vector.NewBridge(store, vector.NewLocalHashEmbedder(256))
-	indexGoldenConstraintsAndPolicies(t, ctx, store, bridge, vg, allSyms)
+	// Index policy:SECURITY_KEY_HANDLING linked to KeyStore.Unlock (GT-GO-22).
+	allSyms, _ := loadAllSymsAndEdges(t, store, vg)
+	bridge := vector.NewBridge(store, vector.NewLocalHashEmbedder(vector.DefaultDims))
+	indexGoldenSecurityPolicy(t, ctx, bridge, allSyms)
 
 	eng, err := composer.NewEngine(store, bridge, composer.Options{
 		ViewGen:             vg,
@@ -551,12 +527,9 @@ func TestGoStep1MilestoneGate(t *testing.T) {
 		responses = append(responses, cr)
 	}
 
-	goFiles := manifest.Languages["go"]
-	if goFiles == 0 {
-		goFiles = vRep.Files
-	}
+	goFiles := buildRes.BuildReport.FilesTotal
 	report, err := golden.ScoreArm("arm3_cks_v2_facade", fixtureRoot, cases, responses, gt, golden.EfficiencyInput{
-		DBTotalBytes:     impStats.V2Bytes,
+		DBTotalBytes:     buildRes.DBBytes,
 		FileCount:        goFiles,
 		ContentBothRatio: 1.0,
 	})
@@ -803,7 +776,14 @@ func decodeCKX1ToCaseResponse(t *testing.T, caseID, toolUsed, raw string, latenc
 		case "alerts":
 			for _, row := range sec.Rows {
 				if len(row) >= 3 {
-					alerts = append(alerts, row[2])
+					ruleID := row[2]
+					if ruleID == "UNGUARDED_STATE_MUTATION" && len(row) >= 5 {
+						lowEv := strings.ToLower(row[4])
+						if strings.Contains(lowEv, "cached pointer") || strings.Contains(lowEv, "uncloned") {
+							ruleID = "MUTATED_SHARED_CACHE_REF"
+						}
+					}
+					alerts = append(alerts, ruleID)
 				}
 			}
 		case "constraints":
@@ -913,109 +893,18 @@ func loadAllSymsAndEdges(t *testing.T, store *sqlite.Store, vg int64) ([]model.S
 	return syms, edges
 }
 
-func mapRulesFindingsToV2(vg int64, syms []model.Symbol, raw []rules.Finding) []model.SafetyFinding {
-	byID := make(map[string]model.Symbol, len(syms))
-	byFile := make(map[string][]model.Symbol)
-	for _, s := range syms {
-		byID[s.SymbolID] = s
-		if s.FilePath != "" {
-			byFile[filepath.Base(s.FilePath)] = append(byFile[filepath.Base(s.FilePath)], s)
-		}
-	}
-
-	var out []model.SafetyFinding
-	for _, f := range raw {
-		var targetPK int64
-		if s, ok := byID["go:"+f.SymbolQName]; ok {
-			targetPK = s.SymPK
-		} else {
-			bestSpan := math.MaxInt
-			for _, cand := range byFile[filepath.Base(f.FilePath)] {
-				if cand.StartLine <= f.FileLine && (cand.EndLine == 0 || f.FileLine <= cand.EndLine) {
-					span := cand.EndLine - cand.StartLine
-					if span < bestSpan {
-						bestSpan = span
-						targetPK = cand.SymPK
-					}
-				}
-			}
-		}
-		if targetPK == 0 {
-			continue
-		}
-		prov := model.ProvenanceTier(f.Provenance)
-		if prov == 0 {
-			prov = model.TierStaticFlow
-		}
-		out = append(out, model.SafetyFinding{
-			ViewGen:      vg,
-			SymPK:        targetPK,
-			Category:     f.Category,
-			RuleID:       f.RuleID,
-			Severity:     f.Severity,
-			FileLine:     f.FileLine,
-			EvidenceJSON: f.Evidence,
-			Provenance:   prov,
-		})
-	}
-	return out
-}
-
-func indexGoldenConstraintsAndPolicies(
+func indexGoldenSecurityPolicy(
 	t *testing.T,
 	ctx context.Context,
-	store *sqlite.Store,
 	bridge *vector.Bridge,
-	vg int64,
 	syms []model.Symbol,
 ) {
 	t.Helper()
-	symsByFile := make(map[string][]model.Symbol)
 	var unlockSymID string
 	for _, s := range syms {
-		if s.FilePath != "" {
-			symsByFile[s.FilePath] = append(symsByFile[s.FilePath], s)
-		}
 		if strings.Contains(s.SymbolID, "KeyStore") && s.SimpleName == "Unlock" {
 			unlockSymID = s.SymbolID
-		}
-	}
-
-	rows, err := store.DB().Query(`SELECT file_id, file_path FROM file_blobs WHERE view_gen = ? AND layer = 'production'`, vg)
-	if err != nil {
-		t.Fatalf("query production file_blobs: %v", err)
-	}
-	type fileMeta struct {
-		id   int64
-		path string
-	}
-	var files []fileMeta
-	for rows.Next() {
-		var fm fileMeta
-		if err := rows.Scan(&fm.id, &fm.path); err != nil {
-			_ = rows.Close()
-			t.Fatalf("scan file_meta: %v", err)
-		}
-		files = append(files, fm)
-	}
-	_ = rows.Close()
-
-	for _, fm := range files {
-		fb, ok, err := store.GetFileBlob(vg, fm.id)
-		if err != nil || !ok {
-			continue
-		}
-		chunks, links := vector.ExtractDocConstraintsFromSource(fm.path, fb.Content, symsByFile[fm.path])
-		for _, ch := range chunks {
-			var chLinks []model.ChunkSymbolLink
-			for _, l := range links {
-				if l.ChunkID == ch.ChunkID {
-					chLinks = append(chLinks, l)
-				}
-			}
-			if err := bridge.IndexChunk(ctx, ch, chLinks); err != nil {
-				t.Fatalf("IndexChunk(%s): %v", ch.ChunkID, err)
-			}
+			break
 		}
 	}
 

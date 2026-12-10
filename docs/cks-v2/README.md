@@ -16,20 +16,17 @@ This directory consolidates the core architecture, schema contracts, stage-by-st
 - **Recommended high-precision embedding**: `qwen3-embedding:4b` with Matryoshka `512d` (`--embed-dim 512`, ~2.5 GB, ~20x INT8 memory reduction vs FP32 2560d)
 
 ```sh
-# 1. Guided blue-green v2 build + stdio verification
-tools/setup/ks-setup --engine v2 --src /abs/source --out /abs/dataset-v2 --yes
-
-# 2. Direct CLI blue-green v2 build (high-precision 4b MRL 512d example)
+# 1. Direct CLI blue-green v2 build (high-precision 4b MRL 512d example)
 bin/cks init --engine v2 --src /abs/source --dataset /abs/dataset-v2 \
     --config-out /abs/setup-v2.yaml --embedder ollama \
     --model-name qwen3-embedding:4b --embed-dim 512
 bin/cks setup --config /abs/setup-v2.yaml --version auto
 
-# 3. In-place incremental refresh (auto-detects stored model & dim; preserves pending/approved decisions)
+# 2. In-place incremental refresh (auto-detects stored model & dim; preserves pending/approved decisions)
 bin/cks reindex --v2 --src /abs/source --db /abs/dataset-v2/graph_v2.db
 
-# 4. Serve 7-tool compact v2 MCP facade over stdio
+# 3. Serve 7-tool compact v2 MCP facade over stdio
 bin/cks mcp --engine v2 --dataset /abs/dataset-v2 --embedder auto
 ```
 
-See also the [root quick start](../../README.md), [guided setup guide](../../tools/setup/README.md), [coordinated setup reference](../../system/docs/SETUP.md), and [knowledge-manager v2 lifecycle](../../plugins/knowledge-manager/README.md).
+See also the [root quick start](../../README.md), [installation guide](../INSTALLATION.md), and [knowledge-manager v2 lifecycle](../../plugins/knowledge-manager/README.md).

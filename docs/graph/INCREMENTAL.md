@@ -50,25 +50,19 @@ file (silent corruption defense; see decision D9 in `archive/spec-ckg-v0.2.md`).
 ## Build modes
 
 ```
-ckg build --src=… --out=…           # default: use cache when available
-ckg build --src=… --out=… --no-cache             # force full rebuild
-ckg build --src=… --out=… --force                # build over an existing graph.db (cache still used)
+ckg build --src=… --out=…                       # cold rebuild by default (--force=true)
+ckg build --src=… --out=… --incremental         # incremental update in place
 ```
 
-`--rebuild-metrics` is deprecated and has no effect (2026-11-16): scores and communities are recomputed by every
-build that changes a file, and an unchanged tree short-circuits; use `--no-cache` to recompute it. Without `--force`
-or `--no-cache`, `ckg build` stops when the output directory already holds a `graph.db`.
+In Wave 5 Pure-Go v2, `ckg build` performs a cold rebuild by default (`--force=true`); pass `--incremental` to update changed files and reverse dependencies via `internal/core/merge` (`file_deps` closure + shadow `view_gen`). (The legacy v1 `--no-cache` flag and v1 buildpipe were replaced in v2.)
 
-Routing inside `buildpipe.Run`:
+Routing inside `internal/core/merge/orchestrator.go`:
 
 | Condition | Path |
 |---|---|
-| `--no-cache`, OR no prior manifest, OR schema/version mismatch | **cold** — wipe DB + parse all files (`runCold`) |
-| All discovered files match cache, no removals | **short-circuit** — refresh manifest timestamp only (`runShortCircuit`) |
-| Mixed dirty/cached/removed | **partial (incremental)** — `runIncremental`: parse dirty only, reverse-ref invalidation |
-
-Routing lives in `internal/graph/buildpipe/pipeline.go` (the all-cached branch calls
-`runShortCircuit`; the mixed branch calls `runIncremental` at `pipeline.go:260`).
+| default cold build (`--force=true`), or churn > 40%, or config change | **cold** (`BuildCold`) |
+| 0 dirty files on `--incremental` | **clean reuse** |
+| dirty files ≤ 40% on `--incremental` | **incremental** (`BuildIncremental`: reverse `file_deps` closure + shadow generation swap) |
 
 ### Partial-cache (`runIncremental`, G6 v4 + C1) — LIVE
 
@@ -178,15 +172,8 @@ and force `--no-cache` on first build to migrate.
 
 ```bash
 # Cold rebuild
-./bin/ckg build --src=testdata/synthetic --out=/tmp/ckg-test --no-cache
-# expect: "Cache: bypassed (--no-cache); full rebuild"
+./bin/ckg build --src=testdata/wbs-smoke --out=/tmp/ckg-test
 
-# Warm rebuild — should be near-instant
-./bin/ckg build --src=testdata/synthetic --out=/tmp/ckg-test
-# expect: "Cache: 8 hits, 0 misses, 0 removed; parsed 0 files (no source changes; …)"
-
-# Modify one file
-echo "// noop" >> testdata/synthetic/go-backend/api/handler.go
-./bin/ckg build --src=testdata/synthetic --out=/tmp/ckg-test
-# expect: "Cache: 7 hits, 1 misses, 0 removed; parsed 1 files"
+# Incremental rebuild
+./bin/ckg build --src=testdata/wbs-smoke --out=/tmp/ckg-test --incremental
 ```

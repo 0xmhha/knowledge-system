@@ -21,7 +21,7 @@ CKS는 1차 결과보다 MRR이 qwen3 +0.043, bge-m3 +0.062, go-stablenet +0.04 
 
 ## 2. 디버그 기록 장치 (`47321f4a`)
 
-`CKS_DEBUG_TRACE=<파일>`을 설정하면 cks가 compose 호출마다 JSON 한 줄을 덧붙인다(`internal/system/debugtrace`). 각 알고리즘에 들어간 것(before)과 나온 것(after)이 담긴다.
+`CKS_DEBUG_TRACE=<파일>`을 설정하면 cks가 compose 호출마다 JSON 한 줄을 덧붙인다(v1 debugtrace; v2 트레이스는 `internal/retrieval/composer`). 각 알고리즘에 들어간 것(before)과 나온 것(after)이 담긴다.
 
 - 의도 분류: 의도별 최고 유사도, 가장 가까운 의도, 기준값, 미분류 여부
 - Stage 1: 라운드별 ckv 질의와 히트, 병합, 키워드 후보와 출처(`prompt`, `prompt_compound`, `prompt_morph`, `hit_symbol`, `hit_file`), BM25 재정렬 점수와 탈락 이유, 신뢰도 판정, 키워드 상한
@@ -91,7 +91,7 @@ Stage 1은 프롬프트의 식별자와 함께, 방금 받은 ckv 히트의 심�
 |ckv 상위 8개 중 `.md` (질의당)|0.79|0.22|
 |Stage 2 1위가 `.md`|8건|1건|
 
-qwen3는 의도를 더 잘 고르는데도 96건이 미분류가 된다. 미분류이면 문서 강등이 꺼진다(`internal/system/composer/stage2/docpath.go`의 `demoteDocsFor`). 그러면 문서를 많이 끌어오는 qwen3에서 `.md`가 1위 오답이 된다. 정답에 `.md`가 있는 시나리오는 0건이다. 벡터만 쓴 검색과 Stage 1까지는 qwen3가 같거나 앞선다(Stage 1 MRR 0.262 대 0.249).
+qwen3는 의도를 더 잘 고르는데도 96건이 미분류가 된다. 미분류이면 문서 강등이 꺼진다(v1 `stage2/docpath.go`의 `demoteDocsFor`; v2에서는 `internal/retrieval/composer`). 그러면 문서를 많이 끌어오는 qwen3에서 `.md`가 1위 오답이 된다. 정답에 `.md`가 있는 시나리오는 0건이다. 벡터만 쓴 검색과 Stage 1까지는 qwen3가 같거나 앞선다(Stage 1 MRR 0.262 대 0.249).
 
 `abl-it0`(기준값 0)으로 인과를 확인했다. qwen3 MRR은 0.206에서 0.234로 올라 bge-m3(0.240)와 거의 같아졌다. 의도 정확도는 qwen3 0.00에서 0.37로, bge-m3 0.14에서 0.29로 올랐다. 다만 bge-m3에서 나빠진 3건은 모두 의도가 틀린 경우였다. 기준값을 없애는 것이 답이 아니라, 모델의 유사도 크기에 기대지 않는 판정이 필요하다는 뜻이다. 정답 의도는 AI가 붙였고 사람이 확인하지 않았다.
 

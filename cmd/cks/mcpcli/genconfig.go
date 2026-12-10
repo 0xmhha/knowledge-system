@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/0xmhha/knowledge-system/internal/system/config"
 	flag "github.com/spf13/pflag"
 )
 
@@ -111,7 +110,7 @@ func runGenConfig(args []string, stdout io.Writer) error {
 			return err
 		}
 	}
-	cfg := config.Generate(config.GenerateOptions{
+	cfg := generateConfig(generateConfigOptions{
 		Name:                 *name,
 		Description:          *description,
 		DatasetDir:           *datasetDir,
@@ -141,7 +140,7 @@ func runGenConfig(args []string, stdout io.Writer) error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("generated config invalid: %w", err)
 	}
-	if err := config.SaveNew(*out, cfg); err != nil {
+	if err := saveConfigNew(*out, cfg); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(stdout, "generated %s (name=%s, listen=%s allow_remote=%v)\n",
@@ -153,7 +152,7 @@ func runGenConfig(args []string, stdout io.Writer) error {
 var executablePath = os.Executable
 
 // locateBaselineRuleset finds the shipped sanitize baseline. It looks beside
-// the running binary first (a checkout's bin/ next to system/policies, or a
+// the running binary first (a checkout's bin/ next to configs/, or a
 // package root holding policies/), then in the working directory and its
 // parents, so the result does not depend on where gen-config is run from.
 func locateBaselineRuleset() (string, error) {
@@ -164,13 +163,13 @@ func locateBaselineRuleset() (string, error) {
 		}
 		dir := filepath.Dir(exe)
 		candidates = append(candidates,
-			filepath.Join(dir, "..", config.DefaultSanitizeRulesPath),
+			filepath.Join(dir, "..", defaultSanitizeRulesPath),
 			filepath.Join(dir, "policies", "sanitization_rules.yaml"),
 			filepath.Join(dir, "..", "policies", "sanitization_rules.yaml"))
 	}
 	if wd, err := os.Getwd(); err == nil {
 		for dir := wd; ; dir = filepath.Dir(dir) {
-			candidates = append(candidates, filepath.Join(dir, config.DefaultSanitizeRulesPath))
+			candidates = append(candidates, filepath.Join(dir, defaultSanitizeRulesPath))
 			if filepath.Dir(dir) == dir {
 				break
 			}

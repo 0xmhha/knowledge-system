@@ -24,10 +24,10 @@ Version history (each bump invalidates the file-level cache by design):
 | 1.7 → 1.8 | `Hunk` node and `has_hunk` / `adjacent` / `modifies` edges |
 | 1.8 → 1.9 | TypeScript HTTP server detection (reuses `Endpoint`), `http_calls`, `grpc_listens_on`, `grpc_calls` |
 | 1.9 → 1.10 | `AwaitPoint` node and `awaits` / `overrides` edges |
-| 1.10 → 1.11 | `nodes.attrs` JSON column (`internal/graph/persist/node_attrs.go`) |
+| 1.10 → 1.11 | `nodes.attrs` JSON column (v1 node_attrs.go) |
 | 1.11 → 1.13 | Internal bumps |
-| 1.13 → 1.14 | `Policy` node and `governed_by` edge (`pkg/graph/policy`, opt-in `--policy-file`) |
-| 1.14 → 1.15 | `SecurityPattern` node and `has_security_pattern` edge (`pkg/graph/security`, opt-in `--security-pattern-file`) |
+| 1.13 → 1.14 | `Policy` node and `governed_by` edge (v1 pkg/graph/policy, opt-in `--policy-file`) |
+| 1.14 → 1.15 | `SecurityPattern` node and `has_security_pattern` edge (v1 pkg/graph/security, opt-in `--security-pattern-file`) |
 | 1.15 → 1.18 | Full Go signatures and qualified call resolution (1.16), promoted-method nodes (1.17), `writes_field` edges (1.18) |
 | 1.18 → 1.19 | `canonical_id` populated by every parser (Solidity/TypeScript/proto qualify by relative path; Solidity adds a `(paramTypes)` signature for overloads) |
 | 1.19 → 1.20 | No `canonical_id` for the blank identifier `_` |
@@ -36,13 +36,11 @@ Version history (each bump invalidates the file-level cache by design):
 | 1.22 → 1.23 | Primary (non-test-variant) Go packages own production files deterministically, making the graph reproducible |
 | 1.23 → 1.24 | Review index: `nodes.is_test`, `code_edges`, `node_commits` (see [Review index](#review-index-schema-124)) |
 
-`using_for` (Solidity using-for) is also present in the current edge set.
-Full per-bump rationale: `internal/graph/buildpipe/cache.go`.
+`using_for` (Solidity using-for) was also present in the v1 edge set (v2 node/edge kinds live in `internal/core/model`).
 
 ## Node types (37)
 
-*(Authoritative list: `pkg/graph/types/enums.go` `AllNodeTypes()`. Count below is
-kept in sync with that function — if you add a NodeType, update both.)*
+*(Historical v1 list; v2 EdgeKindID / Symbol kinds live in `internal/core/model`.)*
 
 `Package, File, Struct, Interface, Class, TypeAlias, Enum, Contract,
 Mapping, Event, Function, Method, Modifier, Constructor, Constant,
@@ -55,14 +53,14 @@ AwaitPoint, Policy, SecurityPattern`
 LoopStmt uses `sub_kind ∈ {for, while, range, for_in, for_of}`.
 
 `Mutex` is the B1 Stage 1 concurrency-analysis node, emitted by the Go
-parser (`internal/graph/parse/golang/concurrency.go`) for `sync.Mutex` /
+parser (v2 `internal/analysis/rules` / `internal/frontends/golang`; v1 concurrency.go) for `sync.Mutex` /
 `sync.RWMutex` declarations (struct fields, package-level vars,
 function-body locals, embedded mutexes). `sub_kind ∈ {mutex, rwmutex}`.
 `qualified_name` is `pkg.Type.field#mutex` for struct fields (the
 `#mutex` suffix disambiguates from the same-position Field node) or
 `pkg.func.localVar` for locals. Confidence is `EXTRACTED` with
 typesInfo, `INFERRED` in AST-only mode. See `archive/spec-ckg-v0.2.md` § 2 and
-`internal/graph/parse/golang/concurrency_test.go`.
+`internal/analysis/rules` tests.
 
 `Endpoint`: an HTTP/RPC route entry point. `qualified_name`
 encodes the protocol prefix (e.g. `http:/users`, `rpc:Foo.Bar`); `name`
@@ -84,7 +82,7 @@ are skipped (a runtime trace is the right hammer for those).
 per-language file-set diff clean), `file_path` = the build root's
 repo-relative path (stable across builds inside the same repo),
 `start_line`/`end_line` = 1 (commits have no source range). Emitted
-by the post-Build temporal pass (`internal/graph/buildpipe/temporal.go`)
+by the temporal/git-history pass (`internal/githistory`, replacing v1 temporal.go)
 from a single `git log --raw --no-renames` invocation per build.
 Capped at 10 most-recent commits per file by default. Subject text is
 mined post-commit by the H4 issue-id pass (`temporal/issueid.go`): the
@@ -121,17 +119,16 @@ paired 1:1 with an inbound `awaits` edge. See
 `docs/graph/design/ts-async-await-and-interface.md §2.1 + §3.2`.
 
 `Policy` (schema 1.14): a governance/policy node loaded from an
-opt-in `--policy-file` YAML (`pkg/graph/policy`), linked to governed symbols via
+opt-in `--policy-file` YAML, linked to governed symbols via
 `governed_by`. Empty policy file is the no-op default.
 
 `SecurityPattern` (schema 1.15): a security-pattern node loaded from
-an opt-in `--security-pattern-file` YAML (`pkg/graph/security`), linked to matched
+an opt-in `--security-pattern-file` YAML, linked to matched
 symbols via `has_security_pattern`. Additive, cold-only re-ingest.
 
 ## Edge types (43)
 
-*(Authoritative list: `pkg/graph/types/enums.go` `AllEdgeTypes()`. Count below is
-kept in sync with that function — if you add an EdgeType, update both.)*
+*(Historical v1 list; v2 EdgeKindID lives in `internal/core/model`.)*
 
 `contains, defines, calls, invokes, uses_type, instantiates, references,
 reads_field, writes_field, imports, exports, implements, extends,
@@ -156,7 +153,7 @@ the destination Mutex's `sub_kind`, not the edge type.
 
 `accessed_under_lock` (B1 Stage 1): `Field` → `Mutex` for struct-field
 identifiers accessed inside a Lock/Unlock pair in the same function
-body (`internal/graph/parse/golang/concurrency_underlock.go`). The (field,
+body (v2 `internal/analysis/rules`; v1 concurrency_underlock.go). The (field,
 mutex) pair is the edge key — repeated accesses inside the same
 critical section collapse to one edge so multi-mutation methods don't
 inflate the edge count. The viewer registers styling for all three
@@ -252,9 +249,7 @@ overrides a parent's `virtual` method (also modifier→modifier for
 overridden modifiers). Direction = child → parent (Q4 decision in
 solidity-inheritance spec §5.0). Distinct from `implements` (interface
 satisfaction) because `overrides` is concrete-to-concrete virtual
-dispatch resolution. **Emitted** by the Solidity detector
-(`internal/graph/parse/solidity/overrides.go`, PendingRefs from
-`declarations.go`). See
+dispatch resolution. Previously emitted by the Solidity v1 detector (v1 internal/graph/parse/solidity/overrides.go). See
 `docs/graph/design/solidity-inheritance-and-interface-dispatch.md §2.1 + §3.3`.
 
 ## Edge metadata: `dispatch_kind` (schema 1.7)

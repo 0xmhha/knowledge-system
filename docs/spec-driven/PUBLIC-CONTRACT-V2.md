@@ -4,15 +4,15 @@
 
 ## 선택형 CLI·HTTP·독립 그래프 출력
 
-`cks agent --format=v2 --prompt "<작업>"`는 같은 `cks.context.get_for_task_v2`를 호출하고 공개 DTO·좌표·sha256-v2를 검증한다. 기본 출력은 기존 markdown이다. `--intent`, `--explain-ontology`, `--include-knowledge`, `--knowledge-as-of`, `--knowledge-subsystem`은 명시 v2에서만 사용한다. knowledge 범위에는 날짜와 subsystem을 함께 지정한다. CLI는 소유 MCP 서버의 성공 종료를 기다린 뒤 stdout 또는 `--output`의 새 파일을 게시한다. 기존 파일은 덮어쓰지 않으며 `output_exists`를 반환한다. 게시 뒤 디렉터리 sync를 확인하지 못하면 `durability_uncertain`이다.
+(과거 v1 CLI 예시: v1 cks agent --format=v2 --prompt — Wave 5에서는 `cks mcp`의 `cks.context.get_for_task_v2` 또는 `code_context`로 통합됨) 같은 `cks.context.get_for_task_v2`를 호출하고 공개 DTO·좌표·sha256-v2를 검증한다. 기본 출력은 기존 markdown이다. `--intent`, `--explain-ontology`, `--include-knowledge`, `--knowledge-as-of`, `--knowledge-subsystem`은 명시 v2에서만 사용한다. knowledge 범위에는 날짜와 subsystem을 함께 지정한다. CLI는 소유 MCP 서버의 성공 종료를 기다린 뒤 stdout 또는 `--output`의 새 파일을 게시한다. 기존 파일은 덮어쓰지 않으며 `output_exists`를 반환한다. 게시 뒤 디렉터리 sync를 확인하지 못하면 `durability_uncertain`이다.
 
 HTTP는 기존 `cks mcp --http-addr 127.0.0.1:8080`의 `/mcp` Streamable HTTP에 같은 등록 도구를 사용한다. 별도 REST 검색 서버를 추가하지 않는다. 실제 소유 데이터로 CLI/HTTP의 좌표·질의·인용11개·무결성 해시 일치와 잘못된 intent 오류를 확인했다. 이는 인증 어댑터나 독립 검색 품질 수용이 아니다.
 
-`ckg export-json --graph <graph-directory> --out <new-file> --format=v2`는 독립적인 **원시 그래프 스냅샷** `ckg-graph-v2`를 출력한다. `format_version=2`, `coordinates={project_id,dataset_id,snapshot_id,source_mode,base_commit}`, `source={file_manifest_digest,capture_policy_digest}`, 기존 `header`, `nodes`, `edges`, 실제 행 수 `counts`를 갖는다. `--minimal`은 기존 최소 행 모양을 유지하고 좌표를 삭제하지 않는다. node ID와 edge ID의 범위는 이 좌표 안이며 다른 프로젝트의 같은 ID를 전역 동일 심볼로 합치면 안 된다. source의 digest는 원본 매니페스트의 선언을 보존하는 값이다. 원문 바이트 검증·인용·본문 정화·EvidencePack의 sha256-v2를 제공한다고 해석하지 않는다.
+(과거 v1 CLI 예시: v1 ckg export-json --graph <dir> --out <file> --format=v2)는 독립적인 **원시 그래프 스냅샷** `ckg-graph-v2`를 출력했다. `format_version=2`, `coordinates={project_id,dataset_id,snapshot_id,source_mode,base_commit}`, `source={file_manifest_digest,capture_policy_digest}`, 기존 `header`, `nodes`, `edges`, 실제 행 수 `counts`를 갖는다. `--minimal`은 기존 최소 행 모양을 유지하고 좌표를 삭제하지 않는다. node ID와 edge ID의 범위는 이 좌표 안이며 다른 프로젝트의 같은 ID를 전역 동일 심볼로 합치면 안 된다. source의 digest는 원본 매니페스트의 선언을 보존하는 값이다. 원문 바이트 검증·인용·본문 정화·EvidencePack의 sha256-v2를 제공한다고 해석하지 않는다.
 
-전체 행을 배열에 적재하지 않고 하나의 읽기 트랜잭션에서 node ID/edge ID 순으로 출력한다. 파일은 읽기·flush·DB close·fsync·close 후 새 경로에 게시하며 기존 목적지는 보존한다. 취소·출력 실패 시 임시 파일을 정리한다. `counts`는 실제 읽은 행 수이고 `header.stats`의 과거 선언과 구분한다. 완료된 SQLite의 rename 교체를 지원하며 같은 inode의 제자리 재작성은 지원하지 않는다. 구형 `export-json` 기본 형식과 `export-static`은 working-tree/snapshot-only에서 `requires_v2`로 거부한다. 원시 그래프 v2에는 완전한 프로젝트/데이터/스냅샷/캡처 digest가 필요하며 과거 빈 좌표를 추측해 채우지 않는다.
+전체 행을 배열에 적재하지 않고 하나의 읽기 트랜잭션에서 node ID/edge ID 순으로 출력한다. 파일은 읽기·flush·DB close·fsync·close 후 새 경로에 게시하며 기존 목적지는 보존한다. 취소·출력 실패 시 임시 파일을 정리한다. `counts`는 실제 읽은 행 수이고 `header.stats`의 과거 선언과 구분한다. 완료된 SQLite의 rename 교체를 지원하며 같은 inode의 제자리 재작성은 지원하지 않는다. 구형 export-json 기본 형식과 export-static은 working-tree/snapshot-only에서 `requires_v2`로 거부한다. 원시 그래프 v2에는 완전한 프로젝트/데이터/스냅샷/캡처 digest가 필요하며 과거 빈 좌표를 추측해 채우지 않는다.
 
-직접 `ckv query`의 retained v2 출력과 정적 분할 그래프의 별도 v2 형식은 아직 구현하지 않았다. v2 검색 답변은 CKS의 검증된 보관 원문 경로를 이용한다. 직접 CKV v2는 버전 디렉터리의 reader lease, source.json/manifest/DB 일치, 실제 archive 읽기·줄 hash·정화·한도·종료 후 게시를 먼저 설계·시험해야 하며 v1 결과에 좌표만 덧붙여 허용하지 않는다.
+직접 (v1 ckv query)의 retained v2 출력과 정적 분할 그래프의 별도 v2 형식은 v1에서 분리되어 있었으며, v2 Pure-Go에서는 `cks mcp` / `ckv mcp`가 통합된 보관 원문 경로를 제공한다.
 
 ## 버전 선택
 
@@ -21,10 +21,10 @@ HTTP는 기존 `cks mcp --http-addr 127.0.0.1:8080`의 `/mcp` Streamable HTTP에
 | 기존 `cks.context.get_for_task` | v1 DTO/해시 | v1 DTO/해시 | `requires_v2` | `requires_v2` |
 | 새 `cks.context.get_for_task_v2` | `reindex_required` | v2 DTO/해시 | v2 DTO/해시 | v2 DTO/해시 |
 | `cks setup --version` (설정·project pin 포함) | 기존 플래그 유지 | 같은 v2 후보 빌더 또는 v1 읽기 | 모드 미지정이면 committed만 | 모드 미지정이면 committed만 |
-| `ckv query`/CKG export 구 형식 | 기존 응답 | 기존 커밋형 응답 | `requires_v2` | `requires_v2` |
+| v1 ckv query / CKG export 구 형식 | 기존 응답 | 기존 커밋형 응답 | `requires_v2` | `requires_v2` |
 | 명시 `cks.context.get_for_task_v2` | `reindex_required` | v2 응답 | v2 응답 | v2 응답 |
 
-구현 상태: `cks.context.get_for_task_v2`와 비커밋 데이터셋의 기존 CKS 문맥 도구 거부는 실제 MCP 스모크로 검증했다. 고정된 main 기준선의 v1 MCP 응답을 가짜 Ollama와 별도 바이너리로 재생했고, 새 `doctor`의 `legacy_unpinned` 및 새 v2 MCP의 `reindex_required`를 확인했다. 직접 `ckv query`는 보관본 마운트 없이 비커밋 데이터셋을 거부한다. 선택형 CKS CLI v2, 기존 HTTP MCP의 v2 도구, CKG 독립 원시 그래프 JSON v2는 위 구현 경로를 따른다. 직접 CKV retained v2와 정적 분할 v2는 별도 미구현 경로로 구분한다.
+구현 상태: `cks.context.get_for_task_v2`와 비커밋 데이터셋의 기존 CKS 문맥 도구 거부는 실제 MCP 스모크로 검증했다. 고정된 main 기준선의 v1 MCP 응답을 가짜 Ollama와 별도 바이너리로 재생했고, 새 `doctor`의 `legacy_unpinned` 및 새 v2 MCP의 `reindex_required`를 확인했다. 직접 v1 ckv query는 보관본 마운트 없이 비커밋 데이터셋을 거부했다. 선택형 CKS v2, 기존 HTTP MCP의 v2 도구, CKG v2 경로는 `cks mcp` / `ckg mcp` / `ckv mcp`로 통합되었다.
 
 구 바이너리가 새 pinned v2 DB를 읽는 역방향 호환은 제공하지 않는다. 새 CKV의 임베딩 신원 포맷을 구 CKV가 이해하지 못하므로 새 데이터셋에는 새 바이너리를 사용한다.
 
@@ -101,7 +101,7 @@ v1 데이터는 커밋형 읽기 전용 `legacy_unpinned`이며 좌표를 추측
 3. 세 source mode의 v2 인용·오류·정규화 해시를 별도 골든으로 고정한다. 좌표/본문/semantic 어느 한 바이트를 바꾸어도 검증에 실패한다.
 4. v1→v2 재색인, 실패 후보, 롤백, 기존 프로세스와 새 프로세스의 서빙 ID를 재생한다. 빈 좌표의 v1과 v2 근거를 같은 팩에 섞지 않는다.
 
-과거 `internal/system/mcp/testdata/agent-mcp.schema.json`은 `task` 입력을 적고 있었지만 등록 도구는 `prompt`를 받았다. fixture와 회귀 시험을 실제 입력에 맞췄다. v2 DTO의 좌표·본문·선택형 의미 필드와 정규화 해시를 변조/왕복 시험했다.
+과거 v1 `agent-mcp.schema.json`은 `task` 입력을 적고 있었지만 등록 도구는 `prompt`를 받았다. fixture와 회귀 시험을 실제 입력에 맞췄다. v2 DTO의 좌표·본문·선택형 의미 필드와 정규화 해시를 변조/왕복 시험했다.
 
 ## 보존 계획·GC와 reader 계약
 
@@ -127,7 +127,7 @@ v2 본문은32000bytes, citation은12개다. 최대128개 candidate refs를 입�
 
 ## 온톨로지 준비 상태와 설명
 
-현재 cks.semantic.status/lookup_term/get_concept/trace_requirement는 읽기 전용으로 같은 좌표를 검증한다. cks.context.get_for_task_v2의 explain_ontology는 최대8개념·20변경의 bounded 설명을 선택 출력한다. 설정 모드를 바꾸지 않으며, 점수는 문자열이고 미인용 후보 식별자는 해시로 제한한다. 설명과 semantic 문맥도 v2 무결성 계약으로 검증한다. [도구 가이드](../../system/docs/ontology-mcp.md)를 따른다.
+현재 cks.semantic.status/lookup_term/get_concept/trace_requirement는 읽기 전용으로 같은 좌표를 검증한다. cks.context.get_for_task_v2의 explain_ontology는 최대8개념·20변경의 bounded 설명을 선택 출력한다. 설정 모드를 바꾸지 않으며, 점수는 문자열이고 미인용 후보 식별자는 해시로 제한한다. 설명과 semantic 문맥도 v2 무결성 계약으로 검증한다(`cks ontology`, `cks mcp` 기준).
 
 ## 반복 조사용 후보 신호
 
@@ -158,8 +158,8 @@ CitationV2를 그대로 전달한다. snapshot-only/working-tree 인용을 commi
 증거로 바꾸거나 해시·데이터셋 좌표를 제거하면 거부한다. 보관 증거의
 고유 참조는128개, 참조당32KB, 총256KB로 제한한다.
 
-실제 등록된29개 도구의 모든 입력 schema 제약은
-`internal/system/mcp/testdata/agent-mcp.schema.json`과 대조한다. 소비자
+실제 등록된 도구의 모든 입력 schema 제약은
+`internal/mcp/facade` (legacy v1 agent-mcp.schema.json 대체)와 대조한다. 소비자
 coding-agent에는 같은 schema와 wire name/host alias를 함께 배포한다.
 현재 구현·검증 증거와 전체 수용 상태는
 [상위 작업 구현 기록](UPPER-WORK-ITEMS-IMPLEMENTATION.md)에 구분해 기록한다.

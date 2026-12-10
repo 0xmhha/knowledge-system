@@ -2,6 +2,15 @@ import type { GraphNode, GraphEdge, Manifest, HierarchyRow, NodeId } from '@/typ
 
 const asArray = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
 
+const unwrapArray = <T,>(v: unknown, key: string): T[] => {
+  if (Array.isArray(v)) return v as T[];
+  if (v && typeof v === 'object') {
+    const inner = (v as Record<string, unknown>)[key];
+    if (Array.isArray(inner)) return inner as T[];
+  }
+  return [];
+};
+
 export type TopMetric = 'pagerank' | 'usage';
 
 // ImpactNode is one row in any impact bucket. Mirrors the shape returned
@@ -176,80 +185,163 @@ export interface TicketRow {
   }>;
 }
 
+export interface OntologyTermDTO {
+  term_id: string;
+  concept_id: string;
+  lang: string;
+  value: string;
+  preferred: boolean;
+}
+
+export interface OntologyConceptDTO {
+  concept_id: string;
+  name: string;
+  kind: string;
+  description?: string;
+  parent_id?: string;
+  pack_id?: string;
+  pack_version?: string;
+  status: string;
+  reviewed_by?: string;
+  terms?: OntologyTermDTO[];
+}
+
+export interface OntologyRequirementDTO {
+  requirement_id: string;
+  pack_id?: string;
+  title: string;
+  statement?: string;
+  status: string;
+  concept_ids_json?: string;
+  reviewed_by?: string;
+}
+
+export interface OntologyAssertionDTO {
+  assertion_id: string;
+  concept_id: string;
+  symbol_id?: string;
+  object_id?: string;
+  predicate: string;
+  confidence: number;
+  provenance?: string;
+  evidence?: string;
+  evidence_id?: string;
+  status: string;
+  drift_status: string;
+}
+
+export interface OntologyDriftDTO {
+  drifted_assertions: OntologyAssertionDTO[];
+  drifted_chunks: Array<{ chunk_id: string; source_kind: string; source_path?: string; drift_status: string }>;
+  pending_decisions: number;
+  total: number;
+}
+
+export interface GovernanceProposalDTO {
+  decision_id: string;
+  title: string;
+  body_text: string;
+  rationale_slot?: string;
+  source_path?: string;
+  proposer?: string;
+  status: string;
+  created_at: number;
+  reviewer?: string;
+  review_note?: string;
+}
+
+export interface GovernanceAuditEntryDTO {
+  audit_id: number;
+  decision_id: string;
+  action: string;
+  actor?: string;
+  reason?: string;
+  created_at: number;
+  prev_hash?: string;
+  entry_hash?: string;
+}
+
+export interface GovernanceAuditLogDTO {
+  entries: GovernanceAuditEntryDTO[];
+  chain_valid: boolean;
+  chain_error?: string;
+  total: number;
+}
+
 export class API implements IAPI {
   constructor(private base: string = '') {}
 
   async manifest(): Promise<Manifest> {
-    return fetch(`${this.base}/api/manifest`).then(r => r.json());
+    return fetch(`${this.base}/api/v2/manifest`).then(r => r.json());
   }
 
   async hierarchy(kind: string = 'pkg'): Promise<HierarchyRow[]> {
-    return fetch(`${this.base}/api/hierarchy?kind=${kind}`).then(r => r.json()).then(asArray<HierarchyRow>);
+    return fetch(`${this.base}/api/hierarchy?kind=${encodeURIComponent(kind)}`).then(r => r.json()).then(asArray<HierarchyRow>);
   }
 
   async nodes(parentId: string = '', limit: number = 5000): Promise<GraphNode[]> {
     const q = new URLSearchParams({ limit: String(limit) });
     if (parentId) q.set('parent', parentId);
-    return fetch(`${this.base}/api/nodes?${q}`).then(r => r.json()).then(asArray<GraphNode>);
+    const v = await fetch(`${this.base}/api/v2/graph/nodes?${q}`).then(r => r.json());
+    return unwrapArray<GraphNode>(v, 'nodes');
   }
 
-  // topNodes hits the /api/nodes/top endpoint added in schema 1.6 wiring.
-  // Returns [] ONLY on 404 so callers can transparently fall back to
-  // nodes('') against older backends that don't expose this route. Any
-  // other non-2xx (500, 502, …) is a real backend error and MUST surface
-  // — silently mapping it to [] hid actual failures behind the "older
-  // backend" fallback path and made debugging impossible.
   async topNodes(metric: TopMetric, limit: number, excludeTypes?: string[]): Promise<GraphNode[]> {
-    const q = new URLSearchParams({ metric, limit: String(limit) });
+    const q = new URLSearchParams({ top: metric, limit: String(limit) });
     if (excludeTypes && excludeTypes.length > 0) {
-      q.set('excludeTypes', excludeTypes.join(','));
+      q.set('exclude', excludeTypes.join(','));
     }
-    const r = await fetch(`${this.base}/api/nodes/top?${q}`);
+    const r = await fetch(`${this.base}/api/v2/graph/nodes?${q}`);
     if (r.status === 404) return [];
-    if (!r.ok) throw new Error(`/api/nodes/top ${r.status}`);
-    return asArray<GraphNode>(await r.json());
+    if (!r.ok) throw new Error(`/api/v2/graph/nodes ${r.status}`);
+    return unwrapArray<GraphNode>(await r.json(), 'nodes');
   }
 
   async edges(nodeIds: NodeId[]): Promise<GraphEdge[]> {
-    return fetch(`${this.base}/api/edges`, {
+    const v = await fetch(`${this.base}/api/v2/graph/edges`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ids: nodeIds }),
-    }).then(r => r.json()).then(asArray<GraphEdge>);
+      body: JSON.stringify({ node_ids: nodeIds }),
+    }).then(r => r.json());
+    return unwrapArray<GraphEdge>(v, 'edges');
   }
 
   async edgeCounts(): Promise<Record<string, number>> {
-    const r = await fetch(`${this.base}/api/edges/counts`);
+    const r = await fetch(`${this.base}/api/v2/graph/edges/counts`);
     if (r.status === 404) return {};
-    if (!r.ok) throw new Error(`/api/edges/counts ${r.status}`);
+    if (!r.ok) throw new Error(`/api/v2/graph/edges/counts ${r.status}`);
     const v = await r.json();
+    if (v && typeof v === 'object' && 'counts' in v && v.counts && typeof v.counts === 'object') {
+      return v.counts as Record<string, number>;
+    }
     return (v && typeof v === 'object') ? v as Record<string, number> : {};
   }
 
   async nodesByIds(ids: NodeId[]): Promise<GraphNode[]> {
     if (!Array.isArray(ids) || ids.length === 0) return [];
-    return fetch(`${this.base}/api/nodes-by-ids`, {
+    const v = await fetch(`${this.base}/api/v2/graph/nodes`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ ids }),
-    }).then(r => r.json()).then(asArray<GraphNode>);
+    }).then(r => r.json());
+    return unwrapArray<GraphNode>(v, 'nodes');
   }
 
   async blob(nodeId: NodeId): Promise<string> {
-    const r = await fetch(`${this.base}/api/blob/${nodeId}`);
+    const r = await fetch(`${this.base}/api/v2/graph/blob/${encodeURIComponent(nodeId)}`);
     if (!r.ok) return '';
     return r.text();
   }
 
   async search(q: string): Promise<GraphNode[]> {
-    return fetch(`${this.base}/api/search?q=${encodeURIComponent(q)}`)
-      .then(r => r.json()).then(asArray<GraphNode>);
+    const v = await fetch(`${this.base}/api/v2/graph/nodes?q=${encodeURIComponent(q)}`).then(r => r.json());
+    return unwrapArray<GraphNode>(v, 'nodes');
   }
 
   async impact(seedQname: string, depth: number): Promise<ImpactResult> {
     const q = new URLSearchParams({ seed_qname: seedQname, depth: String(depth) });
-    const r = await fetch(`${this.base}/api/impact?${q}`);
-    if (!r.ok) throw new Error(`/api/impact ${r.status}`);
+    const r = await fetch(`${this.base}/api/v2/graph/impact?${q}`);
+    if (!r.ok) throw new Error(`/api/v2/graph/impact ${r.status}`);
     return await r.json() as ImpactResult;
   }
 
@@ -279,6 +371,42 @@ export class API implements IAPI {
     if (!r.ok) throw new Error(`/api/evidence ${r.status}`);
     const v = await r.json();
     return { intent: v?.intent ?? '', hits: asArray<EvidenceHit>(v?.hits) };
+  }
+
+  async ontologyConcepts(): Promise<OntologyConceptDTO[]> {
+    const r = await fetch(`${this.base}/api/v2/ontology/concepts`);
+    if (!r.ok) throw new Error(`/api/v2/ontology/concepts ${r.status}`);
+    return unwrapArray<OntologyConceptDTO>(await r.json(), 'concepts');
+  }
+
+  async ontologyRequirements(): Promise<OntologyRequirementDTO[]> {
+    const r = await fetch(`${this.base}/api/v2/ontology/requirements`);
+    if (!r.ok) throw new Error(`/api/v2/ontology/requirements ${r.status}`);
+    return unwrapArray<OntologyRequirementDTO>(await r.json(), 'requirements');
+  }
+
+  async ontologyAssertions(): Promise<OntologyAssertionDTO[]> {
+    const r = await fetch(`${this.base}/api/v2/ontology/assertions`);
+    if (!r.ok) throw new Error(`/api/v2/ontology/assertions ${r.status}`);
+    return unwrapArray<OntologyAssertionDTO>(await r.json(), 'assertions');
+  }
+
+  async ontologyDrift(): Promise<OntologyDriftDTO> {
+    const r = await fetch(`${this.base}/api/v2/ontology/drift`);
+    if (!r.ok) throw new Error(`/api/v2/ontology/drift ${r.status}`);
+    return await r.json() as OntologyDriftDTO;
+  }
+
+  async governancePending(status: string = 'all'): Promise<GovernanceProposalDTO[]> {
+    const r = await fetch(`${this.base}/api/v2/governance/pending?status=${encodeURIComponent(status)}`);
+    if (!r.ok) throw new Error(`/api/v2/governance/pending ${r.status}`);
+    return unwrapArray<GovernanceProposalDTO>(await r.json(), 'decisions');
+  }
+
+  async governanceAuditLog(): Promise<GovernanceAuditLogDTO> {
+    const r = await fetch(`${this.base}/api/v2/governance/audit-log`);
+    if (!r.ok) throw new Error(`/api/v2/governance/audit-log ${r.status}`);
+    return await r.json() as GovernanceAuditLogDTO;
   }
 }
 

@@ -61,15 +61,15 @@
   - `5747130a` docs(research): mark the 2026-11 agent evaluation report as superseded
   - `0deaa8ec` feat(ckg): make Go and Solidity graphs match their source (schema 1.38)
 - 스키마는 커밋된 것이 1.42, 작업 트리가 1.43이다. 1.43은 함수 리터럴 안의 호출을 그 리터럴을 인자로 받는 함수에 잇는 `literal_passed_to` 엣지와 메시지 행의 정렬이고, 검증 중이며 커밋 전이다. 같은 작업 트리에 지역 변수가 든 lock channel을 seed로 받는 수정이 있다(검증됨, 커밋 전).
-- 증분 빌드는 없앴다. 편집 13개 중 11개에서 전체 빌드와 다른 그래프가 나왔고 더 느렸다. 모든 빌드는 전체 빌드이고 `ckg watch`와 `ckg bench-index`는 실행을 거절한다.
-- 동시성 사실은 SSA로 만든다. 그래프에 있는 것: goroutine이 실행하는 코드로 가는 연결, 받기 연산이 실행시키는 코드(`handles`), 송신자가 깨우는 받기 연산(`triggers`), 받은 값의 흐름(`flows_to`), lock으로 쓰는 channel 6개(획득, 해제, 그 아래 접근), 호출을 따라가는 lock 전파(옵션, `propagated` 표시), 언어 공통 계약 `internal/graph/concfacts`(사실마다 증명됨 또는 근사와 이유).
+- 증분 빌드는 v1에서 없앴다가 v2에서 재도입했다. 과거 v1에서는 모든 빌드가 전체 빌드였고 (v1) ckg watch와 (v1) ckg bench-index는 실행을 거절했다.
+- 동시성 사실은 SSA로 만든다. 그래프에 있는 것: goroutine이 실행하는 코드로 가는 연결, 받기 연산이 실행시키는 코드(`handles`), 송신자가 깨우는 받기 연산(`triggers`), 받은 값의 흐름(`flows_to`), lock으로 쓰는 channel 6개(획득, 해제, 그 아래 접근), 호출을 따라가는 lock 전파(옵션, `propagated` 표시), 언어 공통 계약 (v1 internal/graph/concfacts; v2에서는 `internal/core/model` 및 `internal/analysis/rules`)(사실마다 증명됨 또는 근사와 이유).
 - 새 브랜치 `feat/ckg-execution-flow`에서 실행 순서로 펼쳐 답하는 질의를 만드는 중이다. 별도 worktree에 있고 커밋 전이다.
 - go-stablenet의 실사용 그래프 링크는 옮기지 않았다. 새 그래프(스키마 1.41, 이력 포함)를 옆에 만들어 두었고 벡터 색인은 만들지 않았다. 링크는 사용자가 옮긴다.
 - 검증 기록은 저장소 밖 평가 데이터 폴더의 `runs/20261126-ks-*`, `runs/20261127-ks-*` 아래 `checks/`에 있다. 커밋하지 않는다.
 
 ### 검증하지 못한 것과 밝혀 둔 한계
 
-- 검증하지 못한 것: cgo가 필요한 패키지 13개(타입 오류로 읽힘), TypeScript와 Proto 추출기, `--lock-propagation`을 켠 그래프(자체 검사만 4,224/4,225), 실제 이력이 있는 그래프에서의 `change_history`와 `evidence_for_intent`, `rule_candidates`, `ckg api`, export 계열, `observe`, `quickstart`. 함수 값 호출의 빠진 대상은 판정할 수 없다(포인터 분석이 필요).
+- 검증하지 못한 것: cgo가 필요한 패키지 13개(타입 오류로 읽힘), TypeScript와 Proto 추출기, `--lock-propagation`을 켠 그래프(자체 검사만 4,224/4,225), 실제 이력이 있는 그래프에서의 `change_history`와 `evidence_for_intent`, `rule_candidates`, v1 ckg api, export 계열, v1 observe, v1 quickstart. 함수 값 호출의 빠진 대상은 판정할 수 없다(포인터 분석이 필요).
 - 밝혀 둔 한계: `x[i] = v`는 x의 쓰기로만 기록한다. 빌드 밖에서 온 promoted 메서드는 노드가 없다. 재귀 타입의 자기 참조 36곳은 엣지가 없다. map 원소로 꺼낸 lock 2곳은 기록하지 않는다. `accessed_under_lock`은 필드만 다루고 패키지 수준 변수는 다루지 않는다. 방향이 반대인 lock channel 규칙은 원리상 신호용 channel을 lock으로 볼 수 있다(이 소스에는 없음). 받은 값의 흐름 1곳(`Seal` 인자)이 이어지지 않는다. 검색은 선언 위 주석과 import를 보지 않는다(프로덕션 175,375줄 중 33,361줄).
 - 정책 파일 `projects/stablenet/policies/graph.yaml`의 항목 6개는 어떤 선언도 가리키지 않는다. 사용자 결정으로 그대로 두었다.
 
@@ -102,7 +102,7 @@
 6. **그다음**: 로드맵 5장 순서대로 J1(청크와 심볼을 잇는 표), Q1(personalized PageRank), G1~G3, V4를 측정한다. 의도 판정 개선과 문서 강등 정책은 정답 의도를 넣어도 팩이 거의 달라지지 않아 뒤로 미뤘다.
 7. **"어떤 프로젝트든"의 판단**: go-stablenet과 indexer-go 결과까지 본 뒤에 한다. 지금 수치는 모두 AI 정답 기준의 DEV 근거다.
 
-`internal/vector/eval/prregress`는 유료 LLM 에이전트를 부르므로 그대로 쓰지 않고, PR checkout과 정답 추출 방식만 참고한다.
+레거시 v1 `prregress` 평가 패키지는 유료 LLM 에이전트를 부르므로 그대로 쓰지 않고, PR checkout과 정답 추출 방식만 참고한다.
 
 ### 3.2 그다음: 코딩 에이전트 묶음
 
@@ -116,7 +116,7 @@ WI-V1을 다시 열 때는 이미 확인한 정답 시험을 판정 기준으로
 |---|---|---|
 |검색 평가 명세 확인|owner-acceptor|승인됨 (2026-10-23)|
 |PR 정답 표본과 질문 누설 확인|gold-reviewer 또는 owner-acceptor|사용자가 AI에게 맡겨 AI 검토만 있음(2026-10-27). 사람 확인은 대기 ([자료](./spec-driven/operational-preparation/retrieval-eval-grpc-go-v1/sample-check/PACKET.md))|
-|스냅샷 커밋 판정|사용자|정함 (2026-10-27): `cks eval`이 파일이 그대로인 인용을 받아들인다|
+|스냅샷 커밋 판정|사용자|정함 (2026-10-27): (v1 cks eval)이 파일이 그대로인 인용을 받아들인다|
 |go-stablenet 질의 세트|사용자|정함 (2026-10-27): 한국어 질문 12개를 새로 만들어 고정. v2부터 pr72를 빼 11건. AI가 썼고 사람 확인 전|
 |D1·D3 수정 채택(미리 정한 기준을 넘지 못함)|사용자|정함 (2026-10-27): 둘 다 채택. 사유는 [진단 기록](./spec-driven/operational-preparation/retrieval-eval-grpc-go-v1/diagnosis-2026-10-27/README.md) 4.4절|
 |이웃 순위 수정 채택(미리 정한 기준을 넘지 못함)|사용자|정함 (2026-10-27): D4·D5 채택, D6 제외. 원문 "A. fix-d45 채택 (Recommended)"|

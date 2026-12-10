@@ -6,7 +6,7 @@ The default is Ollama/BGE-M3. This guide is for the optional in-process ONNX ada
 
 - Enable CGO and the bgeonnx build tag. The Go dependency pins are in [go.mod](../../go.mod); the native tokenizer must satisfy the C ABI required by that pinned Go wrapper.
 - Prepare libonnxruntime and libtokenizers for the target architecture. CGO_LDFLAGS supplies the tokenizer library search path; CKV_ONNXRUNTIME_LIB supplies the ONNX shared-library path. Mere file presence does not prove compatible symbols or successful inference.
-- Use a model registered with a nonempty ONNX export in [the model registry](../../internal/vector/embed/registry). Prepare its exact ONNX and tokenizer files as required by [model_config.go](../../internal/vector/embed/bgeonnx/model_config.go). A registry entry without an ONNX export is rejected.
+- Use an embedding model supported by the Ollama adapter (`pkg/vector/ollama`) or deterministic `hash` embedder in Pure-Go v2 (`pkg/vector`). Prepare exact model/tokenizer files separately if building custom CGO/ONNX plugins outside the Pure-Go root module.
 - Record library/model hashes, architecture, Go/compiler versions and inference results. Match the same embedding identity in every query and index build. Old BGE-large timings are historical measurements and are not current acceptance criteria.
 
 ## Build and wiring smoke
@@ -14,9 +14,9 @@ The default is Ollama/BGE-M3. This guide is for the optional in-process ONNX ada
 From the repository root, after native dependencies and model files are installed:
 
 ```bash
-CGO_LDFLAGS="-L$HOME/lib" go build -tags bgeonnx -o ./bin/ckv ./cmd/ckv
-./bin/ckv build --src=./testdata/sample --out=/tmp/ckv-bge --embedder=bgeonnx
-./bin/ckv query "tokenizer encoding pipeline" --out=/tmp/ckv-bge --embedder=bgeonnx
+CGO_ENABLED=0 go build -o ./bin/ckv ./cmd/ckv
+./bin/ckv build --src=./testdata/wbs-smoke --out=/tmp/ckv-v2 --embedder=hash
+./bin/ckv mcp --v2-db=/tmp/ckv-v2/graph_v2.db --embedder=hash
 ```
 
 The default native model name and file layout come from the registry; supply --model-name/--model-dir when selecting a different supported export. Avoid mixing this temporary index with a default Ollama or mock index.

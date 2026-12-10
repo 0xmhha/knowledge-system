@@ -68,7 +68,7 @@ flowchart TB
 | **공통 프론트엔드/브리지** | `internal/frontends/treesitter`, `scipbridge`, `lspbridge` | [pool.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/treesitter/pool.go), [elide.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/treesitter/elide.go), [wire.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/scipbridge/wire.go), [importer.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/scipbridge/importer.go), [client.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/lspbridge/client.go), [router.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/lspbridge/router.go) | 크래시 격리 파서 풀, Salience AST Elider (`ElideBody`/`AnchorLines`), 순수 Go SCIP Protobuf 디코더(`ImportSCIP`), Lazy LRU JSON-RPC 2.0 LSP 라우터 (`MaxSessions=3`) |
 | **언어별 Frontend** | `internal/frontends/{golang,typescript,python,rust,java,cc}` | [golang/frontend.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/golang/frontend.go), [golang/verifier.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/golang/verifier.go), [typescript/frontend.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/typescript/frontend.go), [python/frontend.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/python/frontend.go), [python/mro.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/python/mro.go), [rust/frontend.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/rust/frontend.go), [rust/rules.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/rust/rules.go), [java/frontend.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/java/frontend.go), [java/rules.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/java/rules.go), [cc/preparser.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/cc/preparser.go), [cc/frontend.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/cc/frontend.go), [cc/rules.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/cc/rules.go) | 7개 언어 Tier A(`ExtractFast`) + Tier B(`EnrichSemantic`) + 독립 `LanguageVerifier` + 언어별 결정론적 규칙(Python MRO, Rust Mutex-across-await, Java `synchronized` I/O, C/C++ `#ifdef` Preparse + `clangd`) |
 | **교차 언어 링커** | `internal/frontends/linkers` | [proto_grpc.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/linkers/proto_grpc.go), [solidity_abi.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/linkers/solidity_abi.go), [cgo_ffi.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/internal/frontends/linkers/cgo_ffi.go) | Proto/gRPC (`Go<->TS/Java`), Solidity ABI (`Sol<->Go abigen/TS ethers`), CGo FFI (`Go import "C"<->C extern`) + Proto/Sol Frontend |
-| **평가 & CLI** | `eval/golden`, `cmd/cks/evalcli`, `cmd/graph` | [dataset.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/eval/golden/dataset.go), [scorer.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/eval/golden/scorer.go), [baseline_runner.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/eval/golden/baseline_runner.go), [multilang_runner.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/eval/golden/multilang_runner.go), [golden.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/cmd/cks/evalcli/golden.go), [mcp.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/cmd/graph/mcp.go) | 50건 봉인 데이터셋(`golden-dataset-v1.json`), 5축 채점기, 4-Arm 3반복 멀티랭 러너, `cks eval golden`, `ckg mcp --facade-v2` |
+| **평가 & CLI** | `eval/golden`, `cmd/cks` | [dataset.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/eval/golden/dataset.go), [scorer.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/eval/golden/scorer.go), [baseline_runner.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/eval/golden/baseline_runner.go), [multilang_runner.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/eval/golden/multilang_runner.go), [serve.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/cmd/cks/mcpcli/serve.go) | 50건 봉인 데이터셋(`golden-dataset-v1.json`), 5축 채점기, 4-Arm 3반복 멀티랭 러너(`go test ./eval/golden`), `cks mcp` |
 
 ---
 
@@ -276,35 +276,26 @@ flowchart LR
 
 저장소 루트(`/Users/wm-it-25_0220/Work/github/knowledge-system`)에서 바로 실행할 수 있는 검증·평가·서버 기동 명령어입니다.
 
-### 4.1 50건 4-Arm 3회 반복 Golden 평가 실행 (`cks eval golden`)
+### 4.1 50건 4-Arm 3회 반복 Golden 평가 실행 (`eval/golden`)
 
-[cmd/cks/evalcli/golden.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/cmd/cks/evalcli/golden.go) 에 통합된 CLI로 전체 50건 또는 특정 split(`dev`, `tune`, `holdout`)을 평가합니다.
+[eval/golden](file:///Users/wm-it-25_0220/Work/github/knowledge-system/eval/golden/multilang_runner_test.go) 테스트 하네스로 전체 50건 4-Arm 평가를 실행합니다.
 
 ```bash
-# 전체 50건 × 4-Arm × 3회 반복 실행 및 리포트 JSON 저장
-go run ./cmd/cks eval golden \
-  --dataset eval/golden/golden-dataset-v1.json \
-  --fixtures eval/golden/fixtures \
-  --splits all \
-  --repeats 3 \
-  --output /tmp/release-eval-v2.json
+# 전체 50건 × 4-Arm Golden 평가 실행
+go test -count=1 -v ./eval/golden
 
-# 개발 중 holdout을 건드리지 않고 dev+tune만 빠르게 1회 점검
-go run ./cmd/cks eval golden \
-  --splits dev,tune \
-  --repeats 1 \
-  --output -
+# Vector-only 결정론적 회귀 게이트
+go test -count=1 -v ./eval/ckvgolden/...
 ```
 
-### 4.2 7-Tool Compact CKX1 MCP 서버 기동 (`ckg mcp --facade-v2`)
+### 4.2 7-Tool Compact CKX1 MCP 서버 기동 (`cks mcp`)
 
-[cmd/graph/mcp.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/cmd/graph/mcp.go#L62-L170) 는 `--facade-v2` 플래그가 주어지면 `<graph>/graph_v2.db` (없으면 `graph.db`)를 읽기 전용(`OpenReadOnly`)으로 열어 `facade.Register` 기반 7-Tool CKX1 서버를 stdio로 실행합니다.
+[cmd/cks/mcpcli/serve.go](file:///Users/wm-it-25_0220/Work/github/knowledge-system/cmd/cks/mcpcli/serve.go) 는 `--v2-db` 플래그가 주어지면 `<dir>/graph_v2.db`를 읽기 전용(`OpenReadOnly`)으로 열어 `facade.Register` 기반 7-Tool CKX1 서버를 stdio로 실행합니다.
 
 ```bash
 # SQLite v2 기반 7-Tool Compact CKX1 MCP 서버 실행
-go run ./cmd/graph mcp \
-  --graph /path/to/.ckg-data \
-  --facade-v2
+go run ./cmd/cks mcp \
+  --v2-db /path/to/graph_v2.db
 ```
 
 ### 4.3 Wave별 단위/통합 테스트 (`go test -race`) & 아키텍처 게이트

@@ -31,7 +31,6 @@ import (
 	"syscall"
 
 	"github.com/0xmhha/knowledge-system/internal/setup"
-	"github.com/0xmhha/knowledge-system/internal/system/knowledgepack"
 	"github.com/spf13/cobra"
 	flag "github.com/spf13/pflag"
 )
@@ -394,14 +393,14 @@ func runSetup(args []string) (result error) {
 			if *version == "" || o.ProjectID == "" {
 				return fmt.Errorf("a local knowledge pack requires a pinned version and project ID")
 			}
-			lock, err := knowledgepack.VerifyLock(o.Src)
+			lock, err := setup.VerifyKnowledgeLock(o.Src)
 			if err != nil {
 				return err
 			}
 			if lock.ProjectID != o.ProjectID {
 				return fmt.Errorf("pack_incompatible: project ID differs from knowledge lock")
 			}
-			manifest, err := knowledgepack.ReadManifest(o.Src)
+			manifest, err := setup.ReadKnowledgeManifest(o.Src)
 			if err != nil {
 				return err
 			}

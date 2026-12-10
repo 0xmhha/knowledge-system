@@ -95,17 +95,17 @@
 
 9개 항목의 세부 근거 revision·manifest SHA·owner commit·구현 검증 상태는 [진행 JSON](./UPPER-WORK-ITEMS-PROGRESS.json)을 따른다. 구현 검증은9/9, 독립 전체 수용 기록은0/9다. WI-5는 이번 선택9개 밖의 담당 미확보 항목으로 [전체 작업표](../REMAINING-WORK.md)에 유지한다.
 
-| ID | 최종 증거 revision | 증거 packet |
+| ID | 최종 증거 revision | 증거 packet (archived v1; Wave 5에서 legacy eval 트리 제거) |
 |---|---|---|
-| WI-V1 | e040fc28 | [기록된 실행·반례·source binding](../../system/eval/upper-work-items-implementation-2026-10-14/wi-v1/) |
-| WI-V2 | 8ec6bb1f | [기록된 실행·반례·source binding](../../system/eval/upper-work-items-implementation-2026-10-14/wi-v2/) |
-| WI-3 | fd56be6f | [기록된 실행·반례·source binding](../../system/eval/upper-work-items-implementation-2026-10-14/wi-3/) |
-| WI-4 | 15876da9 | [기록된 실행·반례·source binding](../../system/eval/upper-work-items-implementation-2026-10-14/wi-4-mode9/) |
-| WI-1 | 6332da9d | [기록된 실행·반례·source binding](../../system/eval/upper-work-items-implementation-2026-10-14/wi-1/) |
-| WI-2 | 3f0bb039 | [기록된 실행·반례·source binding](../../system/eval/upper-work-items-implementation-2026-10-14/wi-2/) |
-| WI-C | c56d491c | [기록된 실행·반례·source binding](../../system/eval/upper-work-items-implementation-2026-10-14/wi-c/) |
-| WI-6 | fcdea20f | [기록된 실행·반례·source binding](../../system/eval/upper-work-items-implementation-2026-10-14/wi-6/) |
-| WI-SP | e10f12b1 | [기록된 실행·반례·source binding](../../system/eval/upper-work-items-implementation-2026-10-14/wi-sp/) |
+| WI-V1 | e040fc28 | archived v1 `wi-v1/` |
+| WI-V2 | 8ec6bb1f | archived v1 `wi-v2/` |
+| WI-3 | fd56be6f | archived v1 `wi-3/` |
+| WI-4 | 15876da9 | archived v1 `wi-4-mode9/` |
+| WI-1 | 6332da9d | archived v1 `wi-1/` |
+| WI-2 | 3f0bb039 | archived v1 `wi-2/` |
+| WI-C | c56d491c | archived v1 `wi-c/` |
+| WI-6 | fcdea20f | archived v1 `wi-6/` |
+| WI-SP | e10f12b1 | archived v1 `wi-sp/` |
 
 knowledge-system의 주 실행 코드는 main에 반영됐다. coding-agent·ChainBench의 source commit과 복구 bundle/patch는 packet에 보존한다. 실제 해당 저장소의 게시·설치·운영 상태는 이 저장소의 머지로 완료 처리하지 않는다.
 

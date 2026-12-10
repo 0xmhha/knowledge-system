@@ -36,18 +36,14 @@
 //   - 2: usage error (missing flag, entry not found, IO error).
 package domaincli
 
-import (
-	"path/filepath"
-
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
-)
+import "path/filepath"
 
 // resolveEntry accepts either an entry ID (as it appears in entries/*.yaml)
 // or a path to an entry YAML file, and returns the canonical entry ID
 // plus the absolute source path. Paths are resolved to absolute and
 // matched against each entry's SourcePath so that callers can pass
 // either form interchangeably.
-func resolveEntry(p *inventory.Project, ref string) (id, path string, ok bool) {
+func resolveEntry(p *domainProject, ref string) (id, path string, ok bool) {
 	if e, found := p.Entries[ref]; found {
 		return e.ID, e.SourcePath, true
 	}

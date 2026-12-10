@@ -52,14 +52,7 @@ RETIRED_SUBCOMMANDS = {("ckg", "serve"), ("ckg", "viewer")}
 # Deliberate keeps: (path suffix, substring). These are not instructions —
 # a version string, a flag's own name, filenames owned by another repository.
 ALLOWED = (
-    ("system/Makefile", "CKS_VERSION"),
-    ("system/Makefile", "--cks-mcp"),
-    ("system/docs/coding-agent-mcp-mapping.md", "phase3-cks-mcp-ckv.md"),
-    ("system/docs/coding-agent-mcp-mapping.md", "phase4-cks-mcp-ckg.md"),
-    ("system/docs/SETUP.md", "→"),      # shell→Go mapping table: old on the left
-    ("docs/design/cli-consolidation.md", ""),   # the migration's own narrative
     ("docs/downstream-sync.md", "make build-mcp"),
-    ("docs/dev/README.md", "archive/"),   # its "Dangling references" section
     ("repro-since-injection.sh", "--since \"--output="),  # the injected value is the point
 )
 
@@ -142,16 +135,13 @@ def binary_path(name: str) -> str | None:
 
 def make_targets() -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
-    for makefile, label in (("Makefile", "root"), ("graph/Makefile", "graph"),
-                            ("vector/Makefile", "vector"), ("system/Makefile", "system")):
-        if not os.path.isfile(makefile):
-            continue
+    if os.path.isfile("Makefile"):
         targets = set()
-        for line in open(makefile, encoding="utf-8", errors="replace"):
+        for line in open("Makefile", encoding="utf-8", errors="replace"):
             m = re.match(r"^([a-zA-Z][\w./-]*)\s*:(?!=)", line)
             if m:
                 targets.add(m.group(1))
-        out[label] = targets
+        out["root"] = targets
     return out
 
 
@@ -168,10 +158,9 @@ def git_ignored() -> set[str]:
 
 
 def documents() -> list[str]:
-    patterns = ("*.md", "docs/**/*.md", "graph/*.md", "vector/**/*.md",
-                "system/**/*.md", "projects/**/*.md", "tools/**/*.md",
-                "cmd/**/*.md", "**/*.sh", "*/Makefile", "Makefile",
-                "projects/**/*.yaml", "*.yaml")
+    patterns = ("*.md", "docs/**/*.md", "projects/**/*.md", "tools/**/*.md",
+                "plugins/**/*.md", "adapters/**/*.md", "cmd/**/*.md",
+                "**/*.sh", "Makefile", "projects/**/*.yaml", "*.yaml")
     ignored = git_ignored()
     seen: list[str] = []
     for pat in patterns:
@@ -305,6 +294,12 @@ def main() -> int:
         print("check-docs: no binaries in bin/ — run `make build-bins` first "
               "(command grammar cannot be established)", file=sys.stderr)
         return 2
+    viewer_bin = binary_path("cks-viewer")
+    if viewer_bin:
+        proc = subprocess.run([viewer_bin, "--help"], capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            print(f"check-docs: {viewer_bin} --help exited {proc.returncode}", file=sys.stderr)
+            return 2
 
     targets = make_targets()
     findings: list[tuple[str, int, str]] = []

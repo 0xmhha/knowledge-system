@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/0xmhha/knowledge-system/internal/system/config"
 )
 
 func TestRunGenConfigPreservesExistingUserFile(t *testing.T) {
@@ -52,7 +50,7 @@ func TestRunGenConfig_WritesLoadableConfig(t *testing.T) {
 		t.Fatalf("runGenConfig: %v", err)
 	}
 
-	cfg, err := config.Load(out)
+	cfg, err := loadConfigFile(out)
 	if err != nil {
 		t.Fatalf("Load generated config: %v", err)
 	}
@@ -92,7 +90,7 @@ func TestRunGenConfig_PortBindsLoopback(t *testing.T) {
 	if err := runGenConfig(args, io.Discard); err != nil {
 		t.Fatalf("runGenConfig: %v", err)
 	}
-	cfg, err := config.Load(out)
+	cfg, err := loadConfigFile(out)
 	if err != nil {
 		t.Fatalf("Load generated config: %v", err)
 	}
@@ -129,11 +127,11 @@ func TestRunGenConfigRefusesAnExistingOutputWithAPublicCode(t *testing.T) {
 }
 
 // The default ruleset must not depend on the working directory: a config
-// generated elsewhere used to name <cwd>/system/policies/..., which does not
+// generated elsewhere used to name <cwd>/configs/..., which does not
 // exist, and the server then refused to start.
 func TestRunGenConfigLocatesTheBaselineBesideTheBinary(t *testing.T) {
 	for _, layout := range []struct{ name, binary, rules string }{
-		{"checkout", "bin/cks", "system/policies/sanitization_rules.yaml"},
+		{"checkout", "bin/cks", "configs/sanitization_rules.yaml"},
 		{"package", "cks", "policies/sanitization_rules.yaml"},
 	} {
 		t.Run(layout.name, func(t *testing.T) {
@@ -154,7 +152,7 @@ func TestRunGenConfigLocatesTheBaselineBesideTheBinary(t *testing.T) {
 			if err := runGenConfig([]string{"--out", out, "--dataset-dir", "/data"}, io.Discard); err != nil {
 				t.Fatal(err)
 			}
-			cfg, err := config.Load(out)
+			cfg, err := loadConfigFile(out)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -188,7 +186,7 @@ func TestGenConfigOntologyModesRoundTrip(t *testing.T) {
 	if err := runGenConfig(args, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := config.Load(out)
+	cfg, err := loadConfigFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +210,7 @@ func TestGenConfigRejectsIncompleteOntologyWithoutWriting(t *testing.T) {
 	if err := runGenConfig([]string{"--out", out, "--dataset-dir", "/fixture", "--sanitize-rules", "/fixture/rules.yaml"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := config.Load(out)
+	cfg, err := loadConfigFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}

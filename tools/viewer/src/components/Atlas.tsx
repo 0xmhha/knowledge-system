@@ -186,7 +186,7 @@ export default function Atlas() {
     const my = ++st.seq;
     setStatusNode(<>검색중… &quot;<b>{q}</b>&quot; → ckv(bge-m3)</>);
     try {
-      const res = await fetch(`/query?q=${encodeURIComponent(q)}&k=${st.k}&lang=${st.lang}`);
+      const res = await fetch(`/api/v2/vector/search?q=${encodeURIComponent(q)}&k=${st.k}&lang=${st.lang}`);
       const d: QueryResult = await res.json();
       if (my !== st.seq) return;
       if (d.error) {
@@ -687,31 +687,41 @@ export default function Atlas() {
     canvas.addEventListener('click', onCanvasClick);
     window.addEventListener('resize', resize);
 
-    // ---- 부팅 ----
+    // ---- Boot ----
     (async () => {
       try {
-        const d: PointsData = await (await fetch('/data/points.json')).json();
-        st.N = d.n; st.XYZ = new Float32Array(d.xyz); st.META = d.meta;
-        st.CLUSTER_LABELS = d.cluster_labels || [];
+        const res = await fetch('/api/v2/vector/atlas-projection');
+        const payload = (await res.json()) as PointsData & Partial<Config>;
+        st.N = payload.n || 0;
+        st.XYZ = new Float32Array(payload.xyz || []);
+        st.META = payload.meta || [];
+        st.CLUSTER_LABELS = payload.cluster_labels || [];
         st.byChunk = new Map();
         st.META.forEach((m, i) => st.byChunk.set(m[0], i));
-        const cfg: Config = await (await fetch('/config')).json();
+        const cfg: Config = {
+          dim: payload.dim,
+          evr: payload.evr,
+          db: payload.db || 'knowledge.db',
+          model: payload.model || '',
+          projection: Boolean(payload.projection),
+          axes: payload.axes ?? null,
+        };
         const evr = (cfg.evr || []).map((v) => (v * 100).toFixed(1) + '%').join(' / ');
         setInfoNode(
           <>
-            points <b>{st.N.toLocaleString()}</b> · dim <b>{cfg.dim || 1024}</b><br />
-            PCA 설명분산: <b>{evr || '-'}</b><br />
+            points <b>{st.N.toLocaleString()}</b> · dim <b>{cfg.dim || 256}</b><br />
+            PCA EVR: <b>{evr || '-'}</b><br />
             db: {cfg.db.split('/').slice(-2).join('/')}<br />
-            model: <b>{cfg.model}</b> · 질의투영 {cfg.projection ? 'ON' : 'OFF'}
+            model: <b>{cfg.model || 'n/a'}</b> · query projection {cfg.projection ? 'ON' : 'OFF'}
           </>,
         );
         st.AXES = (cfg.axes && cfg.axes.length === 3) ? cfg.axes : null;
         setDataLoaded(true);
-        setStatusNode(<>{st.N.toLocaleString()} chunks 로드 완료 — 타이핑하면 실제 ckv 로 검색합니다</>);
+        setStatusNode(<>{st.N.toLocaleString()} chunks loaded — type to query /api/v2/vector/search</>);
         resize();
       } catch {
         setStatusNode(
-          <span className={styles.err}>points.json 로드 실패 — 먼저 <b>python3 export_projection.py</b> 실행</span>,
+          <span className={styles.err}>Failed to load /api/v2/vector/atlas-projection</span>,
         );
       }
     })();

@@ -21,11 +21,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/0xmhha/knowledge-system/cmd/cks/agentcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/buildcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/doctorcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/domaincli"
-	"github.com/0xmhha/knowledge-system/cmd/cks/evalcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/evalgatecli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/extcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/filelistcli"
@@ -33,9 +31,7 @@ import (
 	"github.com/0xmhha/knowledge-system/cmd/cks/mcpcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/ontologycli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/packagecli"
-	"github.com/0xmhha/knowledge-system/cmd/cks/patchcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/reindexcli"
-	"github.com/0xmhha/knowledge-system/cmd/cks/semanticcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/setupcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/viewercli"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
@@ -59,17 +55,13 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(mcpcli.NewCmd(builderVersion))
 	root.AddCommand(domaincli.NewCmd())
 	root.AddCommand(knowledgecli.NewCmd())
-	root.AddCommand(patchcli.NewCmd())
 	root.AddCommand(packagecli.NewCmd())
-	root.AddCommand(agentcli.NewCmd())
-	root.AddCommand(evalcli.NewCmd())
 	root.AddCommand(buildcli.NewCmd())
 	root.AddCommand(setupcli.NewCmd())
 	root.AddCommand(reindexcli.NewCmd())
 	root.AddCommand(setupcli.NewDatasetStepCmd())
 	root.AddCommand(setupcli.NewRollbackCmd())
 	root.AddCommand(setupcli.NewGCCmd())
-	root.AddCommand(semanticcli.NewCmd())
 	root.AddCommand(doctorcli.NewCmd())
 	root.AddCommand(doctorcli.NewInitCmd())
 	root.AddCommand(filelistcli.NewCmd())

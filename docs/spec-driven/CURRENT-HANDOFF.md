@@ -70,7 +70,7 @@ bge-m3가 indexer-go에서 1건을 잃어 D6에 걸렸다. 만든 그대로는 �
 
 |PR|내용|
 |---|---|
-|#121~#127|검색 평가를 1순위로 정한 결정, `cks eval`의 의도·순위 지표, grpc-go 입력 고정과 연쇄 색인, 1차 실행과 첫 수정 묶음, venv 주의|
+|#121~#127|검색 평가를 1순위로 정한 결정, (v1 cks eval)의 의도·순위 지표, grpc-go 입력 고정과 연쇄 색인, 1차 실행과 첫 수정 묶음, venv 주의|
 |#128|v2 평가(PR마다 기준 커밋으로 색인, [결정](../decisions/20261028-retrieval-eval-v2/decision.md))와 `code_query`. grpc-go 시험용 56건에서 정답이 팩에 든 PR이 bge-m3 23 → 36, qwen3 18 → 40. 실행마다 덮어쓰는 `CKV_CHUNK_BUDGET_BYTES`, `CKS_INTENT_UNKNOWN_THRESHOLD`|
 |#129|보존 소스에 없는 파일을 색인한 데이터셋을 시작할 때 `serviceable=false`로 알림|
 |#130|이웃 예약 4칸 → 2칸|
@@ -84,9 +84,9 @@ bge-m3가 indexer-go에서 1건을 잃어 D6에 걸렸다. 만든 그대로는 �
 |#138|V1 심볼 요약 코드, [정확도 로드맵](../ACCURACY-ROADMAP.md), [심볼 요약 인수인계](../vector/SYMBOL-SUMMARY-HANDOFF.md)|
 |#139|[indexer-go 평가 결정](../decisions/20261103-indexer-go-eval/decision.md)과 후보 목록 스크립트|
 |#140|indexer-go 홀드아웃과 V1 요약 결정을 인수인계에 반영|
-|#141|`cks eval`의 근거 정밀도 지표(`answer_body_count`, `body_precision`, `other_body_tokens`)와 실험용 `CKS_PACK_MAX_BODIES`|
+|#141|(v1 cks eval)의 근거 정밀도 지표(`answer_body_count`, `body_precision`, `other_body_tokens`)와 실험용 `CKS_PACK_MAX_BODIES`|
 |#142|머리말 없는 요약 수용, 생성 코드 파일 제외, 요약 요청의 thinking 끔(`gemma4:12b`)|
-|#143|`ckg verify`: Go 그래프를 go/types와 대조([Go 그래프 검증](../graph/GO-GRAPH-VERIFICATION.md)), [방향 검토](../research/DIRECTION-REVIEW-2026-11-13.md)|
+|#143|v1 ckg verify: Go 그래프를 go/types와 대조([Go 그래프 검증](../graph/GO-GRAPH-VERIFICATION.md)), [방향 검토](../research/DIRECTION-REVIEW-2026-11-13.md)|
 |#144|CI Go 1.26.11(GO-2026-6859)|
 |#145|D2, D3: 이름 해석을 canonical id 기준으로, 지역 선언은 패키지 수준 id 없음. 봉인 패킷의 소스 목록 검사는 패킷의 `frontend_commit`에서 비교|
 |#146|D4: 고루틴 함수 리터럴 안의 호출 기록, 타입 정보가 있는 빌드에서 맨 이름 대상 버림|
@@ -105,7 +105,7 @@ grpc-go 평가의 입력과 결과는 그대로 남긴다. [grpc-go 입력](./op
 ## 3. 작업 폴더와 머신
 
 - 2026-11-09에 사용자가 앞으로 시뮬레이션 시험은 이 머신(Apple M4, 24 GB)에서 하기로 정했다. 이 머신의 작업 폴더는 저장소 밖 `knowledge-data/retrieval-eval-m4`다. 저장소 안의 경로가 아니고, 원응답과 색인은 커밋하지 않는다.
-- `retrieval-eval-m4`에 있는 것: `bin`(이 저장소로 빌드한 바이너리), `clones`(go-stablenet 등), `inputs`(go-stablenet PR 목록과 정답, 한국어 질문, indexer-go 수정 후보), `cases/pr-*`(PR 기준 커밋마다 만든 색인과 P1 실행 기록), `tools`, `judge`, `logs`(판정 키, `p1-changes.log`), `verify`(`ckg verify` 결과). 설명은 폴더의 `README.md`에 있다. 수동 데이터 점검 기록은 `data-quality-pilot-2026-11-13.md`다.
+- `retrieval-eval-m4`에 있는 것: `bin`(이 저장소로 빌드한 바이너리), `clones`(go-stablenet 등), `inputs`(go-stablenet PR 목록과 정답, 한국어 질문, indexer-go 수정 후보), `cases/pr-*`(PR 기준 커밋마다 만든 색인과 P1 실행 기록), `tools`, `judge`, `logs`(판정 키, `p1-changes.log`), `verify`(v1 ckg verify 결과). 설명은 폴더의 `README.md`에 있다. 수동 데이터 점검 기록은 `data-quality-pilot-2026-11-13.md`다.
 - `cases/pr-*`의 색인은 D2~D4 전의 그래프로 만들었다. 다시 만들기 전에는 팩 비교에 쓰지 않는다.
 - V1 실험 폴더 `knowledge-data/retrieval-eval-v2`는 빌드 머신(M2 Max)에만 있다. 바이너리(bin-sum), 연쇄 색인과 판정 스크립트(tools/chain_sum.py, tools/run_sum.py, tools/judge_d6.py, tools/funnel_c.py, tools/run_exp.py), 실험 기록(EXP-*.md), 요약 캐시, indexer-go의 고정 입력이 거기에 있다. 사용자가 이 머신으로 옮겨 주기 전에는 indexer-go 판정을 여기서 하지 않는다. indexer-go clone은 `~/Work/github/indexer-go`에 있다.
 - 이 머신의 Ollama에는 시험에 쓰는 모델만 둔다. `bge-m3`, `qwen3-embedding:4b`, `gemma4:12b`다(사용자 결정, 2026-11-09).
@@ -135,7 +135,7 @@ grpc-go 평가의 입력과 결과는 그대로 남긴다. [grpc-go 입력](./op
    - Anzeon tip 갱신 함정 항목(#132, 도메인 담당자).
    - indexer-go 증상 질문과 정답 함수는 이 목록에 없다. 사용자가 2026-11-03에 검토 문서 전체를 확인해 고정했다(원문 "전체 확인으로 기록"; 선택 36건, 질문 26건, 정답 라벨 26건). 기록은 빌드 머신 작업 폴더의 `indexer-go/freeze.txt`와 `indexer-go/REVIEW.md`에 있다.
 5. **근거의 정밀도를 함께 잰다(로드맵 4.5, 사용자 결정 2026-11-09).** "맞는 근거 몇 개와 모른다는 표시가 틀린 근거 여럿보다 낫다"는 원칙을 이 프로젝트에서 아직 재지 않았다. 지금 지표는 모두 정답이 팩에 들었는지만 봐서, 본문을 더 넣는 변경이 늘 불리하지 않게 보인다.
-   - P0: `cks eval`에 `answer_body_count`, `body_precision`, `other_body_tokens`를 더했고, 실험용으로 팩 본문 수를 바꾸는 `CKS_PACK_MAX_BODIES`를 더했다(기본값은 그대로). 다음 측정부터 go-stablenet과 indexer-go 결과에 함께 내고, 본문 3, 6, 12개 곡선을 낸다. 고정된 입력이 빌드 머신에 있으므로 거기서 돌린다.
+   - P0: (v1 cks eval)에 `answer_body_count`, `body_precision`, `other_body_tokens`를 더했고, 실험용으로 팩 본문 수를 바꾸는 `CKS_PACK_MAX_BODIES`를 더했다(기본값은 그대로). 다음 측정부터 go-stablenet과 indexer-go 결과에 함께 내고, 본문 3, 6, 12개 곡선을 낸다. 고정된 입력이 빌드 머신에 있으므로 거기서 돌린다.
    - P1은 끝났다(2026-11-13). 사례 7건 × 조건 2개 × 3회를 조건을 가린 채 판정했고, 미리 정한 규칙으로 "차이 없음"이다. 모든 사례와 조건에서 근본 원인을 맞혔고, 팩의 틀린 본문에 끌려간 실행은 없었다. 결과는 로드맵 4.5에 있다.
    - 그래서 P2(본문 수를 점수 차이로 줄이기)와 P3(확신 신호, 모르는 의도 표시)는 시작하지 않는다.
 6. **팩 크기와 토큰을 다시 잰 뒤 묻는다.** 2026-10-27의 "12칸 → 16칸이면 정답 +4, +2, 토큰 약 +33%"는 이웃 예약이 4칸이던 때의 예상이다. #130과 #134 뒤에 다시 재고 사용자에게 묻는다.
@@ -146,13 +146,13 @@ grpc-go 평가의 입력과 결과는 그대로 남긴다. [grpc-go 입력](./op
 
 - **복사한 벡터 색인을 `reindex`하기 전에 그래프를 바꿔 가리켜야 한다.** 복사한 manifest는 앞 커밋의 그래프를 가리킨다. 그대로 `reindex`하면 canonical ID가 전체 빌드와 629개 달랐다. `scripts/retrieval_snapshot_chain.py`는 `sources.ckg.path`를 바꾼 뒤 `reindex`한다. 그래도 패키지 convention 요약 청크 15,860개 중 12개가 다르다. 이것은 `ckv reindex`의 버그로 보고 나중에 고친다.
 - **`9c7231e8` 전의 `ckv`로 `reindex`한 색인은 그래프 커밋이 틀려 있다.** CKS가 모든 요청을 거절한다. 새로 색인할 때는 그 뒤의 `ckv`를 쓴다.
-- **청크 상한은 `bge-m3`에만 있다.** `pkg/vector/embed/ollama/adapter.go`의 `chunkBudgetBytes`는 모델 이름이 `bge-m3`일 때만 6,144바이트를 돌려준다. 두 모델을 같은 조건에 두려면 `CKV_CHUNK_BUDGET_BYTES`를 준다(#128). v2에서 상한을 맞춰도 grpc-go 결과는 달라지지 않았다(벡터만 qwen3 34건 대 34건). 상한을 모델 입력 창에서 정하는 설계는 남은 후보다. 모델 이름으로 분기하지 않는다.
+- **청크 상한은 `bge-m3`에만 있다.** v1 Ollama 어댑터(v2에서는 `pkg/vector/ollama`)의 `chunkBudgetBytes`는 모델 이름이 `bge-m3`일 때만 6,144바이트를 돌려주었다. 두 모델을 같은 조건에 두려면 `CKV_CHUNK_BUDGET_BYTES`를 준다(#128). v2에서 상한을 맞춰도 grpc-go 결과는 달라지지 않았다(벡터만 qwen3 34건 대 34건). 상한을 모델 입력 창에서 정하는 설계는 남은 후보다. 모델 이름으로 분기하지 않는다.
 - **긴 청크가 잘려서 임베딩된 실행이 있다.** 2026-10-23~26에 세션 임시 디렉터리에서 grpc-go 24개 스냅샷을 따로 색인했을 때 `qwen3-embedding:4b`가 64번, `bge-m3`가 2번 잘렸다. 2026-10-24 실행 로그에는 둘 다 0건이다. 왜 다른지는 아직 확인하지 않았다.
 - **의도 기준값 0.55는 `bge-m3`에 맞춰져 있다.** qwen3에서는 대부분 미분류가 된다. 같은 조건 비교에서는 `CKS_INTENT_UNKNOWN_THRESHOLD`로 모델마다 준다(v2 가정: grpc-go 질문 100개에서 모델별 최고 기준 문장 유사도의 중앙값). 정답 의도를 그대로 넣어도 팩은 거의 달라지지 않았다(+1, -1). 그래서 의도 판정 개선은 뒤로 미뤘다.
-- **`ckg query`는 한국어 질문에 자주 "no usable tokens" 오류를 낸다.** 오류도 실패로 센다.
+- **v1 ckg query는 한국어 질문에 자주 "no usable tokens" 오류를 낸다.** 오류도 실패로 센다.
 - **요약 모델은 manifest에 기록되지 않는다.** 지금은 요약 캐시 키에만 있다. 요약을 켠 색인과 끈 색인을 manifest로 구별할 수 없다.
 - **새어 들어가면 안 된다.** 이력이나 LLM으로 만든 지식(V1, V2, V4, G2)은 평가 PR 기준 커밋 뒤의 정보를 보면 안 된다. 요약은 기준 커밋의 코드만 보고 만든다.
-- **`ckg verify`의 기준은 go/types다.** 정적 호출은 `typeutil.StaticCallee`, 인터페이스 호출은 selection, 타입 참조는 패키지 수준 TypeName 사용이다. 임베디드 인터페이스 메서드 호출은 동적으로 세므로 "뒷받침 없는 호출 엣지"로 남는다. Go 밖의 언어는 아직 검증하지 못한다.
+- **v1 ckg verify의 기준은 go/types다.** 정적 호출은 `typeutil.StaticCallee`, 인터페이스 호출은 selection, 타입 참조는 패키지 수준 TypeName 사용이다. 임베디드 인터페이스 메서드 호출은 동적으로 세므로 "뒷받침 없는 호출 엣지"로 남는다. Go 밖의 언어는 v2 `internal/core/verify` 및 `eval/golden`이 다룬다.
 - **봉인된 패킷이 파서 소스 목록을 고정한 경우가 있다.** `scripts/check-policy-reference-diagnosis.py`는 작업 트리가 아니라 패킷의 `frontend_commit`에서 소스 해시를 비교한다(#145). 파서를 고쳐도 패킷은 고치지 않는다.
 - **CI의 `vuln-scan`은 실패해도 전체 결과를 막지 않는다(continue-on-error).** 머지 전에 `gh pr checks <번호> --json name,bucket`으로 다섯 작업이 모두 `pass`인지 본다. #143은 이것을 놓쳐 `vuln-scan` 실패 상태로 머지됐고, #144로 고쳤다.
 - **P1 실행은 이 머신의 `claude -p`로 따로 돌렸다.** 각 실행이 CKS MCP를 실제로 불렀는지는 에이전트 기록과 CKS 서버 기록(logging level `info`)을 맞대어 확인했다. 서버 기록 수준이 `error`이면 흔적이 남지 않는다.

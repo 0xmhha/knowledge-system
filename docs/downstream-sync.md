@@ -55,7 +55,7 @@ Run these against the ported tree; all of them exist in-repo:
 | Build/test/lint | `make build test lint` | green (lint includes engine-boundary rules) |
 | Graph equivalence | build the same source with upstream and ported binaries; compare `graph_digest` in both manifests | digests byte-equal |
 | Full-DB audit (optional, stronger) | sorted-dump hash per table (`nodes`, `edges` minus rowid, `blobs`, `node_prs`, `pending_refs`, `pkg_tree`, FTS content) | all hashes equal (`topic_tree` requires the deterministic-clustering fix; manifest differs only in additive identity keys) |
-| Retrieval behavior | `ckg eval-retrieval --fixtures projects/<name>/eval/graph-keyword/fixtures` on both binaries against their own builds | output JSON deep-equal (excluding the graph path field) |
+| Retrieval behavior | `go test -count=1 ./eval/golden ./eval/ckvgolden/...` on both trees | deterministic golden assertions pass |
 | Tool names | start each MCP server with the downstream namespace; `tools/list` | names are `<root>.context.*` / `<root>.ops.*` with the intended root |
 | Alignment gate | `cks setup --config projects/<name>/setup.yaml ...` | verify-align step passes |
 

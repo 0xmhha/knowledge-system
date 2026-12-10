@@ -35,35 +35,96 @@
 package domaincli
 
 import (
-	"context"
 	"fmt"
 	"os"
+	"strings"
 
-	"github.com/0xmhha/knowledge-system/internal/system/ckgclient"
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
+
+type symbolLocation struct {
+	File      string
+	StartLine int
+}
+
+type domainSymbolIndex struct {
+	store   *sqlite.Store
+	viewGen int64
+}
+
+func openDomainSymbolIndex(graphPath string) (*domainSymbolIndex, error) {
+	st, err := sqlite.OpenReadOnly(graphPath)
+	if err != nil {
+		return nil, err
+	}
+	vg, err := st.ActiveViewGen()
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	return &domainSymbolIndex{store: st, viewGen: vg}, nil
+}
+
+func (idx *domainSymbolIndex) close() error {
+	if idx == nil || idx.store == nil {
+		return nil
+	}
+	return idx.store.Close()
+}
+
+func (idx *domainSymbolIndex) findSymbol(sym string) ([]symbolLocation, error) {
+	syms, err := idx.store.FindSymbolsByQName(idx.viewGen, sym, 100)
+	if err != nil {
+		return nil, err
+	}
+	if len(syms) == 0 {
+		simple := sym
+		if dot := strings.LastIndex(sym, "."); dot >= 0 && dot+1 < len(sym) {
+			simple = sym[dot+1:]
+		}
+		cands, err := idx.store.FindSymbolsBySimpleName(idx.viewGen, simple, "", false, 200)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range cands {
+			if sym == simple || s.QualifiedName == sym || strings.HasSuffix(s.QualifiedName, "."+sym) || s.Name == sym {
+				syms = append(syms, s)
+			}
+		}
+	}
+	out := make([]symbolLocation, 0, len(syms))
+	for _, s := range syms {
+		fp := s.FilePath
+		if fp == "" && s.FileID > 0 {
+			if fb, ok, err := idx.store.GetFileBlob(idx.viewGen, s.FileID); err == nil && ok {
+				fp = fb.FilePath
+			}
+		}
+		out = append(out, symbolLocation{File: fp, StartLine: s.StartLine})
+	}
+	return out, nil
+}
 
 // checkDefAnchorResolution opens the ckg graph and verifies that every def
 // code-anchor's symbol resolves to exactly one definition. Returns the number
 // of errors found (0 when clean or when a symbol is absent — absence is a
 // warning, not a hard error, since the graph may lag the entries). loc anchors
 // are skipped: they intentionally point inside a symbol, not at a definition.
-func checkDefAnchorResolution(w *os.File, p *inventory.Project, graphPath string) (errors, warnings int) {
-	cli, err := ckgclient.NewReal(graphPath)
+func checkDefAnchorResolution(w *os.File, p *domainProject, graphPath string) (errors, warnings int) {
+	idx, err := openDomainSymbolIndex(graphPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(w, "(project): error: : open ckg graph %q: %v\n", graphPath, err)
 		return 1, 0
 	}
-	defer func() { _ = cli.Close() }() // read-only graph handle; nothing to flush
-	ctx := context.Background()
+	defer func() { _ = idx.close() }() // read-only graph handle; nothing to flush
 
-	for _, id := range p.EntryIDsSorted() {
+	for _, id := range p.entryIDsSorted() {
 		e := p.Entries[id]
 		for _, a := range e.CodeAnchors {
-			if a.ResolvedKind() != inventory.AnchorKindDef || a.Symbol == "" {
+			if a.resolvedKind() != anchorKindDef || a.Symbol == "" {
 				continue
 			}
-			cits, err := cli.FindSymbol(ctx, a.Symbol, ckgclient.SymbolOpts{})
+			cits, err := idx.findSymbol(a.Symbol)
 			if err != nil {
 				_, _ = fmt.Fprintf(w, "%s: error: %s: FindSymbol %q: %v\n", a.File, id, a.Symbol, err)
 				errors++
@@ -101,17 +162,17 @@ func checkDefAnchorResolution(w *os.File, p *inventory.Project, graphPath string
 // Grouping by entry would read nicer for humans, but the flat form is
 // easier to grep and matches the style most editors highlight as a
 // jump-to-line link.
-func reportIssues(w *os.File, issues []inventory.Issue) (errors, warnings int) {
+func reportIssues(w *os.File, issues []domainIssue) (errors, warnings int) {
 	for _, iss := range issues {
 		file := iss.File
 		if file == "" {
 			file = "(project)"
 		}
 		switch iss.Severity {
-		case inventory.SeverityError:
+		case severityError:
 			errors++
 			_, _ = fmt.Fprintf(w, "%s: error: %s: %s\n", file, iss.EntryID, iss.Message)
-		case inventory.SeverityWarning:
+		case severityWarning:
 			warnings++
 			_, _ = fmt.Fprintf(w, "%s: warning: %s: %s\n", file, iss.EntryID, iss.Message)
 		}

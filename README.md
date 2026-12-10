@@ -1,18 +1,13 @@
 # knowledge-system
 
-Build queryable knowledge from a source tree. Three engines compose:
+Build queryable knowledge from a source tree. All binaries (`bin/cks`, `bin/ckg`, `bin/ckv`, `bin/cks-viewer`) are compiled in Pure Go (`CGO_ENABLED=0`) from the unified CKS v2 kernel:
 
-- **graph/** — parses source (Go / TypeScript / Solidity) into a deterministic
-  graph DB: symbols, call edges, change history. SQLite by default,
-  PostgreSQL opt-in.
-- **vector/** — semantic search over the same source: embeddings plus a
-  vocabulary bridge from natural-language queries to exact code keywords.
-- **system/** — orchestrator that fuses graph and vector retrieval behind a
-  single MCP server, so coding agents get precise code context in one call.
+- **`ckg`** (`./cmd/ckg`) — graph-only mode (`cks --mode=ckg`): parses source across 8 languages + Proto/Solidity into a deterministic SQLite v2 database (`graph_v2.db`) with zero embedder or network calls.
+- **`ckv`** (`./cmd/ckv`) — vector-only mode (`cks --mode=ckv`): deterministic INT8/FP32 vector + FTS5/BM25 semantic search over code, documents, and domain knowledge.
+- **`cks`** (`./cmd/cks`) — fused orchestrator (`cks --mode=cks`): combines graph, vector, Git history DAG, ontology, and governance behind a single MCP server (`CKX1` compact wire format) and setup/reindex CLI.
+- **`cks-viewer`** (`./cmd/cks-viewer`) — standalone Pure-Go dashboard server (or `cks viewer`) over `graph_v2.db`.
 
-The three engines were formerly separate repositories
-(`code-knowledge-graph`, `code-knowledge-vector`, `code-knowledge-system`)
-and are consolidated here into a single Go module with full history.
+An optional CGO Tree-sitter adapter lives in its own isolated submodule under [`adapters/treesitter-cgo/`](adapters/treesitter-cgo/go.mod).
 
 Per-project data lives in `projects/<name>/` packs: policies, domain
 knowledge, eval ground truth, dataset parameters. Packs may import engine
@@ -37,35 +32,13 @@ GOTOOLCHAIN=go1.26.10 make build
 GOTOOLCHAIN=go1.26.10 make lint
 ```
 
-### C toolchain
+### Pure-Go build (zero CGO)
 
-The vector engine links SQLite through cgo (`sqlite-vec-go-bindings`,
-`mattn/go-sqlite3`), so a build without a C compiler fails at link time
-rather than at `go vet`. No system SQLite install is needed — both
-libraries bundle their own amalgamation and compile it into the binary.
-
-```sh
-xcode-select --install    # macOS (also installs git)
-cc --version              # expect clang/gcc version output
-```
-
-On Linux: `sudo apt install build-essential` (Debian/Ubuntu) or the
-distro equivalent.
-
-### git
-
-Indexing records the commit each chunk and node came from; the freshness
-guard compares that against the working tree. Already present if you
-installed the Xcode Command Line Tools above; otherwise
-`brew install git` / `sudo apt install git`.
+The root module builds with `CGO_ENABLED=0` using `modernc.org/sqlite` (no C compiler or system SQLite library required).
 
 ### Python 3
 
-Two things need it, so a machine without it hits the gap partway through
-a build rather than here: `make -C system dogfood-eval-summary` renders
-the evaluation report table, and the 1024-dimension check in the next
-section is a `python3 -c` one-liner. Any Python 3 works — nothing here
-uses recent syntax. macOS ships one, so check before installing:
+Python 3 is used by the documentation contract checks (`make docs-check`), packaging scripts (`scripts/package-host.py`), and knowledge-manager tests (`make manager-test`). Any Python 3.11+ works; macOS ships one, so check before installing:
 
 ```sh
 python3 --version
@@ -121,31 +94,18 @@ is `--out`'s job.
 
 ## Quick start
 
-For a guided run that checks the prerequisites, builds the binaries, indexes a
-project and verifies the server with a live progress view, use
-[`tools/setup/ks-setup`](tools/setup/README.md):
-
 ```sh
-tools/setup/ks-setup --src "$CKS_CODE_ROOT" --out /abs/path/for/the/dataset
-```
-
-The same steps by hand:
-
-```sh
-# 1. binaries  (`make build` only compiles; it writes nothing to bin/)
+# 1. binaries  (`make build` only compiles; `make build-bins` writes bin/{ckg,ckv,cks,cks-viewer})
 make build-bins
 
-# 2. dataset — cks setup finds ckg/ckv beside its own binary and runs its
-#    domain/filelist steps by re-invoking itself; no PATH setup needed
+# 2. dataset — initialize a v2 setup config, then build a versioned dataset
 export DATASET=/abs/path/for/the/dataset   # build output = what the server serves
-bin/cks setup --config projects/stablenet/setup.yaml \
-    --src "$CKS_CODE_ROOT" \
-    --out "$DATASET"
+bin/cks init --engine v2 --src "$CKS_CODE_ROOT" --dataset "$DATASET" \
+    --config-out setup.yaml --embedder ollama --model-name qwen3-embedding:0.6b
+bin/cks setup --config setup.yaml --version auto
 
-# 3. server config, then serve — reads the dataset built in step 2
-bin/cks mcp gen-config --dataset-dir "$DATASET" \
-    --name stablenet --port 8930 --out cks.yaml
-bin/cks mcp --config cks.yaml
+# 3. serve over stdio MCP (auto-detects stored embedding model and dimensions)
+bin/cks mcp --engine v2 --dataset "$DATASET/current" --embedder auto
 ```
 
 Every binary here takes GNU-style `--flag` options — consistently, across
@@ -208,10 +168,7 @@ blue-green promotion (`v2-manifest.json`), in-place incremental refresh, and the
 7-tool compact v2 MCP facade:
 
 ```sh
-# Guided v2 build (default Ollama qwen3-embedding:0.6b, or add --model qwen3-embedding:4b --embed-dim 512)
-tools/setup/ks-setup --engine v2 --src "$CKS_CODE_ROOT" --out /abs/path/for/the/v2-dataset
-
-# Or directly with cks (offline deterministic hash mode uses --embedder hash)
+# Build unified v2 database directly (offline deterministic hash mode uses --embedder hash)
 bin/cks setup --engine v2 --src "$CKS_CODE_ROOT" --out "$DATASET" --version auto \
     --embedder ollama --model-name qwen3-embedding:0.6b
 
@@ -225,25 +182,19 @@ bin/cks mcp --engine v2 --dataset "$DATASET" --embedder auto
 ## Development
 
 ```sh
-make build test lint      # lint includes the engine-boundary rules
+make build test lint      # lint includes the engine-boundary rules and docs-check
 ```
 
-Retrieval changes are judged by the evaluation suite rather than by
-inspection:
+Evaluation gates run as Pure-Go deterministic test suites:
 
 ```sh
-make -C system dogfood-eval USE_CKV=1 CKV_EMBEDDER=ollama CKV_MODEL=qwen3-embedding:0.6b \
-     CKG=$PWD/bin/ckg CKV=$PWD/bin/ckv
+go test -count=1 ./eval/golden
+go test -count=1 ./eval/ckvgolden/...
 ```
 
-It rebuilds the index, runs 15 scenarios, and reports recall and MRR. A
-scenario whose expected span has drifted fails before any measurement runs,
-and a missing knowledge scope fails the run outright — both guard against a
-change that scores well while quietly delivering less.
-
-Per-engine detail lives in [`graph/README.md`](graph/README.md),
-[`vector/README.md`](vector/README.md), and
-[`system/README.md`](system/README.md).
+Architecture, schema, and benchmark detail lives in [`docs/cks-v2/README.md`](docs/cks-v2/README.md),
+[`docs/graph/DOC-MAP.md`](docs/graph/DOC-MAP.md), and
+[`docs/vector/README.md`](docs/vector/README.md).
 
 ## License
 

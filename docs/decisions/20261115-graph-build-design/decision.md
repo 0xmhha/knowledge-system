@@ -1,7 +1,7 @@
 # Graph build design before vectors (decision record, 2026-11-15)
 
 Interview held on 2026-11-15 on the build machine, after the go-stablenet graphs were rebuilt with the D2-D4 and D8
-fixes and `ckg verify` was corrected (#149). Raw interview records stay outside the repository
+fixes and v1 ckg verify was corrected (#149). Raw interview records stay outside the repository
 (`~/.claude/decisions/knowledge-system/20261115-graph-build-design/`); the user's answers are quoted verbatim at the
 end. The session closed at an ambiguity of 0.148 (threshold 0.2, twice in a row) with all 14 decisions above the
 decision-quality gate.
@@ -23,7 +23,7 @@ Priority order of values for all decisions (user accepted: "추정이 맞아"): 
 
 | ID | Decision | Why | Rejected | Weakest element |
 |---|---|---|---|---|
-| D1 | Correctness is shown by a compiler-backed verifier per language plus cross-language link metrics | `ckg verify` against go/types found the bn256 node-id collision and the main/init lookups; fixtures (B) cover only their cases and consistency checks (C) only form | B hand-made fixtures, C consistency checks plus Go only | information 0.75 |
+| D1 | Correctness is shown by a compiler-backed verifier per language plus cross-language link metrics | v1 ckg verify against go/types found the bn256 node-id collision and the main/init lookups; fixtures (B) cover only their cases and consistency checks (C) only form | B hand-made fixtures, C consistency checks plus Go only | information 0.75 |
 | D2 | Shared symbol contract plus per-language frontends that resolve with their own compiler tools; the core handles only ids | 8 duplicated pipelines and two MakeID copies produced D8 and D11 | B keep and patch, C build on SCIP (a frontend may still wrap a SCIP indexer, option D) | information 0.75 |
 | D3 | Go runtime links come from SSA plus VTA inside the Go frontend; build-file extraction is a separate capability; analyses such as SSA live inside each language implementation | no edge from interface methods to implementations; most channel edges point to call sites | B CHA (noise on wide interfaces), C traces as the source (they are the precision check instead) | information 0.8 |
 | D4 | Change requests form a git-like DAG of nodes and edges as the source; summary attributes on declarations are computed from it | no commit-to-commit edges, no messages, pack composer reads no history; the right structure is unknown, so both are kept to be measured | A only, B only | information 0.75 |
@@ -53,7 +53,7 @@ heuristic, which landmark distances (ALT) give on any graph.
 
 ## Completion criteria
 
-As D11, per stage, plus the D10 limits. Each stage ends with `ckg verify` (or the language's verifier) numbers and,
+As D11, per stage, plus the D10 limits. Each stage ends with compiler verifier (`internal/core/verify`) numbers and,
 from the vector stage on, pack measurements on go-stablenet (development set) and indexer-go (holdout, D6 rule).
 
 ## Assumptions (not decided by the user)
@@ -94,7 +94,7 @@ from the vector stage on, pack measurements on go-stablenet (development set) an
 - 질문 26 [defined]: D3: runtime links. A SSA plus VTA value flow / B CHA type hierarchy / C runtime traces from tests
   - 답: ssa 적용은 그것대로 필요하긴 한데, 이것은 go언어의 경우에서만 동작해야하고, 이것과 별도로, 실제 빌드 바이너리에 포함되는 파일리스트 추출 기능은 따로 필요해 보여. 그리고, 언어별 특징을 고려해서 공통된 형태의 지점들을 추상화하고, 추상화된 부분을 언어별로 구현체를 만들도록 하고, ssa와 같은 기능은 그 내부에 포함되는 구조가 되도록 해줘.
 
-- Addendum 2026-11-18 (user instruction, after `ckg verify --observed` measured interface-call recall 0.931 with the
+- Addendum 2026-11-18 (user instruction, after v1 ckg verify --observed measured interface-call recall 0.931 with the
   misses reached through reflection and standard-library containers):
   - 답: 추천 C와 H 모두 해야 할것 같아. 대상이 서로 달라. C는 채널이고, H 는 interface 라서.
   - Effect: VTA stays the source of `dispatches_to` (`interface_method`); type-hierarchy candidates are added as a

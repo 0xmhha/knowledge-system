@@ -1,6 +1,6 @@
 # KM-02.1 버전 DB 구축·갱신 계약
 
-2026-10-15 기준의 설계·적합성 계약이다. KM-02.2의 현재 공개 연결·설정·단계별 한계는 [실행 명세](./VERSIONED-MAINTENANCE-RUNTIME.md)를 따른다. 아래 capability 조사는 KM-02.1 완료 당시 관찰이며 현재 공개 도구 수를 뜻하지 않는다. [전체 명세](./KNOWLEDGE-MANAGER-AND-COMPARISON-SPEC.md)의 KM-02.1을 구체화한다. [기계 판독 스키마](../../system/contracts/versioned-maintenance/v1/schema.json), [상태 전이](../../system/contracts/versioned-maintenance/v1/state-machine.json), [capability 조사](../../system/contracts/versioned-maintenance/v1/capabilities.json), [101개 사례](../../system/contracts/versioned-maintenance/v1/fixtures.json)를 함께 관리한다. 공개 MCP 실행은 KM-02.2, 지속성·중복/장애 복구는 .3, 공개 실패 반례는 .4에 남는다.
+2026-10-15 기준의 설계·적합성 계약이다. KM-02.2의 현재 공개 연결·설정·단계별 한계는 [실행 명세](./VERSIONED-MAINTENANCE-RUNTIME.md)를 따른다. 아래 capability 조사는 KM-02.1 완료 당시 관찰이며 현재 공개 도구 수를 뜻하지 않는다. [전체 명세](./KNOWLEDGE-MANAGER-AND-COMPARISON-SPEC.md)의 KM-02.1을 구체화한다. legacy v1 `versioned-maintenance/v1/{schema,state-machine,capabilities,fixtures}.json` 계약은 archived v1 설계 참고용으로만 남는다(Wave 5에서 legacy contracts 트리 제거됨). 공개 MCP 실행은 KM-02.2, 지속성·중복/장애 복구는 .3, 공개 실패 반례는 .4에 남는다.
 
 ## 목적과 현재 capability
 

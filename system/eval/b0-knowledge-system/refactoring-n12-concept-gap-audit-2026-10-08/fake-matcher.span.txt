@@ -1,3 +1,0 @@
-func (f fakeOntology) MatchConcepts(string, int) ([]semantic.ConceptCandidate, error) {
-	return f.candidates, f.err
-}

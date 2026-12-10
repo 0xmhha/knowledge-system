@@ -74,7 +74,7 @@
    - On an unchanged working tree, graph `scope_diff` completes in **`550 ms`**, yet `IncrementalSyncRepo` reported `DocChunksUpdated=12, DocChunksDeleted=9`, triggering redundant Ollama calls and extending total incremental time to `63.9 s`.
    - **Follow-up Target #2**: Stabilize Markdown chunk ID / content-hash reconciliation in incremental knowledge sync so an unchanged repo reports `DocChunksUpdated=0, DocChunksDeleted=0` with `0` Ollama calls and completes in `< 2 s`.
 3. **Cold Vector Embedding Scope on Fixture-Heavy Monorepos**:
-   - Cold graph indexing of `3,311` files took only `18.69 s`, whereas embedding all `40,486` chunks (including archived `system/eval` snapshots and non-callable symbols) took `56m 48s` on local Ollama. Excluding archived fixtures or scoping build roots cuts cold embedding time proportionally.
+   - Cold graph indexing of `3,311` files took only `18.69 s`, whereas embedding all `40,486` chunks (including historical eval snapshots and non-callable symbols) took `56m 48s` on local Ollama. Excluding archived fixtures or scoping build roots cuts cold embedding time proportionally.
 
 ---
 

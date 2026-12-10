@@ -29,7 +29,7 @@ Option C는 시니어 엔지니어가 코드 리뷰 시 반드시 확인하는 4
 
 ## 3. 기반 이론: CFG, Reaching Definitions, Postdominator
 
-`pkg/graph/valueflow`([VALUE-DEPENDENCIES.md](file:///Users/wm-it-25_0220/Work/github/knowledge-system/docs/graph/VALUE-DEPENDENCIES.md#L47-L78))와 Option C의 11대 규칙은 모두 아래 세 가지 컴파일러 이론 위에서 **LLM 없이 100% 결정론적으로** 계산됩니다.
+`pkg/analysis/rules` ([VALUE-DEPENDENCIES.md](file:///Users/wm-it-25_0220/Work/github/knowledge-system/docs/graph/VALUE-DEPENDENCIES.md#L47-L78))와 Option C의 11대 규칙은 모두 아래 세 가지 컴파일러 이론 위에서 **LLM 없이 100% 결정론적으로** 계산됩니다.
 
 1. **CFG (Control Flow Graph, 제어 흐름 그래프)**:
    소스 코드의 줄 순서가 아니라 `if/else`, `for`, `switch`, `return`에 따른 **실제 실행 가능 경로**를 기본 블록(Basic Block) 노드로 연결한 그래프입니다.

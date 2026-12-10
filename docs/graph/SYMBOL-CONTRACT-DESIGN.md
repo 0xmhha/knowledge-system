@@ -12,8 +12,8 @@ names, and resolves references by name in a shared pass. That produced the defec
 packages with the same package name share node ids (roadmap D11), qualified-name lookups mix `main.main` and the
 `init` functions of one package, a local type binds to a package-level type (roadmap D12), and the incremental path
 dropped the canonical target (roadmap D8). The fixes so far were made language by language and pipeline by pipeline;
-`internal/graph/buildpipe` runs eight per-language functions (cold and incremental twins) and node ids are made in two
-places (`internal/graph/parse/idgen.go`, `internal/graph/parse/golang/idgen.go`).
+v1 internal/graph/buildpipe ran eight per-language functions (cold and incremental twins) and node ids were made in two
+places (v1 idgen.go in parse and parse/golang; replaced in v2 by `internal/core/identity`).
 
 This design replaces that with one contract: each language frontend resolves its own code with its own compiler
 tools and hands over finished records; the core never resolves names. The design must hold for the languages of D9
@@ -93,8 +93,7 @@ amd64 against arm64 assembly), which the configuration labels of section 4.4 kee
 same commit hold 1,418 Go files. `crypto/bn256/cloudflare/gfp_generic.go`, `crypto/bn256/google`, `rlp/rlpgen` and
 `systemcontracts/compile` are outside both builds, so the duplicate declarations and the cross-package edges they
 caused do not arise for these configurations. The C sources of cgo packages are not listed yet; they belong to the C
-frontend. `ckg build --scope <file>` and `ckg verify --scope <file>` consume a scope (Go files only; the other languages
-are discovered as before until they have an extractor). The manifest records the scope's Go build configuration
+frontend. (In v1, ckg build --scope and ckg verify --scope consumed a scope for Go files only.) The manifest records the scope's Go build configuration
 (`go_build`), and a graph built for another configuration is rebuilt cold instead of reusing its incremental cache.
 
 Test files are listed with the production files they belong to, so the frontends can type-check them, and are marked
@@ -238,7 +237,7 @@ Rules:
   references, for example Go code generated from a `.proto` file, Go abigen bindings of a Solidity contract,
   TypeScript clients of HTTP and gRPC endpoints.
 - **Verification:** each language has a verifier that computes truth records from a compiler tool independently of
-  the frontend; the core compares truth and graph records with the rules of `internal/graph/verify` (missing versus
+  the frontend; the core compares truth and graph records with the rules of `internal/core/verify` (missing versus
   misresolved, no false flags on correct edges), now for every language.
 
 ## 7. History (D4)
@@ -273,15 +272,15 @@ The query engine works on an in-memory adjacency index per layer and configurati
 
 ## 9. Migration from the current code
 
-| Today | After |
+| Today (v1) | After (v2 Pure-Go) |
 |---|---|
-| `internal/graph/parse/parser.go` `Parser` (ParseFile, Resolve) | `Frontend` and `Unit`; Resolve by name is removed |
-| `MakeID` in two places | one id function in the core |
-| eight pipeline functions in `internal/graph/buildpipe` | one path for cold and incremental builds |
+| v1 `Parser` (ParseFile, Resolve) | `Frontend` (`internal/core/spi`) and `Unit`; Resolve by name is removed |
+| `MakeID` in two places | one id function in `internal/core/identity` |
+| eight pipeline functions in v1 buildpipe | one path for cold and incremental builds (`internal/core/merge`) |
 | `pending_refs` with names and canonical targets | `Unresolved` records and frontend dependencies |
-| `internal/graph/filterlist` (`--files-from-main`, directory globs) | the build-scope extractor (file level) |
-| `internal/graph/verify` (Go only) | the comparison in the core plus one verifier per language |
-| CKS graph client calls keyed by short names (`internal/system/ckgclient`) | calls keyed by symbol id; short names only for the first lookup |
+| v1 filterlist (`--files-from-main`, directory globs) | `internal/buildscope` + `internal/scope` |
+| v1 graph verifier (Go only) | `internal/core/verify` plus one verifier per language |
+| v1 CKS graph client calls keyed by short names | `internal/retrieval/composer` keyed by symbol id (`pkg/spi`) |
 
 Reused: the Go parser's go/types analyses (calls, uses_type, implements, concurrency), the Solidity and Proto
 frontends' declaration code, the verifier's comparison rules, the store's tables. Order and gates follow D5 and D11:
@@ -289,7 +288,7 @@ the Go frontend is moved first and must meet the D11 numbers on the go-stablenet
 
 ### 9.1 Remaining increments of step 3 (Go frontend on the contract)
 
-Done: node ids by file and no name lookups (#152), build scope into `ckg build` and `ckg verify` (#153), the build
+Done: node ids by file and no name lookups (#152), build scope into v1 ckg build and ckg verify (#153), the build
 configuration in the manifest and macOS CI (#154). What separates the Go code from the contract today:
 
 | Gap | Today | Contract |
@@ -300,7 +299,7 @@ configuration in the manifest and macOS CI (#154). What separates the Go code fr
 | Records | `types.Node` with 40 fields, language-specific markers among them | `Decl` with the common fields and `Note` for language attributes |
 | Frontend boundary | the pipeline calls the Go parser, Resolve and seven post-passes directly | `Frontend.Load(scope, config)` returns a `Unit` |
 
-Increments, each with tests and a `ckg verify` run on go-stablenet, smallest first:
+Increments, each with tests and a compiler verifier run (v1 ckg verify) on go-stablenet, smallest first:
 
 1. **Contract types and a Go adapter.** A package with `Decl`, `Ref`, `Unresolved`, layer and confidence, and an
    adapter that turns the Go pipeline's resolved graph into records and back. The graph built through the records
@@ -319,9 +318,7 @@ cross-language linker reads.
 
 Increment 1 is done (2026-11-16):
 
-- `internal/graph/contract` holds `Decl`, `Ref`, `Unresolved`, `Unit`, layer, confidence and the common kinds; it
-  imports only `pkg/graph/types`. `Ref.From` and `Ref.To` are node ids, and `Decl` carries the node id, until the
-  core owns identity in increment 4.
+- v1 internal/graph/contract held `Decl`, `Ref`, `Unresolved`, `Unit`, layer, confidence and the common kinds (now unified in `internal/core/model` and `pkg/spi`, replacing v1 pkg/graph/types). `Ref.From` and `Ref.To` are node ids, and `Decl` carries the node id, until the core owns identity in increment 4.
 - `parse/golang.ToUnit` and `FromUnit` turn the Go resolved graph into records and back. A field the records do not
   hold (the Solidity markers, a store id) or a confidence without a contract value fails the build instead of being
   dropped; the check compares the rest of the node with the zero value, so a field added to `types.Node` later is
@@ -334,7 +331,7 @@ Increment 1 is done (2026-11-16):
   PageRank, so the same source could get other topic names. Not carrying scores makes incremental naming match cold
   naming. `emitDerivedPasses` now runs `score.Compute` before the package and topic trees (schema 1.27), so a
   topic is named after its highest-PageRank member. Neither tree reads scores, so the communities are the same; on
-  go-stablenet 6e41d966 every other table and the `ckg verify` output are unchanged, and among topics with two or
+  go-stablenet 6e41d966 every other table and the v1 ckg verify output are unchanged, and among topics with two or
   more members the share named after the highest-PageRank member rose from 63%, 49% and 39% (resolutions 0, 1, 2)
   to 100%, with no topic of two or more members named after a statement node (was 18). Topic rows are written per
   label, so communities with the same label still replace each other: only about 39,000 of 191,860 nodes per
@@ -343,11 +340,11 @@ Increment 1 is done (2026-11-16):
 - go-stablenet 6e41d966 (`gstable-linux-amd64`, the scope's module cache), built cold with the binary of main
   (9db6e143) and with this one: every table of `graph.db` is equal (191,860 nodes, 265,620 edges, 104,740 pending
   refs, the package and topic trees, the search index); only the build time differs. The records step takes 0.11 s
-  for 172,281 declarations and 243,030 references; peak memory 3.57 GB before, 3.60 GB after. `ckg verify --scope`
+  for 172,281 declarations and 243,030 references; peak memory 3.57 GB before, 3.60 GB after. v1 ckg verify --scope
   on the new graph: 0 misresolved, 0 unexpected edges, 0 missing declarations, static calls 27,148 of 27,163.
 - Found on the way: `ckg build` type-checks with the module cache of its environment, not the module directories the
   scope lists. Built with a different cache, the same source gave 849 instead of 208 bare-name references and six
-  fewer edges, and nothing in the log said why. The build and `ckg verify` now report load errors and compare the
+  fewer edges, and nothing in the log said why. The build and v1 ckg verify now report load errors and compare the
   loaded modules with the scope's ([the flow page](./BUILD-AND-QUERY-FLOW.md) section 7, step 3); the build still
   uses the environment's module cache, which gives the same code when the cache is intact.
 
@@ -359,8 +356,8 @@ Done (2026-11-18, user instruction: an accurate graph first, so that calls throu
 its calls, and from a function that calls a function value to each function the value can hold. Query side:
 `find_callers`, `find_callees`, `search_code` line uses and expansion, `impact_of_change` and `investigate` follow
 the edges. Not done in this increment: goroutine and channel links, edges from a call site rather than from the
-interface method, and a verifier for dynamic calls (`ckg verify` still counts them as "not checked"); the rule that
-a method no analysed value reaches keeps its type-hierarchy callers is a default of this increment.
+interface method, and a verifier for dynamic calls (v1 ckg verify still counted them as "not checked"); the rule that
+a method no analysed value reaches keeps its type-hierarchy callers is a default of this increment. (Note: v1 ckg verify counted dynamic calls as not checked.)
 
 ### 9.3 Step 6, second increment: statement links and channel links (schema 1.32)
 
@@ -372,8 +369,8 @@ literals other than call sites, reads guarded by a condition (only writes are), 
 
 ### 9.4 Step 6, third increment: verification and the fixes it led to (schema 1.33, 1.34)
 
-`ckg verify` checks the statement links against a truth computed another way; `ckg observe` and
-`ckg verify --observed` check the runtime links against a test run (option C of D3 as the precision check). The checks
+v1 ckg verify checks the statement links against a truth computed another way; v1 ckg observe and
+v1 ckg verify --observed check the runtime links against a test run (option C of D3 as the precision check). The checks
 led to schema 1.33 (builder fixes) and 1.34: channel aliases (`flows_to`), closure cells in channel origins, and the
 type hierarchy as a marked, weaker `dispatches_to` layer (D3 addendum of 2026-11-18). Open: channels made outside the
 module have no node; `event.Feed`-style reflection stays out of reach of the static analysis.

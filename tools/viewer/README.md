@@ -1,8 +1,8 @@
 # Knowledge System Dashboard (tools/viewer)
 
 Next.js 16 + TypeScript + `react-force-graph-{2d,3d}` 기반 코드 지식 그래프 viewer.
-`output: 'export'`로 만들어진 정적 자산이 `cks` Go 바이너리에 `go:embed`로 박혀,
-`cks viewer`가 `:8080`에서 대시보드를 serve하고 `/api/*`는 스폰된 `ckg api`로 proxy.
+`output: 'export'`로 만들어진 정적 자산이 `pkg/viewerapi/web_assets`를 통해 `cks` / `cks-viewer` Go 바이너리에 `go:embed`로 박혀,
+`cks viewer` (또는 단독 바이너리 `cks-viewer`)가 `:8080`에서 대시보드와 `/api/*`를 함께 serve한다.
 
 > **첫 방문 시 이 문서부터 읽어라.** dev/prod 경로가 헷갈리기 쉽고,
 > `next.config.mjs`의 `trailingSlash`가 dev에서 backend와 충돌하므로
@@ -12,34 +12,27 @@ Next.js 16 + TypeScript + `react-force-graph-{2d,3d}` 기반 코드 지식 그�
 
 ## 1. 정상 경로 (Prod) — 가장 흔한 사용
 
-`make -C graph viewer`는 이 앱을 정적 export해
-`internal/system/viewer/web_assets/app/`로 복사하고, 이어지는 `make build-bins`가
-그 결과를 **cks 바이너리**에 embed한다 (대시보드는 합성 엔진 `cks viewer`가
-서빙; ckg는 API 전용). 생성된 app이 없으면 대시보드는 미빌드 안내 페이지다. 추적된 stub을 빌드 결과의 index 위에 복원하지 않으며, HTTP와 정적 내보내기는 같은 app payload를 선택한다.
+`cd tools/viewer && npm run build`는 이 앱을 정적 export(out 디렉토리)해
+`pkg/viewerapi/web_assets`로 복사할 수 있으며, 이어지는 `make build-bins`가
+그 결과를 **cks / cks-viewer 바이너리**에 embed한다. 생성된 app이 없으면 대시보드는 미빌드 안내 페이지다.
 
 ```bash
-# 0. 한 번만: 대시보드 자산 + 엔진 바이너리 빌드
-make -C graph viewer && make build-bins
-# → ./bin/ckg ./bin/ckv ./bin/cks
+# 0. 한 번만: 엔진 및 viewer 바이너리 빌드
+make build-bins
+# → ./bin/ckg ./bin/ckv ./bin/cks ./bin/cks-viewer
 
-# 1. 분석 대상 프로젝트의 그래프 생성
-./bin/ckg build --src=/path/to/project --out=/path/to/graph-out
-# → /path/to/graph-out/graph.db + manifest.json
+# 1. 분석 대상 프로젝트의 v2 DB 생성
+./bin/cks build --mode=ckg --src=/path/to/project --db=/path/to/graph_v2.db
+# → /path/to/graph_v2.db
 
-# 2. 대시보드 열기 (ckg api 백엔드를 자동 스폰)
-./bin/cks viewer --graph=/path/to/graph-out --open
-# → http://localhost:8080 자동 오픈
+# 2. 대시보드 열기 (in-process ReadOnly SQLite viewer API 포함)
+./bin/cks viewer --db=/path/to/graph_v2.db --open
+# → http://localhost:8080 자동 오픈 (또는 ./bin/cks-viewer --db=/path/to/graph_v2.db --open)
 ```
 
-한 줄로 통합:
-
-```bash
-./bin/ckg quickstart --src=/path/to/project --out=/tmp/graph --port=8080
-```
-
-> **viewer를 수정했다면 `make -C graph viewer && make build-bins` 다시 실행.**
+> **viewer를 수정했다면 `npm run build` 결과를 `pkg/viewerapi/web_assets`에 반영한 뒤 `make build-bins` 다시 실행.**
 > embed된 대시보드는 컴파일 시점에 고정된다. 개발 루프에서는
-> `CKS_DEV_VIEWER_DIR`로 디스크 오버레이를 쓰면 재빌드 없이 리로드된다.
+> `CKS_DEV_VIEWER_DIR` (또는 `--static-dir`)로 디스크 오버레이를 쓰면 재빌드 없이 리로드된다.
 
 ---
 
@@ -67,11 +60,11 @@ CKS_DEV_VIEWER_DIR=$(pwd)/tools/viewer/out \
 ## 3. Dev — Next hot reload (실험적, 비권장)
 
 Next dev 서버의 hot reload를 쓰고 싶을 때. `npm run dev`로 :3001을 띄우고,
-`/api/*`는 `:8080`의 `ckg api`로 proxy.
+`/api/*`는 `:8080`의 `cks viewer`로 proxy.
 
 ```bash
 # Term 1
-./bin/ckg api --graph=/path/to/graph-out --port=8080
+./bin/cks viewer --db=/path/to/graph_v2.db --port=8080
 
 # Term 2
 cd tools/viewer && npm run dev   # :3001
@@ -97,8 +90,8 @@ cd tools/viewer && npm run dev   # :3001
 | 200 OK | `static` | `StaticAPI` — `chunks/*.json`을 fetch |
 | 그 외 | `serve` | `API` — `/api/*` REST 호출 |
 
-- **`cks viewer`** → manifest는 `/api/manifest`(proxy)로만 제공 → `./manifest.json` 404 → **serve mode**
-- **`ckg export-static`** → 정적 dir 루트에 `manifest.json` 둠 → **static mode**
+- **`cks viewer`** → manifest는 `/api/manifest`로만 제공 → `./manifest.json` 404 → **serve mode**
+- **static hosting** → 정적 dir 루트에 `manifest.json` 둠 → **static mode**
 
 즉 viewer 코드는 두 모드를 모두 지원하지만, 각 모드는 데이터를 다르게 fetch한다.
 
@@ -115,7 +108,7 @@ cd tools/viewer && npm run dev   # :3001
 | `src/store/store.ts` | zustand 전역 상태 (visibleIds, focusDistance, anchor, history…) |
 | `src/lib/api.ts` | `IAPI`, `API`, `StaticAPI`, `detectMode` |
 | `src/lib/{edges,encoding,depth,trace}.ts` | 색·엣지 그룹·BFS·trace 유틸 |
-| `out/` (`.gitignore`) | `npm run build` 결과. `make viewer`가 `internal/system/viewer/web_assets`로 복사 |
+| `out/` (`.gitignore`) | `npm run build` 결과. 정적 자산을 `pkg/viewerapi/web_assets`로 복사해 embed |
 
 ---
 
@@ -132,8 +125,8 @@ npm run test:smoke    # Playwright 스모크
 production 통합 검증:
 
 ```bash
-make -C graph viewer && make build-bins
-./bin/cks viewer --graph=/some/graph-out --open
+make build-bins
+./bin/cks viewer --db=/some/graph_v2.db --open
 ```
 
 ---
@@ -142,9 +135,9 @@ make -C graph viewer && make build-bins
 
 | 증상 | 원인 | 해결 |
 |---|---|---|
-| viewer를 고쳤는데 화면이 그대로 | embed된 viewer는 컴파일 시점에 고정 | `make -C graph viewer && make build-bins` 다시 / 또는 §2 `CKS_DEV_VIEWER_DIR` |
-| `npm run dev`에서 `/api/* → 500` | backend(ckg api) 안 떠 있음 또는 trailingSlash 충돌 | §2 경로로 전환 권장 |
-| `cks viewer` 후 빈 캔버스 | `--graph` 디렉토리에 `graph.db` 없음 | `ckg build`부터 |
+| viewer를 고쳤는데 화면이 그대로 | embed된 viewer는 컴파일 시점에 고정 | `pkg/viewerapi/web_assets` 갱신 후 `make build-bins` 다시 / 또는 §2 `CKS_DEV_VIEWER_DIR` |
+| `npm run dev`에서 `/api/* → 500` | backend(cks viewer) 안 떠 있음 또는 trailingSlash 충돌 | §2 경로로 전환 권장 |
+| `cks viewer` 후 빈 캔버스 | `--db` 경로에 v2 SQLite DB 없음 | `cks build`부터 |
 | "1 Issue" 좌하단 빨간 배지 | `/api/*` 호출 실패 (manifest/edges/nodes 중 하나) | 콘솔 / 서버 로그 확인 |
 | `ERR_TOO_MANY_REDIRECTS` on `/api/*` | Next dev + trailingSlash 처리 충돌 | §2로 전환 |
 | `THREE.WARNING: Multiple instances` | `react-force-graph-3d`가 자체 three.js 번들. 무시 가능 | — |
@@ -170,8 +163,8 @@ BFS-ripple은 기존 문서의 선택적 UI 제안이며 필수 잔여로 승인
 
 - "viewer 안 켜져요" → §1 또는 §2.
 - "viewer 수정했는데 안 보여요" → §1 또는 §2의 `CKS_DEV_VIEWER_DIR`. 절대 §3 먼저 시도하지 말 것.
-- "데이터가 안 보여요" → `ckg build`로 `graph.db`가 진짜 생겼는지 + `--graph` 경로가 맞는지부터.
-- "정적 export로 배포" → `ckg export-static --graph=X --out=Y` 후 Y를 정적 호스팅.
+- "데이터가 안 보여요" → `cks build`로 `graph_v2.db`가 진짜 생겼는지 + `--db` 경로가 맞는지부터.
+- "정적 fallback/개발 오버레이" → `CKS_DEV_VIEWER_DIR=tools/viewer/out` 또는 `--static-dir`.
 
 The frontend workspace has its own `go.mod` boundary so root Go checks do not
 traverse Go samples inside npm dependencies. Run its build and checks with npm;

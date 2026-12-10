@@ -90,7 +90,7 @@ venv는 저장소 밖에 만든다. `.gitignore`는 현재 검증기 여러 개�
 |coding-agent|`https://github.com/0xmhha/coding-agent.git`, 실제 역할 검증 commit `d1ebafb8ddf4eb487b8f1d6285135e174c40834b`. 설치 호스트는 Claude Code 2.1.300, 실제 hook/MCP와 로컬 시험 응답기를 사용했다. 실제 LLM 답변 품질 검증은 아니다.|
 |ChainBench|고정 commit `bdf5ad2758662310b23c508e61b13ee318e92b40`와 채택 소스/객체는 아래 schedule-gap 증거가 기준이다. 원격은 https://github.com/0xmhha/chainbench.git 이며 아래 bundle 절차로 실제 채택 커밋을 복원한다.|
 
-데이터 구축·복구는 [설치 절차](../INSTALLATION.md), [setup](../../system/docs/SETUP.md), [매니저 플러그인](./KNOWLEDGE-MANAGER-PLUGIN.md), [지속 갱신 계약](./KNOWLEDGE-MANAGER-UPDATES.md)을 따른다. baseline은 `bge-m3:latest`, digest `7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab`, 1024차원이다. 모델명만 같은 것으로 승인하지 않는다. 원래 dataset/project ID·pin·설정과 별도 재구축 ID를 구분하고 go-stablenet/go-wemix 검색 결과의 project/source provenance를 검사한다.
+데이터 구축·복구는 [설치 절차](../INSTALLATION.md), [setup](../INSTALLATION.md), [매니저 플러그인](./KNOWLEDGE-MANAGER-PLUGIN.md), [지속 갱신 계약](./KNOWLEDGE-MANAGER-UPDATES.md)을 따른다. baseline은 `bge-m3:latest`, digest `7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab`, 1024차원이다. 모델명만 같은 것으로 승인하지 않는다. 원래 dataset/project ID·pin·설정과 별도 재구축 ID를 구분하고 go-stablenet/go-wemix 검색 결과의 project/source provenance를 검사한다.
 
 기존 자료의 `/Users/kevin/...`와 `/private/tmp/ks-*`는 당시 실행의 출처 기록이다. 특히 최근 단계89/90의 시험 루트·캐시·바이너리는 검증 후 삭제했다. 그 경로를 live 경로로 사용할 수 없다. retained-origins-v2 DB는 별도 로컬 자원이며 원격 clone으로 복구되지 않는다.
 

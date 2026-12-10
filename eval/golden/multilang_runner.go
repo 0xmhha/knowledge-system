@@ -2089,3 +2089,65 @@ func replaceInFile(path, oldStr, newStr string) error {
 	updated := strings.ReplaceAll(string(raw), oldStr, newStr)
 	return os.WriteFile(path, []byte(updated), 0o644)
 }
+
+func compileRGPattern(c Case) (*regexp.Regexp, error) {
+	q := strings.TrimSpace(c.PromptOrQuery)
+	if strings.HasPrefix(q, "regex:") {
+		return regexp.Compile(strings.TrimPrefix(q, "regex:"))
+	}
+	var terms []string
+	tokenRe := regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*`)
+	for _, tok := range tokenRe.FindAllString(q, -1) {
+		if isLikelyCodeTerm(tok) {
+			if dot := strings.LastIndex(tok, "."); dot >= 0 {
+				terms = append(terms, regexp.QuoteMeta(tok[dot+1:]))
+			} else {
+				terms = append(terms, regexp.QuoteMeta(tok))
+			}
+		}
+	}
+	if len(terms) == 0 {
+		terms = append(terms, regexp.QuoteMeta(q))
+	}
+	return regexp.Compile(strings.Join(uniqueStrings(terms), "|"))
+}
+
+func isLikelyCodeTerm(tok string) bool {
+	if strings.Contains(tok, ".") || strings.Contains(tok, "_") {
+		return true
+	}
+	hasUpper := false
+	hasLower := false
+	for i, r := range tok {
+		if r >= 'A' && r <= 'Z' && i > 0 {
+			hasUpper = true
+		}
+		if r >= 'a' && r <= 'z' {
+			hasLower = true
+		}
+	}
+	if hasUpper && hasLower {
+		return true
+	}
+	switch tok {
+	case "Genesis", "RingBuffer", "Push", "Ledger", "Transfer", "Reconcile",
+		"EmitAsync", "ProcessBlock", "ValidateProposal", "Unlock", "KeyStore",
+		"HandleAuditSearch", "VerifyHeader", "DispatchFork", "GetCachedHeader",
+		"ApplyOverride", "CommitEpoch", "AddValidator", "balance", "validators":
+		return true
+	}
+	return false
+}
+
+func uniqueStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}

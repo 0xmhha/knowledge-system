@@ -1,8 +1,8 @@
 # CKS 평가 판정 계약
 
-v1/v2의 전체 원응답과 warmup/검색/warm/프로세스 시작 시간을 수집하는 `cks eval capture`, CKV 직접 후보 상한·독립 exact 오라클은 [B0 측정 도구](https://github.com/0xmhha/knowledge-system/blob/9a39718807ed25a0add30405f7cd1f1ebff4a629/docs/spec-driven/B0-MEASUREMENT-TOOLS.md)를 참고한다. 점수 계산과 정답·정책 사실의 검토는 별도다.
+과거 v1의 전체 원응답과 warmup/검색/warm/프로세스 시작 시간을 수집하던 (v1 cks eval capture), CKV 직접 후보 상한·독립 exact 오라클은 [B0 측정 도구](https://github.com/0xmhha/knowledge-system/blob/9a39718807ed25a0add30405f7cd1f1ebff4a629/docs/spec-driven/B0-MEASUREMENT-TOOLS.md)에 기록되어 있다. 점수 계산과 정답·정책 사실의 검토는 별도다.
 
-`cks eval`은 CKS MCP가 반환한 EvidencePack을 측정한다. 생성 모델의 최종 답변, 수용 기준의 실행 결과, 온톨로지 해석의 정확도를 판정하지 않는다. 시나리오 YAML은 기존 `version: 1`을 유지한다.
+(v1 cks eval)은 CKS MCP가 반환한 EvidencePack을 측정했다(Wave 5 Pure-Go v2에서는 `go test ./eval/golden` 및 `go test ./eval/ckvgolden/...`와 `cks eval-gate`가 회귀 게이트를 수행한다). 생성 모델의 최종 답변, 수용 기준의 실행 결과, 온톨로지 해석의 정확도를 판정하지 않는다. 시나리오 YAML은 기존 `version: 1`을 유지한다.
 
 `--record-responses`를 명시하면 각 시나리오의 `raw_calls`에 도구명, 요청 인수, 호출 시간 `elapsed_ns`, SDK가 해석한 전체 MCP 결과를 기록한다. freshness 검사, 오류 도구 결과, 전송 실패도 남기며 성공 실행만 모으지 않는다. 응답은 점수 집계 전에 복사하고 요청에는 프롬프트와 선택적 intent만 전달한다. 정답·후보 답변은 전달하지 않는다. 원응답에는 인용 본문이 포함될 수 있으므로 평가 자료로 관리한다. 이 옵션은 기본 꺼짐이며 기존 보고서 형태를 유지한다. 기록·JSON 직렬화 시간은 도구 호출 지연에서 제외한다. 프로세스 시작과 모델 로딩이 포함된 cold 지연 또는 warmup 분리는 별도 측정 프로토콜에서 처리한다. 이 옵션은 v1 평가 경로만 기록하며 v2는 현재 capture/matrix 경로와 원자료 검증으로 수집한다. 직접 CKV exact/budget 측정은 별도 후보/오라클 경로다.
 
@@ -21,7 +21,7 @@ runs: 1
 
 `expected_commit`은 선택 사항이며 전체 40자리 소문자 Git SHA만 받는다. 지정하면 매 실행 전에 `cks.ops.freshness`의 `indexed_head`를 확인하고, 반환된 각 인용의 `commit_hash`를 검사한다. 다른 커밋 또는 빈 커밋의 인용은 원시 `citation_count`에는 남지만 파일 회수율·정밀도·MRR의 정답 후보에서는 제외한다. 인덱스 커밋이 다르거나 인용 커밋이 다르면 `snapshot_state=conflict`, 인덱스 커밋을 확인할 수 없으면 `unverified`다. 두 상태에서는 JSON 보고서를 먼저 기록한 뒤 CLI가 실패한다. 커밋을 지정하지 않은 과거 시나리오는 `unpinned`로 표시하며 버전 정합성을 주장하지 않는다.
 
-`cks eval --commit-repo`에 Git 저장소 경로를 주면, 커밋이 다른 인용 가운데 그 파일이 인용 커밋과 `expected_commit` 사이에서 바뀌지 않은 것(Git의 조용한 diff가 차이 없음으로 끝난 것)은 점수에 넣고 충돌로 세지 않는다. `ckv reindex`로 이어 만든 색인은 바뀌지 않은 파일에 처음 임베딩한 커밋을 남기기 때문이다. 받아들인 인용 수는 `unchanged_commit_citations`에 적는다. 파일이 바뀌었거나, 커밋이 비었거나, Git이 답하지 못하면 종전처럼 충돌이다. 옵션을 주지 않으면 종전의 엄격한 커밋 일치다.
+(v1 cks eval --commit-repo)에 Git 저장소 경로를 주면, 커밋이 다른 인용 가운데 그 파일이 인용 커밋과 `expected_commit` 사이에서 바뀌지 않은 것(Git의 조용한 diff가 차이 없음으로 끝난 것)은 점수에 넣고 충돌로 세지 않았다. `ckv reindex`로 이어 만든 색인은 바뀌지 않은 파일에 처음 임베딩한 커밋을 남기기 때문이다. 받아들인 인용 수는 `unchanged_commit_citations`에 적는다. 파일이 바뀌었거나, 커밋이 비었거나, Git이 답하지 못하면 종전처럼 충돌이다. 옵션을 주지 않으면 종전의 엄격한 커밋 일치다.
 
 개별 `expected_citations[].commit_hash`도 지정할 수 있다. 이 값이 있으면 해당 인용의 파일·줄과 커밋을 모두 맞춰야 정답으로 계산한다. 상위 `expected_commit`과 서로 다른 커밋을 선언한 시나리오는 입력 오류다. 개별 커밋만 지정한 경우에는 해당 인용의 점수만 커밋을 고려하고 인덱스 전체 스냅샷은 `unpinned`다.
 

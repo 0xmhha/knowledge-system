@@ -60,15 +60,15 @@
 
 ## 범위별 실행 근거
 
-|묶음|기능|불변 실행 기록|
+|묶음|기능|불변 실행 기록 (archived v1; Wave 5에서 legacy eval 트리 제거)|
 |---|---|---|
-|KM-01|프로젝트 격리와 collection 스키마|[km-01-foundation](../../system/eval/knowledge-roadmap-2026-10-15/km-01-foundation/manifest.json) · [km-01-public-read](../../system/eval/knowledge-roadmap-2026-10-15/km-01-public-read/manifest.json) · [km-01-final-isolation](../../system/eval/knowledge-roadmap-2026-10-15/km-01-final-isolation/manifest.json)|
-|KM-02|버전 DB 구축·갱신 도구 계약|[km-02-contract](../../system/eval/knowledge-roadmap-2026-10-15/km-02-contract/manifest.json) · [km-02-public-maintenance](../../system/eval/knowledge-roadmap-2026-10-15/km-02-public-maintenance/manifest.json) · [km-02-durable-host](../../system/eval/knowledge-roadmap-2026-10-15/km-02-durable-host/manifest.json) · [km-02-durable-retention](../../system/eval/knowledge-roadmap-2026-10-15/km-02-durable-retention/manifest.json) · [km-02-public-failures](../../system/eval/knowledge-roadmap-2026-10-15/km-02-public-failures/manifest.json)|
-|KM-03|Claude 지식 매니저 플러그인|[km-03-bootstrap](../../system/eval/knowledge-roadmap-2026-10-15/km-03-bootstrap/manifest.json) · [km-03-collection](../../system/eval/knowledge-roadmap-2026-10-15/km-03-collection/manifest.json) · [km-03-review](../../system/eval/knowledge-roadmap-2026-10-15/km-03-review/manifest.json) · [km-03-document-index](../../system/eval/knowledge-roadmap-2026-10-15/km-03-document-index/manifest.json) · [km-03-broker](../../system/eval/knowledge-roadmap-2026-10-15/km-03-broker/manifest.json) · [km-03-host](../../system/eval/knowledge-roadmap-2026-10-15/km-03-host/manifest.json)|
-|KM-04|매니저의 지속·주기 갱신|[km-04-contract](../../system/eval/knowledge-roadmap-2026-10-15/km-04-contract/manifest.json) · [km-04-inputs](../../system/eval/knowledge-roadmap-2026-10-15/km-04-inputs/manifest.json) · [km-04-source-check](../../system/eval/knowledge-roadmap-2026-10-15/km-04-source-check/manifest.json) · [km-04-state](../../system/eval/knowledge-roadmap-2026-10-15/km-04-state/manifest.json) · [km-04-worker](../../system/eval/knowledge-roadmap-2026-10-15/km-04-worker/manifest.json) · [km-04-worker-host](../../system/eval/knowledge-roadmap-2026-10-16/km-04-worker-host/manifest.json) · [km-04-updates-MCP](../../system/eval/knowledge-roadmap-2026-10-16/km-04-updates-MCP/manifest.json) · [km-04-periodic](../../system/eval/knowledge-roadmap-2026-10-16/km-04-periodic/manifest.json)|
-|KM-05|공통 산업 개념과 프로젝트별 매핑|[km-05-scheme](../../system/eval/knowledge-roadmap-2026-10-16/km-05-scheme/manifest.json) · [km-05-bindings](../../system/eval/knowledge-roadmap-2026-10-16/km-05-bindings/manifest.json) · [km-05-mapping-review](../../system/eval/knowledge-roadmap-2026-10-16/km-05-mapping-review/manifest.json) · [km-05-applicability](../../system/eval/knowledge-roadmap-2026-10-16/km-05-applicability/manifest.json)|
-|KM-06|비교 근거 추출과 MCP 제공|[km-06-contract](../../system/eval/knowledge-roadmap-2026-10-16/km-06-contract/manifest.json) · [km-06-runtime](../../system/eval/knowledge-roadmap-2026-10-16/km-06-runtime/manifest.json) · [km-06-failures](../../system/eval/knowledge-roadmap-2026-10-16/km-06-failures/manifest.json) · [km-06-real-projects](../../system/eval/knowledge-roadmap-2026-10-16/km-06-real-projects/manifest.json)|
-|OE-01|온톨로지 효과 평가|[ontology-effect-dev](../../docs/spec-driven/operational-preparation/ontology-effect-dev/manifest.json) · [ontology-effect-dev](../../system/eval/operational-preparation-2026-10-15/ontology-effect-dev/manifest.json) · [oe-01-protocol](../../system/eval/knowledge-roadmap-2026-10-16/oe-01-protocol/manifest.json) · [oe-02-capture](../../system/eval/knowledge-roadmap-2026-10-16/oe-02-capture/manifest.json) · [oe-03-score](../../system/eval/knowledge-roadmap-2026-10-16/oe-03-score/manifest.json) · [oe-04-mapping-effect](../../system/eval/knowledge-roadmap-2026-10-16/oe-04-mapping-effect/manifest.json)|
+|KM-01|프로젝트 격리와 collection 스키마|archived v1: `km-01-foundation`, `km-01-public-read`, `km-01-final-isolation`|
+|KM-02|버전 DB 구축·갱신 도구 계약|archived v1: `km-02-contract`, `km-02-public-maintenance`, `km-02-durable-host`, `km-02-durable-retention`, `km-02-public-failures`|
+|KM-03|Claude 지식 매니저 플러그인|archived v1: `km-03-bootstrap`, `km-03-collection`, `km-03-review`, `km-03-document-index`, `km-03-broker`, `km-03-host`|
+|KM-04|매니저의 지속·주기 갱신|archived v1: `km-04-contract`, `km-04-inputs`, `km-04-source-check`, `km-04-state`, `km-04-worker`, `km-04-worker-host`, `km-04-updates-MCP`, `km-04-periodic`|
+|KM-05|공통 산업 개념과 프로젝트별 매핑|archived v1: `km-05-scheme`, `km-05-bindings`, `km-05-mapping-review`, `km-05-applicability`|
+|KM-06|비교 근거 추출과 MCP 제공|archived v1: `km-06-contract`, `km-06-runtime`, `km-06-failures`, `km-06-real-projects`|
+|OE-01|온톨로지 효과 평가|[ontology-effect-dev](../../docs/spec-driven/operational-preparation/ontology-effect-dev/manifest.json) · archived v1: `oe-01-protocol`, `oe-02-capture`, `oe-03-score`, `oe-04-mapping-effect`|
 
 KM-03 host 기록은 실제 설치 host와 로컬 통제 응답의 연결 시험을 포함한다. 실제 모델 답변 품질로 바꾸지 않는다. OE-01은 개발 입력의 off/on·두 프로젝트 비교와 분석 파이프라인의 완료다. 독립 의미/검색 정답은 승인되지 않았으며 효과 수용은 inconclusive·기본 off를 유지한다.
 
@@ -95,7 +95,7 @@ KM-03 host 기록은 실제 설치 host와 로컬 통제 응답의 연결 시험
 
 ## 고정 KM-01 라이브러리 시험 목록
 
-이전 문서 정리에서 빠진 고정 시험17개를 원래 source/log 기준으로 다시 표시한다. [원래 manifest](../../system/eval/knowledge-roadmap-2026-10-15/km-01-foundation/manifest.json)의 collection40개 통과·실패0·skip0 범위이며, 공개 MCP/버전 DB 쓰기·전체 KM-01·독립 품질 수용을 뜻하지 않는다. 현재 소스 전체 검사는 단계77의4214/18skip을 별도로 따른다.
+이전 문서 정리에서 빠진 고정 시험17개를 원래 source/log 기준으로 다시 표시한다(archived v1 `km-01-foundation/manifest.json`의 collection40개 통과·실패0·skip0 범위이며, 공개 MCP/버전 DB 쓰기·전체 KM-01·독립 품질 수용을 뜻하지 않는다). 현재 소스 전체 검사는 단계77의4214/18skip을 별도로 따른다.
 
 | 시험 | 범위 | 결과 |
 |---|---|---|

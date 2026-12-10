@@ -21,9 +21,9 @@ func writeTestV2DB(t *testing.T, dbPath, commitSHA string, files map[string][]by
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite3", dbPath)
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
-		t.Fatalf("open sqlite3 %s: %v", dbPath, err)
+		t.Fatalf("open sqlite %s: %v", dbPath, err)
 	}
 	defer func() { _ = db.Close() }()
 
@@ -169,12 +169,12 @@ max_git_commits: 150
 }
 
 func TestBuildPlanV2(t *testing.T) {
-	// 1. Offline hash/mock mode: no vector-preflight, ckg build --v2 --with-knowledge --embedder hash.
+	// 1. Offline hash/mock mode: no vector-preflight, cks build --mode=cks --src ... --out ... --embedder=hash.
 	o := Options{
 		Engine:   "v2",
 		Src:      "/src/app",
 		Out:      "/out/v1",
-		GraphBin: "/bin/ckg",
+		CksBin:   "/bin/cks",
 		Embedder: "mock",
 	}
 	plan, err := BuildPlan(o)
@@ -186,7 +186,7 @@ func TestBuildPlanV2(t *testing.T) {
 		t.Fatalf("unexpected v2 hash plan steps: %+v", steps)
 	}
 	cmdStr := strings.Join(steps[0].Cmd, " ")
-	for _, want := range []string{"/bin/ckg build", "--v2", "--with-knowledge", "--embedder=hash", "--src /src/app", "--out /out/v1"} {
+	for _, want := range []string{"/bin/cks build", "--mode=cks", "--embedder=hash", "--src /src/app", "--out /out/v1"} {
 		if !strings.Contains(cmdStr, want) {
 			t.Errorf("v2-build cmd %q missing %q", cmdStr, want)
 		}
@@ -197,7 +197,7 @@ func TestBuildPlanV2(t *testing.T) {
 		Engine:        "v2",
 		Src:           "/src/app",
 		Out:           "/out/v2",
-		GraphBin:      "/bin/ckg",
+		CksBin:        "/bin/cks",
 		Embedder:      "ollama",
 		ModelName:     "qwen3-embedding:4b",
 		EmbedDim:      512,
@@ -214,7 +214,7 @@ func TestBuildPlanV2(t *testing.T) {
 	}
 	cmdStr = strings.Join(steps[1].Cmd, " ")
 	for _, want := range []string{
-		"--v2", "--with-knowledge", "--embedder=ollama",
+		"--mode=cks", "--embedder=ollama",
 		"--embed-model=qwen3-embedding:4b", "--embed-dim=512",
 		"--ollama-url=http://127.0.0.1:11434", "--max-git-commits=100",
 	} {
@@ -223,12 +223,12 @@ func TestBuildPlanV2(t *testing.T) {
 		}
 	}
 
-	// 3. SkipVector: omits --with-knowledge and vector-preflight.
+	// 3. SkipVector: uses --mode=ckg and omits vector-preflight and --embedder.
 	oNoVec := Options{
 		Engine:     "v2",
 		Src:        "/src/app",
 		Out:        "/out/v3",
-		GraphBin:   "/bin/ckg",
+		CksBin:     "/bin/cks",
 		SkipVector: true,
 	}
 	plan, err = BuildPlan(oNoVec)
@@ -236,16 +236,18 @@ func TestBuildPlanV2(t *testing.T) {
 		t.Fatalf("BuildPlan v2 skip-vector: %v", err)
 	}
 	steps = plan.Steps
-	if len(steps) != 2 || steps[0].ID != "v2-build" || strings.Contains(strings.Join(steps[0].Cmd, " "), "--with-knowledge") {
-		t.Fatalf("skip-vector plan should omit --with-knowledge: %+v", steps)
+	if len(steps) != 2 || steps[0].ID != "v2-build" ||
+		!strings.Contains(strings.Join(steps[0].Cmd, " "), "--mode=ckg") ||
+		strings.Contains(strings.Join(steps[0].Cmd, " "), "--embedder") {
+		t.Fatalf("skip-vector plan should use --mode=ckg without --embedder: %+v", steps)
 	}
 
-	// 4. FilelistConfig adds build-scope first.
+	// 4. FilelistConfig adds build-scope (cks filelist) first.
 	oScope := Options{
 		Engine:         "v2",
 		Src:            "/src/app",
 		Out:            "/out/v4",
-		GraphBin:       "/bin/ckg",
+		CksBin:         "/bin/cks",
 		Embedder:       "hash",
 		FilelistConfig: "/cfg/filelist.yaml",
 	}
@@ -256,6 +258,9 @@ func TestBuildPlanV2(t *testing.T) {
 	steps = plan.Steps
 	if len(steps) != 3 || steps[0].ID != "build-scope" || steps[1].ID != "v2-build" || steps[2].ID != "verify-v2" {
 		t.Fatalf("filelist plan steps mismatch: %+v", steps)
+	}
+	if !strings.Contains(strings.Join(steps[0].Cmd, " "), "/bin/cks filelist --src /src/app --config /cfg/filelist.yaml") {
+		t.Fatalf("build-scope cmd mismatch: %v", steps[0].Cmd)
 	}
 }
 

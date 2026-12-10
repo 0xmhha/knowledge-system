@@ -33,7 +33,7 @@ with tarfile.open(archive, 'r:gz') as tar:
 stage = root / Path(names[0]).parts[0]
 manifest = json.loads((stage / 'manifest.json').read_text())
 assert manifest['scope'] == 'host-preview' and manifest['third_party_license_review'] == 'pending'
-for name in ('ckg', 'ckv', 'cks'):
+for name in ('ckg', 'ckv', 'cks', 'cks-viewer'):
     binary = stage / name
     assert binary.is_file() and binary.stat().st_mode & 0o111, name
     assert hashlib.sha256(binary.read_bytes()).hexdigest() == manifest['binaries'][name]['sha256'], name
@@ -41,14 +41,16 @@ for name in ('LICENSE', 'INSTALLATION.md', 'modules.txt', 'policies/sanitization
     assert (stage / name).is_file(), name
 assert manifest['installation_guide']['source'] == 'docs/INSTALLATION.md'
 assert hashlib.sha256((stage / 'INSTALLATION.md').read_bytes()).hexdigest() == manifest['installation_guide']['sha256']
-assert (stage / 'INSTALLATION.md').read_bytes() == (Path(__import__('os').environ['KS_PACKAGE_REPO_ROOT']) / 'docs/INSTALLATION.md').read_bytes()
+repo_root = Path(__import__('os').environ['KS_PACKAGE_REPO_ROOT'])
+assert (stage / 'INSTALLATION.md').read_bytes() == (repo_root / 'docs/INSTALLATION.md').read_bytes()
+assert (stage / 'policies/sanitization_rules.yaml').read_bytes() == (repo_root / 'configs/sanitization_rules.yaml').read_bytes()
 inventory = json.loads((stage / 'third-party-licenses.json').read_text())
 assert inventory['modules'] and manifest['third_party_license_inventory']['module_count'] == len(inventory['modules'])
 assert manifest['third_party_license_inventory']['missing_license_count'] == 0
 assert all(module['license_files'] for module in inventory['modules'])
 assets = inventory['vendored_assets']
-source_assets = {'internal/graph/parse/solidity/binding', 'internal/vector/parse/solidity/binding'}
-notice_assets = {'tree-sitter-native-runtime-and-parser-notice', 'go-toolchain-runtime-and-vendor-notices'}
+source_assets = set()
+notice_assets = {'go-toolchain-runtime-and-vendor-notices'}
 names = [asset['asset'] for asset in assets]
 assert len(set(names)) == len(names) and source_assets | notice_assets <= set(names)
 assert manifest['third_party_license_inventory']['vendored_asset_count'] == len(assets)

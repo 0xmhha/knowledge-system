@@ -27,8 +27,6 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
-
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
 )
 
 func runSync(entriesDir, ckvOut, ckgOut string) error {
@@ -36,7 +34,7 @@ func runSync(entriesDir, ckvOut, ckgOut string) error {
 }
 
 func runSourceSync(entriesDir, ckvOut, ckgOut, codeRoot string) error {
-	proj, err := inventory.LoadProject(entriesDir)
+	proj, err := loadDomainProject(entriesDir)
 	if err != nil {
 		return fmt.Errorf("load project %q: %w", entriesDir, err)
 	}
@@ -89,8 +87,8 @@ type ckgFile struct {
 
 // verifiedEntries returns the project's verified entries sorted by ID for
 // deterministic output.
-func verifiedEntries(p *inventory.Project) []inventory.Entry {
-	var out []inventory.Entry
+func verifiedEntries(p *domainProject) []domainEntry {
+	var out []domainEntry
 	for _, e := range p.Entries {
 		if e.Status == "verified" {
 			out = append(out, e)
@@ -103,7 +101,7 @@ func verifiedEntries(p *inventory.Project) []inventory.Entry {
 // deriveViews is the pure derivation: verified entries → (ckv, ckg) views.
 // Deterministic for a fixed input (every list sorted + deduped). Exposed for
 // unit testing without a project dir on disk.
-func deriveViews(entries []inventory.Entry) (ckvFile, ckgFile) {
+func deriveViews(entries []domainEntry) (ckvFile, ckgFile) {
 	// ckv: group by subsystem → one category each.
 	bySub := map[string]*ckvCategory{}
 	var subOrder []string

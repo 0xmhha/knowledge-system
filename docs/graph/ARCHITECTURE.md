@@ -1,6 +1,6 @@
 # Graph architecture
 
-CKG is the graph engine in the consolidated knowledge-system module. `cmd/graph` owns the CLI, `internal/graph` implements parsing/build/storage, and `pkg/graph` exposes the contracts consumed by the other engines. Shared lexical ranking is in `pkg/bm25`.
+CKG is the graph engine mode in the consolidated knowledge-system module. `cmd/ckg` and `cmd/cks/buildcli` own the CLI, `internal/v2build` / `internal/core` / `internal/frontends` / `internal/storage/sqlite` implement parsing/build/storage, and `pkg/graph` (along with `pkg/spi` and `pkg/store/sqlite`) exposes the contracts consumed by the other layers. Shared lexical ranking is in `pkg/bm25`.
 
 ## Source to graph
 
@@ -12,11 +12,11 @@ SQLite is the default store. The PostgreSQL integration is opt-in; supported sel
 
 ## Public surfaces
 
-- `ckg build`: build or update a graph.
-- `ckg api`: HTTP graph API; `cks viewer` serves the unified dashboard.
-- `ckg mcp`: stdio graph tools, registered in [RegisterAll](../../pkg/graph/mcphandlers/registerall.go).
-- `ckg audit` and `ckg validate`: source/database parity and graph consistency.
-- `ckg eval-retrieval`, `ckg benchmark`, `ckg bench-mcp`: deterministic measurement tools; [evaluation](./EVAL.md) records their limits.
+- `ckg build`: build or update a deterministic Graph-DB (`cks build --mode=ckg`).
+- `cks viewer` / `cks-viewer`: serve the unified Pure-Go dashboard (`pkg/viewerapi`).
+- `ckg mcp`: stdio graph tools, registered in [internal/mcp/facade](../../internal/mcp/facade).
+- `cks doctor`: project/dataset parity and health inspection.
+- `go test ./eval/golden` and `go test ./internal/core/verify/...`: compiler ground-truth verification and 8-language linker-level golden gates; [evaluation](./EVAL.md) records their limits.
 
 The twelve graph MCP registrations include symbol/callers/callees/subgraph/text/context/impact/concurrency/history/evidence queries and the bounded retained Go [value/control dependence query](./VALUE-DEPENDENCIES.md), plus opt-in [Go rule candidates](./GO-RULE-CANDIDATES.md). Storage-reader validation is shared by registration; a custom integration must preserve the retrieval boundary.
 

@@ -4,7 +4,7 @@ The Transformer paper (Vaswani et al., 2017) shows its whole model in one pictur
 block, what leaves it and which operation runs inside. This page draws the CKS retrieval pipeline the same way,
 then compares the two systems: where the analogy holds, where it does not, and what is worth borrowing.
 
-The stage order is the one in `internal/system/composer/composer.go`. Constants are the defaults on main after #135
+The stage order is the one in `internal/retrieval/composer`. Constants are the defaults on main after #135
 (2026-11-04); stage names match the debug trace.
 
 ## Figure: question to evidence pack

@@ -49,7 +49,7 @@ activation receipt는 과거 전환의 증거이며 현재 모든 reader가 새 
 
 최종 공개 시험28항목은 기본33도구 호환·4도구 opt-in/schema·inspect 무변경·stale profile/source/input/model·경로 주입/타 프로젝트 거부·첫 구축/게시·replay/conflict·타 작업 조회/취소 거부·게시 후 취소·두 프로젝트 held·이전 DB 보존·stale base·두 번째 게시·실행 중 writer 충돌/취소·종료 snapshot·재연결 범위·이전/새 버전 실제 조회·다섯 연결 EOF를 확인한다. polling 횟수는 실행 시간에 따라 달라지므로 고정 시험 수와 합치지 않는다.
 
-[검증 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02-public-maintenance/manifest.json)에 원시 wire·상태 관찰·fixture DB/원문·전체 Go/race 시험 목록·build/lint 결과를 보존한다. `check-maintenance-runtime-evidence.py`와 `test_maintenance_runtime_evidence.py`는 누락·거짓 게시·취소 성공 위조·상태/원문 변조·skip 승격 등 허위 완료를 검사한다. 과거 KM-02.1 설계 packet은 변경하지 않으며 `verify_committed_maintenance_design.py`로 당시7034ce85 snapshot에서 검증한다.
+archived v1 검증 packet(`km-02-public-maintenance/manifest.json`)에 원시 wire·상태 관찰·fixture DB/원문·전체 Go/race 시험 목록·build/lint 결과를 기록했다. `check-maintenance-runtime-evidence.py`와 `test_maintenance_runtime_evidence.py`는 누락·거짓 게시·취소 성공 위조·상태/원문 변조·skip 승격 등 허위 완료를 검사한다. 과거 KM-02.1 설계 packet은 변경하지 않으며 `verify_committed_maintenance_design.py`로 당시7034ce85 snapshot에서 검증한다.
 
 ## KM-02.3 진행 중: 영속성 기반과 남은 연결
 
@@ -69,7 +69,7 @@ A 기반은 maintenance package race114개와 전체 Go3,715통과/19skip·build
 
 B의 비공개 service를 검증했다. 다음은 C/D의 commit 경계·하위 실행 소유와 E의 실제 공개 복구이며, 이 검증 전에는 공개 job_persistence를 durable로 바꾸지 않는다. KM-02.3과 KM-02.4 모두 아직 완료가 아니다.
 
-A의 [중간 검증 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02-journal-foundation/manifest.json)은 공개 기존 동작28항목을 재실행한 원시 wire와 새로운 Go/race 기록을 함께 보존한다. `check-maintenance-journal-foundation.py`와 `test_maintenance_journal_foundation.py`의13개 검사는 기존 공개 증거 보호와 함께 private 저장기 시험이 KM-02.3 전체 완료로 승격되는 것을 거부한다. 관련5패키지 race는703사례(701통과·2skip)이며 maintenance114사례를 포함하므로 두 수를 더하지 않는다.
+A의 archived v1 중간 검증 packet(`km-02-journal-foundation/manifest.json`)은 공개 기존 동작28항목을 재실행한 원시 wire와 새로운 Go/race 기록을 함께 기록했다. `check-maintenance-journal-foundation.py`와 `test_maintenance_journal_foundation.py`의13개 검사는 기존 공개 증거 보호와 함께 private 저장기 시험이 KM-02.3 전체 완료로 승격되는 것을 거부한다. 관련5패키지 race는703사례(701통과·2skip)이며 maintenance114사례를 포함하므로 두 수를 더하지 않는다.
 
 
 ### B 중간 검증: 비공개 service의 durable 접수·재조회
@@ -82,7 +82,7 @@ A의 [중간 검증 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02
 
 Go 시험은 maintenance package123개와 관련5패키지714사례(712통과·2skip)를 포함한다. 고의 graph 실패를 기존 실제 orchestration에서 실행하고, 실패 결과의 재시작 재조회·source/profile 변경 뒤 replay·취소 응답 전 기록·접수 rename 전/후 오류 시 미실행·단독 소유·불확실한 상태 응답 거부를 확인했다. 이 고의 실패 fixture는 실제 성공 DB/모델 품질 검증을 대신하지 않는다. 전체 Go는3,745사례=3,726통과+19skip이며 build/fmt/lint와 기존 공개 MCP28항목/정상 EOF5개도 통과했다.
 
-[비공개 B packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02-durable-service/manifest.json)을 `check-maintenance-durable-service-evidence.py`와 `test_maintenance_durable_service_evidence.py`로 검증한다. 과거 A는 `verify_committed_maintenance_checkpoint.py --checkpoint journal-foundation`으로fff83134 snapshot에서 별도로 검사한다.
+archived v1 비공개 B packet(`km-02-durable-service/manifest.json`)을 `check-maintenance-durable-service-evidence.py`와 `test_maintenance_durable_service_evidence.py`로 검증한다. 과거 A는 `verify_committed_maintenance_checkpoint.py --checkpoint journal-foundation`으로fff83134 snapshot에서 별도로 검사한다.
 
 
 ### C 중간 검증 완료: publication 이력과 취소 의도
@@ -98,7 +98,7 @@ service 결합 시험에는 합성 history가 포함된다. 이는 정확한 joi
 
 C의 실제 보관 held DB 검사까지 통과했다. source-bound KM-02.2 fixture의 실제 CKG/CKV SQLite·원문·hold marker를 소유한 임시 경로로 복원해 검증했으며, 새 current를 만들지 않고 held_for_review로 복구했다. 합성 history 시험과 이 실제 보관 DB 검사를 구분한다. 기존 공개 실제 구축 회귀28항목은 새 shared history의 operation ID·identity·base·receipt 시각까지 원시 자료로 대조했다.
 
-최종 C 검증은 maintenance race141개, 관련5패키지751사례(749통과·2skip), 전체 Go3,782사례(3,763통과·19skip), build/fmt/lint·문서 계약, 증거 보호14개다. [C packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02-publication-recovery/manifest.json)의 `check-maintenance-publication-evidence.py`·`test_maintenance_publication_evidence.py`는 다른 프로젝트로 재서명한 실제 history와 private/합성/공개 완료의 혼동을 거부한다.
+최종 C 검증은 maintenance race141개, 관련5패키지751사례(749통과·2skip), 전체 Go3,782사례(3,763통과·19skip), build/fmt/lint·문서 계약, 증거 보호14개다. archived v1 C packet(`km-02-publication-recovery/manifest.json`)의 `check-maintenance-publication-evidence.py`·`test_maintenance_publication_evidence.py`는 다른 프로젝트로 재서명한 실제 history와 private/합성/공개 완료의 혼동을 거부한다.
 
 다음 D는 부모 강제 종료 때 실제 하위 명령·descendant와 writer 소유를 다룬다. 부모 생존 pipe와 절대 deadline을 보는 감독 경로, 하위 실행 동안의 기존 mutation lock lease, 안전하게 결속한 staging 정리를 구현·검증한다. 종료가 확인되지 않은 pre-gate 작업은 계속 recovering으로 두며 PID만 보고 다른 프로세스를 종료하지 않는다. D/E의 실제 host 전체 검증 전까지 공개 New는 메모리 모드이고 job_persistence도 process_lifetime이다. C 중간 검증을 KM-02.3 전체 완료로 올리지 않는다.
 
@@ -111,7 +111,7 @@ C의 실제 보관 held DB 검사까지 통과했다. source-bound KM-02.2 fixtu
 
 D1의7개 시험은 argv/작업 위치/출력 보존, 실제 부모 kill 후 늦은 쓰기 차단·lease 해제, 취소, 부모 socket을 열어둔 상태의 절대 deadline, 부모 descriptor 종료 후 하위 lease 보존, freshness context의 제한 시간을 검증했다. 전체 Go3,789사례(3,770통과·19skip), 관련6패키지763사례(761통과·2skip), build/fmt/lint·문서 계약, 실제 CKS 공개28항목·EOF5개·증거 보호13개를 통과했다.
 
-[D1 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02-command-supervision/manifest.json)은 `check-maintenance-supervision-evidence.py`·`test_maintenance_supervision_evidence.py`로 검사한다. D1은 **소유한 staging의 복구 정리까지 완료했다는 뜻이 아니다**. 다음 D2에서는 candidate와 random owner token으로 결속한 staging record를 만들고, 확인된 writer quiescence 아래에서 그 임시 경로만 정리한다. 출처가 확인되지 않는 경로나 다른 작업의 자료는 제거하지 않는다. capture 안의 실패 진단과 일회용 외부 임시 공간을 구분하고 freshness 임시 출력도 같은 scratch 안에 둔다.
+archived v1 D1 packet(`km-02-command-supervision/manifest.json`)은 `check-maintenance-supervision-evidence.py`·`test_maintenance_supervision_evidence.py`로 검사한다. D1은 **소유한 staging의 복구 정리까지 완료했다는 뜻이 아니다**. 다음 D2에서는 candidate와 random owner token으로 결속한 staging record를 만들고, 확인된 writer quiescence 아래에서 그 임시 경로만 정리한다. 출처가 확인되지 않는 경로나 다른 작업의 자료는 제거하지 않는다. capture 안의 실패 진단과 일회용 외부 임시 공간을 구분하고 freshness 임시 출력도 같은 scratch 안에 둔다.
 
 D2에서는 새 protocol의 pre-gate 작업을 writer 종료·소유 scratch 정리 뒤에만 interrupted/canceled로 확정한다. E 실제 공개 재시작·rollback/read lease/GC까지 확인한 뒤 공개 durable 모드를 켠다. 과거 protocol이 없는 private record의 실행 종료를 추정하지 않는다. KM-02.3은 진행 중이며 전체 완료 수6/28을 유지한다.
 
@@ -126,7 +126,7 @@ D2에서는 새 protocol의 pre-gate 작업을 writer 종료·소유 scratch 정
 
 소유 경로 시험은 실제 프로세스를 기록/디렉터리/marker/자료 작성 경계에서 강제 종료한 뒤 정리한다. 다른 프로젝트·snapshot·dataset·operation·marker·링크·경로 이탈 자료가 보존되는지도 확인한다. 서비스 시험은 writer lock을 잡은 동안 새 v2도 recovering이며, 해제 후에만 scratch 정리와 interrupted를 확정하고 v1은 계속 보류함을 확인한다. 취소된 context가 정리를 중간 완료로 위장하지 않으며 새 복구 context로 정리할 수 있다.
 
-[정리 checkpoint packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02-owned-staging/manifest.json)은 해당 실행의 전체 Go/race·공개 실제 28항목과 결속한다. `check-maintenance-staging-evidence.py`와 `test_maintenance_staging_evidence.py`로 부분 완료의 범위와 원자료 변조를 검사한다. 공개 서비스는 아직 process-lifetime이고 E의 실제 durable 재시작·read lease/rollback/GC는 미완료다. KM-02.3 전체와 완료 수6/28은 그대로 유지한다.
+archived v1 정리 checkpoint packet(`km-02-owned-staging/manifest.json`)은 해당 실행의 전체 Go/race·공개 실제 28항목과 결속한다. `check-maintenance-staging-evidence.py`와 `test_maintenance_staging-evidence.py`로 부분 완료의 범위와 원자료 변조를 검사한다. 공개 서비스는 아직 process-lifetime이고 E의 실제 durable 재시작·read lease/rollback/GC는 미완료다. KM-02.3 전체와 완료 수6/28은 그대로 유지한다.
 
 
 ### E 실행 기준: 공개 영속 연결의 수용 조건
@@ -140,7 +140,7 @@ D2에서는 새 protocol의 pre-gate 작업을 writer 종료·소유 scratch 정
 
 정상 EOF 시험은 처음에 실패했다. 실행 중 작업이 running에서 canceled로 바로 저장하려 해 계약이 거부했고, 재시작에서 interrupted로 보였다. Close가 cancel_requested를 먼저 영속 기록한 뒤 context를 종료하도록 고쳤다. recovering/terminal 작업은 종료 시 임의로 바꾸지 않는다. 실제 재시험과 별도 Go 회귀는 canceled terminal snapshot·원래 key replay 보존을 확인했다.
 
-최종 E1은 전체 Go3,812사례(3,793통과·19skip), 관련6패키지 race786사례(784통과·2skip), build/fmt/vet/lint·문서 계약과43개 실제 host 항목을 통과했다. [E1 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02-durable-host/manifest.json)은 raw wire·실제 fixture·새 Go 결과를 보관한다. `check-maintenance-durable-host-evidence.py`와 `test_maintenance_durable_host_evidence.py`는 강제 종료/취소/EOF 증거의 누락과 E2 완료 조작을 거부한다. D2의 당시 ed74cd7f snapshot 검증은 현재 코드의 Go 결과를 대체하지 않는다.
+최종 E1은 전체 Go3,812사례(3,793통과·19skip), 관련6패키지 race786사례(784통과·2skip), build/fmt/vet/lint·문서 계약과43개 실제 host 항목을 통과했다. archived v1 E1 packet(`km-02-durable-host/manifest.json`)은 raw wire·실제 fixture·새 Go 결과를 기록했다. `check-maintenance-durable-host-evidence.py`와 `test_maintenance_durable_host_evidence.py`는 강제 종료/취소/EOF 증거의 누락과 E2 완료 조작을 거부한다. D2의 당시 ed74cd7f snapshot 검증은 현재 코드의 Go 결과를 대체하지 않는다.
 
 E2 실제 read lease/rollback/GC 통합 검증은 남아 있다. 공개 연결이 영속화되었다는 사실만으로 KM-02.3 전체를 완료 처리하지 않는다. 전체 완료 수6/28을 유지한다.
 
@@ -156,7 +156,7 @@ E1 실제 fixture를 hash로 결속해 새 소유 경로에 복원하고21항목
 
 삭제된 v3의 설정 생성기는 경로를 담은 설정을 만들 수 있지만 실제 reader 서버는 시작을 거부하고 다른 dataset으로 대체하지 않았다. 현재 v5 조회는 실제 새 retained 구현을 반환했다. v3 DB를 삭제하고 host를 재시작해도 원래 succeeded snapshot과 key replay는 같았다. 과거 receipt는 현재 reader가 그 DB를 읽는다는 증거가 아니다.
 
-[E2 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02-durable-retention/manifest.json)은 raw MCP/CLI·GC 계획/결과·삭제 후 fixture·E1 입력 hash를 보관한다. 증거 보호12개, 캐시 없는 전체 Go3,794통과·18skip, 관련 race784통과·2skip, build/fmt/lint·문서 계약을 검증했다. E1의0fa42cef source snapshot 검증과 현재 결과를 구분했다. KM-02.3 완료로 전체7/28이다. 다음은 KM-02.4이며 KM-02 전체·검색 품질·온톨로지 효과·독립 수용은 완료가 아니다.
+archived v1 E2 packet(`km-02-durable-retention/manifest.json`)은 raw MCP/CLI·GC 계획/결과·삭제 후 fixture·E1 입력 hash를 기록했다. 증거 보호12개, 캐시 없는 전체 Go3,794통과·18skip, 관련 race784통과·2skip, build/fmt/lint·문서 계약을 검증했다. E1의0fa42cef source snapshot 검증과 현재 결과를 구분했다. KM-02.3 완료로 전체7/28이다. 다음은 KM-02.4이며 KM-02 전체·검색 품질·온톨로지 효과·독립 수용은 완료가 아니다.
 
 
 ## KM-02.4 실행 계획: 공개 실패가 기존 서비스를 훼손하지 않는가
@@ -176,6 +176,6 @@ KM-02.4의 reader 실행 중 byte 대조는 원래 DB/manifest/source 파일 전
 
 실제 reader는 vector.db-shm과0byte vector.db-wal을 일시 생성했다. 원래 모든 파일의 hash는 같았고, 다른 추가 파일/비어 있지 않은 WAL은 허용하지 않았다. reader 종료 후 전체 목록과 byte도 같았다. 이후 새 요청은 정상 v4를 게시했고 기존 v3와 새 v4의 실제 좌표/원문을 분리 조회했다.5연결 중 의도한 SIGKILL1개는 -9, EOF4개는0이다.
 
-Go 구현1,253개와 E2의 모든 결속 입력은 byte 단위로 같았다. 그 조건에서 E2의 캐시 없는 전체 Go3,794통과·18skip과 관련 race784통과·2skip을 명시적으로 참조했다. 이번에는 Go 시험의 새 실행으로 세지 않았다. build/fmt/lint·문서와 증거 보호12개는 별도로 실행했다. [실패 packet](../../system/eval/knowledge-roadmap-2026-10-15/km-02-public-failures/manifest.json)이 현재 원자료와 참조 관계를 보관한다.
+Go 구현1,253개와 E2의 모든 결속 입력은 byte 단위로 같았다. 그 조건에서 E2의 캐시 없는 전체 Go3,794통과·18skip과 관련 race784통과·2skip을 명시적으로 참조했다. 이번에는 Go 시험의 새 실행으로 세지 않았다. build/fmt/lint·문서와 증거 보호12개는 별도로 실행했다. archived v1 실패 packet(`km-02-public-failures/manifest.json`)에 당시 원자료와 참조 관계가 기록됐다.
 
 KM-02의4/4를 완료해 전체8/28·기능2/7이다. 다음은 KM-03.1 매니저 패키지/등록/설치/진단/초기 구축/복구 절차다. 검색 품질·온톨로지 효과·독립 수용 완료를 뜻하지 않는다.

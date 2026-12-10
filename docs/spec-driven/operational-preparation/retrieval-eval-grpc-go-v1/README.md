@@ -4,7 +4,7 @@
 
 - `inputs/sample.json`: 받은 PR, 제외한 PR과 이유, 표본 100건, 각 PR의 기준 커밋·스냅샷·정답 범위
 - `inputs/prompts.json`: PR 번호별 한국어 질문. AI가 PR 제목과 설명만 보고 썼다. 사람의 표본 확인은 아직이다
-- `inputs/scenarios/<스냅샷>/pr-<번호>.yaml`: `cks eval` 시나리오. `expected_intent`만 쓰고 `intent`는 쓰지 않는다
+- `inputs/scenarios/<스냅샷>/pr-<번호>.yaml`: (v1 cks eval) 시나리오. `expected_intent`만 쓰고 `intent`는 쓰지 않는다
 - `manifest.json`: 위 파일과 생성 도구의 해시
 
 ## 다시 만드는 법

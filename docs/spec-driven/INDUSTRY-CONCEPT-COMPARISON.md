@@ -6,7 +6,7 @@
 
 동일 산업의 프로젝트에서 같은 질문에 해당하는 자료를 찾되 프로젝트 신원이나 구현을 합치지 않는다. 공통 개념은 자료를 나누어 검토하는 어휘다. 어떤 체인이 기능을 지원한다거나 정책이 승인됐다는 근거가 아니다. 이 문서의 정의는 제품의 비교용 정의이며 특정 체인의 사실·성능·보안성 평가가 아니다.
 
-기존 [지식 팩 계약](./DOMAIN-PACK-CONTRACT-V1.md)의 Pack/ConceptType과 정확 버전·파일 tree digest를 그대로 사용한다. [산업 팩](../../system/packs/industry-blockchain/pack.yaml)은 선택형 industry.blockchain 1.0.0이며 공통 core20 타입·기존 ontology 파일·운영 dataset을 수정하지 않는다. [질문 sidecar](../../system/packs/industry-blockchain/comparison.json)는 같은 팩 디렉터리에 있어 기존 pack digest/lock에 포함된다. 기존 knowledgepack loader가 pack.yaml을 읽고 resolver가 의존/타입/상속 참조를 검사한 뒤 새 comparison 계층이 comparison.json을 검증한다. 현재 단일 선택 팩은 의존 팩을 자동 탐색하지 않으며 누락 의존은 거부한다. 기존 팩 소비자는 sidecar의 비교 의미를 자동 활성화하지 않는다.
+기존 [지식 팩 계약](./DOMAIN-PACK-CONTRACT-V1.md)의 Pack/ConceptType과 정확 버전·파일 tree digest를 그대로 사용한다. archived v1 산업 팩(`industry-blockchain/pack.yaml`)과 질문 sidecar(`comparison.json`)는 선택형 industry.blockchain 1.0.0 설계였다(Wave 5에서 legacy `system/` 트리는 정리됨). 기존 knowledgepack loader가 pack.yaml을 읽고 resolver가 의존/타입/상속 참조를 검사한 뒤 새 comparison 계층이 comparison.json을 검증한다. 현재 단일 선택 팩은 의존 팩을 자동 탐색하지 않으며 누락 의존은 거부한다. 기존 팩 소비자는 sidecar의 비교 의미를 자동 활성화하지 않는다.
 
 concept key는 `{pack_id, version, digest, concept_id}`다. 같은 이름/버전에서 한 byte라도 바뀌면 digest가 달라진다. alias, 정의, 질문 변경도 새 pin이 필요하다. core나 코드 symbol ID를 개념 ID로 다시 정의하지 않는다. 단일 공통 개념을 선택해도 project_id/dataset_id/snapshot_id/origin/path가 다른 근거는 다른 참조로 유지한다.
 
@@ -51,7 +51,7 @@ KM-06은 명시적인 비교 project/version 집합과 concept/facets/조건/예
 
 KM-05.1 완료: 기존 knowledgepack loader를 재사용한 선택형 industry.blockchain1.0.0 팩에8개념·26비교 축을 추가했다. 한영 별칭·포함/제외·역할/버전/network/config/시점 조건, 정확 byte pin과 unknown/ambiguous 계약을29개 Go 사례로 검증했다. 단어의 exact_term 일치를 구현 매핑 승인이나 project/entity 동일성으로 해석하지 않는다. 공통 core20·운영 dataset·기본 자동 선택은 변경하지 않았다. 프로젝트 연결·비교 MCP·ontology 품질은 남는다.
 
-[동결 원자료](../../system/eval/knowledge-roadmap-2026-10-16/km-05-scheme/manifest.json)를 따른다. 전체17/28·기능4/7이다. 다음은 KM-05.2의 프로젝트별 코드·문서·설정/정책·테스트 근거 연결이다. 남은11개는 KM-05.2–4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
+archived v1 동결 원자료(`km-05-scheme/manifest.json`)를 기록했다. 전체17/28·기능4/7이다. 다음은 KM-05.2의 프로젝트별 코드·문서·설정/정책·테스트 근거 연결이다. 남은11개는 KM-05.2–4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
 
 최종 소스의 전체 Go3891실행(3873통과18skip,136패키지)과 race865실행(863통과2skip,7패키지)을 별도 순차 실행했다. 초기 lint1건의 표현을 수정하고 기존 resolver의 의존/타입/상속 검사도 연결한 뒤 전체 시험을 재실행했다. 초기 실패 로그를 보존하며 skip을 통과로 합산하지 않는다.
 
@@ -76,7 +76,7 @@ MappingReader는 기존 collection session의 명시 catalog/member/target 검�
 
 KM-05.2 완료: 명시 common concept/version/digest와 프로젝트·버전·network/config/역할/관찰 시점에 결속한 원문 연결을 구현했다. 서로 다른 이름의 같은 역할과 같은 이름의 다른 역할을3개 프로젝트의5종류 원문으로 검증하고, 동일 로컬ID를 서로 다른 scope에 보존했다. 기존 collection reader lease·target 검증과 retained evidence 정화/재검증을 재사용한다. code/document/configuration/policy/test와 원문 hash/span을 구분하며 모든 연결은 proposed다. 실제 사람 승인·그래프/벡터 검색 품질·공개 비교 MCP는 완료로 세지 않는다.
 
-비교 패키지59개(어휘29+연결30)와 최종 전체 Go3921(3903통과18skip)·race895(893통과2skip)를 검증했다. 초기 손상 fixture의 읽기 전용 권한 문제와 working-tree commit/base 검증 오류의 실패 원자료를 보존했다. 전체 소스 재검증 이후 완료로 표시한다. [동결 증거](../../system/eval/knowledge-roadmap-2026-10-16/km-05-bindings/manifest.json)를 따른다. 전체18/28·기능4/7이다. 다음은 KM-05.3의 직접 매핑 의미·검토/회수·버전/stale 정책이다. 남은10개는 KM-05.3–4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
+비교 패키지59개(어휘29+연결30)와 최종 전체 Go3921(3903통과18skip)·race895(893통과2skip)를 검증했다. 초기 손상 fixture의 읽기 전용 권한 문제와 working-tree commit/base 검증 오류의 실패 원자료를 보존했다. 전체 소스 재검증 이후 완료로 표시한다(archived v1 `km-05-bindings/manifest.json`). 전체18/28·기능4/7이다. 다음은 KM-05.3의 직접 매핑 의미·검토/회수·버전/stale 정책이다. 남은10개는 KM-05.3–4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
 
 ## KM-05.3 직접 매핑 의미와 검토/버전 계약
 
@@ -99,7 +99,7 @@ withdrawn은 그 검토자 ID의 앞선 투표만 회수한다. 다른 검토자
 
 KM-05.3 완료: exact/close/broader/narrower/related를 local→shared 직접 관계로 고정하고 entity 동일시/자동 전이를 금지했다. 정확 source/해석/팩 pin의 검토 기록, 중복 검토자 정족수·최신 판정·회수·충돌·미래 시각·stale와 과거 버전 보존을 구현했다. 공개용 reader는 보관 원문을 재확인하며 승인 기록으로 손상을 우회하지 않는다. 검토자 label은 인증된 신원이 아니고 실제 사람 승인은 생성하지 않았다. 입력 필드의 대소문자/유니코드 별칭 덮기도 재현·거부했다.
 
-비교 패키지93개(어휘29+연결30+검토34), 전체 Go3955(3937통과18skip)·race929(927통과2skip)·빌드/fmt/vet/lint·문서133개를 검증했다. 초기 필드 alias 덮기 실패 원자료를 보존하며 source payload의 UTF-8을 제한하지 않는다. [동결 증거](../../system/eval/knowledge-roadmap-2026-10-16/km-05-mapping-review/manifest.json)를 따른다. 전체19/28·기능4/7이다. 다음은 KM-05.4의 비적용/미수집/미지원·역할/산업/network/config 차이 검증이다. 남은9개는 KM-05.4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
+비교 패키지93개(어휘29+연결30+검토34), 전체 Go3955(3937통과18skip)·race929(927통과2skip)·빌드/fmt/vet/lint·문서133개를 검증했다. 초기 필드 alias 덮기 실패 원자료를 보존하며 source payload의 UTF-8을 제한하지 않는다(archived v1 `km-05-mapping-review/manifest.json`). 전체19/28·기능4/7이다. 다음은 KM-05.4의 비적용/미수집/미지원·역할/산업/network/config 차이 검증이다. 남은9개는 KM-05.4, KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
 
 ## KM-05.4 적용·지원 범위 실행 계획
 
@@ -118,6 +118,6 @@ KM-05.3 완료: exact/close/broader/narrower/related를 local→shared 직접 �
 
 KM-05.4 완료: exact/similar 후보·incomparable·not_collected·unknown·unsupported·not_applicable·conflict·unavailable을 분리했다. 다른 산업/역할·L1 consensus/L2 sequencing·network/config를 구분하고, Rust 원문 읽기와 Rust AST 미지원을 혼동하지 않는다. 비적용/미결정 선언은 source/조건/검토와 함께 처리하며 검색 무응답·거부/회수를 기능 부재로 바꾸지 않는다. schema2 선언을 digest에 포함하고 기존 schema1 식별값은 유지했다. 상충은 같은 프로젝트/조건 안에서만 판단하며 보관 손상은 결과를 폐기한다.
 
-비교117개(어휘29+연결30+검토34+적용/지원24), 전체 Go3979(3961통과18skip)·race953(951통과2skip)·빌드/fmt/vet/lint·문서133개를 검증했다. 실제 retained source와 fixture identity manifest의 library 범위이며 실제 graph/vector 색인·공개 비교 MCP·산업 사실의 독립 수용은 아니다. [동결 증거](../../system/eval/knowledge-roadmap-2026-10-16/km-05-applicability/manifest.json)를 따른다. 전체20/28·기능5/7 완료다. 다음은 KM-06.1 비교 요청·MCP 계약 설계다. 남은8개는 KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
+비교117개(어휘29+연결30+검토34+적용/지원24), 전체 Go3979(3961통과18skip)·race953(951통과2skip)·빌드/fmt/vet/lint·문서133개를 검증했다. 실제 retained source와 fixture identity manifest의 library 범위이며 실제 graph/vector 색인·공개 비교 MCP·산업 사실의 독립 수용은 아니다(archived v1 `km-05-applicability/manifest.json`). 전체20/28·기능5/7 완료다. 다음은 KM-06.1 비교 요청·MCP 계약 설계다. 남은8개는 KM-06.1–4, OE-01.1–4이며 정책 생성기 보완·운영/독립 수용9개·선택 후속12개는 별도 유지한다. 사용자가 멈추기 전까지 단계별 서명 커밋으로 계속한다.
 
 정의의 positive 역할 밖이어도 해당 facet의 명시적 비적용 선언은 근거와 함께 검토할 수 있다. 이것은 그 역할의 긍정 구현을 비교 가능하다고 만드는 예외가 아니다. schema2의 빈 연결 모음은 not_collected를 표현하며 schema1의 기존 엄격 계약은 유지한다.

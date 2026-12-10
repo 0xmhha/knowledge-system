@@ -1,3 +1,0 @@
-package nativewire
-
-func WireAlpha() {}

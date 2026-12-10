@@ -74,7 +74,7 @@ func TestAF01_PkgCannotImportInternal(t *testing.T) {
 		assertHasRule(t, rep, "AF-01")
 	})
 
-	t.Run("transitional pkg edge respects EnforceNoTransitional", func(t *testing.T) {
+	t.Run("pkg importing internal fails in both default and strict modes", func(t *testing.T) {
 		root := t.TempDir()
 		writeModuleFiles(t, root, map[string]string{
 			"go.mod":                      "module example.com/testmod\n\ngo 1.25.0\n",
@@ -85,7 +85,7 @@ func TestAF01_PkgCannotImportInternal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run default: %v", err)
 		}
-		assertNoRule(t, repDefault, "AF-01")
+		assertHasRule(t, repDefault, "AF-01")
 
 		repStrict, err := Run(Config{RootDir: root, EnforceNoTransitional: true})
 		if err != nil {
@@ -181,7 +181,7 @@ func TestAF02_StrictFiveLayerDAG(t *testing.T) {
 		})
 	}
 
-	t.Run("transitional v2build->knowledge respects EnforceNoTransitional", func(t *testing.T) {
+	t.Run("L3 v2build->knowledge passes and L2->L3 fails in default and strict modes", func(t *testing.T) {
 		root := t.TempDir()
 		writeModuleFiles(t, root, map[string]string{
 			"go.mod":                  "module example.com/testmod\n\ngo 1.25.0\n",
@@ -198,7 +198,19 @@ func TestAF02_StrictFiveLayerDAG(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run strict: %v", err)
 		}
-		assertHasRule(t, repStrict, "AF-02")
+		assertNoRule(t, repStrict, "AF-02")
+
+		badRoot := t.TempDir()
+		writeModuleFiles(t, badRoot, map[string]string{
+			"go.mod":                  "module example.com/testmod\n\ngo 1.25.0\n",
+			"internal/knowledge/k.go": "package knowledge\n",
+			"internal/core/x/x.go":    "package x\n\nimport _ \"example.com/testmod/internal/knowledge\"\n",
+		})
+		badStrict, err := Run(Config{RootDir: badRoot, EnforceNoTransitional: true})
+		if err != nil {
+			t.Fatalf("Run bad strict: %v", err)
+		}
+		assertHasRule(t, badStrict, "AF-02")
 	})
 
 	burnedDownCases := []struct {
@@ -571,6 +583,34 @@ func TestAF08_ForbiddenCGOSQLiteDrivers(t *testing.T) {
 		}
 		assertHasRule(t, rep, "AF-08")
 	})
+
+	t.Run("cmd importing go-sqlite3 and go.mod requiring CGO SQLite fail", func(t *testing.T) {
+		root := t.TempDir()
+		writeModuleFiles(t, root, map[string]string{
+			"go.mod":          "module example.com/testmod\n\ngo 1.25.0\n\nrequire github.com/mattn/go-sqlite3 v1.14.44\n",
+			"cmd/app/main.go": "package main\n\nimport _ \"github.com/mattn/go-sqlite3\"\n\nfunc main() {}\n",
+		})
+		rep, err := Run(Config{RootDir: root})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		assertHasRule(t, rep, "AF-08")
+		var sawGoMod, sawCmd bool
+		for _, v := range rep.Violations {
+			if v.RuleID != "AF-08" {
+				continue
+			}
+			if v.File == "go.mod" {
+				sawGoMod = true
+			}
+			if v.Package == "cmd/app" {
+				sawCmd = true
+			}
+		}
+		if !sawGoMod || !sawCmd {
+			t.Fatalf("expected AF-08 violations on both go.mod and cmd/app, got: %+v", rep.Violations)
+		}
+	})
 }
 
 func TestAF09_LegacyEngineIsolation(t *testing.T) {
@@ -647,12 +687,7 @@ func TestLiveRepository(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run strict on live repo: %v", err)
 	}
-	if strictRep.Passed {
-		t.Fatal("expected transitional violations when EnforceNoTransitional is true")
+	if !strictRep.Passed || len(strictRep.Violations) != 0 {
+		t.Fatalf("expected 0 violations on live repo with EnforceNoTransitional, got %d: %+v", len(strictRep.Violations), strictRep.Violations)
 	}
-	assertHasRule(t, strictRep, "AF-01")
-	assertHasRule(t, strictRep, "AF-02")
-	assertNoRule(t, strictRep, "AF-04")
-	assertHasRule(t, strictRep, "AF-06")
-	assertNoRule(t, strictRep, "AF-07")
 }

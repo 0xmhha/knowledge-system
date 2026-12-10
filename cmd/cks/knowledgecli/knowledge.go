@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/setup"
-	"github.com/0xmhha/knowledge-system/internal/system/knowledgepack"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 )
@@ -67,20 +66,20 @@ func NewCmd() *cobra.Command {
 			if err := requireRoot(); err != nil {
 				return err
 			}
-			lock, err := knowledgepack.BuildLock(root)
+			lock, err := setup.BuildKnowledgeLock(root)
 			if err != nil {
 				return err
 			}
 			status := "unlocked"
 			if _, err := os.Lstat(filepath.Join(root, ".cks", "knowledge", "knowledge.lock.json")); err == nil {
-				if _, err := knowledgepack.VerifyLock(root); err != nil {
+				if _, err := setup.VerifyKnowledgeLock(root); err != nil {
 					return err
 				}
 				status = "locked"
 			} else if !os.IsNotExist(err) {
 				return err
 			}
-			instances, err := knowledgepack.LoadProjectInstances(root)
+			instances, err := setup.LoadProjectKnowledgeInstances(root)
 			if err != nil {
 				return err
 			}
@@ -94,7 +93,7 @@ func NewCmd() *cobra.Command {
 			if err := requireRoot(); err != nil {
 				return err
 			}
-			lock, err := knowledgepack.BuildLock(root)
+			lock, err := setup.BuildKnowledgeLock(root)
 			if err != nil {
 				return err
 			}
@@ -135,7 +134,7 @@ func NewCmd() *cobra.Command {
 			if source == "" {
 				return fmt.Errorf("--source is required")
 			}
-			loaded, err := knowledgepack.LoadRegisteredPack(root, source)
+			loaded, err := setup.LoadRegisteredKnowledgePack(root, source)
 			if err != nil {
 				return err
 			}
@@ -146,31 +145,31 @@ func NewCmd() *cobra.Command {
 	var reviewVersionDir string
 	reviewCmd := &cobra.Command{Use: "review", Short: "List source-backed policy and ADR records for human review", Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			var lock knowledgepack.Lock
-			var instances knowledgepack.Instances
+			var lock setup.KnowledgeLock
+			var instances setup.KnowledgeInstances
 			var err error
 			if reviewVersionDir != "" {
-				instances, lock, err = knowledgepack.LoadRetainedProjectInstances(reviewVersionDir)
+				instances, lock, err = setup.LoadRetainedProjectKnowledgeInstances(reviewVersionDir)
 			} else {
 				if err := requireRoot(); err != nil {
 					return err
 				}
-				lock, err = knowledgepack.BuildLock(root)
+				lock, err = setup.BuildKnowledgeLock(root)
 				if err == nil {
-					instances, err = knowledgepack.LoadProjectInstances(root)
+					instances, err = setup.LoadProjectKnowledgeInstances(root)
 				}
 			}
 			if err != nil {
 				return err
 			}
 			type item struct {
-				Kind        string                  `json:"kind"`
-				ID          string                  `json:"id"`
-				Status      string                  `json:"status"`
-				SourceRef   knowledgepack.SourceRef `json:"source_ref"`
-				ReviewedBy  string                  `json:"reviewed_by,omitempty"`
-				ReviewCount int                     `json:"review_count"`
-				HoldReason  string                  `json:"hold_reason,omitempty"`
+				Kind        string                   `json:"kind"`
+				ID          string                   `json:"id"`
+				Status      string                   `json:"status"`
+				SourceRef   setup.KnowledgeSourceRef `json:"source_ref"`
+				ReviewedBy  string                   `json:"reviewed_by,omitempty"`
+				ReviewCount int                      `json:"review_count"`
+				HoldReason  string                   `json:"hold_reason,omitempty"`
 			}
 			queue := []item{}
 			reviewState := func(kind, id, status string) (string, int) {
@@ -228,7 +227,7 @@ func NewCmd() *cobra.Command {
 				(reviewDecision != "verified" && reviewDecision != "rejected") {
 				return fmt.Errorf("review record requires --version-dir, --kind, --id, --decision, --reviewer and --reason")
 			}
-			manifest, err := knowledgepack.ReadManifest(root)
+			manifest, err := setup.ReadKnowledgeManifest(root)
 			if err != nil {
 				return err
 			}
@@ -236,11 +235,11 @@ func NewCmd() *cobra.Command {
 			if err != nil || identity == nil || identity.Source.ProjectID != manifest.ProjectID {
 				return fmt.Errorf("snapshot_mismatch: review candidate project or identity differs")
 			}
-			instances, _, err := knowledgepack.LoadRetainedProjectInstances(reviewVersionDir)
+			instances, _, err := setup.LoadRetainedProjectKnowledgeInstances(reviewVersionDir)
 			if err != nil {
 				return err
 			}
-			var source knowledgepack.SourceRef
+			var source setup.KnowledgeSourceRef
 			status := ""
 			switch reviewKind {
 			case "policy":
@@ -282,11 +281,11 @@ func NewCmd() *cobra.Command {
 				return fmt.Errorf("snapshot_mismatch: live review target differs from archived candidate")
 			}
 			sum := sha256.Sum256(archived)
-			record := knowledgepack.ReviewRecord{TargetKind: reviewKind, TargetID: reviewID, TargetRef: source,
+			record := setup.KnowledgeReviewRecord{TargetKind: reviewKind, TargetID: reviewID, TargetRef: source,
 				TargetSHA256: hex.EncodeToString(sum[:]), SnapshotID: identity.Source.SnapshotID,
 				Decision: reviewDecision, Reviewer: reviewer, Reason: reviewReason,
 				ReviewedAt: time.Now().UTC().Format(time.RFC3339)}
-			if err := knowledgepack.ValidateReviewRecord(record); err != nil {
+			if err := setup.ValidateKnowledgeReviewRecord(record); err != nil {
 				return err
 			}
 			body, err := yaml.Marshal(record)

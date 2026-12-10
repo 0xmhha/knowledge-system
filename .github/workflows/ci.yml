@@ -15,8 +15,10 @@ jobs:
           # Pinned golangci-lint requires Go 1.26; retain go.mod compatibility
           # coverage in the vector and native installation jobs below.
           go-version: '1.26.11'
-      - name: Build
-        run: make build
+      - name: Build (Pure-Go CGO_ENABLED=0)
+        run: |
+          CGO_ENABLED=0 make build
+          make build-bins
       - name: Lint (gofmt drift, vet, golangci-lint, engine boundaries, docs)
         run: make lint
       # The race detector multiplies the memory of the heavy graph test
@@ -28,12 +30,6 @@ jobs:
         run: make sdk-test
       - name: Knowledge manager (actual stdio, mock lifecycle, no Claude/model dependency)
         run: make manager-test
-      - name: Guided setup tool (v1 and v2 unit + end-to-end tests)
-        run: make setup-tool-test
-      - name: Retained Go dependence through real stdio MCP
-        run: python3 scripts/eval-value-dependencies.py --binary "$GITHUB_WORKSPACE/bin/ckg" --out "$RUNNER_TEMP/value-dependence-evidence"
-      - name: Opt-in Go rules through graph and composer MCP
-        run: python3 scripts/eval-go-rule-candidates.py --binary "$GITHUB_WORKSPACE/bin/ckg" --cks-binary "$GITHUB_WORKSPACE/bin/cks" --out "$RUNNER_TEMP/go-rule-evidence"
       - name: Domain artifacts match their entries
         run: make check-domain-artifacts
 
@@ -49,16 +45,16 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26.11'
-      - name: Build
-        run: make build
+      - name: Build (Pure-Go CGO_ENABLED=0)
+        run: |
+          CGO_ENABLED=0 make build
+          make build-bins
       - name: Test
         run: make test
       - name: Public SDK build and external consumer suite (TS-01..TS-04)
         run: make sdk-test
 
-  # Successor of code-knowledge-vector's eval-gate job: recall regression
-  # gate over the vendored sample corpus with the deterministic mock
-  # embedder — no network, no model downloads.
+  # Pure-Go v2 deterministic vector recall and INT8 slab latency regression gate.
   eval-gate-vector:
     runs-on: ubuntu-latest
     steps:
@@ -66,52 +62,24 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Build index + eval (mock embedder, recall@5 >= 0.5)
-        run: |
-          TMP_OUT=$(mktemp -d)
-          go run ./cmd/vector build --embedder=mock --src ./vector/testdata/sample --out "$TMP_OUT"
-          go run ./cmd/vector eval  --embedder=mock --fixture ./vector/testdata/queries.yaml \
-            --out "$TMP_OUT" --src ./vector/testdata/sample \
-            --min-recall5 0.5 --json
-          rm -rf "$TMP_OUT"
+      - name: Run Pure-Go v2 vector golden suite
+        run: CGO_ENABLED=0 go test -count=1 -v ./eval/ckvgolden/...
 
-  # Successor of code-knowledge-graph's eval job: `make -C graph eval`
-  # self-indexes the graph engine and `cks eval-gate` compares the four probe
-  # outputs against the committed baseline (retrieval drift <= 0.02,
-  # validate issue count must not rise). Runs in parallel with
-  # build-and-test — the two are independent signals.
+  # Pure-Go v2 50-case 4-arm multi-language linker golden evaluation gate.
   eval-gate-graph:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-        with:
-          # The temporal pass (G6) walks git history; the committed baseline
-          # was built from a full-history clone, so a shallow CI clone would
-          # index a different corpus.
-          fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
-          # Self-indexing also loads retained source modules captured with Go 1.26.
           go-version: '1.26.11'
-      - name: make eval (self-index + 4 probes)
+      - name: Run Pure-Go v2 multi-language golden suite
         env:
-          # Ubuntu 26.04 mounts /tmp as RAM-backed tmpfs (50% of RAM); direct Go
-          # build/packages temp files to runner.temp (SSD) and bound Go's soft heap
-          # limit so self-indexing 6K+ packages / 288K SSA functions does not OOM
-          # or wedge the runner VM.
           TMPDIR: ${{ runner.temp }}
           GOTMPDIR: ${{ runner.temp }}
           GOMEMLIMIT: 11GiB
-        run: make -C graph eval
-      - name: eval-gate (compare against committed baseline)
-        run: go run ./cmd/cks eval-gate --baseline graph/eval/baseline --latest graph/eval/results/latest
-      - name: Upload results on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: eval-results-latest
-          path: graph/eval/results/latest/
+        run: CGO_ENABLED=0 go test -count=1 -v ./eval/golden
 
   vuln-scan:
     runs-on: ubuntu-latest

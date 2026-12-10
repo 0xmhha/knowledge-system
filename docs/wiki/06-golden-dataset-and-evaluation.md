@@ -18,7 +18,7 @@
 
 | 함정 | 왜 위험한가? | `golden-dataset-v1`의 해결책 |
 |---|---|---|
-| **1. 그래프 결함 미검출 (Garbage In, Garbage Out)** | 그래프에 엣지 누락/오연결이 있으면, 검색 알고리즘이 아무리 좋아도 오답이 나옴 | **Zero-LLM Compiler Ground Truth Gate (`ckg verify`)**: LLM을 부르기 전 `go/types`, `tsc`, `clangd` 등 컴파일러 참값으로 `missing=0`, `misresolved=0`을 먼저 통과 |
+| **1. 그래프 결함 미검출 (Garbage In, Garbage Out)** | 그래프에 엣지 누락/오연결이 있으면, 검색 알고리즘이 아무리 좋아도 오답이 나옴 | **Zero-LLM Compiler Ground Truth Gate (`internal/core/verify`)**: LLM을 부르기 전 `go/types`, `tsc`, `clangd` 등 컴파일러 참값으로 `missing=0`, `misresolved=0`을 먼저 통과 |
 | **2. 사전학습 데이터 오염 (Contamination)** | 공개 유명 오픈소스(예: `go-ethereum`, `grpc-go`)는 LLM이 이미 암기해 검색 도구가 없어도 답을 맞힘 | **완전 자체 제작된 합성 다중언어 픽스처 50건** + 비공개 스냅샷에 `change_requests.committed_at` 시간 차단(Anti-Leakage Cutoff) 적용 |
 | **3. 비결정적 LLM-as-a-Judge 노이즈** | LLM 심판이 채점하면 같은 모델도 실행마다 15~20% 변동이 생겨 알고리즘 튜닝 효과를 구별 불가 | **결정론적 기계 채점**(정답 심볼 ID 집합, 필수 엣지 집합, 실존 파일:라인 체크, tiktoken 토큰, Safety 규칙 ID) + 최종 릴리스 3회 반복 분산 보고 |
 | **4. Holdout 누수 (Overfitting)** | 실패한 테스트 케이스를 보고 가중치나 프롬프트를 고친 뒤 같은 문제로 다시 합격 판정을 내리는 자기기만 | **`dev`(11) / `tune`(18) / `holdout`(21)** 엄격 분할. `holdout` 실패 원인을 보고 코드를 고쳤다면 즉시 그 케이스를 `tune`으로 강등하고 새 `holdout` 보충 |
@@ -108,15 +108,8 @@ LLM 시스템에는 공짜 점심이 없습니다. 무조건 컨텍스트를 3�
 go test -count=1 ./internal/core/verify/...
 
 # 2. dev + tune 분할 4-Arm 자동 채점 (<30초, 알고리즘/와이어 튜닝 루프)
-cks eval golden \
-  --dataset eval/golden/golden-dataset-v1.json \
-  --fixtures eval/golden/fixtures \
-  --splits dev,tune
+go test -count=1 -v -run TestFinal50Case4ArmReleaseEval ./eval/golden
 
-# 3. 봉인 holdout 21건 최종 검증 (마일스톤 릴리스 시 3회 반복)
-cks eval golden \
-  --dataset eval/golden/golden-dataset-v1.json \
-  --fixtures eval/golden/fixtures \
-  --splits holdout \
-  --repeats 3
+# 3. 릴리스 게이트 기준선 비교 검증
+go test -count=1 ./eval/ckvgolden/...
 ```

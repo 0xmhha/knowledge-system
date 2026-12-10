@@ -7,9 +7,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/0xmhha/knowledge-system/internal/system/config"
-	cksmcp "github.com/0xmhha/knowledge-system/internal/system/mcp"
-	"github.com/0xmhha/knowledge-system/internal/system/netutil"
 	flag "github.com/spf13/pflag"
 )
 
@@ -30,7 +27,7 @@ func runPrintMCPConfig(args []string, stdout io.Writer) error {
 	if *configPath == "" {
 		return fmt.Errorf("--config is required")
 	}
-	cfg, err := config.Load(*configPath)
+	cfg, err := loadConfigFile(*configPath)
 	if err != nil {
 		return err
 	}
@@ -40,7 +37,7 @@ func runPrintMCPConfig(args []string, stdout io.Writer) error {
 		name = *nameOverride
 	}
 	if name == "" {
-		name = cksmcp.DefaultInstanceName()
+		name = defaultInstanceName()
 	}
 
 	// A single config file backs several instances via --http-addr overrides, so
@@ -51,10 +48,10 @@ func runPrintMCPConfig(args []string, stdout io.Writer) error {
 	}
 
 	var entry map[string]any
-	if *httpAddrOverride != "" || cfg.Listen.ResolvedTransport() == "http" {
+	if *httpAddrOverride != "" || cfg.Listen.resolvedTransport() == "http" {
 		entry = map[string]any{
 			"type": "http",
-			"url":  "http://" + netutil.AdvertiseHostPort(bindAddr) + "/mcp",
+			"url":  "http://" + advertiseHostPort(bindAddr) + "/mcp",
 		}
 	} else {
 		self, err := os.Executable()

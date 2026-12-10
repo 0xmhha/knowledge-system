@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Probe one MCP process before and after an external dataset swap.
+"""Probe one v2 MCP process before and after an external dataset swap.
 
 The control directory receives ready.json, then waits for a file named next.
 It writes after.json and exits. The shell can swap current between markers.
@@ -7,6 +7,7 @@ It writes after.json and exits. The shell can swap current between markers.
 
 import json
 import pathlib
+import re
 import select
 import subprocess
 import sys
@@ -40,63 +41,69 @@ def tool(proc, request_id, name, arguments):
          "params": {"name": name, "arguments": arguments}},
         request_id,
     )
-    return result.get("structuredContent") or result.get("structured_content") or result
+    if result.get("isError"):
+        raise RuntimeError(f"tool {name} failed: {result}")
+    if "structuredContent" in result and isinstance(result["structuredContent"], dict):
+        return result["structuredContent"]
+    if "structured_content" in result and isinstance(result["structured_content"], dict):
+        return result["structured_content"]
+    content = result.get("content") or []
+    if content and isinstance(content[0], dict) and "text" in content[0]:
+        return json.loads(content[0]["text"])
+    return result
 
 
-def snapshot(proc, health_id, pack_id, prompt="Where is the Alpha function implemented?"):
-    health = tool(proc, health_id, "cks.ops.health", {})
-    pack = tool(proc, pack_id, "cks.context.get_for_task",
-                {"prompt": prompt})
+def parse_workspace_ckx1(ckx1: str) -> dict:
+    out = {}
+    for line in ckx1.splitlines():
+        if "\t" in line:
+            k, v = line.split("\t", 1)
+            out[k.strip()] = v.strip()
+    m = re.search(r"\bview_gen=(\d+)", ckx1)
+    if m and "view_gen" not in out:
+        out["view_gen"] = m.group(1)
+    return out
+
+
+def snapshot(proc, ws_id, search_id, task_id, prompt="Where is the committed guide?"):
+    ws = tool(proc, ws_id, "code_workspace", {"format": "json"})
+    ws_fields = parse_workspace_ckx1(ws.get("ckx1", ""))
+    search = tool(proc, search_id, "cks.context.semantic_search", {"intent": prompt, "k": 10})
+    ctx = tool(proc, task_id, "cks.context.get_for_task_v2", {"prompt": prompt})
+    hits = search.get("hits") or []
+    citation_files = sorted({h["source_path"] for h in hits if h.get("source_path")})
+    core_files = sorted({s["FilePath"] for s in (ctx.get("core_symbols") or []) if s.get("FilePath")})
     return {
-        "commit": health["alignment"]["src_commit"],
-        "serviceable": health["serviceable"],
-        "citation_commits": sorted({c["commit_hash"] for c in pack["citations"]}),
-        "citation_files": sorted({c["file"] for c in pack["citations"]}),
-    }
-
-
-def v2_snapshot(proc, prompt, as_of, subsystem):
-    base = tool(proc, 2, "cks.context.get_for_task_v2", {"prompt": prompt})
-    knowledge = tool(proc, 3, "cks.context.get_for_task_v2", {
-        "prompt": prompt, "include_knowledge": True,
-        "knowledge_as_of": as_of, "knowledge_subsystem": subsystem,
-    })
-    assert base.get("format_version") == 2, base
-    assert knowledge.get("format_version") == 2, knowledge
-    base_citations = base.get("citations", [])
-    knowledge_citations = knowledge.get("citations", [])
-    assert knowledge_citations[:len(base_citations)] == base_citations
-    semantic = knowledge.get("semantic") or {}
-    context = semantic.get("knowledge_context") or {}
-    coding = semantic.get("coding_context") or {}
-    return {
-        "base_citation_count": len(base_citations),
-        "knowledge_citation_count": len(knowledge_citations),
-        "base_coordinates": base.get("coordinates"),
-        "knowledge_coordinates": knowledge.get("coordinates"),
-        "knowledge_state": context.get("state"),
-        "conflict_count": len(context.get("conflicts", [])),
-        "trace_link_count": len(context.get("trace_links", [])),
-        "required_behavior_count": len(coding.get("required_behavior", [])),
+        "serviceable": True,
+        "engine": ctx.get("engine", "v2"),
+        "schema_version": ctx.get("schema_version"),
+        "commit": ws_fields.get("commit_sha", ""),
+        "view_gen": int(ws_fields.get("view_gen", 0)),
+        "citation_files": sorted(set(citation_files) | set(core_files)),
+        "hit_count": len(hits),
+        "abstained": bool(ctx.get("abstained", False)),
     }
 
 
 def main():
-    binary, config = sys.argv[1:3]
+    binary, target = sys.argv[1:3]
     once = len(sys.argv) == 5 and sys.argv[3] == "--once"
-    v2_once = len(sys.argv) == 7 and sys.argv[3] == "--v2-once"
-    v2_error_once = len(sys.argv) == 6 and sys.argv[3] == "--v2-error-once"
-    if once or v2_once or v2_error_once:
+    if once:
         prompt = sys.argv[4]
         control = None
-        log_path = pathlib.Path(config).with_suffix(".mcp.log")
+        log_path = pathlib.Path(target).with_suffix(".mcp.log")
     else:
         control = pathlib.Path(sys.argv[3])
         control.mkdir(parents=True, exist_ok=True)
         log_path = control / "server.log"
+    target_path = pathlib.Path(target)
+    if target_path.is_dir() or target_path.name == "graph_v2.db":
+        cmd = [binary, "mcp", "--engine=v2", "--dataset" if target_path.is_dir() else "--v2-db", target, "--embedder=hash", "--compat-v1-tools"]
+    else:
+        cmd = [binary, "mcp", "--config", target, "--embedder=hash", "--compat-v1-tools"]
     with log_path.open("w") as log:
         proc = subprocess.Popen(
-            [binary, "mcp", "--config", config],
+            cmd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
             text=True, bufsize=1,
         )
@@ -107,23 +114,15 @@ def main():
             proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
             proc.stdin.flush()
             if once:
-                print(json.dumps(snapshot(proc, 2, 3, prompt)))
+                print(json.dumps(snapshot(proc, 2, 3, 4, prompt)))
                 return
-            if v2_once:
-                print(json.dumps(v2_snapshot(proc, prompt, sys.argv[5], sys.argv[6])))
-                return
-            if v2_error_once:
-                result = tool(proc, 2, "cks.context.get_for_task_v2", {"prompt": prompt})
-                assert result.get("code") == sys.argv[5], result
-                print(json.dumps(result))
-                return
-            (control / "ready.json").write_text(json.dumps(snapshot(proc, 2, 3)))
+            (control / "ready.json").write_text(json.dumps(snapshot(proc, 2, 3, 4)))
             deadline = time.monotonic() + 60
             while not (control / "next").exists():
                 if time.monotonic() > deadline:
                     raise TimeoutError("waiting for dataset swap")
                 time.sleep(0.1)
-            (control / "after.json").write_text(json.dumps(snapshot(proc, 4, 5)))
+            (control / "after.json").write_text(json.dumps(snapshot(proc, 5, 6, 7)))
         finally:
             proc.terminate()
             try:

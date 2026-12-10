@@ -44,8 +44,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
-	"github.com/0xmhha/knowledge-system/internal/system/knowledgepack"
+	"github.com/0xmhha/knowledge-system/internal/setup"
 )
 
 func displayOrAll(s string) string {
@@ -55,9 +54,9 @@ func displayOrAll(s string) string {
 	return s
 }
 
-func filterAndSort(p *inventory.Project, status, priority string) []inventory.Entry {
-	out := make([]inventory.Entry, 0, len(p.Entries))
-	for _, id := range p.EntryIDsSorted() {
+func filterAndSort(p *domainProject, status, priority string) []domainEntry {
+	out := make([]domainEntry, 0, len(p.Entries))
+	for _, id := range p.entryIDsSorted() {
 		e := p.Entries[id]
 		if e.Status != status {
 			continue
@@ -72,9 +71,9 @@ func filterAndSort(p *inventory.Project, status, priority string) []inventory.En
 
 // mapToCatalog matches explicitly selected, verified pack bytes. The mapping
 // remains a keyword heuristic and never decides or promotes an entry.
-func mapToCatalog(e inventory.Entry, catalogs []knowledgepack.WorksheetCatalog) (string, int) {
+func mapToCatalog(e domainEntry, catalogs []setup.WorksheetCatalog) (string, int) {
 	hay := strings.ToLower(e.Title + " " + e.Summary + " " + strings.Join(e.Invariants, " ") + " " + strings.Join(e.Pitfalls, " ") + " " + e.ID)
-	var best *knowledgepack.WorksheetRisk
+	var best *setup.WorksheetRisk
 	bestScore := 0
 	bestRoot := ""
 	for _, catalog := range catalogs {
@@ -105,7 +104,7 @@ func mapToCatalog(e inventory.Entry, catalogs []knowledgepack.WorksheetCatalog) 
 // text shares the most lowercased word tokens with the invariant text.
 // Returns "" if no anchor has any overlap, in which case the worksheet
 // shows an "implicit / structural" hint instead of a positive cite.
-func suggestedAnchor(inv string, anchors []inventory.CodeAnchor) string {
+func suggestedAnchor(inv string, anchors []domainCodeAnchor) string {
 	bestIdx, bestScore := -1, 0
 	invToks := tokenize(inv)
 	for i, a := range anchors {
@@ -179,7 +178,7 @@ var stopWord = map[string]bool{
 
 // ------------- rendering ----------------
 
-func renderHeader(w *bytes.Buffer, p *inventory.Project, status, priority string, n int, catalogs ...knowledgepack.WorksheetCatalog) {
+func renderHeader(w *bytes.Buffer, p *domainProject, status, priority string, n int, catalogs ...setup.WorksheetCatalog) {
 	fmt.Fprintf(w, "# Verification Worksheet — `%s`\n\n", p.ID)
 	fmt.Fprintf(w, "> **Generated**: %s by `cks domain worksheet`\n",
 		time.Now().UTC().Format("2006-01-02"))
@@ -222,7 +221,7 @@ func renderHeader(w *bytes.Buffer, p *inventory.Project, status, priority string
 	fmt.Fprintln(w)
 }
 
-func renderEntry(w *bytes.Buffer, p *inventory.Project, e inventory.Entry, catalogs ...knowledgepack.WorksheetCatalog) {
+func renderEntry(w *bytes.Buffer, p *domainProject, e domainEntry, catalogs ...setup.WorksheetCatalog) {
 	fmt.Fprintf(w, "### `%s` · `[%s · %s · %s · risk:%s]`\n\n",
 		e.ID, e.Priority, e.Subsystem, e.KnowledgeType, dashIfEmpty(e.RiskLevel))
 	fmt.Fprintf(w, "**Title**: %s\n", e.Title)
@@ -346,7 +345,7 @@ func renderEntry(w *bytes.Buffer, p *inventory.Project, e inventory.Entry, catal
 	fmt.Fprintln(w)
 }
 
-func renderFooter(w *bytes.Buffer, p *inventory.Project) {
+func renderFooter(w *bytes.Buffer, p *domainProject) {
 	fmt.Fprintln(w, "## Footer — post-session sync (runs once after all APPROVE entries are promoted)")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "```bash")
@@ -374,7 +373,7 @@ func dashIfEmpty(s string) string {
 	return s
 }
 
-func formatAnchor(a inventory.CodeAnchor) string {
+func formatAnchor(a domainCodeAnchor) string {
 	out := fmt.Sprintf("`%s", a.File)
 	if a.Line > 0 {
 		out = fmt.Sprintf("`%s:%d", a.File, a.Line)

@@ -33,15 +33,14 @@ top-K 코드 청크 + 인용(파일, 줄 번호)
 
 ---
 
-## 2. 측정 도구 — `ckv eval`
+## 2. 측정 도구 — `eval/ckvgolden` (v1 ckv eval 후속)
 
-```bash
-ckv eval \
-  --out=/tmp/ckv-bge \
-  --fixture=./testdata/queries.yaml \
-  --top=5 \
-  --threshold=-1 \
-  --embedder=bgeonnx
+Wave 5 Pure-Go v2에서는 `go test -count=1 -v ./eval/ckvgolden/...`가 결정론적 벡터 리콜과 INT8 slab 레이턴시 회귀를 검증한다. 과거 v1 CLI(v1 ckv eval, cmd/vector/eval.go)의 입력 지표 정의는 아래와 같다:
+
+```text
+# 역사적 v1 실행 예시: ckv eval --out=/tmp/ckv-bge --fixture=./testdata/queries.yaml --top=5 --threshold=-1 --embedder=bgeonnx
+# 현재 Pure-Go v2 회귀 게이트:
+go test -count=1 -v ./eval/ckvgolden/...
 ```
 
 ### 입력
@@ -54,7 +53,7 @@ ckv eval \
 | `--threshold` | cosine 유사도 최소 임계값. `-1`은 임계값 미적용 (모든 결과 검사) |
 | `--embedder` | 쿼리 벡터화에 쓸 임베더. **vector DB 빌드 시와 같아야** (차원 일치). default `ollama` (bge-m3) |
 
-### 추가 플래그 / 모드 (`cmd/vector/eval.go`)
+### 추가 플래그 / 모드 (역사적 v1 eval CLI)
 
 | 플래그 | 역할 |
 |---|---|
@@ -164,9 +163,9 @@ MRR = (1/N) × Σ (1 / rank_of_first_correct_hit)
 - 원인 후보: 임베더가 "관련은 있지만 정답은 아닌" 결과를 더 가깝게 평가
 - 해결: 모델 교체, re-ranking, 쿼리 전처리
 
-### 3.3 p95 latency (warm) — "응답성" (별도 벤치, `ckv eval` 미산출)
+### 3.3 p95 latency (warm) — "응답성" (별도 벤치, v1 ckv eval 미산출)
 
-> 이 지표는 `ckv eval`의 `Aggregate`에 포함되지 않는다 — 별도 쿼리 벤치로 측정.
+> 이 지표는 v1 ckv eval의 `Aggregate`에 포함되지 않았다 — `eval/ckvgolden` 또는 별도 쿼리 벤치로 측정.
 
 **정의**: 쿼리 100개를 처리하면 95개가 그 시간 이하로 끝나는 latency.
 
@@ -222,9 +221,9 @@ citation@1 = (top-1 hit AND line_range overlaps) / (top-1 hits)
 - 1.0 = 정답을 찾으면 인용 위치도 정확
 - < 1.0 = 정답 파일은 맞지만 엉뚱한 줄. 청킹 전략 검토
 
-### 3.5 build throughput (chunks/s) — "인덱싱 처리량" (`ckv build`에서 측정, `ckv eval` 미산출)
+### 3.5 build throughput (chunks/s) — "인덱싱 처리량" (`ckv build`에서 측정)
 
-> 이 지표는 `ckv eval`의 `Aggregate`에 포함되지 않는다 — `ckv build` 실행에서 측정.
+> 이 지표는 `ckv build` 실행에서 측정.
 
 **정의**: 초당 임베딩 계산 가능한 코드 청크 수.
 
@@ -301,8 +300,7 @@ throughput = total_chunks / build_duration_seconds
    - throughput ↓ → 더 큰 모델로 갔거나 배치 비효율
 ```
 
-**baseline 저장**: `ckv eval --json` (이미 제공, `cmd/vector/eval.go`) 로 machine-readable
-결과를 얻어 매 PR마다 비교 가능.
+**baseline 저장**: Pure-Go v2에서는 `go test -count=1 -v ./eval/ckvgolden/...` 및 `cks eval-gate`가 회귀 게이트를 제공한다 (v1에서는 ckv eval --json 사용).
 
 ---
 

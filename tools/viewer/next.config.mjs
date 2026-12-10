@@ -22,12 +22,12 @@ const nextConfig = {
   // The Atlas endpoints keep the paths the ported viewer already uses; they
   // don't collide with the graph app, which only calls /api/*.
   async rewrites() {
-    const atlas = process.env.ATLAS_BACKEND || 'http://localhost:8098';
+    const backend = process.env.CKS_VIEWER_BACKEND || 'http://127.0.0.1:8080';
     return [
-      { source: '/api/:path*', destination: 'http://localhost:8080/api/:path*' },
-      { source: '/query', destination: `${atlas}/query` },
-      { source: '/config', destination: `${atlas}/config` },
-      { source: '/data/:path*', destination: `${atlas}/data/:path*` },
+      { source: '/api/:path*', destination: `${backend}/api/:path*` },
+      { source: '/query', destination: `${backend}/query` },
+      { source: '/config', destination: `${backend}/config` },
+      { source: '/data/:path*', destination: `${backend}/data/:path*` },
     ];
   },
 };

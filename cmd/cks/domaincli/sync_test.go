@@ -2,8 +2,6 @@ package domaincli
 
 import (
 	"testing"
-
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
 )
 
 func TestDeriveViews_EmptyInput(t *testing.T) {
@@ -17,11 +15,11 @@ func TestDeriveViews_EmptyInput(t *testing.T) {
 }
 
 func TestDeriveViews_GroupsAndMaps(t *testing.T) {
-	entries := []inventory.Entry{
+	entries := []domainEntry{
 		{
 			ID: "E2", Subsystem: "consensus", Title: "Quorum size", Summary: "2f+1 quorum",
 			Status: "verified",
-			CodeAnchors: []inventory.CodeAnchor{
+			CodeAnchors: []domainCodeAnchor{
 				{File: "consensus/wbft/quorum.go", Symbol: "wbft.QuorumSize"},
 				{File: "consensus/wbft/quorum_test.go"},
 			},
@@ -31,7 +29,7 @@ func TestDeriveViews_GroupsAndMaps(t *testing.T) {
 		{
 			ID: "E1", Subsystem: "consensus", Title: "Finalize", Summary: "block finalize",
 			Status: "verified",
-			CodeAnchors: []inventory.CodeAnchor{
+			CodeAnchors: []domainCodeAnchor{
 				{File: "consensus/wbft/loop.go", Symbol: "wbft.loop"},
 			},
 		},

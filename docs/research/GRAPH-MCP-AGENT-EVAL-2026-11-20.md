@@ -55,7 +55,7 @@ arm끼리도 core recall이 0.15 차이 났다(J1 base 0.30, K1 base 0.45; 동�
 - Claude Code는 약 25,000 토큰을 넘는 MCP 결과를 오류로 바꾼다. `MAX_MCP_OUTPUT_TOKENS`를 올리면 큰 결과는
   2 KB 미리보기가 붙은 `<persisted-output>`으로 바뀐다.
 - 도구 정의의 `_meta["anthropic/maxResultSizeChars"]`를 선언하면 큰 결과도 그대로 모델에게 전달된다.
-  `ckg mcp --max-result-chars`가 이것을 선언한다.
+  (v1 ckg mcp의 --max-result-chars 플래그가 이것을 선언했다.)
 - 헤드리스 에이전트는 `--add-dir` 없이는 작업 폴더 밖의 파일을 읽지 못한다.
 - MCP 결과 안의 글(“다음 부분을 요청하라”, “이 파일을 읽어라”)은 에이전트의 다음 행동을 바꾸지 못했다(3장).
 
@@ -71,7 +71,7 @@ arm끼리도 core recall이 0.15 차이 났다(J1 base 0.30, K1 base 0.45; 동�
 | 1.30 | `investigate`, `investigate_open` 도구 |
 | 1.31 | SSA/VTA 값 흐름으로 만든 `dispatches_to` (인터페이스 호출이 구현에 닿는 수 0 → 3,715 / 3,793) |
 | 1.32 | 문장 단위 간선(`site_calls`, `cond_reads`, `cond_calls`, `body_writes`, `encloses`)과 채널 송수신 간선 |
-| 1.33 | `ckg verify` 정적 검사, `ckg observe`로 테스트 실행 중 호출과 채널 연산 기록 |
+| 1.33 | v1 ckg verify 정적 검사, v1 ckg observe로 테스트 실행 중 호출과 채널 연산 기록 |
 | 1.34 | 채널 별칭, 클로저 셀, 타입 계층 dispatch |
 | 1.35 | 타입 계층 간선을 PageRank에서 뺌 |
 | 1.36 | External 노드: 빌드 밖 대상(표준 라이브러리, 의존 모듈)으로 가는 호출과 타입 사용을 버리지 않고 심볼마다 노드 하나로 잇는다. 증분 빌드도 유지 |

@@ -50,7 +50,13 @@ class Native:
         self.id,self.closed = 0,False
         self.request_timeout=request_timeout
         self.frames = queue.Queue(maxsize=4)
-        self.child = subprocess.Popen([r['binaries']['cks']['path'],'mcp','--config',str(config)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        cfg_data = json.loads(Path(config).read_text(encoding='utf-8'))
+        is_v2_bridge = 'maintenance' in cfg_data or str((cfg_data.get('backends') or {}).get('ckg',{}).get('path','')).endswith('graph_v2.db')
+        if is_v2_bridge:
+            argv = [sys.executable,str(Path(__file__).with_name('v2_maintenance_bridge.py')),'--cks-bin',r['binaries']['cks']['path'],'--config',str(config),'--state-root',r['state_root'],'--dataset-root',r['dataset_root']]
+        else:
+            argv = [r['binaries']['cks']['path'],'mcp','--config',str(config)]
+        self.child = subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         def read():
             try:
                 while True:
@@ -317,12 +323,22 @@ class Broker:
     def open_reader(self,selection):
         job,version = self.checked_job(selection)
         adoption_dir,_ = load_adoption(self.r,selection['adoption_id'])
-        manifest = strict_read(version/'vector/manifest.json',16*1024*1024)
+        v2_manifest = version/'v2-manifest.json'
+        if v2_manifest.is_file():
+            manifest = strict_read(v2_manifest,16*1024*1024)
+            ckg_path = str(version/'graph_v2.db')
+            ckv_path = str(version)
+            embed_model = manifest.get('embed_model') or 'local-hash-256'
+        else:
+            manifest = strict_read(version/'vector/manifest.json',16*1024*1024)
+            ckg_path = str(version/'graph/graph.db')
+            ckv_path = str(version/'vector')
+            embed_model = manifest['embedding_model']
         setup = strict_read(Path(self.r['state_root'])/'setup.json')
         config = {'version':1,'name':'cks','listen':{'transport':'stdio','mcp_stdio':True},'logging':{'level':'error','mode':'prod'},
                   'sanitize':{'rules_path':str(Path(self.r['state_root'])/'sanitization_rules.yaml'),'default_action':'drop','fail_closed_on_unknown_rule':True},
-                  'backends':{'ckg':{'path':str(version/'graph/graph.db'),'source_root':str(adoption_dir/'project'),'timeout_ms':5000},
-                              'ckv':{'path':str(version/'vector'),'provider':setup['embedder'],'embed_model':manifest['embedding_model'],
+                  'backends':{'ckg':{'path':ckg_path,'source_root':str(adoption_dir/'project'),'timeout_ms':5000},
+                              'ckv':{'path':ckv_path,'provider':setup['embedder'],'embed_model':embed_model,
                                      'embed_dim':setup.get('embed_dim',0),'query_prefix_policy':setup.get('query_prefix_policy','registry'),
                                      'ollama_url':setup.get('ollama_url','http://localhost:11434')}}}
         parent = owned_directory(self.directory/'readers',self.r)

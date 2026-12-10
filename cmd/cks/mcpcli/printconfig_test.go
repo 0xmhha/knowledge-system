@@ -6,15 +6,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/0xmhha/knowledge-system/internal/system/config"
 )
 
-func writeCfg(t *testing.T, name string, o config.GenerateOptions) string {
+func writeCfg(t *testing.T, name string, o generateConfigOptions) string {
 	t.Helper()
-	cfg := config.Generate(o)
+	cfg := generateConfig(o)
 	path := filepath.Join(t.TempDir(), name+".yaml")
-	if err := config.Save(path, cfg); err != nil {
+	if err := saveConfig(path, cfg); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -42,7 +40,7 @@ func runPrint(t *testing.T, args ...string) map[string]any {
 }
 
 func TestPrintMCPConfig_HTTP(t *testing.T) {
-	path := writeCfg(t, "h", config.GenerateOptions{
+	path := writeCfg(t, "h", generateConfigOptions{
 		Name: "proj", DatasetDir: "/d", HTTPAddr: "127.0.0.1:8899",
 	})
 	entry := runPrint(t, "--config", path)
@@ -57,13 +55,13 @@ func TestPrintMCPConfig_HTTP(t *testing.T) {
 
 func TestPrintMCPConfig_Stdio(t *testing.T) {
 	// Generate an http config, then flip transport to stdio in the file.
-	path := writeCfg(t, "s", config.GenerateOptions{Name: "proj2", DatasetDir: "/d"})
-	cfg, err := config.Load(path)
+	path := writeCfg(t, "s", generateConfigOptions{Name: "proj2", DatasetDir: "/d"})
+	cfg, err := loadConfigFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Listen.Transport = "stdio"
-	if err := config.Save(path, cfg); err != nil {
+	if err := saveConfig(path, cfg); err != nil {
 		t.Fatal(err)
 	}
 
@@ -78,7 +76,7 @@ func TestPrintMCPConfig_Stdio(t *testing.T) {
 }
 
 func TestPrintMCPConfig_NameOverride(t *testing.T) {
-	path := writeCfg(t, "n", config.GenerateOptions{Name: "proj", DatasetDir: "/d", HTTPAddr: "127.0.0.1:9000"})
+	path := writeCfg(t, "n", generateConfigOptions{Name: "proj", DatasetDir: "/d", HTTPAddr: "127.0.0.1:9000"})
 	var buf bytes.Buffer
 	if err := runPrintMCPConfig([]string{"--config", path, "--name", "custom-key"}, &buf); err != nil {
 		t.Fatal(err)
@@ -91,13 +89,13 @@ func TestPrintMCPConfig_NameOverride(t *testing.T) {
 func TestPrintMCPConfig_HTTPAddrOverride(t *testing.T) {
 	// A stdio config + --http-addr override should emit an http URL on the
 	// overridden port (the instance was launched with --http-addr).
-	path := writeCfg(t, "o", config.GenerateOptions{Name: "proj", DatasetDir: "/d"})
-	cfg, err := config.Load(path)
+	path := writeCfg(t, "o", generateConfigOptions{Name: "proj", DatasetDir: "/d"})
+	cfg, err := loadConfigFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Listen.Transport = "stdio"
-	if err := config.Save(path, cfg); err != nil {
+	if err := saveConfig(path, cfg); err != nil {
 		t.Fatal(err)
 	}
 	entry := runPrint(t, "--config", path, "--http-addr", "127.0.0.1:9911")

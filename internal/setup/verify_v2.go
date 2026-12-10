@@ -361,7 +361,7 @@ type v2SQLiteStats struct {
 
 func inspectV2SQLite(ctx context.Context, dbPath string) (v2SQLiteStats, error) {
 	u := url.URL{Scheme: "file", Path: dbPath}
-	db, err := sql.Open("sqlite3", u.String()+"?mode=ro&_busy_timeout=5000")
+	db, err := sql.Open("sqlite", u.String()+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return v2SQLiteStats{}, fmt.Errorf("open graph_v2.db: %w", err)
 	}
@@ -441,7 +441,7 @@ func VerifyV2EngineInputs(versionDir string, captured CapturedSource) error {
 	}
 	dbPath := filepath.Join(versionDir, V2DBFilename)
 	u := url.URL{Scheme: "file", Path: dbPath}
-	db, err := sql.Open("sqlite3", u.String()+"?mode=ro&_busy_timeout=5000")
+	db, err := sql.Open("sqlite", u.String()+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return fmt.Errorf("reconcile v2 inputs: open graph_v2.db: %w", err)
 	}

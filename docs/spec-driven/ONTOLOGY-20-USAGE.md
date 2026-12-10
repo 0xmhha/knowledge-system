@@ -29,4 +29,4 @@
 
 현재 의미 투영은 core schema3과 tuple-scoped pack schema4를 지원한다. 새 기준→시험 연결은 CHECKED_BY이며 구 ACCEPTED_BY는 읽기 호환 경로로 처리한다. 연결 존재(linked), 시험 실행(tested), 사람 기준 판정(accepted)은 별개다. patch-attempt와 criterion-decision은 저장/조회·실제 검증 흐름에 구현되어 있다.
 
-온톨로지 MCP의 status/lookup/get/trace와 요청별 bounded 설명은 [현재 가이드](../../system/docs/ontology-mcp.md)를 따른다. 조회 가능한 데이터와 검색 활성 상태는 다르며 기본 검색 모드는off다. 개별 도메인 효과와 독립 품질은 [평가 상태](./EVALUATION-STATUS.md)의 한계를 따른다.
+온톨로지 MCP의 status/lookup/get/trace와 요청별 bounded 설명은 `cks ontology` / `cks mcp` 계약을 따른다(legacy v1 ontology-mcp.md는 Wave 5에서 정리됨). 조회 가능한 데이터와 검색 활성 상태는 다르며 기본 검색 모드는off다. 개별 도메인 효과와 독립 품질은 [평가 상태](./EVALUATION-STATUS.md)의 한계를 따른다.

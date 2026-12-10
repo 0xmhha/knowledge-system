@@ -67,7 +67,7 @@ func assertDurabilityCurrent(t *testing.T, dataset, want string) {
 
 func addDurabilityDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite3", path)
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func TestPromotionFlushesCandidateWALBeforePointer(t *testing.T) {
 	dataset := t.TempDir()
 	version := durableTestVersion(t, dataset, "v1")
 	path := filepath.Join(version, "graph", "graph.db")
-	db, err := sql.Open("sqlite3", path)
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +424,7 @@ func TestPromotionHandlesSidecarsRemovedByCheckpointClose(t *testing.T) {
 	}
 	// Input reconciliation opens a read-only connection after the builder exits.
 	// Its empty sidecars can disappear when promotion checkpoints/closes the DB.
-	reader, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
+	reader, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +454,7 @@ func TestPromotionRejectsBusyCheckpointAndFlushesSemanticStore(t *testing.T) {
 	if _, err := Promote(dataset, "old"); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
+	reader, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}

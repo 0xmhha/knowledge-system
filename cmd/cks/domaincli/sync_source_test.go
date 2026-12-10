@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/0xmhha/knowledge-system/internal/system/inventory"
 )
 
 func TestSourcePolicyDeclarationsAndRefusals(t *testing.T) {
@@ -44,7 +42,7 @@ func (*Other) Export(){}
 		{"wrong file declaration", "Missing", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			entries := []inventory.Entry{{ID: "p", CodeAnchors: []inventory.CodeAnchor{{File: file, Symbol: tc.symbol}}}}
+			entries := []domainEntry{{ID: "p", CodeAnchors: []domainCodeAnchor{{File: file, Symbol: tc.symbol}}}}
 			_, out := deriveViews(entries)
 			err := resolveSourcePolicies(entries, &out, root)
 			if tc.fail {
@@ -62,12 +60,12 @@ func (*Other) Export(){}
 		})
 	}
 	t.Run("unique bare receiver", func(t *testing.T) {
-		entries := []inventory.Entry{{ID: "p", CodeAnchors: []inventory.CodeAnchor{{File: file, Symbol: "Compile"}}}}
+		entries := []domainEntry{{ID: "p", CodeAnchors: []domainCodeAnchor{{File: file, Symbol: "Compile"}}}}
 		other := filepath.Join(root, "folder/one.go")
 		if err := os.WriteFile(other, []byte("package actual\ntype Only struct{}\nfunc (*Only) Queue(){}\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		entries[0].CodeAnchors[0] = inventory.CodeAnchor{File: "folder/one.go", Symbol: "Queue"}
+		entries[0].CodeAnchors[0] = domainCodeAnchor{File: "folder/one.go", Symbol: "Queue"}
 		_, out := deriveViews(entries)
 		if err := resolveSourcePolicies(entries, &out, root); err != nil {
 			t.Fatal(err)
@@ -103,15 +101,15 @@ func (*Other) Export(){}
 	})
 	for _, tc := range []struct {
 		name   string
-		anchor inventory.CodeAnchor
+		anchor domainCodeAnchor
 		fail   bool
 	}{
-		{"loc enclosing", inventory.CodeAnchor{File: file, Kind: "loc", Symbol: "Compile", EnclosingSymbol: "Compile", Line: 5}, false},
-		{"loc outside", inventory.CodeAnchor{File: file, Kind: "loc", Symbol: "Compile", EnclosingSymbol: "Compile", Line: 2}, true},
-		{"loc missing enclosing", inventory.CodeAnchor{File: file, Kind: "loc", Symbol: "Compile", Line: 5}, true},
+		{"loc enclosing", domainCodeAnchor{File: file, Kind: "loc", Symbol: "Compile", EnclosingSymbol: "Compile", Line: 5}, false},
+		{"loc outside", domainCodeAnchor{File: file, Kind: "loc", Symbol: "Compile", EnclosingSymbol: "Compile", Line: 2}, true},
+		{"loc missing enclosing", domainCodeAnchor{File: file, Kind: "loc", Symbol: "Compile", Line: 5}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			entries := []inventory.Entry{{ID: "p", CodeAnchors: []inventory.CodeAnchor{tc.anchor}}}
+			entries := []domainEntry{{ID: "p", CodeAnchors: []domainCodeAnchor{tc.anchor}}}
 			_, out := deriveViews(entries)
 			err := resolveSourcePolicies(entries, &out, root)
 			if (err != nil) != tc.fail {
