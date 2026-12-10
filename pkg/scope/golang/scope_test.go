@@ -206,4 +206,27 @@ func TestExtractor_DefaultGOPROXYOffIsolation(t *testing.T) {
 	if got := readGoProxy(map[string]string{"GOPROXY": srv.URL}); got != srv.URL {
 		t.Fatalf("subprocess go env GOPROXY = %q, want explicit override %q", got, srv.URL)
 	}
+
+	// Verify buildSubprocessEnv blocks secret leaks, GOFLAGS/GOWORK overrides,
+	// and enforces Git isolation while keeping allowlisted overrides like CGO_ENABLED=1.
+	sanitized := buildSubprocessEnv(map[string]string{
+		"CGO_ENABLED":           "1",
+		"AWS_SECRET_ACCESS_KEY": "secret-override",
+		"GOFLAGS":               "-toolexec=/tmp/evil",
+		"GOWORK":                "/tmp/evil.work",
+		"GIT_CONFIG_COUNT":      "0",
+	})
+	if _, leaked := sanitized["AWS_SECRET_ACCESS_KEY"]; leaked {
+		t.Fatalf("AWS_SECRET_ACCESS_KEY leaked into buildSubprocessEnv")
+	}
+	if sanitized["CGO_ENABLED"] != "1" {
+		t.Fatalf("CGO_ENABLED = %q, want 1", sanitized["CGO_ENABLED"])
+	}
+	if sanitized["GOFLAGS"] != "" || sanitized["GOWORK"] != "off" {
+		t.Fatalf("Go isolation overridden: GOFLAGS=%q GOWORK=%q", sanitized["GOFLAGS"], sanitized["GOWORK"])
+	}
+	if sanitized["GIT_CONFIG_NOSYSTEM"] != "1" || sanitized["GIT_CONFIG_COUNT"] != "2" ||
+		sanitized["GIT_CONFIG_KEY_0"] != "core.fsmonitor" || sanitized["GIT_CONFIG_VALUE_0"] != "false" {
+		t.Fatalf("Git isolation overridden: %+v", sanitized)
+	}
 }

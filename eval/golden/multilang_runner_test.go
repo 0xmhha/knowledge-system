@@ -9,12 +9,13 @@ import (
 
 func TestNewFullRegistryWiresAll7LanguagesAndLinkers(t *testing.T) {
 	reg := NewFullRegistry(t.TempDir())
-	for _, lang := range []string{"go", "ts", "py", "rs", "java", "c", "cpp", "proto", "sol"} {
+	defer func() { _ = reg.Close() }()
+	for _, lang := range []string{"go", "ts", "js", "py", "rs", "java", "c", "cpp", "proto", "sol"} {
 		if _, ok := reg.Frontend(lang); !ok {
 			t.Fatalf("missing frontend for language %q", lang)
 		}
 	}
-	for _, lang := range []string{"go", "ts", "py", "rs", "java", "c", "cpp"} {
+	for _, lang := range []string{"go", "ts", "js", "py", "rs", "java", "c", "cpp"} {
 		if _, ok := reg.Verifier(lang); !ok {
 			t.Fatalf("missing verifier for language %q", lang)
 		}
@@ -52,8 +53,11 @@ func TestFinal50Case4ArmReleaseEval(t *testing.T) {
 	if report.Repeats != 3 {
 		t.Fatalf("expected 3 repeats, got %d", report.Repeats)
 	}
-	if len(report.LanguageVerifiers) != 7 {
-		t.Fatalf("expected 7 language verifiers, got %d", len(report.LanguageVerifiers))
+	if len(report.LanguageVerifiers) != 8 {
+		t.Fatalf("expected 8 language verifiers, got %d", len(report.LanguageVerifiers))
+	}
+	if _, ok := report.LanguageVerifiers["js"]; !ok {
+		t.Fatal("missing js language verifier in report")
 	}
 	if report.IncrementalParity.TotalDiff != 0 {
 		t.Fatalf("GT-XL-07 CompareCold parity failed: %+v", report.IncrementalParity)

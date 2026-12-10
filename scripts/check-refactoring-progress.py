@@ -184,16 +184,23 @@ def verify_cited_paths(ledger_text, retired):
 
     Completion rows keep pointing at documents a later cleanup removed; the
     retired index says where they still are instead of rewriting the ledger."""
-    documents = retired["documents"]
+    retired_sources = {path: (retired["read_from"], digest) for path, digest in retired["documents"].items()}
+    for batch in retired.get("retired_batches", []):
+        batch_rev = batch["read_from"]
+        for path, digest in batch["documents"].items():
+            require(path not in retired_sources, f"duplicate retired path across batches: {path}")
+            retired_sources[path] = (batch_rev, digest)
+
     cited = set(LEDGER_PATH.findall(ledger_text))
     for path in sorted(cited):
-        if path in documents:
+        if path in retired_sources:
+            rev, digest = retired_sources[path]
             require(not (ROOT / path).exists(), f"retired document is back in the tree: {path}")
-            require(sha(recorded(retired["read_from"], path)) == documents[path],
+            require(sha(recorded(rev, path)) == digest,
                     f"retired document does not match its recorded SHA-256: {path}")
         else:
             require((ROOT / path).exists(), f"ledger cites a missing path: {path}")
-    require(set(documents) <= cited, "retired index lists a document the ledger does not cite")
+    require(set(retired_sources) <= cited, "retired index lists a document the ledger does not cite")
     return len(cited)
 
 

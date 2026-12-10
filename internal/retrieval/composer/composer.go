@@ -21,7 +21,9 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
+	"github.com/0xmhha/knowledge-system/pkg/ontology"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/wire"
 )
 
@@ -30,6 +32,7 @@ type Options struct {
 	ViewGen             int64
 	DefaultBudgetTokens int
 	ConfigName          string
+	Ontology            spi.OntologyStore
 }
 
 // Engine executes Single-Turn retrieval, graph walks, safety diagnostics,
@@ -37,12 +40,18 @@ type Options struct {
 type Engine struct {
 	store               *sqlite.Store
 	bridge              *vector.Bridge
+	ontology            spi.OntologyStore
 	defaultBudgetTokens int
 	forcedViewGen       int64
 	configName          string
 
 	mu    sync.RWMutex
 	cache *viewCache
+
+	ontMu            sync.RWMutex
+	ontChecked       bool
+	ontHasDomainData bool
+	ontResolver      *ontology.Resolver
 }
 
 // NewEngine constructs a Composer Engine backed by store and optional vector bridge.
@@ -55,9 +64,16 @@ func NewEngine(store *sqlite.Store, bridge *vector.Bridge, opts Options) (*Engin
 	if budget <= 0 {
 		budget = defaultBudgetTokens
 	}
+	onto := opts.Ontology
+	if onto == nil {
+		if os, ok := any(store).(spi.OntologyStore); ok {
+			onto = os
+		}
+	}
 	return &Engine{
 		store:               store,
 		bridge:              bridge,
+		ontology:            onto,
 		defaultBudgetTokens: budget,
 		forcedViewGen:       opts.ViewGen,
 		configName:          opts.ConfigName,
@@ -75,6 +91,7 @@ func (e *Engine) Refresh(ctx context.Context) error {
 	e.mu.Lock()
 	e.cache = nil
 	e.mu.Unlock()
+	e.InvalidateOntologyCache()
 	_, err := e.getCache(ctx)
 	return err
 }
@@ -188,6 +205,7 @@ type ContextResult struct {
 	Edges         []EdgeSummary      `json:"edges,omitempty"`
 	Alerts        []AlertItem        `json:"alerts,omitempty"`
 	Constraints   []ConstraintItem   `json:"constraints,omitempty"`
+	OntologyHits  []OntologyHit      `json:"ontology_hits,omitempty"`
 	RelatedTests  []wire.RelatedTest `json:"related_tests,omitempty"`
 	Unknowns      []string           `json:"unknowns,omitempty"`
 }
@@ -220,6 +238,7 @@ type LocateResult struct {
 	AbstainReason string             `json:"abstain_reason,omitempty"`
 	QueryKind     router.QueryKind   `json:"query_kind"`
 	Matches       []LocateMatch      `json:"matches,omitempty"`
+	OntologyHits  []OntologyHit      `json:"ontology_hits,omitempty"`
 	RelatedTests  []wire.RelatedTest `json:"related_tests,omitempty"`
 	UsedTokens    int                `json:"used_tokens"`
 }
@@ -428,7 +447,11 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 		Unknowns:     unknowns,
 	}
 
-	ckx1, finalCard, used := renderBudgetedCard(card, budget)
+	var extraSections []wire.Section
+	if len(recall.ontologyHits) > 0 {
+		extraSections = []wire.Section{buildOntologyWireSection(recall.ontologyHits)}
+	}
+	ckx1, finalCard, used := renderBudgetedCardWithSections(card, extraSections, budget)
 	return &ContextResult{
 		CKX1:         ckx1,
 		Card:         finalCard,
@@ -442,6 +465,7 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 		Edges:        edgeSummaries,
 		Alerts:       alerts,
 		Constraints:  constraints,
+		OntologyHits: recall.ontologyHits,
 		RelatedTests: finalCard.RelatedTests,
 		Unknowns:     finalCard.Unknowns,
 	}, nil
@@ -699,13 +723,18 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 			card.Header.Extra["total_candidates"] = strconv.Itoa(totalCandidates)
 		}
 	}
-	ckx1, finalCard, used := renderBudgetedCard(card, budget)
+	var extraSections []wire.Section
+	if len(recall.ontologyHits) > 0 {
+		extraSections = []wire.Section{buildOntologyWireSection(recall.ontologyHits)}
+	}
+	ckx1, finalCard, used := renderBudgetedCardWithSections(card, extraSections, budget)
 	return &LocateResult{
 		CKX1:         ckx1,
 		Card:         finalCard,
 		Abstained:    false,
 		QueryKind:    cls.Kind,
 		Matches:      matches,
+		OntologyHits: recall.ontologyHits,
 		RelatedTests: finalCard.RelatedTests,
 		UsedTokens:   used,
 	}, nil
@@ -1582,6 +1611,8 @@ type recallBundle struct {
 	regexMatches  []RegexMatch
 	vectorHits    []vector.VectorHit
 	hybridRes     vector.HybridSearchResult
+	ontologyHits  []OntologyHit
+	ontologyPKs   map[int64]float64
 }
 
 type recallModeOpts struct {
@@ -1783,6 +1814,24 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 					}
 				}
 			}
+		}
+	}
+
+	// Channel F: Verified Domain Ontology Expansion (0-overhead fast-path when DB has 0 domain ontology terms/assertions).
+	if !shortCircuitExact {
+		if ontRes := e.expandOntologyForQuery(ctx, query); ontRes != nil {
+			for symID, boost := range ontRes.boostBySym {
+				if sym, ok := vc.byID[symID]; ok {
+					addCandidate(sym, boost, boost, false)
+					if out.ontologyPKs == nil {
+						out.ontologyPKs = make(map[int64]float64)
+					}
+					if boost > out.ontologyPKs[sym.SymPK] {
+						out.ontologyPKs[sym.SymPK] = boost
+					}
+				}
+			}
+			out.ontologyHits = ontRes.hits
 		}
 	}
 
@@ -2740,6 +2789,9 @@ func shouldAbstain(vc *viewCache, query string, cls router.Classification, recal
 				return false
 			}
 		}
+		if len(recall.ontologyHits) > 0 && len(recall.ranked) > 0 {
+			return false
+		}
 		return true
 	}
 	return false
@@ -2808,6 +2860,9 @@ func selectCoreSymbolsWithDecoys(vc *viewCache, cls router.Classification, recal
 		}
 		if cls.NeedsSafetyCheck && len(vc.findings[sym.SymPK]) > 0 {
 			sc += 0.25
+		}
+		if b := recall.ontologyPKs[sym.SymPK]; b > 0 {
+			sc += b
 		}
 		pool = append(pool, scored{sym: sym, score: sc})
 		poolSyms = append(poolSyms, sym)

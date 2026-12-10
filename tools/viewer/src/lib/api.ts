@@ -548,10 +548,21 @@ async function concatChunks<T>(prefix: string): Promise<T[]> {
   return out;
 }
 
+let detectedModePromise: Promise<'static' | 'serve'> | null = null;
+
 export async function detectMode(): Promise<'static' | 'serve'> {
-  try {
-    const r = await fetch('./manifest.json', { cache: 'no-store' });
-    if (r.ok) return 'static';
-  } catch { /* fall through */ }
-  return 'serve';
+  if (!detectedModePromise) {
+    detectedModePromise = (async () => {
+      try {
+        const apiResp = await fetch('/api/v2/manifest', { cache: 'no-store' });
+        if (apiResp.ok) return 'serve';
+      } catch { /* fall through */ }
+      try {
+        const staticResp = await fetch('./manifest.json', { cache: 'no-store' });
+        if (staticResp.ok) return 'static';
+      } catch { /* fall through */ }
+      return 'serve';
+    })();
+  }
+  return detectedModePromise;
 }

@@ -5,12 +5,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -22,32 +20,32 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
+	"github.com/0xmhha/knowledge-system/pkg/governance"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )
 
 const (
-	defaultMaxPendingPerProposer = 20
-	defaultMaxTotalPending       = 100
-	defaultProposerName          = "agent"
+	defaultMaxPendingPerProposer = governance.MaxPerSession
+	defaultMaxTotalPending       = governance.MaxTotalPending
 )
 
 var (
 	// ErrInvalidSymbolAnchor indicates one or more symbol_ids are empty or absent from active symbols.
-	ErrInvalidSymbolAnchor = errors.New("governance: invalid or unknown symbol_id anchor")
+	ErrInvalidSymbolAnchor = governance.ErrInvalidSymbolAnchor
 	// ErrPoisoningDetected indicates the anti-poisoning / secret scanner blocked the payload.
-	ErrPoisoningDetected = errors.New("governance: poisoning, prompt injection, or secret detected")
+	ErrPoisoningDetected = governance.ErrPoisoningDetected
 	// ErrDuplicateDecision indicates an identical pending decision already exists.
-	ErrDuplicateDecision = errors.New("governance: duplicate pending decision")
+	ErrDuplicateDecision = governance.ErrDuplicateDecision
 	// ErrRateLimitExceeded indicates the proposer exceeded MaxPendingPerProposer.
-	ErrRateLimitExceeded = errors.New("governance: proposer pending decision rate limit exceeded")
+	ErrRateLimitExceeded = governance.ErrRateLimitExceeded
 	// ErrDecisionNotFound indicates no pending_decisions row exists for the given decision_id.
-	ErrDecisionNotFound = errors.New("governance: decision not found")
+	ErrDecisionNotFound = governance.ErrDecisionNotFound
 	// ErrInvalidTransition indicates an invalid lifecycle state transition for a decision.
-	ErrInvalidTransition = errors.New("governance: invalid decision status transition")
+	ErrInvalidTransition = governance.ErrInvalidTransition
 	// ErrSoakTimeNotMet indicates MinSoakSeconds has not elapsed since staging.
-	ErrSoakTimeNotMet = errors.New("governance: minimum soak time has not elapsed")
+	ErrSoakTimeNotMet = governance.ErrSoakTimeNotMet
 	// ErrInvalidInput indicates missing required arguments.
-	ErrInvalidInput = errors.New("governance: invalid input")
+	ErrInvalidInput = governance.ErrInvalidInput
 )
 
 var negativeDirectiveTokens = map[string]struct{}{
@@ -68,6 +66,7 @@ type GovernanceOptions struct {
 	MaxPendingPerProposer int
 	MaxTotalPending       int
 	MinSoakSeconds        int64
+	SessionPrincipal      string
 	NowFn                 func() int64
 }
 
@@ -75,10 +74,11 @@ type GovernanceOptions struct {
 // 4-gate anti-poisoning, semantic conflict detection, approval promotion,
 // revocation, and C3Gen-style commit rationale briefing.
 type GovernanceEngine struct {
-	store   *sqlite.Store
-	bridge  *vector.Bridge
-	opts    GovernanceOptions
-	writeMu sync.Mutex
+	store            *sqlite.Store
+	bridge           *vector.Bridge
+	opts             GovernanceOptions
+	sessionPrincipal string
+	writeMu          sync.Mutex
 }
 
 // NewGovernanceEngine constructs a GovernanceEngine backed by store and bridge.
@@ -101,10 +101,15 @@ func NewGovernanceEngine(store *sqlite.Store, bridge *vector.Bridge, opts Govern
 	if opts.NowFn == nil {
 		opts.NowFn = func() int64 { return time.Now().UTC().Unix() }
 	}
+	principal := strings.TrimSpace(opts.SessionPrincipal)
+	if principal == "" {
+		principal = newGovernanceSessionPrincipal()
+	}
 	return &GovernanceEngine{
-		store:  store,
-		bridge: bridge,
-		opts:   opts,
+		store:            store,
+		bridge:           bridge,
+		opts:             opts,
+		sessionPrincipal: principal,
 	}, nil
 }
 
@@ -113,6 +118,9 @@ func (g *GovernanceEngine) Store() *sqlite.Store { return g.store }
 
 // Bridge returns the underlying Vector-Graph bridge.
 func (g *GovernanceEngine) Bridge() *vector.Bridge { return g.bridge }
+
+// SessionPrincipal returns the server-bound session principal for this engine.
+func (g *GovernanceEngine) SessionPrincipal() string { return g.sessionPrincipal }
 
 // StageDecisionRequest captures a proposed architectural/domain decision to be
 // quarantined in pending_decisions pending human approval.
@@ -127,76 +135,35 @@ type StageDecisionRequest struct {
 	SupersedesChunkID    string   `json:"supersedes_chunk_id"`
 	SourcePath           string   `json:"source_path"`
 	CommitSHA            string   `json:"commit_sha"`
-	Proposer             string   `json:"proposer"`
+	// Principal is the server-bound session or authenticated principal used as
+	// the authoritative rate-limit bucket and audit actor. Untrusted callers MUST
+	// NOT set Principal directly.
+	Principal string `json:"principal,omitempty"`
+	// Proposer is an optional caller-supplied label stored only as
+	// non-authoritative metadata; it is NEVER used as a rate-limit bucket or
+	// authoritative audit actor.
+	Proposer string `json:"proposer,omitempty"`
 }
 
-// ConflictWarning describes an active human_verified / verified=1 constraint
-// linked to the target symbols or their 1-hop graph neighbors that may conflict
-// with a proposed change or decision.
-type ConflictWarning struct {
-	ChunkID      string   `json:"chunk_id"`
-	Title        string   `json:"title"`
-	Summary      string   `json:"summary"`
-	SourceKind   string   `json:"source_kind"`
-	AuthorType   string   `json:"author_type"`
-	Verified     bool     `json:"verified"`
-	LinkRole     string   `json:"link_role"`
-	RelationHop  string   `json:"relation_hop"` // "direct" | "caller" | "callee"
-	SymbolIDs    []string `json:"symbol_ids,omitempty"`
-	OverlapScore float64  `json:"overlap_score"`
-	ConflictHint string   `json:"conflict_hint"`
-}
+// Type aliases re-exporting Pure-Go governance DTOs for existing internal callers.
+type (
+	ConflictWarning            = governance.ConflictWarning
+	RationaleSymbolSummary     = governance.RationaleSymbolSummary
+	RationaleConstraintSummary = governance.RationaleConstraintSummary
+	RationaleRegressionSummary = governance.RationaleRegressionSummary
+	CommitRationaleBrief       = governance.CommitRationaleBrief
+)
 
 // StageDecisionResult summarizes the quarantined pending_decisions record.
 type StageDecisionResult struct {
-	DecisionID       string            `json:"decision_id"`
-	Status           string            `json:"status"`
-	ContentSHA256    string            `json:"content_sha256"`
-	ConflictWarnings []ConflictWarning `json:"conflict_warnings,omitempty"`
-	CreatedAt        int64             `json:"created_at"`
-}
-
-// RationaleSymbolSummary provides compact symbol metadata for commit rationale briefs.
-type RationaleSymbolSummary struct {
-	SymbolID      string `json:"symbol_id"`
-	QualifiedName string `json:"qualified_name"`
-	Kind          string `json:"kind"`
-	FilePath      string `json:"file_path"`
-	StartLine     int    `json:"start_line"`
-	EndLine       int    `json:"end_line"`
-}
-
-// RationaleConstraintSummary summarizes an active constraint or policy linked to
-// impacted symbols.
-type RationaleConstraintSummary struct {
-	ChunkID    string `json:"chunk_id"`
-	SourceKind string `json:"source_kind"`
-	Role       string `json:"role"`
-	Title      string `json:"title"`
-	Summary    string `json:"summary"`
-	Verified   bool   `json:"verified"`
-	AuthorType string `json:"author_type"`
-}
-
-// RationaleRegressionSummary summarizes a past regression fix or incident linked
-// to impacted symbols.
-type RationaleRegressionSummary struct {
-	ChunkID    string `json:"chunk_id"`
-	Title      string `json:"title"`
-	Summary    string `json:"summary"`
-	CommitSHA  string `json:"commit_sha,omitempty"`
-	SourcePath string `json:"source_path,omitempty"`
-}
-
-// CommitRationaleBrief provides C3Gen-style blast-radius context, active
-// constraints, past regressions, and a structured ADR/PR template.
-type CommitRationaleBrief struct {
-	ImpactedSymbols   []RationaleSymbolSummary     `json:"impacted_symbols"`
-	DirectCallers     []RationaleSymbolSummary     `json:"direct_callers"`
-	DirectCallees     []RationaleSymbolSummary     `json:"direct_callees,omitempty"`
-	ActiveConstraints []RationaleConstraintSummary `json:"active_constraints"`
-	PastRegressions   []RationaleRegressionSummary `json:"past_regressions"`
-	SuggestedTemplate string                       `json:"suggested_template"`
+	DecisionID        string            `json:"decision_id"`
+	Status            string            `json:"status"`
+	Principal         string            `json:"principal,omitempty"`
+	ProposerLabel     string            `json:"proposer_label,omitempty"`
+	ActiveInRetrieval bool              `json:"active_in_retrieval"`
+	ContentSHA256     string            `json:"content_sha256"`
+	ConflictWarnings  []ConflictWarning `json:"conflict_warnings,omitempty"`
+	CreatedAt         int64             `json:"created_at"`
 }
 
 // StageDecision enforces the 4-gate anti-poisoning & integrity pipeline and
@@ -210,35 +177,54 @@ func (g *GovernanceEngine) StageDecision(ctx context.Context, req StageDecisionR
 		return nil, err
 	}
 
+	govReq := governance.RecordRequest{
+		Title:                req.Title,
+		BodyText:             req.BodyText,
+		RationaleSlot:        req.RationaleSlot,
+		Goal:                 req.Goal,
+		Constraints:          req.Constraints,
+		AlternativesRejected: req.AlternativesRejected,
+		SymbolIDs:            req.SymbolIDs,
+		SupersedesChunkID:    req.SupersedesChunkID,
+		SourcePath:           req.SourcePath,
+		CommitSHA:            req.CommitSHA,
+		Principal:            req.Principal,
+		Proposer:             req.Proposer,
+	}
 	title := strings.TrimSpace(req.Title)
-	bodyText := composeDecisionBody(req)
+	bodyText := governance.ComposeDecisionBody(govReq)
 	if title == "" && bodyText == "" {
 		return nil, fmt.Errorf("%w: title or body_text is required", ErrInvalidInput)
 	}
 	if title == "" {
-		title = firstLineSummary(bodyText, 120)
+		title = governance.FirstLineSummary(bodyText, 120)
 	}
 	if bodyText == "" {
 		bodyText = title
 	}
 
-	proposer := strings.TrimSpace(req.Proposer)
-	if proposer == "" {
-		proposer = defaultProposerName
+	// S-06: Principal is always bound to a server/session identity; empty
+	// req.Principal falls back strictly to g.sessionPrincipal (never to
+	// untrusted req.Proposer, which is stored only as non-authoritative
+	// [proposer_label: ...] metadata).
+	principal := strings.TrimSpace(req.Principal)
+	if principal == "" {
+		principal = g.sessionPrincipal
 	}
-	rationaleSlot := resolveRationaleSlot(req)
+	proposerLabel := strings.TrimSpace(req.Proposer)
+
+	rationaleSlot := governance.ResolveRationaleSlot(govReq)
 	sourcePath := filepath.ToSlash(strings.TrimSpace(req.SourcePath))
 	commitSHA := strings.TrimSpace(req.CommitSHA)
 	supersedesID := strings.TrimSpace(req.SupersedesChunkID)
-
-	symbolIDs := dedupCleanStrings(req.SymbolIDs)
+	symbolIDs := governance.DedupCleanStrings(req.SymbolIDs)
 
 	// Gate 1: Deterministic SymbolID verification against active view_gen.
 	if _, err := g.verifySymbolIDs(symbolIDs); err != nil {
 		return nil, err
 	}
 
-	contentSHA := computeDecisionContentSHA256(title, bodyText, symbolIDs)
+	contentSHA := governance.ComputeContentSHA256(title, bodyText, symbolIDs)
 	now := g.opts.NowFn()
 
 	// Gate 2: Anti-poisoning / prompt-injection & secret scanner.
@@ -248,9 +234,12 @@ func (g *GovernanceEngine) StageDecision(ctx context.Context, req StageDecisionR
 		req.Goal,
 		req.Constraints,
 		req.AlternativesRejected,
-	); sanRes.Blocked {
-		rule := formatSanitizerRuleNames(sanRes.Findings)
-		if err := g.recordBlockedPoisoning(symbolIDs, supersedesID, sourcePath, commitSHA, proposer, contentSHA, rule, now); err != nil {
+		proposerLabel,
+		sourcePath,
+		commitSHA,
+	); sanRes.Blocked || sanRes.HasControlSpoofing {
+		rule := governance.FormatSanitizerRuleNames(sanRes.Findings)
+		if err := g.recordBlockedPoisoning(symbolIDs, supersedesID, sourcePath, commitSHA, principal, contentSHA, rule, now); err != nil {
 			return nil, fmt.Errorf("%w (%s; audit log failed: %v)", ErrPoisoningDetected, rule, err)
 		}
 		return nil, fmt.Errorf("%w: matched rule %s", ErrPoisoningDetected, rule)
@@ -274,32 +263,40 @@ func (g *GovernanceEngine) StageDecision(ctx context.Context, req StageDecisionR
 	}
 
 	// Gate 4 + atomic quarantine insert inside single serialized SQLite transaction.
-	decisionID, err := newDecisionID(contentSHA)
+	decisionID, err := governance.NewDecisionID(contentSHA)
 	if err != nil {
 		return nil, err
 	}
 
+	storedBody := bodyText
+	if proposerLabel != "" && proposerLabel != principal {
+		storedBody = bodyText + "\n\n[proposer_label: " + proposerLabel + "]"
+	}
+
 	if err := g.commitStageDecisionTx(
-		ctx, decisionID, title, bodyText, rationaleSlot,
+		ctx, decisionID, title, storedBody, rationaleSlot,
 		string(symIDsJSONBytes), supersedesID, sourcePath, commitSHA,
-		proposer, string(warningsJSONBytes), contentSHA, now,
+		principal, string(warningsJSONBytes), contentSHA, now,
 	); err != nil {
 		return nil, err
 	}
 
 	return &StageDecisionResult{
-		DecisionID:       decisionID,
-		Status:           "pending",
-		ContentSHA256:    contentSHA,
-		ConflictWarnings: warnings,
-		CreatedAt:        now,
+		DecisionID:        decisionID,
+		Status:            "pending",
+		Principal:         principal,
+		ProposerLabel:     proposerLabel,
+		ActiveInRetrieval: false,
+		ContentSHA256:     contentSHA,
+		ConflictWarnings:  warnings,
+		CreatedAt:         now,
 	}, nil
 }
 
 func (g *GovernanceEngine) commitStageDecisionTx(
 	ctx context.Context,
 	decisionID, title, bodyText, rationaleSlot, symIDsJSON,
-	supersedesID, sourcePath, commitSHA, proposer, warningsJSON, contentSHA string,
+	supersedesID, sourcePath, commitSHA, principal, warningsJSON, contentSHA string,
 	now int64,
 ) error {
 	g.writeMu.Lock()
@@ -311,7 +308,7 @@ func (g *GovernanceEngine) commitStageDecisionTx(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Gate 4: Dedup & proposer pending rate limit inside the write transaction.
+	// Gate 4: Dedup & server-bound principal pending rate limit inside the write transaction.
 	var dupCount int
 	if err := tx.QueryRow(
 		`SELECT COUNT(*) FROM pending_decisions WHERE content_sha256 = ? AND status = 'pending'`,
@@ -326,13 +323,13 @@ func (g *GovernanceEngine) commitStageDecisionTx(
 	var pendingCount int
 	if err := tx.QueryRow(
 		`SELECT COUNT(*) FROM pending_decisions WHERE proposer = ? AND status = 'pending'`,
-		proposer,
+		principal,
 	).Scan(&pendingCount); err != nil {
 		return fmt.Errorf("gate 4 rate-limit check: %w", err)
 	}
 	if pendingCount >= g.opts.MaxPendingPerProposer {
-		return fmt.Errorf("%w: proposer %q has %d pending decisions (limit %d)",
-			ErrRateLimitExceeded, proposer, pendingCount, g.opts.MaxPendingPerProposer)
+		return fmt.Errorf("%w: principal %q has %d pending decisions (limit %d)",
+			ErrRateLimitExceeded, principal, pendingCount, g.opts.MaxPendingPerProposer)
 	}
 
 	var totalPending int
@@ -352,13 +349,13 @@ func (g *GovernanceEngine) commitStageDecisionTx(
 		conflict_warnings_json, content_sha256, created_at, reviewed_at, reviewer, review_note
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, '', '')`,
 		decisionID, title, bodyText, rationaleSlot, symIDsJSON,
-		supersedesID, sourcePath, commitSHA, proposer,
+		supersedesID, sourcePath, commitSHA, principal,
 		warningsJSON, contentSHA, now,
 	); err != nil {
 		return fmt.Errorf("insert pending_decision: %w", err)
 	}
 
-	if err := insertHashedAuditLog(tx, decisionID, "staged", proposer, "staged via 4-gate guard", contentSHA, now); err != nil {
+	if err := insertHashedAuditLog(tx, decisionID, "staged", principal, "staged via 4-gate guard", contentSHA, now); err != nil {
 		return err
 	}
 
@@ -377,7 +374,7 @@ func (g *GovernanceEngine) CheckIntentConflict(ctx context.Context, symbolIDs []
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	directIDs := dedupCleanStrings(symbolIDs)
+	directIDs := governance.DedupCleanStrings(symbolIDs)
 	if len(directIDs) == 0 {
 		return nil, nil
 	}
@@ -593,15 +590,15 @@ func (g *GovernanceEngine) ApproveDecision(ctx context.Context, decisionID, appr
 	if err := json.Unmarshal([]byte(pd.SymbolIDsJSON), &symbolIDs); err != nil {
 		return nil, fmt.Errorf("decode symbol_ids_json for %q: %w", decisionID, err)
 	}
-	symbolIDs = dedupCleanStrings(symbolIDs)
+	symbolIDs = governance.DedupCleanStrings(symbolIDs)
 
 	// Defense-in-depth: re-run Gate 1 and Gate 2 before promotion.
 	vg, err := g.verifySymbolIDs(symbolIDs)
 	if err != nil {
 		return nil, err
 	}
-	if sanRes := sanitizer.Default().ScanFields(pd.Title, pd.BodyText); sanRes.Blocked {
-		rule := formatSanitizerRuleNames(sanRes.Findings)
+	if sanRes := sanitizer.Default().ScanFields(pd.Title, pd.BodyText); sanRes.Blocked || sanRes.HasControlSpoofing {
+		rule := governance.FormatSanitizerRuleNames(sanRes.Findings)
 		_ = g.recordAuditEventTx(decisionID, "blocked_poisoning", approver, "approval blocked: "+rule, pd.ContentSHA256, now)
 		return nil, fmt.Errorf("%w: matched rule %s", ErrPoisoningDetected, rule)
 	}
@@ -621,7 +618,7 @@ func (g *GovernanceEngine) ApproveDecision(ctx context.Context, decisionID, appr
 		BodyText:       pd.BodyText,
 		Verified:       true,
 		CreatedAt:      now,
-		ContextPrefix:  formatDecisionContextPrefix(decisionID, sourcePath, symbolIDs),
+		ContextPrefix:  governance.FormatDecisionContextPrefix(decisionID, sourcePath, symbolIDs),
 		SourcePath:     sourcePath,
 		CommitSHA:      pd.CommitSHA,
 		ValidFrom:      now,
@@ -660,7 +657,7 @@ func (g *GovernanceEngine) ApproveDecision(ctx context.Context, decisionID, appr
 	if len(chunk.VecF32) > 0 {
 		chunk.VecInt8, chunk.VecScale = vector.QuantizeInt8(chunk.VecF32)
 	}
-	chunk.SearchTokens = dedupJoinedTokens(bm25.Tokenize(chunk.Title + " " + chunk.ContextPrefix + " " + chunk.BodyText))
+	chunk.SearchTokens = governance.DedupJoinedTokens(bm25.Tokenize(chunk.Title + " " + chunk.ContextPrefix + " " + chunk.BodyText))
 
 	if err := g.commitApproveDecisionTx(ctx, pd, chunk, links, approver, reviewNote, now); err != nil {
 		return nil, err
@@ -764,7 +761,7 @@ func (g *GovernanceEngine) commitApproveDecisionTx(
 		vec_int8         = excluded.vec_int8,
 		vec_scale        = excluded.vec_scale`,
 		chunk.ChunkID, chunk.SourceKind, chunk.Language, chunk.Title, chunk.BodyText,
-		verified, chunk.CreatedAt, chunk.EmbedModel, chunk.Dims, encodeFloat32sLE(chunk.VecF32),
+		verified, chunk.CreatedAt, chunk.EmbedModel, chunk.Dims, governance.EncodeFloat32sLE(chunk.VecF32),
 		chunk.ContextPrefix, chunk.SearchTokens, chunk.SourcePath,
 		chunk.CommitSHA, prNum, chunk.ValidFrom, validUntil, supersededBy, chunk.RecordedAt,
 		chunk.AuthorType, chunk.RationaleSlot, chunk.LinkedCodeHash, chunk.DriftStatus, vecInt8Blob, float64(chunk.VecScale),
@@ -898,7 +895,6 @@ func (g *GovernanceEngine) commitRevokeDecisionTx(decisionID, actor, reason stri
 		return fmt.Errorf("%w: cannot revoke decision in status %q", ErrInvalidTransition, pd.Status)
 	}
 
-	// (a) Verify status == 'approved' and atomically transition to 'revoked'.
 	res, err := tx.Exec(`UPDATE pending_decisions
 		SET status = 'revoked', reviewed_at = ?, reviewer = ?, review_note = ?
 		WHERE decision_id = ? AND status = 'approved'`,
@@ -915,8 +911,6 @@ func (g *GovernanceEngine) commitRevokeDecisionTx(decisionID, actor, reason stri
 		return fmt.Errorf("%w: decision %q is no longer approved", ErrInvalidTransition, decisionID)
 	}
 
-	// (b) Restore any chunks superseded by this decision before deleting it,
-	// then delete from vector_chunks_fts, chunk_symbol_links, and vector_chunks.
 	chunkID := "decision:" + decisionID
 	if _, err := tx.Exec(`UPDATE vector_chunks
 		SET valid_until = NULL, superseded_by = NULL, drift_status = 'fresh'
@@ -933,7 +927,6 @@ func (g *GovernanceEngine) commitRevokeDecisionTx(decisionID, actor, reason stri
 		return fmt.Errorf("delete vector_chunk %q: %w", chunkID, err)
 	}
 
-	// (c) Insert 'revoked' into decision_audit_log.
 	if err := insertHashedAuditLog(tx, decisionID, "revoked", actor, reason, pd.ContentSHA256, now); err != nil {
 		return err
 	}
@@ -984,64 +977,9 @@ func (g *GovernanceEngine) ListAuditLog(decisionID string, limit int) ([]model.D
 	return out, nil
 }
 
-// VerifyAuditChain walks decision_audit_log in insertion order and verifies
-// the cryptographic hash chain (prev_hash, payload_sha256, entry_hash).
-// Legacy pre-v2.6 rows with empty hash fields prior to the first chained entry
-// are skipped.
+// VerifyAuditChain delegates cryptographic hash-chain verification to the store.
 func (g *GovernanceEngine) VerifyAuditChain() error {
-	rows, err := g.store.DB().Query(`SELECT
-		audit_id, decision_id, action, actor, reason, content_sha256, created_at,
-		prev_hash, entry_hash, payload_sha256
-		FROM decision_audit_log
-		ORDER BY audit_id ASC`)
-	if err != nil {
-		return fmt.Errorf("query decision_audit_log for chain verification: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	expectedPrev := "genesis"
-	seenHashed := false
-	for rows.Next() {
-		var (
-			auditID       int64
-			decisionID    string
-			action        string
-			actor         string
-			reason        string
-			contentSHA256 string
-			createdAt     int64
-			prevHash      string
-			entryHash     string
-			payloadSHA    string
-		)
-		if err := rows.Scan(
-			&auditID, &decisionID, &action, &actor, &reason, &contentSHA256, &createdAt,
-			&prevHash, &entryHash, &payloadSHA,
-		); err != nil {
-			return fmt.Errorf("scan decision_audit_log row: %w", err)
-		}
-		if !seenHashed && entryHash == "" && prevHash == "" && payloadSHA == "" {
-			continue
-		}
-		seenHashed = true
-		if prevHash != expectedPrev {
-			return fmt.Errorf("governance: audit chain broken at audit_id %d: prev_hash %q != expected %q",
-				auditID, prevHash, expectedPrev)
-		}
-		wantPayload := computeAuditPayloadSHA256(reason, contentSHA256)
-		if payloadSHA != wantPayload {
-			return fmt.Errorf("governance: audit payload tamper detected at audit_id %d: payload_sha256 mismatch", auditID)
-		}
-		wantEntry := computeAuditEntryHash(prevHash, decisionID, action, actor, createdAt, payloadSHA)
-		if entryHash != wantEntry {
-			return fmt.Errorf("governance: audit entry tamper detected at audit_id %d: entry_hash mismatch", auditID)
-		}
-		expectedPrev = entryHash
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate decision_audit_log for chain verification: %w", err)
-	}
-	return nil
+	return g.store.VerifyAuditChain()
 }
 
 // PrepareCommitRationale gathers impacted symbols, 1-hop callers/callees blast
@@ -1060,7 +998,7 @@ func (g *GovernanceEngine) PrepareCommitRationale(ctx context.Context, symbolIDs
 		return nil, err
 	}
 
-	targetIDs := dedupCleanStrings(symbolIDs)
+	targetIDs := governance.DedupCleanStrings(symbolIDs)
 	if len(targetIDs) == 0 && len(changedFiles) > 0 {
 		for _, cf := range changedFiles {
 			norm := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(cf), "./"))
@@ -1078,7 +1016,7 @@ func (g *GovernanceEngine) PrepareCommitRationale(ctx context.Context, symbolIDs
 				targetIDs = append(targetIDs, sym.SymbolID)
 			}
 		}
-		targetIDs = dedupCleanStrings(targetIDs)
+		targetIDs = governance.DedupCleanStrings(targetIDs)
 	}
 
 	brief := &CommitRationaleBrief{
@@ -1218,10 +1156,10 @@ func (g *GovernanceEngine) verifySymbolIDs(symbolIDs []string) (int64, error) {
 
 func (g *GovernanceEngine) recordBlockedPoisoning(
 	symbolIDs []string,
-	supersedesID, sourcePath, commitSHA, proposer, contentSHA, rule string,
+	supersedesID, sourcePath, commitSHA, principal, contentSHA, rule string,
 	now int64,
 ) error {
-	decisionID, err := newDecisionID(contentSHA)
+	decisionID, err := governance.NewDecisionID(contentSHA)
 	if err != nil {
 		return err
 	}
@@ -1242,12 +1180,12 @@ func (g *GovernanceEngine) recordBlockedPoisoning(
 		conflict_warnings_json, content_sha256, created_at, reviewed_at, reviewer, review_note
 	) VALUES (?, ?, '[REDACTED_BLOCKED_PAYLOAD]', 'constraint', ?, ?, ?, ?, ?, 'rejected', '[]', ?, ?, ?, 'anti_poisoning_gate', ?)`,
 		decisionID, "BLOCKED: "+rule, string(symJSON),
-		supersedesID, sourcePath, commitSHA, proposer,
+		supersedesID, sourcePath, commitSHA, principal,
 		contentSHA, now, now, "blocked by Gate 2: "+rule,
 	); err != nil {
 		return err
 	}
-	if err := insertHashedAuditLog(tx, decisionID, "blocked_poisoning", proposer, "matched rule "+rule, contentSHA, now); err != nil {
+	if err := insertHashedAuditLog(tx, decisionID, "blocked_poisoning", principal, "matched rule "+rule, contentSHA, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1373,112 +1311,16 @@ func scanPendingDecision(sc interface{ Scan(dest ...any) error }) (model.Pending
 	return pd, nil
 }
 
-func formatSanitizerRuleNames(findings []sanitizer.Finding) string {
-	if len(findings) == 0 {
-		return "unknown"
-	}
-	seen := make(map[string]struct{}, len(findings))
-	names := make([]string, 0, len(findings))
-	for _, f := range findings {
-		name := f.Rule
-		if f.ViaEncoding != "" {
-			name += "(" + f.ViaEncoding + ")"
-		}
-		if _, ok := seen[name]; ok {
-			continue
-		}
-		seen[name] = struct{}{}
-		names = append(names, name)
-	}
-	return strings.Join(names, ", ")
+func dedupJoinedTokens(tokens []string) string {
+	return governance.DedupJoinedTokens(tokens)
 }
 
-func composeDecisionBody(req StageDecisionRequest) string {
-	var sections []string
-	if b := strings.TrimSpace(req.BodyText); b != "" {
-		sections = append(sections, b)
+func newGovernanceSessionPrincipal() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("session-%d", time.Now().UTC().UnixNano())
 	}
-	if g := strings.TrimSpace(req.Goal); g != "" {
-		sections = append(sections, "Goal: "+g)
-	}
-	if c := strings.TrimSpace(req.Constraints); c != "" {
-		sections = append(sections, "Constraints: "+c)
-	}
-	if a := strings.TrimSpace(req.AlternativesRejected); a != "" {
-		sections = append(sections, "Alternatives Rejected: "+a)
-	}
-	return strings.Join(sections, "\n\n")
-}
-
-func resolveRationaleSlot(req StageDecisionRequest) string {
-	slot := strings.ToLower(strings.TrimSpace(req.RationaleSlot))
-	switch slot {
-	case "goal", "constraint", "alternative", "incident", "business_rule", "summary":
-		return slot
-	}
-	if strings.TrimSpace(req.Constraints) != "" {
-		return "constraint"
-	}
-	if strings.TrimSpace(req.Goal) != "" {
-		return "goal"
-	}
-	if strings.TrimSpace(req.AlternativesRejected) != "" {
-		return "alternative"
-	}
-	return "constraint"
-}
-
-func computeDecisionContentSHA256(title, body string, symbolIDs []string) string {
-	sorted := append([]string(nil), symbolIDs...)
-	sort.Strings(sorted)
-	payload := title + "\n" + body + "\n" + strings.Join(sorted, ",")
-	sum := sha256.Sum256([]byte(payload))
-	return hex.EncodeToString(sum[:])
-}
-
-func newDecisionID(contentSHA string) (string, error) {
-	var nonce [4]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return "", fmt.Errorf("generate decision_id nonce: %w", err)
-	}
-	prefix := contentSHA
-	if len(prefix) > 12 {
-		prefix = prefix[:12]
-	}
-	return "dec-" + prefix + "-" + hex.EncodeToString(nonce[:]), nil
-}
-
-func dedupCleanStrings(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		trimmed := strings.TrimSpace(s)
-		if trimmed == "" {
-			continue
-		}
-		if _, ok := seen[trimmed]; ok {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		out = append(out, trimmed)
-	}
-	return out
-}
-
-func firstLineSummary(s string, maxLen int) string {
-	for _, line := range strings.Split(s, "\n") {
-		t := strings.TrimSpace(line)
-		if t != "" {
-			if maxLen > 0 && len(t) > maxLen {
-				return strings.TrimSpace(t[:maxLen-3]) + "..."
-			}
-			return t
-		}
-	}
-	return ""
+	return "session-" + hex.EncodeToString(b[:])
 }
 
 func compactConflictSummary(title, body string, maxLen int) string {
@@ -1496,21 +1338,6 @@ func compactConflictSummary(title, body string, maxLen int) string {
 		return strings.TrimSpace(s[:maxLen-3]) + "..."
 	}
 	return s
-}
-
-func formatDecisionContextPrefix(decisionID, sourcePath string, symbolIDs []string) string {
-	parts := []string{"decision: " + decisionID}
-	if sourcePath != "" {
-		parts = append(parts, "path: "+sourcePath)
-	}
-	if len(symbolIDs) > 0 {
-		limit := len(symbolIDs)
-		if limit > 6 {
-			limit = 6
-		}
-		parts = append(parts, "symbols: "+strings.Join(symbolIDs[:limit], ", "))
-	}
-	return strings.Join(parts, " | ")
 }
 
 func tokenSet(text string) map[string]struct{} {
@@ -1632,31 +1459,4 @@ func renderSuggestedRationaleTemplate(brief *CommitRationaleBrief) string {
 	}
 	b.WriteString("- **Alternatives Rejected**: <rejected approaches and trade-offs>\n")
 	return b.String()
-}
-
-func encodeFloat32sLE(vals []float32) []byte {
-	if len(vals) == 0 {
-		return []byte{}
-	}
-	buf := make([]byte, len(vals)*4)
-	for i, v := range vals {
-		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
-	}
-	return buf
-}
-
-func dedupJoinedTokens(tokens []string) string {
-	if len(tokens) == 0 {
-		return ""
-	}
-	seen := make(map[string]struct{}, len(tokens))
-	out := make([]string, 0, len(tokens))
-	for _, t := range tokens {
-		if _, ok := seen[t]; ok {
-			continue
-		}
-		seen[t] = struct{}{}
-		out = append(out, t)
-	}
-	return strings.Join(out, " ")
 }

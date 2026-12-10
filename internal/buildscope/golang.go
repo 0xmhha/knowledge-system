@@ -14,7 +14,47 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
+
+var goAllowedEnvKeys = append(
+	execguard.DefaultAllowedEnvKeys(),
+	"HOME",
+	"XDG_CACHE_HOME",
+	"GOPATH",
+	"GOMODCACHE",
+	"GOCACHE",
+	"GOROOT",
+	"GOTOOLCHAIN",
+	"GOPROXY",
+	"GONOPROXY",
+	"GOSUMDB",
+	"GONOSUMDB",
+	"GOPRIVATE",
+	"GOENV",
+	"CGO_ENABLED",
+	"GOOS",
+	"GOARCH",
+	"GOARM",
+	"GOAMD64",
+	"CC",
+	"CXX",
+)
+
+var goAllowedEnvKeySet = func() map[string]bool {
+	m := make(map[string]bool, len(goAllowedEnvKeys))
+	for _, k := range goAllowedEnvKeys {
+		m[k] = true
+	}
+	return m
+}()
+
+var goRunner = &execguard.Runner{
+	DefaultTimeout: execguard.DefaultTimeout,
+	MaxOutputBytes: 64 * 1024 * 1024,
+	AllowedEnvKeys: goAllowedEnvKeys,
+}
 
 // GoConfig is one Go build configuration.
 type GoConfig struct {
@@ -256,11 +296,10 @@ func outsideModule(m *goListModule) Module {
 	return mod
 }
 
-// goEnv is the environment of every go command: the caller's, with the
-// configuration's platform, and no workspace file so only the main module's
-// go.mod decides the build.
+// goEnv is the explicit Go environment override list for a build configuration:
+// no workspace file so only the main module's go.mod decides the build.
 func goEnv(cfg GoConfig) []string {
-	env := append(os.Environ(), "GOWORK=off")
+	env := []string{"GOWORK=off"}
 	if cfg.GOOS != "" {
 		env = append(env, "GOOS="+cfg.GOOS)
 	}
@@ -359,17 +398,28 @@ func run(ctx context.Context, bin, dir string, env []string, args ...string) ([]
 // error when it succeeded: go list -e exits 0 after load errors and after
 // warnings (a build or module cache it cannot write), and says so only there.
 func runStderr(ctx context.Context, bin, dir string, env []string, args ...string) ([]byte, string, error) {
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Dir = dir
-	cmd.Env = env
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	extra := execguard.GoIsolatedEnv()
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || !goAllowedEnvKeySet[k] {
+			continue
+		}
+		extra[k] = v
+	}
+	res, err := goRunner.Run(ctx, bin, args, execguard.Options{
+		Dir:      dir,
+		ExtraEnv: extra,
+	})
+	stderrStr := strings.TrimSpace(string(res.Stderr))
 	if err != nil {
 		return nil, "", fmt.Errorf("buildscope: %s %s in %s: %w (stderr: %s)",
-			filepath.Base(bin), strings.Join(args, " "), dir, err, strings.TrimSpace(stderr.String()))
+			filepath.Base(bin), strings.Join(args, " "), dir, err, stderrStr)
 	}
-	return out, strings.TrimSpace(stderr.String()), nil
+	if res.Truncated {
+		return nil, "", fmt.Errorf("buildscope: %s %s in %s: subprocess output exceeded capture limit",
+			filepath.Base(bin), strings.Join(args, " "), dir)
+	}
+	return res.Stdout, stderrStr, nil
 }
 
 // maxReportedProblems bounds how many go command errors an error message

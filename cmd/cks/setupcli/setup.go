@@ -24,13 +24,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/0xmhha/knowledge-system/internal/setup"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/spf13/cobra"
 	flag "github.com/spf13/pflag"
 )
@@ -125,14 +125,18 @@ func gitOutput(dir string, args ...string) (string, error) {
 	return gitOutputContext(context.Background(), dir, args...)
 }
 
+var setupGitRunner = execguard.NewRunner()
+
 func gitOutputContext(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	outBuf, err := cmd.Output()
+	res, err := setupGitRunner.Run(ctx, "git", args, execguard.Options{
+		Dir:          dir,
+		IsolatedHome: true,
+		ExtraEnv:     execguard.GitIsolatedEnv(),
+	})
 	if err != nil {
 		return "", fmt.Errorf("git %s: %v", strings.Join(args, " "), err)
 	}
-	return strings.TrimSpace(string(outBuf)), nil
+	return strings.TrimSpace(string(res.Stdout)), nil
 }
 
 // NewCmd builds the `cks setup` command: the dataset build orchestrator

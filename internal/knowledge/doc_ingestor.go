@@ -113,7 +113,7 @@ func ExtractMultilingualDocConstraints(filePath string, content []byte, symbols 
 				Language:       lang,
 				Title:          title,
 				BodyText:       blk.text,
-				Verified:       true,
+				Verified:       false,
 				SourcePath:     cleanPath,
 				AuthorType:     "deterministic",
 				RationaleSlot:  "constraint",
@@ -634,7 +634,9 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 		}
 
 		ctxPrefix := formatContextPrefix(d.relPath, d.sourceKind, symLabels)
-		verified := d.sourceKind == "adr" || d.sourceKind == "policy" || d.sourceKind == "invariant" || d.sourceKind == "incident"
+		// S-03 / ADR-04: auto-ingested Markdown ADRs/policies/invariants/incidents
+		// remain unverified (TrustDeterministicUnreviewed) until human-approved via governance.
+		verified := false
 		authorType := "deterministic"
 		driftStatus := "fresh"
 		if sanRes := san.Scan(d.title + "\n" + d.bodyText); sanRes.Blocked {

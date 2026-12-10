@@ -290,4 +290,43 @@ func TestGovernanceSessionRateLimit_SpoofedProposers(t *testing.T) {
 			}
 		}
 	}
+
+	// S-06: Verify stored actor/proposer in pending_decisions and decision_audit_log
+	// is bound to the server-assigned mcp-session-* principal, never the spoofed proposer.
+	pending, err := gov.ListPending("pending", 50)
+	if err != nil {
+		t.Fatalf("ListPending: %v", err)
+	}
+	if len(pending) != defaultMaxSessionPending {
+		t.Fatalf("expected %d pending decisions, got %d", defaultMaxSessionPending, len(pending))
+	}
+	var boundPrincipal string
+	for _, pd := range pending {
+		if !strings.HasPrefix(pd.Proposer, "mcp-session-") {
+			t.Fatalf("pending_decisions.proposer was not server-bound: got %q", pd.Proposer)
+		}
+		if strings.HasPrefix(pd.Proposer, "spoofed-proposer-") {
+			t.Fatalf("caller-spoofed proposer leaked into authoritative proposer field: %q", pd.Proposer)
+		}
+		if boundPrincipal == "" {
+			boundPrincipal = pd.Proposer
+		} else if pd.Proposer != boundPrincipal {
+			t.Fatalf("all session decisions must share same bound principal: got %q vs %q", pd.Proposer, boundPrincipal)
+		}
+		if !strings.Contains(pd.BodyText, "[proposer_label: spoofed-proposer-") {
+			t.Fatalf("expected non-authoritative proposer_label metadata in body_text, got %q", pd.BodyText)
+		}
+	}
+	audit, err := gov.ListAuditLog("", 50)
+	if err != nil {
+		t.Fatalf("ListAuditLog: %v", err)
+	}
+	for _, entry := range audit {
+		if entry.Actor != boundPrincipal {
+			t.Fatalf("audit actor was spoofed: got %q, want %q", entry.Actor, boundPrincipal)
+		}
+	}
+	if err := gov.VerifyAuditChain(); err != nil {
+		t.Fatalf("VerifyAuditChain: %v", err)
+	}
 }

@@ -65,11 +65,8 @@ fi
 #   - non-test files only. Fixtures naming a pack are noise, not a claim.
 #   - the pack list comes from projects/, so it grows with the packs.
 #
-# Exceptions are listed rather than silenced, each with the reason it is not
-# simply a leak:
-#   pkg/mcp/namespace.go   documents the branding mechanism itself; the example
-#                          has to name some distribution to be an example.
-name_exempt='pkg/mcp/namespace.go'
+# Wave 5.5 burned down all name exemptions (0 permanent and 0 transitional).
+name_exempt=''
 for pack in $(ls -1 projects 2>/dev/null); do
   [ -d "projects/$pack" ] || continue
   # A quoted example inside a comment is still a comment, so drop lines whose
@@ -80,8 +77,10 @@ for pack in $(ls -1 projects 2>/dev/null); do
   # match — the repository naming itself is not the leak this looks for.
   name_hits=$(grep -rn --include='*.go' -iE "\"[^\"]*${pack}[^\"]*\"" cmd internal pkg 2>/dev/null \
     | grep -v '_test\.go:' | grep -vE "^[^:]+:[0-9]+:[[:space:]]*//" \
-    | grep -vF "\"$MOD/" | grep -vE "^[^:]+:[0-9]+:[[:space:]]*[a-z_]* ?\"$MOD\"$" \
-    | grep -vE "^($name_exempt):" || true)
+    | grep -vF "\"$MOD/" | grep -vE "^[^:]+:[0-9]+:[[:space:]]*[a-z_]* ?\"$MOD\"$" || true)
+  if [ -n "$name_exempt" ] && [ -n "$name_hits" ]; then
+    name_hits=$(printf '%s\n' "$name_hits" | grep -vE "^($name_exempt):" || true)
+  fi
   if [ -n "$name_hits" ]; then
     echo "boundary violation — a user-visible string in engine/shared code names the '$pack' pack:"
     echo "$name_hits"

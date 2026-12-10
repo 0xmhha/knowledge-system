@@ -10,13 +10,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/0xmhha/knowledge-system/internal/githistory"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
@@ -546,8 +546,12 @@ func (c CapturedSource) MaterializeBuildTreeContext(ctx context.Context, path st
 				return nil, fmt.Errorf("create temporary Git worktree: %w: %s", err, out)
 			}
 			cleanup = func() error {
-				cmd := exec.Command("git", "-C", c.Root, "worktree", "remove", "--force", path)
-				if out, err := cmd.CombinedOutput(); err != nil {
+				res, err := execguard.NewRunner().Run(context.Background(), "git", []string{"-C", c.Root, "worktree", "remove", "--force", path}, execguard.Options{
+					IsolatedHome: true,
+					ExtraEnv:     execguard.GitIsolatedEnv(),
+				})
+				if err != nil {
+					out := append(append([]byte(nil), res.Stdout...), res.Stderr...)
 					return fmt.Errorf("remove temporary worktree: %w: %s", err, out)
 				}
 				return nil

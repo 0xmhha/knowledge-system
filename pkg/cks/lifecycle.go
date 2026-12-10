@@ -93,6 +93,10 @@ func (e *Engine) Build(ctx context.Context, opts BuildOptions) (*BuildResult, er
 		}
 	}
 
+	if err := e.runPostBuildExtensions(ctx); err != nil {
+		return nil, err
+	}
+
 	res.Duration = time.Since(start)
 	return res, nil
 }
@@ -184,6 +188,12 @@ func (e *Engine) runGraphBuild(ctx context.Context, opts BuildOptions) (graph.Bu
 	var scopeOverride []spi.BuildScope
 	if opts.Scope != nil {
 		scopeOverride = []spi.BuildScope{*opts.Scope}
+	} else if e.registry != nil && strings.TrimSpace(opts.SrcRoot) != "" {
+		resolved, err := scope.NewResolver(e.registry).Resolve(ctx, opts.SrcRoot, scope.ResolveOptions{})
+		if err != nil {
+			return graph.BuildReport{}, spi.GraphDelta{}, fmt.Errorf("cks.Build: resolve build scope: %w", err)
+		}
+		scopeOverride = []spi.BuildScope{resolved}
 	}
 	if opts.Incremental {
 		return e.graphBuilder.SyncIncremental(ctx, opts.SrcRoot, scopeOverride...)

@@ -154,9 +154,10 @@ func NewFullRegistry(root string) *spi.Registry {
 		}
 	}
 
-	// LanguageVerifiers across all 7 primary languages
+	// LanguageVerifiers across all 8 primary languages
 	reg.RegisterVerifier(gofe.NewVerifier())
 	reg.RegisterVerifier(tsfe.NewVerifier())
+	reg.RegisterVerifier(tsfe.NewJSVerifier())
 	reg.RegisterVerifier(pyfe.NewVerifier())
 	reg.RegisterVerifier(rsfe.NewVerifier())
 	reg.RegisterVerifier(javafe.NewVerifier())
@@ -357,7 +358,7 @@ func RunMultiLangEval(ctx context.Context, opts MultiLangOptions) (*MultiLangEva
 		}
 	}()
 
-	// Aggregate verifier metrics across all 7 primary languages and DB sizes.
+	// Aggregate verifier metrics across all 8 primary languages and DB sizes.
 	langVerify := make(map[string]LanguageVerifyMetrics)
 	var totalFiles int
 	var totalDBBytes int64
@@ -370,6 +371,11 @@ func RunMultiLangEval(ctx context.Context, opts MultiLangOptions) (*MultiLangEva
 			}
 		}
 	}
+	jsVerify, err := verifyDedicatedJSWorkspace(ctx, filepath.Join(tmpDir, "js_verifier_ws"))
+	if err != nil {
+		return nil, fmt.Errorf("js verifier workspace: %w", err)
+	}
+	langVerify["js"] = jsVerify
 
 	// Build overall Axis 1 GraphTruth summary across verified workspaces.
 	var totalMisresolved, totalMissingDecl, totalTruthCalls, totalMatchedCalls int
@@ -709,6 +715,82 @@ func buildAllWorkspaces(ctx context.Context, absFixtures, tmpDir string) (map[st
 	}
 	out["crosslang/incremental_parity"] = incWS
 	return out, incParity, nil
+}
+
+// verifyDedicatedJSWorkspace builds a clean isolated JavaScript workspace and
+// runs the independent "js" LanguageVerifier so all 8 primary languages (go, ts,
+// js, py, rs, java, c, cpp) are verified without altering the 50 sealed golden cases.
+func verifyDedicatedJSWorkspace(ctx context.Context, wsDir string) (LanguageVerifyMetrics, error) {
+	srcDir := filepath.Join(wsDir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		return LanguageVerifyMetrics{}, err
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "package.json"), []byte(`{"name":"js-verifier","version":"1.0.0"}`+"\n"), 0o644); err != nil {
+		return LanguageVerifyMetrics{}, err
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "math.js"), []byte(`export function add(a, b) {
+  return a + b;
+}
+
+export function scale(v, factor) {
+  return add(v, 0) * factor;
+}
+`), 0o644); err != nil {
+		return LanguageVerifyMetrics{}, err
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "app.js"), []byte(`import { add, scale } from "./math.js";
+
+export function computeTotal(x, y) {
+  const base = add(x, y);
+  return scale(base, 2);
+}
+`), 0o644); err != nil {
+		return LanguageVerifyMetrics{}, err
+	}
+
+	reg := NewFullRegistry(wsDir)
+	defer func() { _ = reg.Close() }()
+
+	jsScope, err := tsscope.NewExtractor().Extract(ctx, wsDir, spi.ScopeOptions{})
+	if err != nil {
+		return LanguageVerifyMetrics{}, fmt.Errorf("extract js scope: %w", err)
+	}
+	jsScope = filterScopeForLang(jsScope, identity.LangJS)
+
+	dbPath := filepath.Join(wsDir, "js_verifier_v2.db")
+	jsStore, err := v2sqlite.Open(dbPath)
+	if err != nil {
+		return LanguageVerifyMetrics{}, err
+	}
+	defer func() { _ = jsStore.Close() }()
+	if err := jsStore.Migrate(); err != nil {
+		return LanguageVerifyMetrics{}, err
+	}
+
+	orch := merge.NewOrchestrator(jsStore, reg)
+	rep, err := orch.BuildCold(ctx, jsScope)
+	if err != nil {
+		return LanguageVerifyMetrics{}, fmt.Errorf("BuildCold(js): %w", err)
+	}
+
+	verifier, ok := reg.Verifier(identity.LangJS)
+	if !ok {
+		return LanguageVerifyMetrics{}, fmt.Errorf("missing LanguageVerifier for %q", identity.LangJS)
+	}
+	vRep, err := coreverify.VerifyGeneration(ctx, jsStore, rep.ViewGen, jsScope, verifier)
+	if err != nil {
+		return LanguageVerifyMetrics{}, fmt.Errorf("VerifyGeneration(js): %w", err)
+	}
+	return LanguageVerifyMetrics{
+		Language:           identity.LangJS,
+		DeclsTruth:         vRep.DeclsTruth,
+		DeclsMatched:       vRep.DeclsMatched,
+		MissingDecl:        len(vRep.MissingDecls),
+		StaticCallsTruth:   vRep.StaticCallsTruth,
+		StaticCallsMatched: vRep.StaticCallsMatched,
+		Misresolved:        vRep.Misresolved,
+		CallRecall:         round4(vRep.CallRecall),
+	}, nil
 }
 
 func buildSingleWorkspace(ctx context.Context, sp wsSpec, wsRoot, dbDir string) (*fixtureWorkspace, error) {

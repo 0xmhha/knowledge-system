@@ -7,10 +7,11 @@ import (
 	"strings"
 	"sync"
 
-	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
+	"github.com/0xmhha/knowledge-system/pkg/ext"
+	frontendall "github.com/0xmhha/knowledge-system/pkg/frontend/all"
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/ontology"
-	goscp "github.com/0xmhha/knowledge-system/pkg/scope/golang"
+	scopeall "github.com/0xmhha/knowledge-system/pkg/scope/all"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
@@ -37,6 +38,7 @@ type Config struct {
 	Chunker         spi.Chunker
 	Sanitizer       *sanitizer.Sanitizer
 	Reranker        spi.Reranker
+	Extensions      []ext.Extension
 }
 
 // Engine is the Pure-Go L3 unified knowledge engine facade coordinating
@@ -58,6 +60,7 @@ type Engine struct {
 	sanitizer     *sanitizer.Sanitizer
 	chunker       spi.Chunker
 	reranker      spi.Reranker
+	extensions    []ext.Extension
 	graphBuilder  *graph.Builder
 	graphQuerier  *graph.Querier
 	vectorBuilder *vector.Builder
@@ -94,6 +97,19 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 		chunker:       cfg.Chunker,
 		reranker:      cfg.Reranker,
 	}
+	if len(cfg.Extensions) > 0 {
+		exts := make([]ext.Extension, 0, len(cfg.Extensions))
+		for _, ex := range cfg.Extensions {
+			if ex == nil {
+				continue
+			}
+			if err := ex.Manifest().Validate(); err != nil {
+				return nil, fmt.Errorf("cks.Open: invalid extension manifest: %w", err)
+			}
+			exts = append(exts, ex)
+		}
+		e.extensions = exts
+	}
 	if e.sanitizer == nil {
 		e.sanitizer = sanitizer.Default()
 	}
@@ -115,7 +131,11 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 
 	e.registry = cfg.Registry
 	if e.registry == nil {
-		e.registry = defaultRegistry()
+		reg, err := defaultRegistry()
+		if err != nil {
+			return cleanupOnErr(fmt.Errorf("cks.Open: init default registry: %w", err))
+		}
+		e.registry = reg
 	}
 
 	if caps.GraphEnabled {
@@ -233,16 +253,14 @@ func (e *Engine) needsSQLiteStore(cfg Config) bool {
 	return false
 }
 
-func defaultRegistry() *spi.Registry {
+func defaultRegistry() (*spi.Registry, error) {
 	reg := spi.NewRegistry()
-	reg.RegisterScopeExtractor(goscp.NewExtractor())
-	fe := gofe.NewFrontend()
-	reg.RegisterFrontend(fe)
-	if oda, ok := any(fe).(spi.OnDemandAnalyzer); ok {
-		reg.RegisterAnalyzer(oda)
+	scopeall.RegisterAll(reg)
+	if _, err := frontendall.RegisterAll(reg, frontendall.Options{}); err != nil {
+		_ = reg.Close()
+		return nil, err
 	}
-	reg.RegisterVerifier(gofe.NewVerifier())
-	return reg
+	return reg, nil
 }
 
 func resolveEmbedder(cfg Config) (spi.Embedder, error) {
@@ -327,14 +345,22 @@ func (e *Engine) GovernanceStore() spi.GovernanceStore {
 	return e.govStore
 }
 
-// Close safely closes the SPI Registry and any Engine-owned SQLite store.
-// It is idempotent and safe to call multiple times.
+// Close safely closes all configured Extensions, the SPI Registry, and any
+// Engine-owned SQLite store. It is idempotent and safe to call multiple times.
 func (e *Engine) Close() error {
 	if e == nil {
 		return nil
 	}
 	e.closeOnce.Do(func() {
 		var errs []error
+		for _, ex := range e.extensions {
+			if ex == nil {
+				continue
+			}
+			if err := ex.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		if e.registry != nil {
 			if err := e.registry.Close(); err != nil {
 				errs = append(errs, err)

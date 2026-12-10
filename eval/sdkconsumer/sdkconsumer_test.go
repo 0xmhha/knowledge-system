@@ -12,7 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/0xmhha/knowledge-system/pkg/cks"
+	"github.com/0xmhha/knowledge-system/pkg/ext"
 	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
+	"github.com/0xmhha/knowledge-system/pkg/governance"
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
@@ -867,4 +870,246 @@ func TestTS04_StoreBackendParity_SQLiteVsMemory(t *testing.T) {
 			}
 		})
 	})
+}
+
+// ---------------------------------------------------------------------------
+// TS-05: Multi-Language CKS Engine + Extension Quarantine + Governance Approval
+// ---------------------------------------------------------------------------
+
+type externalMultiLangEnricher struct {
+	enrichCalls atomic.Int32
+	closeCalls  atomic.Int32
+	receipt     ext.ProposalReceipt
+}
+
+func (*externalMultiLangEnricher) Manifest() ext.ExtensionManifest {
+	return ext.ExtensionManifest{
+		Name:         "sdk-multilang-enricher",
+		Version:      "1.0.0",
+		Protocol:     ext.ProtocolCKSEXT1,
+		Capabilities: []ext.Capability{ext.CapReadGraph, ext.CapReadVector, ext.CapProposeOnly},
+	}
+}
+
+func (e *externalMultiLangEnricher) Close() error {
+	e.closeCalls.Add(1)
+	return nil
+}
+
+func (e *externalMultiLangEnricher) Enrich(ctx context.Context, view ext.ReadOnlyKnowledgeView, sink ext.ProposalSink) error {
+	e.enrichCalls.Add(1)
+	st, err := view.GetStatus(ctx)
+	if err != nil {
+		return err
+	}
+	if st.Symbols == 0 {
+		return os.ErrInvalid
+	}
+	hits, err := view.LocateSymbols(ctx, "HandleGoCheckout", 5)
+	if err != nil || len(hits) == 0 {
+		return os.ErrNotExist
+	}
+
+	rec, err := sink.Submit(ctx, "sdk-multilang-enricher", ext.KnowledgeProposal{
+		ProposalType:      "decision",
+		ActiveInRetrieval: true, // quarantine sink must force false
+		Decision: &ext.ProposedDecision{
+			DecisionID:    "ts05-ext-dec-001",
+			Title:         "Checkout token validation policy",
+			BodyText:      "HandleGoCheckout must verify tokens before committing state.",
+			RationaleSlot: "constraint",
+			SymbolIDs:     []string{hits[0].Symbol.SymbolID},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	e.receipt = rec
+	return nil
+}
+
+func TestTS05_ExternalMultiLangCKSAndExtensionQuarantine(t *testing.T) {
+	ctx := context.Background()
+	sampleRoot := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(sampleRoot); err == nil {
+		sampleRoot = resolved
+	}
+
+	writeProjectFiles(t, sampleRoot, map[string]string{
+		"go.mod": "module example.com/multilangapp\n\ngo 1.25\n",
+		"cmd/server/main.go": `package main
+
+func HandleGoCheckout(token string) bool {
+	return token != ""
+}
+
+func main() {
+	_ = HandleGoCheckout("tok")
+}
+`,
+		"tsconfig.json": `{
+  "compilerOptions": {
+    "target": "ES2020",
+    "allowJs": true
+  },
+  "include": ["web/**/*"]
+}
+`,
+		"web/auth.ts": `export function verifyTokenTS(token: string): boolean {
+  return token.length > 0;
+}
+`,
+		"web/format.js": `export function formatReceiptJS(id) {
+  return "rcpt:" + id;
+}
+`,
+		"pyproject.toml": `[project]
+name = "multilang-py"
+version = "0.1.0"
+`,
+		"py/worker.py": `def process_job_py(job_id: str) -> str:
+    return "done:" + job_id
+`,
+		"Cargo.toml": `[package]
+name = "multilang_rs"
+version = "0.1.0"
+edition = "2021"
+`,
+		"src/lib.rs": `pub fn compute_hash_rs(x: i32) -> i32 {
+    x + 7
+}
+`,
+	})
+
+	enricher := &externalMultiLangEnricher{}
+	dbPath := filepath.Join(t.TempDir(), "ts05_multilang.db")
+	eng, err := cks.Open(ctx, cks.Config{
+		Mode:            cks.ModeHybrid,
+		DBPath:          dbPath,
+		EmbedderBackend: "hash",
+		EmbedDim:        64,
+		Extensions:      []ext.Extension{enricher},
+	})
+	if err != nil {
+		t.Fatalf("cks.Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	res, err := eng.Build(ctx, cks.BuildOptions{SrcRoot: sampleRoot})
+	if err != nil {
+		t.Fatalf("eng.Build: %v", err)
+	}
+	if res.ViewGen <= 0 || res.GraphReport == nil || res.GraphReport.Symbols == 0 ||
+		res.VectorReport == nil || res.VectorReport.ChunksWritten == 0 {
+		t.Fatalf("unexpected BuildResult: %+v", res)
+	}
+
+	// Verify symbols from Go, TypeScript, JavaScript, Python, and Rust are indexed in Graph + Vector.
+	expectedLangSyms := []struct {
+		name string
+		lang string
+	}{
+		{name: "HandleGoCheckout", lang: "go"},
+		{name: "verifyTokenTS", lang: "ts"},
+		{name: "formatReceiptJS", lang: "js"},
+		{name: "process_job_py", lang: "py"},
+		{name: "compute_hash_rs", lang: "rs"},
+	}
+	for _, want := range expectedLangSyms {
+		loc, err := eng.Locate(ctx, cks.LocateRequest{
+			Query: want.name,
+			Mode:  cks.LocateExact,
+			Limit: 10,
+		})
+		if err != nil {
+			t.Fatalf("eng.Locate(%q): %v", want.name, err)
+		}
+		var matched *model.Symbol
+		for i := range loc.Symbols {
+			if loc.Symbols[i].Language == want.lang && loc.Symbols[i].SimpleName == want.name {
+				matched = &loc.Symbols[i]
+				break
+			}
+		}
+		if matched == nil {
+			t.Fatalf("expected %s symbol %q in GraphStore, got %+v", want.lang, want.name, loc.Symbols)
+		}
+		linked, err := eng.VectorStore().GetLinkedChunksForSymbol(matched.SymbolID, nil, 5)
+		if err != nil || len(linked) == 0 {
+			t.Fatalf("expected vector chunk linked to %s symbol %q (%s), got len=%d err=%v",
+				want.lang, want.name, matched.SymbolID, len(linked), err)
+		}
+	}
+
+	// Verify PostBuildEnricher executed and proposal was quarantined (ActiveInRetrieval=false).
+	if enricher.enrichCalls.Load() != 1 {
+		t.Fatalf("enrichCalls = %d, want 1", enricher.enrichCalls.Load())
+	}
+	if enricher.receipt.Status != "pending" || enricher.receipt.ActiveInRetrieval {
+		t.Fatalf("expected quarantined pending receipt with ActiveInRetrieval=false, got %+v", enricher.receipt)
+	}
+	pending, err := eng.GovernanceStore().ListPendingDecisions("pending", 20)
+	if err != nil {
+		t.Fatalf("ListPendingDecisions: %v", err)
+	}
+	if len(pending) != 1 || pending[0].DecisionID != "ts05-ext-dec-001" {
+		t.Fatalf("expected 1 pending decision ts05-ext-dec-001, got %+v", pending)
+	}
+	semBefore, err := eng.SearchSemantic(ctx, "verify tokens before committing", vector.SearchOptions{TopK: 10})
+	if err != nil {
+		t.Fatalf("SearchSemantic before approval: %v", err)
+	}
+	for _, h := range semBefore {
+		if h.Chunk.ChunkID == "decision:ts05-ext-dec-001" {
+			t.Fatalf("quarantined extension decision leaked into active SearchSemantic before approval: %+v", h.Chunk)
+		}
+	}
+
+	// Approve quarantined proposal via pkg/governance.Manager into human_verified + valid audit chain.
+	mgr, err := governance.NewManager(
+		eng.GovernanceStore(),
+		eng.GraphStore(),
+		eng.VectorStore(),
+		governance.Options{
+			Embedder: vector.NewLocalHashEmbedder(64),
+		},
+	)
+	if err != nil {
+		t.Fatalf("governance.NewManager: %v", err)
+	}
+	approved, err := mgr.Approve(ctx, "ts05-ext-dec-001", "sdk-reviewer", "verified polyglot invariant")
+	if err != nil {
+		t.Fatalf("mgr.Approve: %v", err)
+	}
+	if !approved.Verified || approved.AuthorType != string(sanitizer.TrustHumanVerified) || approved.ChunkID != "decision:ts05-ext-dec-001" {
+		t.Fatalf("unexpected approved VectorChunk: %+v", approved)
+	}
+	if err := mgr.VerifyAuditChain(); err != nil {
+		t.Fatalf("mgr.VerifyAuditChain: %v", err)
+	}
+
+	verifiedHits, err := eng.VectorStore().SearchVectorChunksFTS("verify tokens before committing", spi.VectorChunkSearchFilter{
+		VerifiedOnly: true,
+		Limit:        10,
+	})
+	if err != nil || len(verifiedHits) == 0 {
+		t.Fatalf("expected approved human_verified chunk in SearchVectorChunksFTS, got len=%d err=%v", len(verifiedHits), err)
+	}
+	foundApproved := false
+	for _, h := range verifiedHits {
+		if h.ChunkID == "decision:ts05-ext-dec-001" {
+			foundApproved = true
+			break
+		}
+	}
+	if !foundApproved {
+		t.Fatalf("approved chunk decision:ts05-ext-dec-001 missing from verified FTS hits: %+v", verifiedHits)
+	}
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("eng.Close: %v", err)
+	}
+	if enricher.closeCalls.Load() != 1 {
+		t.Fatalf("enricher.closeCalls = %d, want 1", enricher.closeCalls.Load())
+	}
 }

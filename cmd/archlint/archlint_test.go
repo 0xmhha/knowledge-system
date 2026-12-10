@@ -542,6 +542,15 @@ func TestAF07_ASTPackLeakCheck(t *testing.T) {
 		}
 		assertHasRule(t, rep, "AF-07")
 	})
+
+	t.Run("zero AF-07 exemptions remain", func(t *testing.T) {
+		if len(af07PermanentExemptFiles) != 0 || len(af07TransitionalExemptFiles) != 0 {
+			t.Fatalf("expected 0 AF-07 exemptions, got permanent=%v transitional=%v", af07PermanentExemptFiles, af07TransitionalExemptFiles)
+		}
+		if isAF07Exempt("pkg/mcp/namespace.go", false) || isAF07Exempt("pkg/mcp/namespace.go", true) {
+			t.Fatalf("pkg/mcp/namespace.go must not be AF-07 exempt")
+		}
+	})
 }
 
 func TestAF08_ForbiddenCGOSQLiteDrivers(t *testing.T) {

@@ -6,18 +6,33 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 )
 
 func assertSecurityHeaders(t *testing.T, resp *http.Response, label string) {
 	t.Helper()
-	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "script-src 'self'") {
+	csp := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "script-src 'self'") {
 		t.Fatalf("%s: unexpected Content-Security-Policy %q", label, csp)
+	}
+	if !strings.Contains(csp, "object-src 'none'") || !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "base-uri 'self'") {
+		t.Fatalf("%s: missing strict directives in Content-Security-Policy %q", label, csp)
+	}
+	if strings.Contains(csp, "unsafe-eval") {
+		t.Fatalf("%s: Content-Security-Policy must not allow unsafe-eval: %q", label, csp)
+	}
+	for _, part := range strings.Split(csp, ";") {
+		p := strings.TrimSpace(part)
+		if strings.HasPrefix(p, "script-src") && strings.Contains(p, "unsafe-inline") {
+			t.Fatalf("%s: script-src must not allow unsafe-inline: %q", label, csp)
+		}
 	}
 	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("%s: X-Content-Type-Options = %q, want nosniff", label, got)
@@ -169,10 +184,11 @@ func TestTS21_DNSRebindingOriginAndSecurityHeaders(t *testing.T) {
 		status int
 	}{
 		{"/", http.StatusOK},
+		{"/atlas/", http.StatusOK},
 		{"/ontology/", http.StatusOK},
-		{"/ontology/ontology.js", http.StatusOK},
 		{"/governance/", http.StatusOK},
-		{"/governance/governance.js", http.StatusOK},
+		{"/ontology/ontology.js", http.StatusNotFound},
+		{"/governance/governance.js", http.StatusNotFound},
 		{"/api/v2/manifest", http.StatusOK},
 		{"/does-not-exist-anywhere.json", http.StatusNotFound},
 	} {
@@ -220,5 +236,138 @@ func TestEmbeddedAssetsAndCopyAssetsTo(t *testing.T) {
 
 	if _, err := New(Config{StaticDir: filepath.Join(t.TempDir(), "missing")}); err == nil || errors.Is(err, nil) {
 		t.Fatal("expected error opening missing StaticDir")
+	}
+}
+
+func TestComputeStaticCSP_ExtractsInlineScriptHashes(t *testing.T) {
+	fsys := fstest.MapFS{
+		"index.html": {Data: []byte(`<html><head><script src="/_next/static/app.js"></script><script>self.__next_f.push([0])</script></head><body><script data-x=">">console.log("hi")</script></body></html>`)},
+	}
+	csp := computeStaticCSP(fsys)
+	if strings.Count(csp, "'sha256-") != 2 {
+		t.Fatalf("expected 2 inline script hashes in CSP, got: %q", csp)
+	}
+	if strings.Contains(csp, "unsafe-eval") {
+		t.Fatalf("CSP must not contain unsafe-eval: %q", csp)
+	}
+}
+
+// TestNewProxyHandler_EnforcesSecurityHeadersOverUpstream verifies that
+// NewProxyHandler overwrites weak or hostile upstream headers via
+// proxy.ModifyResponse with httpguard's strict browser-hardening headers and
+// rejects non-loopback Host/Origin requests with 403 Forbidden.
+func TestNewProxyHandler_EnforcesSecurityHeadersOverUpstream(t *testing.T) {
+	var upstreamHits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Security-Policy", "default-src *")
+		w.Header().Set("X-Frame-Options", "ALLOWALL")
+		w.Header().Set("X-Content-Type-Options", "invalid")
+		w.Header().Set("Referrer-Policy", "unsafe-url")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	apiBase, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	staticDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(staticDir, "index.html"), []byte("<html><body>proxy-ok</body></html>"), 0o644); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+
+	handler, err := NewProxyHandler(apiBase, staticDir)
+	if err != nil {
+		t.Fatalf("NewProxyHandler: %v", err)
+	}
+	if c, ok := handler.(io.Closer); ok {
+		defer func() { _ = c.Close() }()
+	}
+
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	// 1. Proxied routes overwrite hostile upstream headers with httpguard's strict headers.
+	for _, p := range []string{"/api/v2/manifest", "/data/graph.json", "/config", "/query"} {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+p, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%s): %v", p, err)
+		}
+		req.Host = "127.0.0.1:8080"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200 (body=%q)", p, resp.StatusCode, string(body))
+		}
+		assertSecurityHeaders(t, resp, "proxy "+p)
+		cspVals := resp.Header.Values("Content-Security-Policy")
+		if len(cspVals) == 0 {
+			t.Fatalf("GET %s missing Content-Security-Policy", p)
+		}
+		for _, v := range cspVals {
+			if strings.Contains(v, "default-src *") || !strings.Contains(v, "default-src 'self'") || !strings.Contains(v, "object-src 'none'") {
+				t.Fatalf("GET %s Content-Security-Policy was not overwritten: %v", p, cspVals)
+			}
+		}
+		xfoVals := resp.Header.Values("X-Frame-Options")
+		if len(xfoVals) == 0 {
+			t.Fatalf("GET %s missing X-Frame-Options", p)
+		}
+		for _, v := range xfoVals {
+			if v != "DENY" {
+				t.Fatalf("GET %s X-Frame-Options = %v, want all DENY", p, xfoVals)
+			}
+		}
+		for _, v := range resp.Header.Values("X-Content-Type-Options") {
+			if v != "nosniff" {
+				t.Fatalf("GET %s X-Content-Type-Options = %v, want all nosniff", p, resp.Header.Values("X-Content-Type-Options"))
+			}
+		}
+		for _, v := range resp.Header.Values("Referrer-Policy") {
+			if v != "no-referrer" {
+				t.Fatalf("GET %s Referrer-Policy = %v, want all no-referrer", p, resp.Header.Values("Referrer-Policy"))
+			}
+		}
+	}
+
+	hitsBeforeReject := upstreamHits.Load()
+
+	// 2. Non-loopback Host is rejected with 403 Forbidden before reaching upstream.
+	reqHost, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v2/manifest", nil)
+	reqHost.Host = "evil.attacker.com"
+	respHost, err := http.DefaultClient.Do(reqHost)
+	if err != nil {
+		t.Fatalf("evil Host request: %v", err)
+	}
+	_ = respHost.Body.Close()
+	if respHost.StatusCode != http.StatusForbidden {
+		t.Fatalf("evil Host status = %d, want 403", respHost.StatusCode)
+	}
+	assertSecurityHeaders(t, respHost, "proxy evil Host 403")
+
+	// 3. Non-loopback Origin is rejected with 403 Forbidden before reaching upstream.
+	reqOrigin, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v2/manifest", nil)
+	reqOrigin.Host = "127.0.0.1:8080"
+	reqOrigin.Header.Set("Origin", "https://evil.attacker.com")
+	respOrigin, err := http.DefaultClient.Do(reqOrigin)
+	if err != nil {
+		t.Fatalf("evil Origin request: %v", err)
+	}
+	_ = respOrigin.Body.Close()
+	if respOrigin.StatusCode != http.StatusForbidden {
+		t.Fatalf("evil Origin status = %d, want 403", respOrigin.StatusCode)
+	}
+	assertSecurityHeaders(t, respOrigin, "proxy evil Origin 403")
+
+	if upstreamHits.Load() != hitsBeforeReject {
+		t.Fatalf("rejected Host/Origin requests reached upstream (%d -> %d)", hitsBeforeReject, upstreamHits.Load())
 	}
 }
