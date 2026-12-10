@@ -5,9 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
 func TestWireRoundTripAndImportSCIP_MultiLanguage(t *testing.T) {
@@ -289,6 +289,25 @@ func TestWireRoundTripAndImportSCIP_MultiLanguage(t *testing.T) {
 	}
 	if !hasEdge("rs:my_crate::net::codec:FrameCodec", model.EdgeImplements, "rs:my_crate::net::codec:Decoder") {
 		t.Fatalf("missing Rust EdgeImplements; edges=%+v", unit.Edges)
+	}
+}
+
+func TestCanonicalLang_TSModuleExtensions(t *testing.T) {
+	cases := []struct {
+		relPath string
+		want    string
+	}{
+		{relPath: "src/esm.mts", want: identity.LangTS},
+		{relPath: "src/cjs.cts", want: identity.LangTS},
+		{relPath: "src/ESM.MTS", want: identity.LangTS},
+		{relPath: "src/CJS.CTS", want: identity.LangTS},
+		{relPath: "src/legacy.mjs", want: identity.LangJS},
+		{relPath: "src/legacy.cjs", want: identity.LangJS},
+	}
+	for _, tc := range cases {
+		if got := canonicalLang("", "", tc.relPath); got != tc.want {
+			t.Errorf("canonicalLang(\"\", \"\", %q) = %q, want %q", tc.relPath, got, tc.want)
+		}
 	}
 }
 

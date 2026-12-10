@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
 
@@ -25,42 +26,102 @@ import (
 	tsscope "github.com/0xmhha/knowledge-system/internal/scope/typescript"
 )
 
-// Frontend implements spi.LanguageFrontend and spi.OnDemandAnalyzer for TS/JS.
+// Option configures a TypeScript or JavaScript Frontend.
+type Option func(*Frontend)
+
+// WithLSPRouter injects a shared lspbridge.Router (such as one managed by
+// toolchain.Pool). The caller retains ownership; Frontend.Close will not close it.
+func WithLSPRouter(r *lspbridge.Router) Option {
+	return func(f *Frontend) {
+		if r != nil {
+			f.lspRouter = r
+			f.ownsRouter = false
+		}
+	}
+}
+
+// WithPool injects a shared treesitter.Pool. The caller retains ownership;
+// Frontend.Close will not close it.
+func WithPool(p *treesitter.Pool) Option {
+	return func(f *Frontend) {
+		if p != nil {
+			f.pool = p
+			f.ownsPool = false
+		}
+	}
+}
+
+// Frontend implements spi.LanguageFrontend and spi.OnDemandAnalyzer for TS or JS.
 type Frontend struct {
-	pool      *treesitter.Pool
-	lspRouter *lspbridge.Router
+	lang       string
+	exts       []string
+	pool       *treesitter.Pool
+	ownsPool   bool
+	lspRouter  *lspbridge.Router
+	ownsRouter bool
 }
 
-// NewFrontend constructs a TypeScript/JavaScript Frontend backed by a shared
-// crash-isolated treesitter.Pool and lazy LRU LSP router.
-func NewFrontend() *Frontend {
-	return &Frontend{
-		pool:      treesitter.NewPool(treesitter.DefaultPoolOptions()),
-		lspRouter: lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions}),
+// NewFrontend constructs a TypeScript Frontend ("ts") handling .ts, .tsx, .mts,
+// and .cts files, backed by a crash-isolated treesitter.Pool and lazy LRU LSP router.
+func NewFrontend(opts ...Option) *Frontend {
+	return newFrontend(identity.LangTS, []string{".ts", ".tsx", ".mts", ".cts"}, opts...)
+}
+
+// NewJSFrontend constructs a JavaScript Frontend ("js") handling .js, .jsx,
+// .mjs, and .cjs files, emitting Symbol.Language = "js" and js:-prefixed IDs.
+func NewJSFrontend(opts ...Option) *Frontend {
+	return newFrontend(identity.LangJS, []string{".js", ".jsx", ".mjs", ".cjs"}, opts...)
+}
+
+func newFrontend(lang string, exts []string, opts ...Option) *Frontend {
+	f := &Frontend{
+		lang: lang,
+		exts: append([]string(nil), exts...),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(f)
+		}
+	}
+	if f.pool == nil {
+		f.pool = treesitter.NewPool(treesitter.DefaultPoolOptions())
+		f.ownsPool = true
+	}
+	if f.lspRouter == nil {
+		f.lspRouter = lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions})
+		f.ownsRouter = true
+	}
+	return f
 }
 
-// Close releases pooled Tree-sitter parsers and any active LSP sessions.
-func (f *Frontend) Close() {
+// Close releases owned Tree-sitter parsers and owned LSP sessions (implementing io.Closer).
+func (f *Frontend) Close() error {
 	if f == nil {
-		return
+		return nil
 	}
-	if f.pool != nil {
+	if f.pool != nil && f.ownsPool {
 		f.pool.Close()
 	}
-	if f.lspRouter != nil {
-		_ = f.lspRouter.Close()
+	if f.lspRouter != nil && f.ownsRouter {
+		return f.lspRouter.Close()
 	}
+	return nil
 }
 
-// Language returns "ts".
-func (*Frontend) Language() string {
-	return identity.LangTS
+// Language returns "ts" or "js".
+func (f *Frontend) Language() string {
+	if f == nil || f.lang == "" {
+		return identity.LangTS
+	}
+	return f.lang
 }
 
-// Extensions returns supported TypeScript and JavaScript extensions.
-func (*Frontend) Extensions() []string {
-	return []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+// Extensions returns the file extensions handled by this Frontend.
+func (f *Frontend) Extensions() []string {
+	if f == nil || len(f.exts) == 0 {
+		return []string{".ts", ".tsx", ".mts", ".cts"}
+	}
+	return append([]string(nil), f.exts...)
 }
 
 // ExtractFast extracts Tier-A structural declarations (with full body spans),
@@ -175,6 +236,7 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 		}
 	}()
 	parsedByPath := make(map[string]*parsedFile, len(scope.Files))
+	rawByPath := make(map[string][]byte, len(scope.Files))
 	for _, sf := range scope.Files {
 		if err := ctx.Err(); err != nil {
 			return spi.SemanticUnit{}, err
@@ -192,6 +254,7 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 		}
 		parsedList = append(parsedList, pf)
 		parsedByPath[pf.file.Path] = pf
+		rawByPath[pf.file.Path] = content
 	}
 
 	var changedSet map[string]bool
@@ -215,7 +278,7 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 	}
 
 	unit := spi.SemanticUnit{
-		Language:     identity.LangTS,
+		Language:     f.Language(),
 		ConfigID:     scope.ConfigID,
 		Dependencies: make(map[string][]string),
 	}
@@ -266,6 +329,12 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 		}
 	}
 
+	// Optional live LSP Tier-B enrichment (queries f.lspRouter under f.Language()
+	// and degrades gracefully to TierASTStructural when unavailable).
+	if f.lspRouter != nil && scope.Root != "" && len(parsedList) > 0 {
+		f.enrichWithLSP(ctx, scope, parsedList, rawByPath, changedSet, symSet)
+	}
+
 	// Deterministic static rules.
 	unit.Findings = runTypeScriptRules(parsedList, changedSet, asyncIdx)
 
@@ -297,8 +366,8 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 // --- OnDemandAnalyzer ---
 
 // BuildCFG constructs an intraprocedural CFG for a TypeScript/JavaScript snippet.
-func (*Frontend) BuildCFG(src []byte, startLine int) (*spi.CFG, error) {
-	return cfg.BuildStructuralCFG("ts", src, startLine)
+func (f *Frontend) BuildCFG(src []byte, startLine int) (*spi.CFG, error) {
+	return cfg.BuildStructuralCFG(f.Language(), src, startLine)
 }
 
 // ReachingDefs computes intraprocedural reaching definitions on c.
@@ -306,7 +375,7 @@ func (*Frontend) ReachingDefs(c *spi.CFG) (*spi.DefUseResult, error) {
 	return cfg.ReachingDefs(c), nil
 }
 
-// AnalyzeSafetyLiveness runs deterministic TypeScript safety/liveness/security
+// AnalyzeSafetyLiveness runs deterministic TypeScript/JavaScript safety/liveness/security
 // rules on src and returns matching DiagnosticFindings.
 func (f *Frontend) AnalyzeSafetyLiveness(ctx context.Context, sym spi.SymbolRef, src []byte, _ []spi.StmtFact) ([]spi.DiagnosticFinding, error) {
 	if ctx == nil {
@@ -315,13 +384,18 @@ func (f *Frontend) AnalyzeSafetyLiveness(ctx context.Context, sym spi.SymbolRef,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	lang := f.Language()
 	sf := spi.ScopedFile{
 		Path:     sym.FilePath,
-		Language: identity.LangTS,
+		Language: lang,
 		Layer:    model.LayerProduction,
 	}
 	if sf.Path == "" {
-		sf.Path = "snippet.ts"
+		if lang == identity.LangJS {
+			sf.Path = "snippet.js"
+		} else {
+			sf.Path = "snippet.ts"
+		}
 	}
 	pf, err := f.parseOneFile(ctx, sf, src)
 	if err != nil {
@@ -346,13 +420,26 @@ type Verifier struct {
 }
 
 // NewVerifier returns a TypeScript LanguageVerifier.
-func NewVerifier() *Verifier {
-	return &Verifier{fe: NewFrontend()}
+func NewVerifier(opts ...Option) *Verifier {
+	return &Verifier{fe: NewFrontend(opts...)}
 }
 
-// Language returns "ts".
-func (*Verifier) Language() string {
-	return identity.LangTS
+// NewJSVerifier returns a JavaScript LanguageVerifier.
+func NewJSVerifier(opts ...Option) *Verifier {
+	return &Verifier{fe: NewJSFrontend(opts...)}
+}
+
+// Language returns "ts" or "js".
+func (v *Verifier) Language() string {
+	return v.fe.Language()
+}
+
+// Close releases resources owned by the underlying Frontend.
+func (v *Verifier) Close() error {
+	if v == nil || v.fe == nil {
+		return nil
+	}
+	return v.fe.Close()
 }
 
 // ComputeTruth independently parses scope and yields TruthFacts for all
@@ -727,7 +814,13 @@ func (pf *parsedFile) extractTopLevelNode(
 			}
 			nameNode := decl.ChildByFieldName("name")
 			valNode := decl.ChildByFieldName("value")
-			if nameNode == nil || nameNode.Kind() != "identifier" {
+			if nameNode == nil {
+				continue
+			}
+			if valNode != nil && pf.parseRequireDeclarator(nameNode, valNode) {
+				continue
+			}
+			if nameNode.Kind() != "identifier" {
 				continue
 			}
 			name := nodeSlice(nameNode, pf.src)
@@ -759,6 +852,9 @@ func (pf *parsedFile) extractTopLevelNode(
 				})
 			}
 		}
+
+	case "expression_statement":
+		pf.parseCommonJSStatement(node, addSym)
 	}
 }
 
@@ -1257,7 +1353,7 @@ func resolveFileEdges(
 		targetPath := resolveImportPath(pf.file.Path, imp.source, tsCfg, inScope)
 		if targetPath == "" {
 			if outsideSyms != nil {
-				extModSym := ensureOutsideModuleSym(imp.source, outsideSyms)
+				extModSym := ensureOutsideModuleSym(pf.langPrefix, imp.source, outsideSyms)
 				edges = append(edges, spi.EdgeSpec{
 					SrcSymbolID: pf.moduleSymID,
 					DstSymbolID: extModSym,
@@ -1603,7 +1699,10 @@ func resolveImportPath(
 		}
 	}
 
-	exts := []string{"", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"}
+	exts := []string{
+		"", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+		"/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs",
+	}
 	for _, cand := range candidates {
 		cand = strings.TrimPrefix(cand, "./")
 		// Support ESM TS imports ending in .js pointing to .ts source.
@@ -1651,16 +1750,19 @@ func buildAsyncIndex(files []*parsedFile) asyncIndex {
 	return idx
 }
 
-func ensureOutsideModuleSym(pkg string, outside map[string]model.Symbol) string {
+func ensureOutsideModuleSym(lang, pkg string, outside map[string]model.Symbol) string {
+	if lang == "" {
+		lang = identity.LangTS
+	}
 	id := identity.Format(identity.Parts{
-		Lang:       identity.LangTS,
+		Lang:       lang,
 		ModuleID:   strings.ReplaceAll(pkg, ":", "_"),
 		SymbolPath: "<external>",
 	})
 	if _, exists := outside[id]; !exists {
 		outside[id] = model.Symbol{
 			SymbolID:      id,
-			Language:      identity.LangTS,
+			Language:      lang,
 			Kind:          "module",
 			LangKind:      "ExternalPackage",
 			Name:          pkg,
@@ -1672,6 +1774,282 @@ func ensureOutsideModuleSym(pkg string, outside map[string]model.Symbol) string 
 		}
 	}
 	return id
+}
+
+// --- CommonJS require(...) & module.exports support ---
+
+func (pf *parsedFile) parseRequireDeclarator(nameNode, valNode *sitter.Node) bool {
+	// Direct `const foo = require("./bar")` or `const { a, b: c } = require("./bar")`
+	if source := pf.extractRequireSource(valNode); source != "" {
+		pf.rawImports = append(pf.rawImports, source)
+		imp := importSpec{
+			source: source,
+			named:  make(map[string]string),
+		}
+		switch nameNode.Kind() {
+		case "identifier":
+			ident := nodeSlice(nameNode, pf.src)
+			imp.defaultAs = ident
+			imp.nsAs = ident
+		case "object_pattern":
+			pf.collectRequireDestructure(nameNode, imp.named)
+		}
+		pf.imports = append(pf.imports, imp)
+		return true
+	}
+
+	// Member `const foo = require("./bar").foo`
+	if valNode.Kind() == "member_expression" && nameNode.Kind() == "identifier" {
+		obj := valNode.ChildByFieldName("object")
+		prop := valNode.ChildByFieldName("property")
+		if source := pf.extractRequireSource(obj); source != "" && prop != nil {
+			pf.rawImports = append(pf.rawImports, source)
+			pf.imports = append(pf.imports, importSpec{
+				source: source,
+				named: map[string]string{
+					nodeSlice(nameNode, pf.src): nodeSlice(prop, pf.src),
+				},
+			})
+			return true
+		}
+	}
+	return false
+}
+
+func (pf *parsedFile) collectRequireDestructure(pat *sitter.Node, named map[string]string) {
+	for i := uint(0); i < pat.ChildCount(); i++ {
+		ch := pat.Child(i)
+		if ch == nil {
+			continue
+		}
+		switch ch.Kind() {
+		case "shorthand_property_identifier_pattern":
+			name := nodeSlice(ch, pf.src)
+			if name != "" {
+				named[name] = name
+			}
+		case "pair_pattern":
+			key := ch.ChildByFieldName("key")
+			val := ch.ChildByFieldName("value")
+			if key != nil && val != nil && val.Kind() == "identifier" {
+				named[nodeSlice(val, pf.src)] = unquoteString(nodeSlice(key, pf.src))
+			}
+		}
+	}
+}
+
+func (pf *parsedFile) extractRequireSource(n *sitter.Node) string {
+	if n == nil || n.Kind() != "call_expression" {
+		return ""
+	}
+	fn := n.ChildByFieldName("function")
+	if fn == nil || fn.Kind() != "identifier" || nodeSlice(fn, pf.src) != "require" {
+		return ""
+	}
+	args := n.ChildByFieldName("arguments")
+	if args == nil {
+		return ""
+	}
+	for i := uint(0); i < args.ChildCount(); i++ {
+		arg := args.Child(i)
+		if arg != nil && arg.Kind() == "string" {
+			return unquoteString(nodeSlice(arg, pf.src))
+		}
+	}
+	return ""
+}
+
+func (pf *parsedFile) parseCommonJSStatement(stmt *sitter.Node, addSym func(model.Symbol)) {
+	for i := uint(0); i < stmt.ChildCount(); i++ {
+		expr := stmt.Child(i)
+		if expr == nil {
+			continue
+		}
+		if expr.Kind() == "call_expression" {
+			if source := pf.extractRequireSource(expr); source != "" {
+				pf.rawImports = append(pf.rawImports, source)
+				pf.imports = append(pf.imports, importSpec{source: source, named: make(map[string]string)})
+			}
+			continue
+		}
+		if expr.Kind() != "assignment_expression" {
+			continue
+		}
+		left := expr.ChildByFieldName("left")
+		right := expr.ChildByFieldName("right")
+		if left == nil || right == nil {
+			continue
+		}
+		leftText := strings.TrimSpace(nodeSlice(left, pf.src))
+		switch {
+		case leftText == "module.exports":
+			pf.parseCommonJSModuleExports(expr, right, addSym)
+		case strings.HasPrefix(leftText, "module.exports."):
+			expName := strings.TrimPrefix(leftText, "module.exports.")
+			if expName != "" && !strings.Contains(expName, ".") {
+				pf.bindCommonJSNamedExport(expName, expr, right, addSym)
+			}
+		case strings.HasPrefix(leftText, "exports."):
+			expName := strings.TrimPrefix(leftText, "exports.")
+			if expName != "" && !strings.Contains(expName, ".") {
+				pf.bindCommonJSNamedExport(expName, expr, right, addSym)
+			}
+		}
+	}
+}
+
+func (pf *parsedFile) parseCommonJSModuleExports(spanNode, right *sitter.Node, addSym func(model.Symbol)) {
+	switch right.Kind() {
+	case "identifier":
+		ident := nodeSlice(right, pf.src)
+		if ident != "" {
+			pf.defaultExp = ident
+			pf.exports[ident] = ident
+		}
+	case "object":
+		for i := uint(0); i < right.ChildCount(); i++ {
+			ch := right.Child(i)
+			if ch == nil {
+				continue
+			}
+			switch ch.Kind() {
+			case "shorthand_property_identifier":
+				name := nodeSlice(ch, pf.src)
+				if name != "" {
+					pf.exports[name] = name
+				}
+			case "pair":
+				key := ch.ChildByFieldName("key")
+				val := ch.ChildByFieldName("value")
+				if key == nil || val == nil {
+					continue
+				}
+				kName := unquoteString(nodeSlice(key, pf.src))
+				if kName != "" {
+					pf.bindCommonJSNamedExport(kName, ch, val, addSym)
+				}
+			}
+		}
+	case "function_expression", "arrow_function":
+		expName := "default"
+		if nameNode := right.ChildByFieldName("name"); nameNode != nil {
+			if n := nodeSlice(nameNode, pf.src); n != "" {
+				expName = n
+			}
+		}
+		pf.addCallableSymbol(expName, "", right, spanNode, true, addSym)
+		pf.defaultExp = expName
+		pf.exports[expName] = expName
+	}
+}
+
+func (pf *parsedFile) bindCommonJSNamedExport(expName string, spanNode, val *sitter.Node, addSym func(model.Symbol)) {
+	switch val.Kind() {
+	case "identifier":
+		if localName := nodeSlice(val, pf.src); localName != "" {
+			pf.exports[expName] = localName
+		}
+	case "function_expression", "arrow_function":
+		pf.addCallableSymbol(expName, "", val, spanNode, true, addSym)
+		pf.exports[expName] = expName
+	}
+}
+
+// --- Optional Live LSP Tier-B Enrichment ---
+
+func (f *Frontend) enrichWithLSP(
+	ctx context.Context,
+	scope spi.BuildScope,
+	parsedList []*parsedFile,
+	rawByPath map[string][]byte,
+	changedSet map[string]bool,
+	symSet map[string]model.Symbol,
+) {
+	client, err := f.lspRouter.Session(ctx, f.Language(), scope.Root)
+	if err != nil {
+		return
+	}
+
+	lspCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	uriByRel := make(map[string]string, len(parsedList))
+	for _, pf := range parsedList {
+		absPath := pf.file.AbsPath
+		if absPath == "" {
+			absPath = filepath.Join(scope.Root, filepath.FromSlash(pf.file.Path))
+		}
+		if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+			absPath = resolved
+		}
+		uri := lspbridge.PathToURI(absPath)
+		uriByRel[pf.file.Path] = uri
+		_ = client.DidOpen(lspCtx, uri, lspLanguageID(pf.file.Path, f.Language()), 1, string(rawByPath[pf.file.Path]))
+	}
+
+	for _, pf := range parsedList {
+		if len(changedSet) > 0 && !changedSet[pf.file.Path] {
+			continue
+		}
+		docSyms, err := client.DocumentSymbol(lspCtx, uriByRel[pf.file.Path])
+		if err != nil || len(docSyms) == 0 {
+			continue
+		}
+		upgradeTSSymbolsFromLSP(symSet, pf.file.Path, docSyms)
+	}
+}
+
+func lspLanguageID(relPath, lang string) string {
+	switch strings.ToLower(filepath.Ext(relPath)) {
+	case ".tsx":
+		return "typescriptreact"
+	case ".jsx":
+		return "javascriptreact"
+	case ".js", ".mjs", ".cjs":
+		return "javascript"
+	case ".ts", ".mts", ".cts":
+		return "typescript"
+	default:
+		if lang == identity.LangJS {
+			return "javascript"
+		}
+		return "typescript"
+	}
+}
+
+func upgradeTSSymbolsFromLSP(symSet map[string]model.Symbol, relPath string, docSyms []lspbridge.DocumentSymbol) {
+	var flat []lspbridge.DocumentSymbol
+	var flatten func([]lspbridge.DocumentSymbol)
+	flatten = func(items []lspbridge.DocumentSymbol) {
+		for _, item := range items {
+			flat = append(flat, item)
+			if len(item.Children) > 0 {
+				flatten(item.Children)
+			}
+		}
+	}
+	flatten(docSyms)
+
+	for id, sym := range symSet {
+		if sym.FilePath != relPath {
+			continue
+		}
+		for _, ds := range flat {
+			dsLine := ds.SelectionRange.Start.Line + 1
+			if dsLine <= 0 {
+				dsLine = ds.Range.Start.Line + 1
+			}
+			baseName := ds.Name
+			if idx := strings.IndexByte(baseName, '('); idx > 0 {
+				baseName = baseName[:idx]
+			}
+			if (baseName == sym.SimpleName || baseName == sym.Name) && dsLine >= sym.StartLine-1 && dsLine <= sym.EndLine+1 {
+				sym.Provenance = spi.TierCompilerVerified
+				symSet[id] = sym
+				break
+			}
+		}
+	}
 }
 
 // --- AST / CST helpers ---

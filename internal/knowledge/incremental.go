@@ -292,26 +292,11 @@ func SyncWorkspaceIncremental(
 				if len(body) > maxCodeChunkBodyBytes {
 					body = truncateUTF8(body, maxCodeChunkBodyBytes)
 				}
-				title := s.QualifiedName
-				if title == "" {
-					title = s.Name
-				}
-				chunkID := "code:" + s.SymbolID
-				deltaChunks = append(deltaChunks, model.VectorChunk{
-					ChunkID:        chunkID,
-					SourceKind:     "code",
-					Language:       s.Language,
-					Title:          title,
-					BodyText:       body,
-					ContextPrefix:  formatCodeContextPrefix(p, s.Kind, s.Language, title),
-					SourcePath:     p,
-					AuthorType:     "deterministic",
-					RationaleSlot:  "summary",
-					LinkedCodeHash: codeHash,
-					DriftStatus:    "fresh",
-				})
+				callers, callees := loadSymbolCallNeighbors(store, viewGen, s.SymPK)
+				ch := buildCodeSymbolVectorChunk(s, p, body, codeHash, callers, callees)
+				deltaChunks = append(deltaChunks, ch)
 				deltaLinks = append(deltaLinks, model.ChunkSymbolLink{
-					ChunkID:    chunkID,
+					ChunkID:    ch.ChunkID,
 					SymbolID:   s.SymbolID,
 					Role:       "defines",
 					Weight:     1.0,
@@ -543,11 +528,17 @@ func SyncWorkspaceIncremental(
 		report.SupersededApplied++
 	}
 
-	// 6. Purge dangling links/zombies, mark stale ADRs & approved decisions as
-	// suspect_drift for modified symbols, and invalidate the in-memory slab.
+	// 6. Mark orphaned chunks & record audit entries, purge dangling links/zombies,
+	// mark stale ADRs & approved decisions as suspect_drift for modified symbols,
+	// rebuild FTS5 if needed, and invalidate the in-memory slab.
 	driftRep, err := SyncDriftAndZombies(store, bridge, viewGen, changedFileBytes)
 	if err != nil {
 		return nil, err
+	}
+	if driftRep.PurgedLinksAndZombies == 0 && (report.CodeChunksDeleted > 0 || report.DocChunksDeleted > 0) {
+		if err := store.RebuildVectorChunksFTS(); err != nil {
+			return nil, fmt.Errorf("rebuild vector_chunks_fts after deletions: %w", err)
+		}
 	}
 	report.DriftReport = driftRep
 	if shouldPersistGitManifest {

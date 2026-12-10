@@ -458,6 +458,7 @@ func TestResolver_KnowledgeSystemRepoEmpiric(t *testing.T) {
 	}
 
 	reg := v2build.NewRegistry(repoRoot)
+	defer func() { _ = reg.Close() }()
 	resolver := pkgscope.NewResolver(reg)
 	sc, err := resolver.Resolve(context.Background(), repoRoot, pkgscope.ResolveOptions{})
 	if err != nil {

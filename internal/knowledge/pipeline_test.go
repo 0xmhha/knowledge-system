@@ -520,3 +520,85 @@ func TestIngestGitHistoryWithExistingParents_CrossBatchPreservesParentEdges(t *t
 		t.Fatalf("expected 1 persisted cross-batch parent edge, got %d", parentCount)
 	}
 }
+
+func TestTS13_IngestWorkspaceGraphEnrichedCodeChunks(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+
+	writeRepoFile(t, repo, "go.mod", "module example.com/ts13pipe\n\ngo 1.25.0\n")
+	writeRepoFile(t, repo, "pkg/txpool/pool.go", `package txpool
+
+// HandleFork coordinates chain reorganization recovery.
+func HandleFork(h uint64) {
+	ReorgReset(h)
+}
+
+// ReorgReset prevents tipCache eviction during chain reorganization.
+func ReorgReset(h uint64) {
+	preserveTipCache(h)
+}
+
+func preserveTipCache(h uint64) {
+	_ = h
+}
+`)
+
+	store := openTestStore(t)
+	reg := newTestRegistry()
+	orch := merge.NewOrchestrator(store, reg)
+	scope := spi.BuildScope{
+		Root:        repo,
+		BuildSystem: "go",
+		ConfigID:    "default",
+		Files: []spi.ScopedFile{
+			{
+				Path:     "pkg/txpool/pool.go",
+				AbsPath:  filepath.Join(repo, "pkg", "txpool", "pool.go"),
+				Language: "go",
+				Package:  "example.com/ts13pipe/pkg/txpool",
+				Layer:    model.LayerProduction,
+			},
+		},
+	}
+	buildRep, err := orch.BuildCold(ctx, scope)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+
+	bridge := vector.NewBridge(store, nil)
+	if _, err := knowledge.IngestWorkspace(ctx, store, bridge, knowledge.IngestOptions{
+		Root:    repo,
+		ViewGen: buildRep.ViewGen,
+		SkipGit: true,
+	}); err != nil {
+		t.Fatalf("IngestWorkspace: %v", err)
+	}
+
+	syms, err := store.FindSymbolsBySimpleName(buildRep.ViewGen, "ReorgReset", "", false, 5)
+	if err != nil || len(syms) == 0 {
+		t.Fatalf("FindSymbolsBySimpleName(ReorgReset): %+v err=%v", syms, err)
+	}
+	chunks, err := store.GetVectorChunksByIDs([]string{"code:" + syms[0].SymbolID})
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("GetVectorChunksByIDs(ReorgReset): %+v err=%v", chunks, err)
+	}
+	ch := chunks[0]
+	for _, wantSub := range []string{
+		"pkg/txpool/pool.go",
+		"go",
+		"callable",
+		"callers:",
+		"HandleFork",
+		"callees:",
+		"preserveTipCache",
+		"doc_summary:",
+		"tipCache",
+	} {
+		if !strings.Contains(ch.ContextPrefix, wantSub) {
+			t.Fatalf("expected graph-enriched ContextPrefix to contain %q, got %q", wantSub, ch.ContextPrefix)
+		}
+	}
+	if ch.SearchTokens == "" {
+		t.Fatalf("expected non-empty SearchTokens on graph-enriched code chunk")
+	}
+}

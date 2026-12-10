@@ -18,11 +18,28 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
+
+const (
+	pythonVersionTimeout  = 5 * time.Second
+	pythonVersionMaxBytes = 64 << 10
+)
+
+var pythonRunner = execguard.NewRunner()
+
+func pythonIsolatedEnv() map[string]string {
+	return map[string]string{
+		"PYTHONPATH":    "",
+		"PYTHONHOME":    "",
+		"PYTHONSTARTUP": "",
+	}
+}
 
 var (
 	reqLineRe = regexp.MustCompile(`^\s*([A-Za-z0-9_.\-]+)\s*(?:([=<>!~]+)\s*([^\s;#]+))?`)
@@ -330,10 +347,20 @@ func detectPythonVersion(ctx context.Context, dir string) string {
 		if err != nil {
 			continue
 		}
-		cmd := exec.CommandContext(ctx, p, "--version")
-		cmd.Dir = dir
-		if out, err := cmd.Output(); err == nil {
-			return strings.TrimSpace(string(out))
+		res, runErr := pythonRunner.Run(ctx, p, []string{"--version"}, execguard.Options{
+			Dir:            dir,
+			Timeout:        pythonVersionTimeout,
+			MaxOutputBytes: pythonVersionMaxBytes,
+			IsolatedHome:   true,
+			ExtraEnv:       pythonIsolatedEnv(),
+		})
+		if runErr == nil && !res.Truncated {
+			if v := strings.TrimSpace(string(res.Stdout)); v != "" {
+				return v
+			}
+			if v := strings.TrimSpace(string(res.Stderr)); v != "" {
+				return v
+			}
 		}
 	}
 	return "python-structural"

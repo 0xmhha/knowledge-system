@@ -15,12 +15,15 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/bm25"
 )
 
 const (
-	defaultEmbedBatchSize = 32
-	maxCodeChunkBodyBytes = 8192
-	maxEmbedInputBytes    = 6000
+	defaultEmbedBatchSize  = 32
+	maxCodeChunkBodyBytes  = 8192
+	maxEmbedInputBytes     = 6000
+	maxCodeNeighborLabels  = 5
+	maxCodeDocSummaryBytes = 256
 )
 
 // IngestOptions configures unified knowledge ingestion for a workspace.
@@ -130,8 +133,12 @@ func IngestWorkspace(ctx context.Context, store *sqlite.Store, bridge *vector.Br
 		}
 	}
 
-	// (a) Contextual code symbol chunks.
+	// (a) Contextual code symbol chunks enriched with 1-hop graph context.
 	if !opts.SkipCode {
+		callersByPK, calleesByPK, err := loadCallNeighborsBySymPK(store, viewGen, symbols)
+		if err != nil {
+			return nil, err
+		}
 		for _, s := range symbols {
 			if s.SymbolID == "" || s.Layer == model.LayerOutside {
 				continue
@@ -163,28 +170,10 @@ func IngestWorkspace(ctx context.Context, store *sqlite.Store, bridge *vector.Br
 				body = truncateUTF8(body, maxCodeChunkBodyBytes)
 			}
 
-			title := s.QualifiedName
-			if title == "" {
-				title = s.Name
-			}
-			chunkID := "code:" + s.SymbolID
-			ctxPrefix := formatCodeContextPrefix(norm, s.Kind, s.Language, title)
-
-			allChunks = append(allChunks, model.VectorChunk{
-				ChunkID:        chunkID,
-				SourceKind:     "code",
-				Language:       s.Language,
-				Title:          title,
-				BodyText:       body,
-				ContextPrefix:  ctxPrefix,
-				SourcePath:     norm,
-				AuthorType:     "deterministic",
-				RationaleSlot:  "summary",
-				LinkedCodeHash: codeHash,
-				DriftStatus:    "fresh",
-			})
+			ch := buildCodeSymbolVectorChunk(s, norm, body, codeHash, callersByPK[s.SymPK], calleesByPK[s.SymPK])
+			allChunks = append(allChunks, ch)
 			allLinks = append(allLinks, model.ChunkSymbolLink{
-				ChunkID:    chunkID,
+				ChunkID:    ch.ChunkID,
 				SymbolID:   s.SymbolID,
 				Role:       "defines",
 				Weight:     1.0,
@@ -427,21 +416,174 @@ func normalizeAndDedupLinks(links []model.ChunkSymbolLink) []model.ChunkSymbolLi
 	return out
 }
 
-func formatCodeContextPrefix(relPath, kind, lang, name string) string {
-	parts := make([]string, 0, 4)
-	if relPath != "" {
-		parts = append(parts, "path: "+relPath)
+func buildCodeSymbolVectorChunk(s model.Symbol, relPath, body, codeHash string, callers, callees []string) model.VectorChunk {
+	title := strings.TrimSpace(s.QualifiedName)
+	if title == "" {
+		title = strings.TrimSpace(s.Name)
 	}
-	if kind != "" {
-		parts = append(parts, "kind: "+kind)
+	if title == "" {
+		title = s.SymbolID
 	}
-	if lang != "" {
-		parts = append(parts, "lang: "+lang)
+	ctxPrefix := formatEnrichedCodeContextPrefix(relPath, s, title, callers, callees)
+	searchText := strings.Join([]string{
+		title,
+		strings.TrimSpace(s.Signature),
+		formatNeighborNames(callers, maxCodeNeighborLabels),
+		formatNeighborNames(callees, maxCodeNeighborLabels),
+		strings.TrimSpace(s.DocSummary),
+		relPath,
+		body,
+	}, " ")
+	searchTokens := dedupJoinedTokens(bm25.Tokenize(searchText))
+
+	return model.VectorChunk{
+		ChunkID:        "code:" + s.SymbolID,
+		SourceKind:     "code",
+		Language:       s.Language,
+		Title:          title,
+		BodyText:       body,
+		ContextPrefix:  ctxPrefix,
+		SearchTokens:   searchTokens,
+		SourcePath:     relPath,
+		AuthorType:     "deterministic",
+		RationaleSlot:  "summary",
+		LinkedCodeHash: codeHash,
+		DriftStatus:    "fresh",
 	}
-	if name != "" {
-		parts = append(parts, "symbol: "+name)
+}
+
+func formatEnrichedCodeContextPrefix(relPath string, s model.Symbol, title string, callers, callees []string) string {
+	callersStr := formatNeighborNames(callers, maxCodeNeighborLabels)
+	calleesStr := formatNeighborNames(callees, maxCodeNeighborLabels)
+	sig := strings.TrimSpace(s.Signature)
+	docSum := strings.Join(strings.Fields(s.DocSummary), " ")
+	if len(docSum) > maxCodeDocSummaryBytes {
+		docSum = truncateUTF8(docSum, maxCodeDocSummaryBytes)
 	}
-	return strings.Join(parts, " | ")
+	if docSum != "" {
+		return fmt.Sprintf("[%s | %s | %s | %s | %s | callers:%s | callees:%s | doc_summary:%s]",
+			relPath, strings.TrimSpace(s.Language), strings.TrimSpace(s.Kind), title, sig, callersStr, calleesStr, docSum)
+	}
+	return fmt.Sprintf("[%s | %s | %s | %s | %s | callers:%s | callees:%s]",
+		relPath, strings.TrimSpace(s.Language), strings.TrimSpace(s.Kind), title, sig, callersStr, calleesStr)
+}
+
+func formatNeighborNames(peers []string, limit int) string {
+	if len(peers) == 0 {
+		return "none"
+	}
+	seen := make(map[string]struct{}, len(peers))
+	cleaned := make([]string, 0, min(len(peers), limit))
+	for _, p := range peers {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		cleaned = append(cleaned, t)
+		if limit > 0 && len(cleaned) >= limit {
+			break
+		}
+	}
+	if len(cleaned) == 0 {
+		return "none"
+	}
+	return strings.Join(cleaned, ",")
+}
+
+func symbolNeighborLabel(sym model.Symbol) string {
+	if sym.QualifiedName != "" {
+		return sym.QualifiedName
+	}
+	if sym.Name != "" {
+		return sym.Name
+	}
+	return sym.SymbolID
+}
+
+func loadCallNeighborsBySymPK(store *sqlite.Store, viewGen int64, symbols []model.Symbol) (map[int64][]string, map[int64][]string, error) {
+	labelByPK := make(map[int64]string, len(symbols))
+	for _, s := range symbols {
+		if s.SymPK != 0 {
+			if lbl := symbolNeighborLabel(s); lbl != "" {
+				labelByPK[s.SymPK] = lbl
+			}
+		}
+	}
+	callers := make(map[int64][]string)
+	callees := make(map[int64][]string)
+	rows, err := store.DB().Query(`SELECT src_pk, dst_pk
+		FROM edges
+		WHERE view_gen = ? AND kind_id IN (1, 2, 3)
+		ORDER BY provenance DESC, line ASC, src_pk ASC, dst_pk ASC`, viewGen)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query call edges for view_gen %d: %w", viewGen, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	appendBoundedUnique := func(m map[int64][]string, pk int64, lbl string) {
+		if lbl == "" {
+			return
+		}
+		existing := m[pk]
+		if len(existing) >= maxCodeNeighborLabels {
+			return
+		}
+		for _, e := range existing {
+			if e == lbl {
+				return
+			}
+		}
+		m[pk] = append(existing, lbl)
+	}
+
+	for rows.Next() {
+		var srcPK, dstPK int64
+		if err := rows.Scan(&srcPK, &dstPK); err != nil {
+			return nil, nil, fmt.Errorf("scan call edge: %w", err)
+		}
+		if srcLbl := labelByPK[srcPK]; srcLbl != "" {
+			appendBoundedUnique(callers, dstPK, srcLbl)
+		}
+		if dstLbl := labelByPK[dstPK]; dstLbl != "" {
+			appendBoundedUnique(callees, srcPK, dstLbl)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate call edges: %w", err)
+	}
+	return callers, callees, nil
+}
+
+func loadSymbolCallNeighbors(store *sqlite.Store, viewGen, symPK int64) ([]string, []string) {
+	if store == nil || viewGen <= 0 || symPK == 0 {
+		return nil, nil
+	}
+	var callers, callees []string
+	if cEdges, err := store.GetCallers(viewGen, symPK, true, maxCodeNeighborLabels*2); err == nil {
+		for _, se := range cEdges {
+			if lbl := symbolNeighborLabel(se.Symbol); lbl != "" {
+				callers = appendUniqueString(callers, lbl)
+				if len(callers) >= maxCodeNeighborLabels {
+					break
+				}
+			}
+		}
+	}
+	if eEdges, err := store.GetCallees(viewGen, symPK, true, maxCodeNeighborLabels*2); err == nil {
+		for _, se := range eEdges {
+			if lbl := symbolNeighborLabel(se.Symbol); lbl != "" {
+				callees = appendUniqueString(callees, lbl)
+				if len(callees) >= maxCodeNeighborLabels {
+					break
+				}
+			}
+		}
+	}
+	return callers, callees
 }
 
 func loadAllSymbolsForGen(store *sqlite.Store, viewGen int64) ([]model.Symbol, error) {

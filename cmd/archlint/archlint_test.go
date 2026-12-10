@@ -181,12 +181,12 @@ func TestAF02_StrictFiveLayerDAG(t *testing.T) {
 		})
 	}
 
-	t.Run("transitional scope->frontend respects EnforceNoTransitional", func(t *testing.T) {
+	t.Run("transitional v2build->knowledge respects EnforceNoTransitional", func(t *testing.T) {
 		root := t.TempDir()
 		writeModuleFiles(t, root, map[string]string{
-			"go.mod":                             "module example.com/testmod\n\ngo 1.25.0\n",
-			"internal/frontends/treesitter/t.go": "package treesitter\n",
-			"internal/scope/typescript/s.go":     "package typescript\n\nimport _ \"example.com/testmod/internal/frontends/treesitter\"\n",
+			"go.mod":                  "module example.com/testmod\n\ngo 1.25.0\n",
+			"internal/knowledge/k.go": "package knowledge\n",
+			"internal/v2build/b.go":   "package v2build\n\nimport _ \"example.com/testmod/internal/knowledge\"\n",
 		})
 		repDefault, err := Run(Config{RootDir: root})
 		if err != nil {
@@ -205,6 +205,14 @@ func TestAF02_StrictFiveLayerDAG(t *testing.T) {
 		name  string
 		files map[string]string
 	}{
+		{
+			name: "scope/typescript -> frontends/treesitter rejected in default and strict modes",
+			files: map[string]string{
+				"go.mod":                             "module example.com/testmod\n\ngo 1.25.0\n",
+				"internal/frontends/treesitter/t.go": "package treesitter\n",
+				"internal/scope/typescript/s.go":     "package typescript\n\nimport _ \"example.com/testmod/internal/frontends/treesitter\"\n",
+			},
+		},
 		{
 			name: "storage/vector -> core/model rejected in default and strict modes",
 			files: map[string]string{

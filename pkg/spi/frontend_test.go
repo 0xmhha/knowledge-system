@@ -193,3 +193,45 @@ func TestRegistry_Close_DeduplicatesAndJoinsErrors(t *testing.T) {
 		t.Fatalf("clean provider Close() called %d times, want 1", got)
 	}
 }
+
+type standaloneCloser struct {
+	closeCount atomic.Int32
+	closeErr   error
+}
+
+func (c *standaloneCloser) Close() error {
+	c.closeCount.Add(1)
+	return c.closeErr
+}
+
+func TestRegistry_RegisterCloser_DeduplicatesAndCloses(t *testing.T) {
+	var nilReg *Registry
+	nilReg.RegisterCloser(&standaloneCloser{})
+
+	errPool := errors.New("pool-close-err")
+	pool := &standaloneCloser{closeErr: errPool}
+	shared := &closableSharedProvider{name: "shared-with-closer"}
+
+	reg := NewRegistry()
+	reg.RegisterFrontend(shared)
+	// Registering the same shared provider via RegisterCloser and registering
+	// the pool twice must deduplicate by pointer identity.
+	reg.RegisterCloser(shared)
+	reg.RegisterCloser(pool)
+	reg.RegisterCloser(pool)
+	// Nil and typed-nil closers must be ignored safely.
+	reg.RegisterCloser(nil)
+	var typedNil *standaloneCloser
+	reg.RegisterCloser(typedNil)
+
+	err := reg.Close()
+	if !errors.Is(err, errPool) {
+		t.Fatalf("Registry.Close() error = %v, want %v", err, errPool)
+	}
+	if got := pool.closeCount.Load(); got != 1 {
+		t.Fatalf("pool Close() called %d times, want 1", got)
+	}
+	if got := shared.closeCount.Load(); got != 1 {
+		t.Fatalf("shared provider Close() called %d times, want 1", got)
+	}
+}

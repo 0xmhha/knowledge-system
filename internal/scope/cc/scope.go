@@ -19,11 +19,20 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
+
+const (
+	ccVersionTimeout  = 5 * time.Second
+	ccVersionMaxBytes = 64 << 10
+)
+
+var ccRunner = execguard.NewRunner()
 
 // Extractor implements spi.ScopeExtractor for C and C++ workspaces.
 type Extractor struct{}
@@ -608,10 +617,14 @@ func hasMainFunc(content []byte) bool {
 func detectCCToolchain(ctx context.Context, root string) string {
 	for _, bin := range []string{"clangd", "clang", "gcc"} {
 		if path, err := exec.LookPath(bin); err == nil {
-			cmd := exec.CommandContext(ctx, path, "--version")
-			cmd.Dir = root
-			if out, err := cmd.Output(); err == nil {
-				line := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
+			res, runErr := ccRunner.Run(ctx, path, []string{"--version"}, execguard.Options{
+				Dir:            root,
+				Timeout:        ccVersionTimeout,
+				MaxOutputBytes: ccVersionMaxBytes,
+				IsolatedHome:   true,
+			})
+			if runErr == nil && !res.Truncated {
+				line := strings.SplitN(strings.TrimSpace(string(res.Stdout)), "\n", 2)[0]
 				if line != "" {
 					return line
 				}

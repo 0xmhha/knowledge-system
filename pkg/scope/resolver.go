@@ -398,8 +398,10 @@ func normalizeLangName(raw string) string {
 		return "go"
 	case "python":
 		return "py"
-	case "typescript", "javascript", "js":
+	case "typescript":
 		return "ts"
+	case "javascript":
+		return "js"
 	case "rust":
 		return "rs"
 	case "solidity":
@@ -480,8 +482,10 @@ func extToLanguage(ext string) string {
 	switch strings.ToLower(ext) {
 	case ".go":
 		return "go"
-	case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs":
+	case ".ts", ".tsx", ".mts", ".cts":
 		return "ts"
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return "js"
 	case ".py", ".pyi":
 		return "py"
 	case ".rs":

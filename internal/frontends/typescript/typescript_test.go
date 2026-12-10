@@ -6,10 +6,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/core/verify"
+	"github.com/0xmhha/knowledge-system/internal/frontends/lspbridge"
 	tsfe "github.com/0xmhha/knowledge-system/internal/frontends/typescript"
 	tsscope "github.com/0xmhha/knowledge-system/internal/scope/typescript"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
@@ -121,8 +123,9 @@ func TestTypeScriptFrontend_SpansAliasesBarrelsRulesAndCompareCold(t *testing.T)
 
 	ext := tsscope.NewExtractor()
 	fe := tsfe.NewFrontend()
-	defer fe.Close()
+	defer func() { _ = fe.Close() }()
 	ver := tsfe.NewVerifier()
+	defer func() { _ = ver.Close() }()
 
 	scope1, err := ext.Extract(ctx, root, spi.ScopeOptions{})
 	if err != nil {
@@ -310,6 +313,141 @@ func TestTypeScriptFrontend_SpansAliasesBarrelsRulesAndCompareCold(t *testing.T)
 	}
 	if len(onDemandFindings) == 0 {
 		t.Fatal("expected OnDemandAnalyzer findings on snippet")
+	}
+}
+
+func TestJSFrontend_SeparateIdentityCommonJSAndESM(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	writeFile(t, filepath.Join(root, "package.json"), `{"name":"js-app","main":"src/index.js"}`)
+	// CommonJS module with module.exports object and exports.fn
+	writeFile(t, filepath.Join(root, "src/cjs_math.js"), `function add(a, b) {
+  return a + b;
+}
+
+exports.multiply = function(a, b) {
+  return a * b;
+};
+
+module.exports = { add, multiply: exports.multiply };
+`)
+	// CommonJS consumer using require(...)
+	writeFile(t, filepath.Join(root, "src/index.js"), `const { add } = require("./cjs_math");
+const mathMod = require("./cjs_math");
+
+function computeTotal(x, y) {
+  return add(x, y) + mathMod.multiply(x, y);
+}
+
+module.exports = computeTotal;
+`)
+	// ESM .mjs module + barrel re-export
+	writeFile(t, filepath.Join(root, "src/esm_core.mjs"), `export function formatSum(val) {
+  return "sum=" + val;
+}
+`)
+	writeFile(t, filepath.Join(root, "src/esm_barrel.mjs"), `export { formatSum } from "./esm_core.mjs";
+`)
+	writeFile(t, filepath.Join(root, "src/esm_app.mjs"), `import { formatSum } from "./esm_barrel.mjs";
+
+export function renderResult(n) {
+  return formatSum(n);
+}
+`)
+
+	ext := tsscope.NewExtractor()
+	scope, err := ext.Extract(ctx, root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	for _, sf := range scope.Files {
+		if sf.Language != identity.LangJS {
+			t.Fatalf("expected all JS files to have Language=js, got %s (%q)", sf.Path, sf.Language)
+		}
+	}
+
+	var queriedLang string
+	sharedRouter := lspbridge.NewRouter(lspbridge.RouterOptions{
+		MaxSessions: 2,
+		Specs: map[string]lspbridge.ServerSpec{
+			"js": {
+				Language:   "js",
+				Candidates: []lspbridge.BinaryCommand{{Binary: "nonexistent-js-lsp-xyz"}},
+			},
+		},
+		ClientFactory: func(_ context.Context, lang, _ string, _ lspbridge.BinaryCommand) (*lspbridge.Client, error) {
+			queriedLang = lang
+			return nil, lspbridge.ErrServerUnavailable
+		},
+	})
+	defer func() { _ = sharedRouter.Close() }()
+
+	jsFE := tsfe.NewJSFrontend(tsfe.WithLSPRouter(sharedRouter))
+	if jsFE.Language() != identity.LangJS {
+		t.Fatalf("NewJSFrontend().Language() = %q, want js", jsFE.Language())
+	}
+	tsFE := tsfe.NewFrontend(tsfe.WithLSPRouter(sharedRouter))
+	if tsFE.Language() != identity.LangTS {
+		t.Fatalf("NewFrontend().Language() = %q, want ts", tsFE.Language())
+	}
+
+	unit, err := jsFE.EnrichSemantic(ctx, scope, nil)
+	if err != nil {
+		t.Fatalf("jsFE.EnrichSemantic: %v", err)
+	}
+	if unit.Language != identity.LangJS {
+		t.Fatalf("unit.Language = %q, want js", unit.Language)
+	}
+	// Since Router uses exec.LookPath before custom ClientFactory only if binary not found?
+	// Wait: Router falls back to first candidate when custom ClientFactory is injected.
+	if queriedLang != "js" {
+		t.Fatalf("expected lspRouter to be queried under lang \"js\", got %q", queriedLang)
+	}
+
+	symByID := make(map[string]model.Symbol, len(unit.Symbols))
+	for _, s := range unit.Symbols {
+		symByID[s.SymbolID] = s
+		if s.Language != identity.LangJS {
+			t.Fatalf("expected Symbol.Language == js, got %q for %s", s.Language, s.SymbolID)
+		}
+		if len(s.SymbolID) < 3 || s.SymbolID[:3] != "js:" {
+			t.Fatalf("expected js:-prefixed SymbolID, got %q", s.SymbolID)
+		}
+		if s.Provenance != spi.TierASTStructural {
+			t.Fatalf("expected graceful degradation to TierASTStructural, got %v for %s", s.Provenance, s.SymbolID)
+		}
+	}
+
+	hasEdge := func(src string, kind model.EdgeKindID, dst string) bool {
+		for _, e := range unit.Edges {
+			if e.SrcSymbolID == src && e.KindID == kind && e.DstSymbolID == dst {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasEdge("js:src/index.js:computeTotal", model.EdgeCalls, "js:src/cjs_math.js:add") {
+		t.Fatalf("missing CommonJS destructured require call edge computeTotal -> add; edges=%+v", unit.Edges)
+	}
+	if !hasEdge("js:src/index.js:computeTotal", model.EdgeCalls, "js:src/cjs_math.js:multiply") {
+		t.Fatalf("missing CommonJS namespace require call edge computeTotal -> multiply; edges=%+v", unit.Edges)
+	}
+	if !hasEdge("js:src/esm_app.mjs:renderResult", model.EdgeCalls, "js:src/esm_core.mjs:formatSum") {
+		t.Fatalf("missing ESM .mjs barrel-resolved call edge renderResult -> formatSum; edges=%+v", unit.Edges)
+	}
+
+	// Closing jsFE/tsFE must NOT close sharedRouter because ownsRouter == false.
+	if err := jsFE.Close(); err != nil {
+		t.Fatalf("jsFE.Close(): %v", err)
+	}
+	if err := tsFE.Close(); err != nil {
+		t.Fatalf("tsFE.Close(): %v", err)
+	}
+	// Verify sharedRouter is still open (not ErrClientClosed).
+	if _, err := sharedRouter.Session(ctx, "js", root); err == lspbridge.ErrClientClosed {
+		t.Fatal("sharedRouter was closed by non-owning Frontend.Close()")
 	}
 }
 

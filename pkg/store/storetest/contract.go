@@ -351,9 +351,11 @@ func runVectorContract(t *testing.T, newStore func(t *testing.T) StoreBundle) {
 		t.Fatalf("BeginViewGen: %v", err)
 	}
 	liveSym := "go:acme/vec:LiveFn"
+	otherSym := "go:acme/vec:OtherFn"
 	deadSym := "go:acme/vec:DeadFn"
 	if err := g.InsertSymbols([]model.Symbol{
 		{ViewGen: vg, SymbolID: liveSym, Language: "go", Kind: "callable", LangKind: "Function", Name: "LiveFn", SimpleName: "LiveFn", QualifiedName: "vec.LiveFn", Layer: model.LayerProduction},
+		{ViewGen: vg, SymbolID: otherSym, Language: "go", Kind: "callable", LangKind: "Function", Name: "OtherFn", SimpleName: "OtherFn", QualifiedName: "vec.OtherFn", Layer: model.LayerProduction},
 	}); err != nil {
 		t.Fatalf("InsertSymbols: %v", err)
 	}
@@ -538,6 +540,25 @@ func runVectorContract(t *testing.T, newStore func(t *testing.T) StoreBundle) {
 	}
 	if gotDec[1].DriftStatus != "quarantined_untrusted" || gotDec[2].AuthorType != "quarantined_untrusted" {
 		t.Fatalf("quarantined chunks mutated: %+v", gotDec)
+	}
+
+	// Regression: a chunk already in 'orphaned_drift' MUST NOT be overwritten to
+	// 'suspect_drift' when MarkDriftSuspectBySymbol runs on another linked symbol.
+	if err := v.InsertChunkSymbolLinks([]model.ChunkSymbolLink{
+		{ChunkID: "dec:verified", SymbolID: otherSym, Role: "constrains", Weight: 1.0, Provenance: "human_verified"},
+	}); err != nil {
+		t.Fatalf("InsertChunkSymbolLinks(otherSym): %v", err)
+	}
+	nSuspectOrphan, err := v.MarkDriftSuspectBySymbol(otherSym, "h3")
+	if err != nil || nSuspectOrphan != 0 {
+		t.Fatalf("MarkDriftSuspectBySymbol(otherSym) = (%d, %v); want (0, nil)", nSuspectOrphan, err)
+	}
+	gotOrphanAfterSuspect, err := v.GetVectorChunksByIDs([]string{"dec:verified"})
+	if err != nil || len(gotOrphanAfterSuspect) != 1 {
+		t.Fatalf("GetVectorChunksByIDs(dec:verified) = (%+v, %v)", gotOrphanAfterSuspect, err)
+	}
+	if gotOrphanAfterSuspect[0].DriftStatus != "orphaned_drift" {
+		t.Fatalf("dec:verified DriftStatus overwritten by MarkDriftSuspectBySymbol: got %q, want orphaned_drift", gotOrphanAfterSuspect[0].DriftStatus)
 	}
 
 	// PurgeDanglingChunkSymbolLinks removes link to deadSym + zombie code:zombie.
