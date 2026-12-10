@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/pkg/cks"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/system/contract"
 )
 
@@ -109,9 +109,9 @@ func run() error {
 		return err
 	}
 
-	// Verify public pkg/cks mode enum compiles cleanly in an external module.
-	if cks.ModeHybrid.String() != "cks" {
-		return errors.New("unexpected cks.ModeHybrid value")
+	// Verify public pkg/model zero-dependency L0 contract compiles cleanly in an external module.
+	if model.LayerProduction != "production" {
+		return errors.New("unexpected model.LayerProduction value")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
@@ -204,7 +204,8 @@ func run() error {
 	}
 
 	combined, err := json.Marshal(map[string]any{
-		"mode":      cks.ModeHybrid.String(),
+		"mode":      "cks",
+		"layer":     string(model.LayerProduction),
 		"workspace": json.RawMessage(wsJSON),
 		"context":   json.RawMessage(taskJSON),
 		"search":    json.RawMessage(searchJSON),
