@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -30,5 +31,28 @@ func TestPublicCLIErrorUsesStableCodeWithoutLeakingNestedDetails(t *testing.T) {
 			strings.Contains(string(body), "/tmp/") || strings.Contains(string(body), "staging") {
 			t.Fatalf("unsafe CLI error: %s, %v", body, err)
 		}
+	}
+}
+
+func TestRootHelpListsBuildAndPersistentModeDefaultCKS(t *testing.T) {
+	root := newRootCmd()
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("cks --help failed: %v", err)
+	}
+
+	helpOut := stdout.String()
+	for _, want := range []string{"build", "reindex", "setup", "mcp", "--mode", `(default "cks")`} {
+		if !strings.Contains(helpOut, want) {
+			t.Fatalf("expected %q in cks --help output:\n%s", want, helpOut)
+		}
+	}
+
+	modeFlag := root.PersistentFlags().Lookup("mode")
+	if modeFlag == nil || modeFlag.DefValue != "cks" {
+		t.Fatalf("expected persistent --mode default \"cks\", got %+v", modeFlag)
 	}
 }

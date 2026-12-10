@@ -9,12 +9,13 @@ package v2build
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -40,16 +41,37 @@ import (
 	tsscope "github.com/0xmhha/knowledge-system/internal/scope/typescript"
 	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/system/testpath"
 )
+
+const (
+	// ModeHybrid builds both the structural graph and knowledge/vector index.
+	ModeHybrid = "cks"
+	// ModeGraph builds only the structural graph with zero embedder or network calls.
+	ModeGraph = "ckg"
+	// ModeVector builds or projects only the vector/knowledge index.
+	ModeVector = "ckv"
+
+	standaloneDocsBatchSize = 32
+)
+
+var gitCommitRunner = execguard.NewRunner()
 
 // Options configures a CKS v2 cold build or in-place incremental reindex.
 type Options struct {
 	SrcRoot          string
 	DBPath           string          // explicit path to graph_v2.db; overrides OutDir when set
 	OutDir           string          // directory containing graph_v2.db when DBPath is empty
+	Mode             string          // "" | "cks" (hybrid) | "ckg" (graph-only) | "ckv" (vector-only)
+	FromGraph        bool            // for ckv: project vectors from existing Graph-DB without rebuilding Graph
+	StandaloneDocs   bool            // for ckv: index a docs-only directory into vector_chunks without Graph symbols
 	Scope            *spi.BuildScope // optional pre-resolved scope (e.g., from `ckg --scope`)
 	Languages        []string
+	BuildTags        []string
+	SkipTests        bool
+	UseWalkFallback  bool // explicit opt-in for raw tree walk instead of pkg/scope.Resolver
 	ForceCold        bool // remove existing graph_v2.db and rebuild from scratch
 	Incremental      bool // run in-place BuildIncremental + SyncWorkspaceIncremental when DB exists
 	WithKnowledge    bool
@@ -106,18 +128,29 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		ctx = context.Background()
 	}
 
+	mode, withKnowledge, err := resolveBuildMode(opts)
+	if err != nil {
+		return nil, err
+	}
+
 	dbPath, err := ResolveDBPath(opts.DBPath, opts.OutDir)
 	if err != nil {
 		return nil, err
 	}
 
-	absSrc, err := ResolveAbsRoot(opts.SrcRoot)
-	if err != nil {
-		return nil, err
+	var absSrc string
+	if strings.TrimSpace(opts.SrcRoot) != "" || mode != ModeVector {
+		absSrc, err = ResolveAbsRoot(opts.SrcRoot)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	dbExists := fileExists(dbPath)
 	if dbExists && opts.ForceCold {
+		if mode == ModeVector && opts.FromGraph {
+			return nil, fmt.Errorf("force-cold cannot be combined with from-graph in ckv mode")
+		}
 		if err := removeSQLiteFiles(dbPath); err != nil {
 			return nil, fmt.Errorf("remove existing graph_v2.db: %w", err)
 		}
@@ -128,13 +161,27 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("create output dir %s: %w", filepath.Dir(dbPath), err)
 	}
 
+	if mode == ModeVector {
+		return runVectorOnly(ctx, start, dbPath, absSrc, opts)
+	}
+
 	reg := NewRegistry(absSrc)
 
 	var scope spi.BuildScope
 	if opts.Scope != nil {
 		scope = *opts.Scope
-	} else {
+	} else if opts.UseWalkFallback {
 		scope, err = WalkBuildScope(reg, absSrc, opts.Languages)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		resolver := pkgscope.NewResolver(reg)
+		scope, err = resolver.Resolve(ctx, absSrc, pkgscope.ResolveOptions{
+			Languages: opts.Languages,
+			BuildTags: opts.BuildTags,
+			SkipTests: opts.SkipTests,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -156,7 +203,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	var orchOpts []merge.Option
-	if sha, shaErr := srcCommitHash(absSrc); shaErr == nil && sha != "" {
+	if sha, shaErr := srcCommitHash(ctx, absSrc); shaErr == nil && sha != "" {
 		orchOpts = append(orchOpts, merge.WithCommitSHA(sha))
 	}
 	orch := merge.NewOrchestrator(v2Store, reg, orchOpts...)
@@ -187,62 +234,9 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		BuildReport: buildRep,
 	}
 
-	if opts.WithKnowledge {
-		backend, modelName, dim, err := ResolveEmbedConfig(v2Store, opts)
-		if err != nil {
+	if withKnowledge {
+		if err := populateKnowledge(ctx, v2Store, absSrc, buildRep, usedInc, opts, res); err != nil {
 			return nil, err
-		}
-		emb, closeEmb, err := NewEmbedder(backend, modelName, dim, opts.OllamaURL)
-		if err != nil {
-			return nil, fmt.Errorf("init v2 embedder: %w", err)
-		}
-		if closeEmb != nil {
-			defer func() { _ = closeEmb() }()
-		}
-		res.ResolvedEmbedder = backend
-		res.ResolvedModel = emb.ModelName()
-		res.ResolvedDim = emb.Dims()
-
-		bridge := vector.NewBridge(v2Store, emb)
-
-		if usedInc {
-			syncRep, err := knowledge.SyncWorkspaceIncremental(ctx, v2Store, bridge, knowledge.IncrementalSyncOptions{
-				Root:           absSrc,
-				ViewGen:        buildRep.ViewGen,
-				ChangedFiles:   buildRep.ChangedFiles,
-				DeletedFiles:   buildRep.DeletedFiles,
-				RefreshAllCode: buildRep.Route == "cold_fallback",
-				MaxGitCommits:  opts.MaxGitCommits,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("v2 incremental knowledge sync: %w", err)
-			}
-			res.IncrementalSync = syncRep
-
-			if buildRep.Route != "clean" ||
-				syncRep.BootstrappedFull ||
-				syncRep.CodeChunksUpdated > 0 ||
-				syncRep.CodeChunksDeleted > 0 ||
-				syncRep.DocChunksUpdated > 0 ||
-				syncRep.DocChunksDeleted > 0 ||
-				syncRep.CommitChunksAdded > 0 {
-				if err := v2Store.Analyze(); err != nil {
-					return nil, fmt.Errorf("analyze v2 store after incremental sync: %w", err)
-				}
-			}
-		} else {
-			ingestRep, err := knowledge.IngestWorkspace(ctx, v2Store, bridge, knowledge.IngestOptions{
-				Root:          absSrc,
-				ViewGen:       buildRep.ViewGen,
-				MaxGitCommits: opts.MaxGitCommits,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("v2 knowledge ingest: %w", err)
-			}
-			res.FullIngest = ingestRep
-			if err := v2Store.Analyze(); err != nil {
-				return nil, fmt.Errorf("analyze v2 store after knowledge ingest: %w", err)
-			}
 		}
 	}
 
@@ -256,6 +250,231 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+func resolveBuildMode(opts Options) (mode string, withKnowledge bool, err error) {
+	mode = strings.ToLower(strings.TrimSpace(opts.Mode))
+	switch mode {
+	case "":
+		return "", opts.WithKnowledge, nil
+	case ModeHybrid:
+		return ModeHybrid, true, nil
+	case ModeGraph:
+		return ModeGraph, false, nil
+	case ModeVector:
+		return ModeVector, true, nil
+	default:
+		return "", false, fmt.Errorf("unsupported build mode %q (expected cks, ckg, or ckv)", opts.Mode)
+	}
+}
+
+func populateKnowledge(
+	ctx context.Context,
+	v2Store *v2sqlite.Store,
+	absSrc string,
+	buildRep merge.BuildReport,
+	usedInc bool,
+	opts Options,
+	res *Result,
+) error {
+	backend, modelName, dim, err := ResolveEmbedConfig(v2Store, opts)
+	if err != nil {
+		return err
+	}
+	emb, closeEmb, err := NewEmbedder(backend, modelName, dim, opts.OllamaURL)
+	if err != nil {
+		return fmt.Errorf("init v2 embedder: %w", err)
+	}
+	if closeEmb != nil {
+		defer func() { _ = closeEmb() }()
+	}
+	res.ResolvedEmbedder = backend
+	res.ResolvedModel = emb.ModelName()
+	res.ResolvedDim = emb.Dims()
+
+	bridge := vector.NewBridge(v2Store, emb)
+
+	if usedInc {
+		syncRep, err := knowledge.SyncWorkspaceIncremental(ctx, v2Store, bridge, knowledge.IncrementalSyncOptions{
+			Root:           absSrc,
+			ViewGen:        buildRep.ViewGen,
+			ChangedFiles:   buildRep.ChangedFiles,
+			DeletedFiles:   buildRep.DeletedFiles,
+			RefreshAllCode: buildRep.Route == "cold_fallback",
+			MaxGitCommits:  opts.MaxGitCommits,
+		})
+		if err != nil {
+			return fmt.Errorf("v2 incremental knowledge sync: %w", err)
+		}
+		res.IncrementalSync = syncRep
+
+		if buildRep.Route != "clean" ||
+			syncRep.BootstrappedFull ||
+			syncRep.CodeChunksUpdated > 0 ||
+			syncRep.CodeChunksDeleted > 0 ||
+			syncRep.DocChunksUpdated > 0 ||
+			syncRep.DocChunksDeleted > 0 ||
+			syncRep.CommitChunksAdded > 0 {
+			if err := v2Store.Analyze(); err != nil {
+				return fmt.Errorf("analyze v2 store after incremental sync: %w", err)
+			}
+		}
+		return nil
+	}
+
+	ingestRep, err := knowledge.IngestWorkspace(ctx, v2Store, bridge, knowledge.IngestOptions{
+		Root:          absSrc,
+		ViewGen:       buildRep.ViewGen,
+		MaxGitCommits: opts.MaxGitCommits,
+	})
+	if err != nil {
+		return fmt.Errorf("v2 knowledge ingest: %w", err)
+	}
+	res.FullIngest = ingestRep
+	if err := v2Store.Analyze(); err != nil {
+		return fmt.Errorf("analyze v2 store after knowledge ingest: %w", err)
+	}
+	return nil
+}
+
+func runVectorOnly(ctx context.Context, start time.Time, dbPath, absSrc string, opts Options) (*Result, error) {
+	v2Store, err := v2sqlite.Open(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open v2 store: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = v2Store.Close()
+		}
+	}()
+
+	if err := v2Store.Migrate(); err != nil {
+		return nil, fmt.Errorf("migrate v2 schema: %w", err)
+	}
+
+	backend, modelName, dim, err := ResolveEmbedConfig(v2Store, opts)
+	if err != nil {
+		return nil, err
+	}
+	emb, closeEmb, err := NewEmbedder(backend, modelName, dim, opts.OllamaURL)
+	if err != nil {
+		return nil, fmt.Errorf("init v2 embedder: %w", err)
+	}
+	if closeEmb != nil {
+		defer func() { _ = closeEmb() }()
+	}
+
+	res := &Result{
+		DBPath:           dbPath,
+		ResolvedEmbedder: backend,
+		ResolvedModel:    emb.ModelName(),
+		ResolvedDim:      emb.Dims(),
+	}
+	bridge := vector.NewBridge(v2Store, emb)
+
+	activeGen, genErr := v2Store.ActiveViewGen()
+	useGraphProjection := !opts.StandaloneDocs && (opts.FromGraph || (genErr == nil && activeGen > 0))
+	if useGraphProjection {
+		if genErr != nil || activeGen <= 0 {
+			return nil, fmt.Errorf("ckv from-graph requires an existing graph_v2.db with an active view_gen in %s", dbPath)
+		}
+		res.BuildReport = merge.BuildReport{
+			ViewGen: activeGen,
+			Route:   "from_graph",
+		}
+		_, _, existingChunks, detErr := v2Store.DetectVectorEmbedConfig()
+		if opts.Incremental && detErr == nil && existingChunks > 0 {
+			syncRep, err := knowledge.SyncWorkspaceIncremental(ctx, v2Store, bridge, knowledge.IncrementalSyncOptions{
+				Root:           absSrc,
+				ViewGen:        activeGen,
+				RefreshAllCode: true,
+				MaxGitCommits:  opts.MaxGitCommits,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("v2 ckv incremental projection: %w", err)
+			}
+			res.IncrementalSync = syncRep
+		} else {
+			ingestRep, err := knowledge.IngestWorkspace(ctx, v2Store, bridge, knowledge.IngestOptions{
+				Root:          absSrc,
+				ViewGen:       activeGen,
+				MaxGitCommits: opts.MaxGitCommits,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("v2 ckv graph projection: %w", err)
+			}
+			res.FullIngest = ingestRep
+		}
+	} else {
+		if absSrc == "" {
+			return nil, fmt.Errorf("ckv standalone docs mode requires --src")
+		}
+		ingestRep, err := ingestStandaloneDocs(ctx, v2Store, bridge, absSrc)
+		if err != nil {
+			return nil, err
+		}
+		res.BuildReport = merge.BuildReport{
+			ViewGen: 0,
+			Route:   "standalone_docs",
+		}
+		res.FullIngest = ingestRep
+	}
+
+	if err := v2Store.Analyze(); err != nil {
+		return nil, fmt.Errorf("analyze v2 store after ckv build: %w", err)
+	}
+
+	if err := v2Store.Close(); err != nil {
+		return nil, fmt.Errorf("close v2 store: %w", err)
+	}
+	closed = true
+
+	if info, statErr := os.Stat(dbPath); statErr == nil {
+		res.DBBytes = info.Size()
+	}
+	res.Duration = time.Since(start)
+	return res, nil
+}
+
+func ingestStandaloneDocs(ctx context.Context, v2Store *v2sqlite.Store, bridge *vector.Bridge, absSrc string) (*knowledge.IngestReport, error) {
+	docChunks, docLinks, supEdges := knowledge.IngestMarkdownKnowledge(absSrc, nil)
+	for start := 0; start < len(docChunks); start += standaloneDocsBatchSize {
+		end := start + standaloneDocsBatchSize
+		if end > len(docChunks) {
+			end = len(docChunks)
+		}
+		var batchLinks []model.ChunkSymbolLink
+		if end == len(docChunks) {
+			batchLinks = docLinks
+		}
+		if err := bridge.IndexChunks(ctx, docChunks[start:end], batchLinks); err != nil {
+			return nil, fmt.Errorf("index standalone doc chunks [%d:%d]: %w", start, end, err)
+		}
+	}
+	if len(docChunks) == 0 && len(docLinks) > 0 {
+		if err := bridge.IndexChunks(ctx, nil, docLinks); err != nil {
+			return nil, fmt.Errorf("index standalone doc links: %w", err)
+		}
+	}
+
+	supApplied := 0
+	for _, edge := range supEdges {
+		if err := v2Store.SupersedeVectorChunk(edge.OldChunkID, edge.NewChunkID, edge.AtUnix); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, fmt.Errorf("supersede %q -> %q: %w", edge.OldChunkID, edge.NewChunkID, err)
+		}
+		supApplied++
+	}
+
+	return &knowledge.IngestReport{
+		ViewGen:           0,
+		DocChunks:         len(docChunks),
+		LinksWritten:      len(docLinks),
+		SupersededApplied: supApplied,
+	}, nil
 }
 
 // ResolveEmbedConfig determines the effective (backend, model, dim) triple.
@@ -373,8 +592,14 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 			return walkErr
 		}
 		if d.IsDir() {
-			if p != absSrc && shouldSkipWalkDir(d.Name()) {
-				return filepath.SkipDir
+			if p != absSrc {
+				if relDir, rErr := filepath.Rel(absSrc, p); rErr == nil {
+					if pkgscope.IsArchiveOrIgnoredPath(filepath.ToSlash(relDir)) {
+						return filepath.SkipDir
+					}
+				} else if pkgscope.IsArchiveOrIgnoredPath(d.Name()) {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
@@ -386,6 +611,9 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 			return err
 		}
 		rel := filepath.ToSlash(relFS)
+		if pkgscope.IsArchiveOrIgnoredPath(rel) {
+			return nil
+		}
 		fe, ok := reg.FrontendForPath(rel)
 		if !ok {
 			return nil
@@ -477,15 +705,6 @@ func buildLangFilter(langs []string) map[string]bool {
 	return filter
 }
 
-func shouldSkipWalkDir(name string) bool {
-	switch name {
-	case ".git", ".hg", ".svn", ".ckg", ".cks", "vendor", "node_modules", ".next", "dist", ".venv", "__pycache__", ".cache", ".tox":
-		return true
-	default:
-		return false
-	}
-}
-
 func readGoModModulePath(goModFile string) string {
 	raw, err := os.ReadFile(goModFile)
 	if err != nil {
@@ -523,13 +742,18 @@ func inferWalkPackage(lang, absFile, relPath, goModPath string) string {
 	return pkg
 }
 
-func srcCommitHash(srcRoot string) (string, error) {
-	cmd := exec.Command("git", "-C", srcRoot, "rev-parse", "HEAD")
-	out, err := cmd.Output()
+func srcCommitHash(ctx context.Context, srcRoot string) (string, error) {
+	if strings.TrimSpace(srcRoot) == "" {
+		return "", nil
+	}
+	res, err := gitCommitRunner.Run(ctx, "git", []string{"-C", srcRoot, "rev-parse", "HEAD"}, execguard.Options{
+		ExtraEnv:     execguard.GitIsolatedEnv(),
+		IsolatedHome: true,
+	})
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSpace(string(res.Stdout)), nil
 }
 
 func fileExists(path string) bool {

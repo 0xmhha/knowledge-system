@@ -22,6 +22,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/0xmhha/knowledge-system/cmd/cks/agentcli"
+	"github.com/0xmhha/knowledge-system/cmd/cks/buildcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/doctorcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/domaincli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/evalcli"
@@ -35,6 +36,7 @@ import (
 	"github.com/0xmhha/knowledge-system/cmd/cks/semanticcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/setupcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/viewercli"
+	"github.com/0xmhha/knowledge-system/pkg/cks"
 )
 
 // builderVersion is stamped into the MCP server handshake and
@@ -43,7 +45,7 @@ import (
 //	go build -ldflags "-X main.builderVersion=cks-mcp/0.1.0-$(git rev-parse --short HEAD)"
 var builderVersion = "cks-mcp/0.0.1-dev"
 
-func main() {
+func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "cks",
 		Short:         "System engine: fused graph+vector retrieval and its toolchain",
@@ -51,6 +53,7 @@ func main() {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.PersistentFlags().String("mode", cks.ModeHybrid.String(), "engine mode: cks (hybrid graph+vector), ckg (graph-only), or ckv (vector-only)")
 	root.AddCommand(mcpcli.NewCmd(builderVersion))
 	root.AddCommand(domaincli.NewCmd())
 	root.AddCommand(knowledgecli.NewCmd())
@@ -58,6 +61,7 @@ func main() {
 	root.AddCommand(packagecli.NewCmd())
 	root.AddCommand(agentcli.NewCmd())
 	root.AddCommand(evalcli.NewCmd())
+	root.AddCommand(buildcli.NewCmd())
 	root.AddCommand(setupcli.NewCmd())
 	root.AddCommand(reindexcli.NewCmd())
 	root.AddCommand(setupcli.NewDatasetStepCmd())
@@ -69,8 +73,11 @@ func main() {
 	root.AddCommand(filelistcli.NewCmd())
 	root.AddCommand(evalgatecli.NewCmd())
 	root.AddCommand(viewercli.NewCmd())
+	return root
+}
 
-	if err := root.Execute(); err != nil {
+func main() {
+	if err := newRootCmd().Execute(); err != nil {
 		_ = json.NewEncoder(os.Stderr).Encode(publicCLIError(err))
 		os.Exit(1)
 	}

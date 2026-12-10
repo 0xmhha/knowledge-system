@@ -6,12 +6,19 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/mark3labs/mcp-go/client"
 	mcp "github.com/mark3labs/mcp-go/mcp"
+	"github.com/spf13/cobra"
 
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
@@ -20,6 +27,9 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
 	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	v2vector "github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/internal/system/config"
+	"github.com/0xmhha/knowledge-system/internal/v2build"
+	"github.com/0xmhha/knowledge-system/pkg/cks"
 )
 
 func buildTempV2DB(t *testing.T, dir string) string {
@@ -121,8 +131,11 @@ func TestServeV2_FlagDefaultsAndValidation(t *testing.T) {
 	t.Parallel()
 	cmd := NewCmd("test-ver")
 
-	if got, err := cmd.Flags().GetString("engine"); err != nil || got != "v1" {
-		t.Fatalf("default --engine = %q, err=%v; want v1", got, err)
+	if got, err := cmd.Flags().GetString("engine"); err != nil || got != "v2" {
+		t.Fatalf("default --engine = %q, err=%v; want v2", got, err)
+	}
+	if got, err := cmd.Flags().GetString("mode"); err != nil || got != "cks" {
+		t.Fatalf("default --mode = %q, err=%v; want cks", got, err)
 	}
 	if got, err := cmd.Flags().GetBool("compat-v1-tools"); err != nil || got {
 		t.Fatalf("default --compat-v1-tools = %v, err=%v; want false", got, err)
@@ -148,18 +161,34 @@ func TestServeV2_FlagDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("expected invalid --engine error, got %v", err)
 	}
 
-	// Reject --engine=v2 without any DB path.
+	// Reject invalid --mode values cleanly.
+	badModeCmd := NewCmd("")
+	badModeCmd.SetArgs([]string{"--mode=bogus"})
+	err = badModeCmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "unsupported engine mode") {
+		t.Fatalf("expected unsupported engine mode error, got %v", err)
+	}
+
+	// Reject default (v2) without any DB path.
 	noDBCmd := NewCmd("")
-	noDBCmd.SetArgs([]string{"--engine=v2"})
+	noDBCmd.SetArgs([]string{})
 	err = noDBCmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "requires --v2-db") {
 		t.Fatalf("expected missing db error, got %v", err)
 	}
 
-	// Reject invalid --embedder on v2.
+	// Reject conflicting --db and --v2-db paths.
 	dbPath := buildTempV2DB(t, t.TempDir())
+	conflictDBCmd := NewCmd("")
+	conflictDBCmd.SetArgs([]string{"--db=" + dbPath, "--v2-db=/tmp/other_graph_v2.db"})
+	err = conflictDBCmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "cannot specify different paths") {
+		t.Fatalf("expected conflicting --db/--v2-db error, got %v", err)
+	}
+
+	// Reject invalid --embedder on v2.
 	badEmbCmd := NewCmd("")
-	badEmbCmd.SetArgs([]string{"--engine=v2", "--v2-db=" + dbPath, "--embedder=bogus"})
+	badEmbCmd.SetArgs([]string{"--db=" + dbPath, "--embedder=bogus"})
 	err = badEmbCmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "invalid --embedder") {
 		t.Fatalf("expected invalid --embedder error, got %v", err)
@@ -537,5 +566,433 @@ func TestServeV2_AutoEmbedderAndCurrentSymlink(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("missing code_workspace reply; stdout:\n%s", outBuf.String())
+	}
+}
+
+func buildHybridGoRepoDB(t *testing.T) string {
+	t.Helper()
+	repoDir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/tsdemo\n\ngo 1.25.0\n",
+		"main.go": `package main
+
+import "example.com/tsdemo/svc"
+
+func main() {
+	_ = svc.RunTask("ok")
+}
+`,
+		"svc/task.go": `package svc
+
+// RunTask executes a task and calls FormatTask.
+func RunTask(id string) string {
+	return FormatTask(id)
+}
+
+func FormatTask(id string) string {
+	return "task:" + id
+}
+`,
+		"docs/ADR-001.md": `# ADR-001: Task Invariant
+
+Linked-Symbols: RunTask
+
+RunTask must always delegate formatting to FormatTask.
+`,
+	}
+	for rel, content := range files {
+		abs := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", abs, err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", abs, err)
+		}
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "hybrid.db")
+	if _, err := v2build.Run(context.Background(), v2build.Options{
+		SrcRoot:       repoDir,
+		DBPath:        dbPath,
+		Mode:          cks.ModeHybrid.String(),
+		Languages:     []string{"go"},
+		ForceCold:     true,
+		WithKnowledge: true,
+		Embedder:      "hash",
+		EmbedDim:      64,
+	}); err != nil {
+		t.Fatalf("v2build.Run(hybrid): %v", err)
+	}
+	return dbPath
+}
+
+func buildStandaloneDocsDB(t *testing.T) string {
+	t.Helper()
+	docsDir := t.TempDir()
+	docPath := filepath.Join(docsDir, "ARCHITECTURE.md")
+	docContent := `# System Architecture
+
+## Consensus Safety
+
+Consensus finality requires deterministic quorum verification before committing state.
+`
+	if err := os.WriteFile(docPath, []byte(docContent), 0o644); err != nil {
+		t.Fatalf("write doc: %v", err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "docs.db")
+	if _, err := v2build.Run(context.Background(), v2build.Options{
+		SrcRoot:        docsDir,
+		DBPath:         dbPath,
+		Mode:           cks.ModeVectorOnly.String(),
+		StandaloneDocs: true,
+		ForceCold:      true,
+		WithKnowledge:  true,
+		Embedder:       "hash",
+		EmbedDim:       64,
+	}); err != nil {
+		t.Fatalf("v2build.Run(standalone docs): %v", err)
+	}
+	return dbPath
+}
+
+type stdioRPCResp struct {
+	ID     int             `json:"id"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func executeStdioRequests(t *testing.T, cmd *cobra.Command, args []string, reqs []string) map[int]stdioRPCResp {
+	t.Helper()
+	inR, inW := io.Pipe()
+	var outBuf bytes.Buffer
+	cmd.SetIn(inR)
+	cmd.SetOut(&outBuf)
+	cmd.SetArgs(args)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.ExecuteContext(context.Background())
+	}()
+
+	payload := strings.Join(reqs, "\n") + "\n"
+	if _, err := io.WriteString(inW, payload); err != nil {
+		t.Fatalf("write stdio requests: %v", err)
+	}
+	_ = inW.Close()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("cmd.ExecuteContext(%v): %v", args, err)
+	}
+
+	out := make(map[int]stdioRPCResp)
+	sc := bufio.NewScanner(&outBuf)
+	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var resp stdioRPCResp
+		if err := json.Unmarshal(line, &resp); err == nil && resp.ID != 0 {
+			out[resp.ID] = resp
+		}
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scan stdout: %v", err)
+	}
+	return out
+}
+
+func extractToolNames(t *testing.T, raw json.RawMessage) []string {
+	t.Helper()
+	var payload struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal tools/list result: %v (raw=%s)", err, string(raw))
+	}
+	names := make([]string, 0, len(payload.Tools))
+	for _, tl := range payload.Tools {
+		names = append(names, tl.Name)
+	}
+	return names
+}
+
+func extractToolText(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var payload struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal tools/call result: %v (raw=%s)", err, string(raw))
+	}
+	if payload.IsError || len(payload.Content) == 0 {
+		t.Fatalf("tool call returned error or empty content: %s", string(raw))
+	}
+	return payload.Content[0].Text
+}
+
+func TestServeV2_TS05_DefaultV2HybridViaDBFlag(t *testing.T) {
+	t.Parallel()
+	dbPath := buildHybridGoRepoDB(t)
+
+	// No --engine and no --mode passed: defaults to engine=v2, mode=cks (7 tools).
+	resps := executeStdioRequests(t, NewCmd("ts05-test"), []string{"--db=" + dbPath}, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ts05","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_locate","arguments":{"query":"RunTask","kind":"exact","format":"json"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_rationale","arguments":{"target":"RunTask","format":"json"}}}`,
+	})
+
+	tools := extractToolNames(t, resps[2].Result)
+	if len(tools) != 7 {
+		t.Fatalf("TS-05 tools/list count = %d, want 7 (%v)", len(tools), tools)
+	}
+	if txt := extractToolText(t, resps[3].Result); !strings.Contains(txt, "RunTask") {
+		t.Fatalf("TS-05 code_locate missing RunTask: %s", txt)
+	}
+	if txt := extractToolText(t, resps[4].Result); !strings.Contains(txt, "FormatTask") {
+		t.Fatalf("TS-05 code_rationale missing FormatTask: %s", txt)
+	}
+}
+
+func TestServeV2_TS06_GraphOnlyMode_ZeroNetworkAnd6Tools(t *testing.T) {
+	t.Parallel()
+	dbPath := buildHybridGoRepoDB(t)
+
+	var networkHits atomic.Int32
+	deadOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		networkHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer deadOllama.Close()
+
+	// Even with --embedder=ollama and a counting server, ckg mode makes 0 network calls.
+	resps := executeStdioRequests(t, NewCmd("ts06-test"), []string{
+		"--mode=ckg",
+		"--db=" + dbPath,
+		"--embedder=ollama",
+		"--ollama-url=" + deadOllama.URL,
+	}, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ts06","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_locate","arguments":{"query":"RunTask","kind":"exact","format":"json"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_flow","arguments":{"from":"RunTask","to":"FormatTask","format":"json"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_impact","arguments":{"target":"FormatTask","format":"json"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"code_verify_logic","arguments":{"query":"RunTask","format":"json"}}}`,
+	})
+
+	if got := networkHits.Load(); got != 0 {
+		t.Fatalf("TS-06 ckg mode made %d embedder HTTP calls, want 0", got)
+	}
+
+	tools := extractToolNames(t, resps[2].Result)
+	if len(tools) != 6 {
+		t.Fatalf("TS-06 tools/list count = %d, want 6 (%v)", len(tools), tools)
+	}
+	for _, name := range tools {
+		if name == facade.ToolRationale {
+			t.Fatalf("TS-06 ckg mode must not expose %s", facade.ToolRationale)
+		}
+	}
+
+	if txt := extractToolText(t, resps[3].Result); !strings.Contains(txt, "RunTask") {
+		t.Fatalf("TS-06 code_locate missing RunTask: %s", txt)
+	}
+	if txt := extractToolText(t, resps[4].Result); !strings.Contains(txt, "FormatTask") {
+		t.Fatalf("TS-06 code_flow missing FormatTask: %s", txt)
+	}
+	if txt := extractToolText(t, resps[5].Result); !strings.Contains(txt, "RunTask") {
+		t.Fatalf("TS-06 code_impact missing RunTask: %s", txt)
+	}
+	_ = extractToolText(t, resps[6].Result)
+}
+
+func TestServeV2_TS07_VectorOnlyMode_StandaloneDocsAnd4Tools(t *testing.T) {
+	t.Parallel()
+	docsDB := buildStandaloneDocsDB(t)
+
+	resps := executeStdioRequests(t, NewCmd("ts07-test"), []string{
+		"--mode=ckv",
+		"--db=" + docsDB,
+		"--embedder=hash",
+		"--embed-dim=64",
+	}, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ts07","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_locate","arguments":{"query":"quorum verification","kind":"semantic","format":"json"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_locate","arguments":{"query":"Consensus finality","kind":"fts","format":"json"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_context","arguments":{"query":"Consensus safety","format":"json"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"code_rationale","arguments":{"target":"Consensus","format":"json"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"code_workspace","arguments":{"format":"json"}}}`,
+	})
+
+	tools := extractToolNames(t, resps[2].Result)
+	if len(tools) != 4 {
+		t.Fatalf("TS-07 tools/list count = %d, want 4 (%v)", len(tools), tools)
+	}
+	for _, name := range tools {
+		if name == facade.ToolFlow || name == facade.ToolImpact || name == facade.ToolVerifyLogic {
+			t.Fatalf("TS-07 ckv mode must not expose %s", name)
+		}
+	}
+
+	if txt := extractToolText(t, resps[3].Result); !strings.Contains(txt, "ARCHITECTURE.md") {
+		t.Fatalf("TS-07 code_locate(semantic) missing doc hit: %s", txt)
+	}
+	if txt := extractToolText(t, resps[4].Result); !strings.Contains(txt, "ARCHITECTURE.md") {
+		t.Fatalf("TS-07 code_locate(fts) missing doc hit: %s", txt)
+	}
+	if txt := extractToolText(t, resps[5].Result); !strings.Contains(txt, "Consensus") {
+		t.Fatalf("TS-07 code_context missing Consensus: %s", txt)
+	}
+	if txt := extractToolText(t, resps[6].Result); !strings.Contains(txt, "quorum") {
+		t.Fatalf("TS-07 code_rationale missing quorum: %s", txt)
+	}
+	_ = extractToolText(t, resps[7].Result)
+}
+
+func TestServeV2_TS08_LoopbackHTTP_And_NonLoopbackRejection(t *testing.T) {
+	t.Parallel()
+	dbPath := buildHybridGoRepoDB(t)
+
+	// 1. Non-loopback --http-addr must be rejected cleanly.
+	badCmd := NewCmd("ts08-bad")
+	badCmd.SetArgs([]string{"--db=" + dbPath, "--http-addr=0.0.0.0:9999"})
+	if err := badCmd.Execute(); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("expected non-loopback rejection error, got %v", err)
+	}
+
+	// 2. Reserve an ephemeral loopback port and serve over Streamable HTTP/SSE.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ephemeral port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := NewCmd("ts08-http")
+	cmd.SetArgs([]string{"--db=" + dbPath, "--http-addr=" + addr})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.ExecuteContext(ctx)
+	}()
+
+	httpClient := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, gerr := httpClient.Get("http://" + addr + "/healthz")
+		if gerr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		cancel()
+		t.Fatalf("v2 HTTP server did not become ready on %s (errCh=%v)", addr, <-errCh)
+	}
+
+	c, err := client.NewStreamableHttpClient("http://" + addr + "/mcp")
+	if err != nil {
+		cancel()
+		t.Fatalf("NewStreamableHttpClient: %v", err)
+	}
+	callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer callCancel()
+	if err := c.Start(callCtx); err != nil {
+		cancel()
+		t.Fatalf("client.Start: %v", err)
+	}
+	initReq := mcp.InitializeRequest{}
+	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+	initReq.Params.ClientInfo = mcp.Implementation{Name: "ts08-client", Version: "1.0"}
+	if _, err := c.Initialize(callCtx, initReq); err != nil {
+		cancel()
+		t.Fatalf("Initialize: %v", err)
+	}
+	listRes, err := c.ListTools(callCtx, mcp.ListToolsRequest{})
+	if err != nil {
+		cancel()
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(listRes.Tools) != 7 {
+		cancel()
+		t.Fatalf("TS-08 HTTP tools/list count = %d, want 7", len(listRes.Tools))
+	}
+	_ = c.Close()
+
+	cancel()
+	select {
+	case srvErr := <-errCh:
+		if srvErr != nil {
+			t.Fatalf("server exited with error: %v", srvErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("server did not gracefully shut down within 5s")
+	}
+}
+
+func TestServeV2_InheritsRootPersistentModeFlag(t *testing.T) {
+	t.Parallel()
+	dbPath := buildHybridGoRepoDB(t)
+
+	root := &cobra.Command{Use: "cks"}
+	root.PersistentFlags().String("mode", cks.ModeHybrid.String(), "mode")
+	root.AddCommand(NewCmd("inherit-test"))
+
+	resps := executeStdioRequests(t, root, []string{"--mode=ckg", "mcp", "--db=" + dbPath}, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"inherit","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+	})
+	tools := extractToolNames(t, resps[2].Result)
+	if len(tools) != 6 {
+		t.Fatalf("inherited --mode=ckg exposed %d tools, want 6 (%v)", len(tools), tools)
+	}
+}
+
+func TestServeV2_LegacyV1YAMLAutoCompat(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := config.Generate(config.GenerateOptions{
+		DatasetDir:        filepath.Join(dir, "dataset"),
+		SanitizeRulesPath: filepath.Join(dir, "missing", "sanitization_rules.yaml"),
+	})
+	cfgPath := filepath.Join(dir, "cks.yaml")
+	if err := config.SaveNew(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without --engine, a v1 YAML config without graph_v2.db must seamlessly
+	// dispatch to legacy v1 run(...) and surface config_invalid for missing ruleset.
+	cmd := NewCmd("compat-test")
+	cmd.SetArgs([]string{"--config=" + cfgPath})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "config_invalid") {
+		t.Fatalf("expected legacy v1 config_invalid error, got %v", err)
+	}
+
+	// Explicitly passing --engine=v2 against that same v1 YAML must fail with v2 DB missing error.
+	v2Cmd := NewCmd("compat-test")
+	v2Cmd.SetArgs([]string{"--engine=v2", "--config=" + cfgPath})
+	err = v2Cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "does not locate a graph_v2.db") {
+		t.Fatalf("expected explicit --engine=v2 error, got %v", err)
 	}
 }

@@ -17,6 +17,8 @@ import (
 
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
+	"github.com/0xmhha/knowledge-system/pkg/cks"
+	"github.com/0xmhha/knowledge-system/pkg/mcpserver"
 	"github.com/0xmhha/knowledge-system/pkg/security/redact"
 )
 
@@ -31,10 +33,11 @@ const (
 	ToolWorkspace   = "code_workspace"
 )
 
-// Options configures the 7-tool MCP Facade.
+// Options configures the compact read-only MCP Facade.
 type Options struct {
-	DefaultFormat       string // "ckx1" (default) | "json"
-	DefaultBudgetTokens int    // default 2800
+	Mode                cks.EngineMode // "cks" (default) | "ckg" | "ckv"
+	DefaultFormat       string         // "ckx1" (default) | "json"
+	DefaultBudgetTokens int            // default 2800
 }
 
 // ToolNames returns the exact 7 read-only tool names registered by Register.
@@ -60,8 +63,9 @@ func Register(srv *server.MCPServer, engine *composer.Engine, opts Options) {
 	}
 }
 
-// BuildTools constructs the 7 ServerTool definitions and handlers.
+// BuildTools constructs the mode-allowed ServerTool definitions and handlers.
 func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
+	mode := opts.Mode.Normalized()
 	defFormat := strings.ToLower(strings.TrimSpace(opts.DefaultFormat))
 	if defFormat == "" {
 		defFormat = "ckx1"
@@ -136,7 +140,7 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 		mcp.WithString("format", mcp.Description("ckx1|json")),
 	}, roOpts...)...)
 
-	return []server.ServerTool{
+	allTools := []server.ServerTool{
 		{
 			Tool: locateTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -144,9 +148,16 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 				if q == "" {
 					return mcp.NewToolResultError("code_locate: query is required"), nil
 				}
+				kind := strings.TrimSpace(req.GetString("kind", ""))
+				if mode == cks.ModeGraphOnly && strings.EqualFold(kind, "semantic") {
+					return mcp.NewToolResultError("code_locate: semantic search is disabled in ckg (graph-only) mode"), nil
+				}
+				if mode == cks.ModeVectorOnly && (strings.EqualFold(kind, "exact") || strings.EqualFold(kind, "regex")) {
+					return mcp.NewToolResultError("code_locate: exact/regex code search is disabled in ckv (vector-only) mode"), nil
+				}
 				res, err := engine.Locate(ctx, composer.LocateRequest{
 					Query:        q,
-					Kind:         req.GetString("kind", ""),
+					Kind:         kind,
 					Layer:        req.GetString("layer", ""),
 					Limit:        int(req.GetFloat("limit", 20)),
 					IncludeBody:  req.GetBool("include_body", false),
@@ -169,9 +180,13 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 				if budget <= 0 {
 					budget = defBudget
 				}
+				modeArg := strings.TrimSpace(req.GetString("mode", "auto"))
+				if mode == cks.ModeVectorOnly && (modeArg == "" || strings.EqualFold(modeArg, "auto")) {
+					modeArg = "nl"
+				}
 				res, err := engine.ComposeContext(ctx, composer.ContextRequest{
 					Query:        q,
-					Mode:         req.GetString("mode", "auto"),
+					Mode:         modeArg,
 					BudgetTokens: budget,
 				})
 				if err != nil {
@@ -273,6 +288,14 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 			},
 		},
 	}
+
+	filtered := make([]server.ServerTool, 0, len(allTools))
+	for _, st := range allTools {
+		if mcpserver.IsToolAllowed(mode, st.Tool.Name) {
+			filtered = append(filtered, st)
+		}
+	}
+	return filtered
 }
 
 func formatResult(format, ckx1 string, payload any) *mcp.CallToolResult {

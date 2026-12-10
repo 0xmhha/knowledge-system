@@ -1,0 +1,332 @@
+package cks
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	goscp "github.com/0xmhha/knowledge-system/pkg/scope/golang"
+	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/vector"
+)
+
+// Config configures an Engine opened via Open.
+type Config struct {
+	Mode            EngineMode
+	DBPath          string
+	ReadOnly        bool
+	GraphStore      spi.GraphStore
+	VectorStore     spi.VectorStore
+	GovernanceStore spi.GovernanceStore
+	Registry        *spi.Registry
+	ScopePolicies   []spi.ScopePolicy
+	Embedder        spi.Embedder
+	EmbedderBackend string // "auto" | "hash" | "ollama"
+	OllamaEndpoint  string
+	OllamaModel     string
+	EmbedDim        int
+	Chunker         spi.Chunker
+	Sanitizer       *sanitizer.Sanitizer
+	Reranker        spi.Reranker
+}
+
+// Engine is the Pure-Go L3 unified knowledge engine facade coordinating
+// Graph-DB, Vector-DB, and Governance stores under a single EngineMode.
+type Engine struct {
+	mode          EngineMode
+	caps          Capabilities
+	readOnly      bool
+	ownedSQLStore *sqlite.Store
+	graphStore    spi.GraphStore
+	vectorStore   spi.VectorStore
+	govStore      spi.GovernanceStore
+	registry      *spi.Registry
+	policies      []spi.ScopePolicy
+	embedder      spi.Embedder
+	sanitizer     *sanitizer.Sanitizer
+	chunker       spi.Chunker
+	reranker      spi.Reranker
+	graphBuilder  *graph.Builder
+	graphQuerier  *graph.Querier
+	vectorBuilder *vector.Builder
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// Open validates cfg, opens or binds storage adapters, initializes only the
+// subsystems permitted by Mode, and returns a ready Engine.
+func Open(ctx context.Context, cfg Config) (*Engine, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	mode, err := ParseMode(string(cfg.Mode))
+	if err != nil {
+		return nil, err
+	}
+	caps := mode.Capabilities()
+
+	e := &Engine{
+		mode:        mode,
+		caps:        caps,
+		readOnly:    cfg.ReadOnly,
+		graphStore:  cfg.GraphStore,
+		vectorStore: cfg.VectorStore,
+		govStore:    cfg.GovernanceStore,
+		policies:    append([]spi.ScopePolicy(nil), cfg.ScopePolicies...),
+		sanitizer:   cfg.Sanitizer,
+		chunker:     cfg.Chunker,
+		reranker:    cfg.Reranker,
+	}
+	if e.sanitizer == nil {
+		e.sanitizer = sanitizer.Default()
+	}
+
+	if err := e.initStores(cfg); err != nil {
+		return nil, err
+	}
+
+	cleanupOnErr := func(cause error) (*Engine, error) {
+		_ = e.Close()
+		return nil, cause
+	}
+
+	e.registry = cfg.Registry
+	if e.registry == nil {
+		e.registry = defaultRegistry()
+	}
+
+	if caps.GraphEnabled {
+		gbOpts := make([]graph.Option, 0, 2+len(e.policies))
+		gbOpts = append(gbOpts, graph.WithStore(e.graphStore), graph.WithRegistry(e.registry))
+		for _, p := range e.policies {
+			if p != nil {
+				gbOpts = append(gbOpts, graph.WithScopePolicy(p))
+			}
+		}
+		gb, err := graph.NewBuilder(gbOpts...)
+		if err != nil {
+			return cleanupOnErr(fmt.Errorf("cks.Open: init graph builder: %w", err))
+		}
+		e.graphBuilder = gb
+		e.graphQuerier = graph.NewQuerier(e.graphStore)
+	}
+
+	// Strict mode isolation: never initialize an embedder or vector.Builder in ModeGraphOnly.
+	if caps.VectorEnabled {
+		emb, err := resolveEmbedder(cfg)
+		if err != nil {
+			return cleanupOnErr(err)
+		}
+		e.embedder = emb
+		if e.chunker == nil {
+			e.chunker = vector.NewDefaultGraphChunker()
+		}
+		vbOpts := []vector.Option{
+			vector.WithVectorStore(e.vectorStore),
+			vector.WithEmbedder(e.embedder),
+			vector.WithChunker(e.chunker),
+			vector.WithSanitizer(e.sanitizer),
+		}
+		if e.graphStore != nil {
+			vbOpts = append(vbOpts, vector.WithGraphReader(e.graphStore))
+		}
+		if e.reranker != nil {
+			vbOpts = append(vbOpts, vector.WithReranker(e.reranker))
+		}
+		vb, err := vector.NewBuilder(vbOpts...)
+		if err != nil {
+			return cleanupOnErr(fmt.Errorf("cks.Open: init vector builder: %w", err))
+		}
+		e.vectorBuilder = vb
+	}
+
+	return e, nil
+}
+
+func (e *Engine) initStores(cfg Config) error {
+	needSQL := e.needsSQLiteStore(cfg)
+	if needSQL {
+		if strings.TrimSpace(cfg.DBPath) == "" {
+			return errors.New("cks.Open: DBPath is required when required custom stores are not supplied")
+		}
+		var (
+			sqlStore *sqlite.Store
+			err      error
+		)
+		if cfg.ReadOnly {
+			sqlStore, err = sqlite.OpenReadOnly(cfg.DBPath)
+		} else {
+			sqlStore, err = sqlite.Open(cfg.DBPath)
+			if err == nil {
+				if mErr := sqlStore.Migrate(); mErr != nil {
+					_ = sqlStore.Close()
+					return fmt.Errorf("cks.Open: migrate sqlite store: %w", mErr)
+				}
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("cks.Open: open sqlite store: %w", err)
+		}
+		e.ownedSQLStore = sqlStore
+		if e.graphStore == nil && (e.caps.GraphEnabled || e.mode == ModeVectorOnly) {
+			e.graphStore = sqlStore.Graph()
+		}
+		if e.vectorStore == nil && e.caps.VectorEnabled {
+			e.vectorStore = sqlStore.Vector()
+		}
+		if e.govStore == nil {
+			e.govStore = sqlStore.Governance()
+		}
+	}
+
+	if e.caps.GraphEnabled && e.graphStore == nil {
+		_ = e.Close()
+		return fmt.Errorf("cks.Open: GraphStore is required in mode %s", e.mode)
+	}
+	if e.caps.VectorEnabled && e.vectorStore == nil {
+		_ = e.Close()
+		return fmt.Errorf("cks.Open: VectorStore is required in mode %s", e.mode)
+	}
+	return nil
+}
+
+func (e *Engine) needsSQLiteStore(cfg Config) bool {
+	if e.caps.GraphEnabled && e.graphStore == nil {
+		return true
+	}
+	if e.caps.VectorEnabled && e.vectorStore == nil {
+		return true
+	}
+	if strings.TrimSpace(cfg.DBPath) != "" && e.govStore == nil &&
+		e.graphStore == nil && e.vectorStore == nil {
+		return true
+	}
+	return false
+}
+
+func defaultRegistry() *spi.Registry {
+	reg := spi.NewRegistry()
+	reg.RegisterScopeExtractor(goscp.NewExtractor())
+	fe := gofe.NewFrontend()
+	reg.RegisterFrontend(fe)
+	if oda, ok := any(fe).(spi.OnDemandAnalyzer); ok {
+		reg.RegisterAnalyzer(oda)
+	}
+	reg.RegisterVerifier(gofe.NewVerifier())
+	return reg
+}
+
+func resolveEmbedder(cfg Config) (spi.Embedder, error) {
+	if cfg.Embedder != nil {
+		return cfg.Embedder, nil
+	}
+	backend := strings.ToLower(strings.TrimSpace(cfg.EmbedderBackend))
+	switch backend {
+	case "", "auto":
+		if strings.TrimSpace(cfg.OllamaModel) != "" {
+			return buildOllamaEmbedder(cfg), nil
+		}
+		dim := cfg.EmbedDim
+		if dim <= 0 {
+			dim = vector.DefaultDims
+		}
+		return vector.NewLocalHashEmbedder(dim), nil
+	case "hash":
+		dim := cfg.EmbedDim
+		if dim <= 0 {
+			dim = vector.DefaultDims
+		}
+		return vector.NewLocalHashEmbedder(dim), nil
+	case "ollama":
+		return buildOllamaEmbedder(cfg), nil
+	default:
+		return nil, fmt.Errorf("cks.Open: unsupported embedder backend %q (supported: auto, hash, ollama)", cfg.EmbedderBackend)
+	}
+}
+
+func buildOllamaEmbedder(cfg Config) *vector.OllamaEmbedder {
+	var opts []vector.OllamaOption
+	if ep := strings.TrimSpace(cfg.OllamaEndpoint); ep != "" {
+		opts = append(opts, vector.WithEndpoint(ep))
+	}
+	if m := strings.TrimSpace(cfg.OllamaModel); m != "" {
+		opts = append(opts, vector.WithModel(m))
+	}
+	if cfg.EmbedDim > 0 {
+		opts = append(opts, vector.WithDim(cfg.EmbedDim))
+	}
+	return vector.NewOllamaEmbedder(opts...)
+}
+
+// Mode returns the Engine's active EngineMode.
+func (e *Engine) Mode() EngineMode {
+	if e == nil {
+		return ModeHybrid
+	}
+	return e.mode
+}
+
+// Capabilities returns the capability descriptor for the Engine's active mode.
+func (e *Engine) Capabilities() Capabilities {
+	if e == nil {
+		return ModeHybrid.Capabilities()
+	}
+	return e.caps
+}
+
+// GraphStore returns the configured spi.GraphStore (may be nil in ModeVectorOnly).
+func (e *Engine) GraphStore() spi.GraphStore {
+	if e == nil {
+		return nil
+	}
+	return e.graphStore
+}
+
+// VectorStore returns the configured spi.VectorStore (may be nil in ModeGraphOnly).
+func (e *Engine) VectorStore() spi.VectorStore {
+	if e == nil {
+		return nil
+	}
+	return e.vectorStore
+}
+
+// GovernanceStore returns the configured spi.GovernanceStore, if available.
+func (e *Engine) GovernanceStore() spi.GovernanceStore {
+	if e == nil {
+		return nil
+	}
+	return e.govStore
+}
+
+// Close safely closes the SPI Registry and any Engine-owned SQLite store.
+// It is idempotent and safe to call multiple times.
+func (e *Engine) Close() error {
+	if e == nil {
+		return nil
+	}
+	e.closeOnce.Do(func() {
+		var errs []error
+		if e.registry != nil {
+			if err := e.registry.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if e.ownedSQLStore != nil {
+			if err := e.ownedSQLStore.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		e.closeErr = errors.Join(errs...)
+	})
+	return e.closeErr
+}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )
 
@@ -482,8 +483,14 @@ func scanMarkdownDocs(root string) []parsedMarkdownDoc {
 			return nil
 		}
 		if d.IsDir() {
-			if p != root && shouldSkipWalkDir(d.Name()) {
-				return filepath.SkipDir
+			if p != root {
+				if relFS, rErr := filepath.Rel(root, p); rErr == nil {
+					if pkgscope.IsArchiveOrIgnoredPath(filepath.ToSlash(relFS)) {
+						return filepath.SkipDir
+					}
+				} else if pkgscope.IsArchiveOrIgnoredPath(d.Name()) {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
@@ -1329,15 +1336,6 @@ func formatContextPrefix(relPath, kind string, symNames []string) string {
 		parts = append(parts, "symbols: "+strings.Join(symNames[:limit], ", "))
 	}
 	return strings.Join(parts, " | ")
-}
-
-func shouldSkipWalkDir(name string) bool {
-	switch name {
-	case ".git", ".hg", ".svn", ".ckg", "vendor", "node_modules", ".next", "dist", ".venv", "__pycache__", ".cache", ".tox":
-		return true
-	default:
-		return false
-	}
 }
 
 func appendUniqueString(slice []string, item string) []string {
