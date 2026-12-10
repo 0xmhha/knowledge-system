@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/0xmhha/knowledge-system/internal/analysis/cfg"
@@ -24,23 +25,47 @@ import (
 	javascope "github.com/0xmhha/knowledge-system/internal/scope/java"
 )
 
+// Option configures a Java Frontend.
+type Option func(*Frontend)
+
+// WithLSPRouter injects a shared lspbridge.Router (e.g., from toolchain.Pool).
+// The caller retains ownership; Frontend.Close will not close it.
+func WithLSPRouter(r *lspbridge.Router) Option {
+	return func(f *Frontend) {
+		if r != nil {
+			f.lspRouter = r
+			f.ownsRouter = false
+		}
+	}
+}
+
 // Frontend implements spi.LanguageFrontend and spi.OnDemandAnalyzer for Java.
 type Frontend struct {
-	lspRouter *lspbridge.Router
+	lspRouter  *lspbridge.Router
+	ownsRouter bool
 }
 
 // NewFrontend returns a Java LanguageFrontend.
-func NewFrontend() *Frontend {
-	return &Frontend{
-		lspRouter: lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions}),
+func NewFrontend(opts ...Option) *Frontend {
+	f := &Frontend{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(f)
+		}
 	}
+	if f.lspRouter == nil {
+		f.lspRouter = lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions})
+		f.ownsRouter = true
+	}
+	return f
 }
 
-// Close releases any active LSP sessions held by the router.
-func (f *Frontend) Close() {
-	if f != nil && f.lspRouter != nil {
-		_ = f.lspRouter.Close()
+// Close releases any owned LSP sessions held by the router (implementing io.Closer).
+func (f *Frontend) Close() error {
+	if f != nil && f.lspRouter != nil && f.ownsRouter {
+		return f.lspRouter.Close()
 	}
+	return nil
 }
 
 // Language returns "java".
@@ -162,6 +187,7 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 	}
 
 	parsedList := make([]*parsedJavaFile, 0, len(scope.Files))
+	rawByPath := make(map[string][]byte, len(scope.Files))
 	for _, sf := range scope.Files {
 		if err := ctx.Err(); err != nil {
 			return spi.SemanticUnit{}, err
@@ -171,6 +197,7 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 			return spi.SemanticUnit{}, fmt.Errorf("frontends/java: read %s: %w", sf.Path, err)
 		}
 		parsedList = append(parsedList, parseJavaFile(sf, content))
+		rawByPath[filepath.ToSlash(sf.Path)] = content
 	}
 
 	var changedSet map[string]bool
@@ -239,6 +266,11 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 			}
 			allEdges = append(allEdges, e)
 		}
+	}
+
+	// Optional live LSP Tier-B enrichment (degrades gracefully when unavailable).
+	if f.lspRouter != nil && scope.Root != "" && len(parsedList) > 0 {
+		f.enrichWithLSP(ctx, scope, parsedList, rawByPath, changedSet, symSet)
 	}
 
 	unit.Findings = runJavaRules(parsedList, changedSet)
@@ -328,13 +360,98 @@ type Verifier struct {
 }
 
 // NewVerifier returns a Java LanguageVerifier.
-func NewVerifier() *Verifier {
-	return &Verifier{fe: NewFrontend()}
+func NewVerifier(opts ...Option) *Verifier {
+	return &Verifier{fe: NewFrontend(opts...)}
 }
 
 // Language returns "java".
 func (*Verifier) Language() string {
 	return identity.LangJava
+}
+
+// Close releases resources owned by the underlying Frontend.
+func (v *Verifier) Close() error {
+	if v == nil || v.fe == nil {
+		return nil
+	}
+	return v.fe.Close()
+}
+
+func (f *Frontend) enrichWithLSP(
+	ctx context.Context,
+	scope spi.BuildScope,
+	parsedList []*parsedJavaFile,
+	rawByPath map[string][]byte,
+	changedSet map[string]bool,
+	symSet map[string]model.Symbol,
+) {
+	client, err := f.lspRouter.Session(ctx, identity.LangJava, scope.Root)
+	if err != nil {
+		return
+	}
+
+	lspCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	uriByRel := make(map[string]string, len(parsedList))
+	for _, pf := range parsedList {
+		absPath := pf.file.AbsPath
+		if absPath == "" {
+			absPath = filepath.Join(scope.Root, filepath.FromSlash(pf.file.Path))
+		}
+		if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+			absPath = resolved
+		}
+		uri := lspbridge.PathToURI(absPath)
+		uriByRel[pf.file.Path] = uri
+		_ = client.DidOpen(lspCtx, uri, "java", 1, string(rawByPath[pf.file.Path]))
+	}
+
+	for _, pf := range parsedList {
+		if len(changedSet) > 0 && !changedSet[pf.file.Path] {
+			continue
+		}
+		docSyms, err := client.DocumentSymbol(lspCtx, uriByRel[pf.file.Path])
+		if err != nil || len(docSyms) == 0 {
+			continue
+		}
+		upgradeJavaSymbolsFromLSP(symSet, pf.file.Path, docSyms)
+	}
+}
+
+func upgradeJavaSymbolsFromLSP(symSet map[string]model.Symbol, relPath string, docSyms []lspbridge.DocumentSymbol) {
+	var flat []lspbridge.DocumentSymbol
+	var flatten func([]lspbridge.DocumentSymbol)
+	flatten = func(items []lspbridge.DocumentSymbol) {
+		for _, item := range items {
+			flat = append(flat, item)
+			if len(item.Children) > 0 {
+				flatten(item.Children)
+			}
+		}
+	}
+	flatten(docSyms)
+
+	for id, sym := range symSet {
+		if sym.FilePath != relPath {
+			continue
+		}
+		for _, ds := range flat {
+			dsLine := ds.SelectionRange.Start.Line + 1
+			if dsLine <= 0 {
+				dsLine = ds.Range.Start.Line + 1
+			}
+			baseName := ds.Name
+			if idx := strings.IndexByte(baseName, '('); idx > 0 {
+				baseName = baseName[:idx]
+			}
+			if (baseName == sym.SimpleName || baseName == sym.Name) && dsLine >= sym.StartLine-1 && dsLine <= sym.EndLine+1 {
+				sym.Provenance = spi.TierCompilerVerified
+				symSet[id] = sym
+				break
+			}
+		}
+	}
 }
 
 // ComputeTruth independently parses scope and yields TruthFacts for all

@@ -17,11 +17,32 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
+
+const (
+	javaVersionTimeout  = 5 * time.Second
+	javaVersionMaxBytes = 64 << 10
+)
+
+var javaRunner = execguard.NewRunner()
+
+func javaIsolatedEnv() map[string]string {
+	env := map[string]string{
+		"JAVA_TOOL_OPTIONS": "",
+		"_JAVA_OPTIONS":     "",
+		"JDK_JAVA_OPTIONS":  "",
+	}
+	if v, ok := os.LookupEnv("JAVA_HOME"); ok && v != "" {
+		env["JAVA_HOME"] = v
+	}
+	return env
+}
 
 var (
 	javaPkgRe     = regexp.MustCompile(`(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;`)
@@ -356,13 +377,20 @@ func detectJavacVersion(ctx context.Context, absRoot string) string {
 	if err != nil {
 		return "fallback-walker"
 	}
-	cmd := exec.CommandContext(ctx, javacPath, "-version")
-	cmd.Dir = absRoot
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	res, err := javaRunner.Run(ctx, javacPath, []string{"-version"}, execguard.Options{
+		Dir:            absRoot,
+		Timeout:        javaVersionTimeout,
+		MaxOutputBytes: javaVersionMaxBytes,
+		IsolatedHome:   true,
+		ExtraEnv:       javaIsolatedEnv(),
+	})
+	if err != nil || res.Truncated {
 		return "fallback-walker"
 	}
-	if s := strings.TrimSpace(string(out)); s != "" {
+	if s := strings.TrimSpace(string(res.Stdout)); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(string(res.Stderr)); s != "" {
 		return s
 	}
 	return "fallback-walker"

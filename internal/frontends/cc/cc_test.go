@@ -225,7 +225,7 @@ int decode_tlv_clean(struct Packet *pkt) {
 
 	ext := ccscope.NewExtractor()
 	fe := ccfe.NewCFrontend(ccfe.WithEnableLSP(false))
-	defer fe.Close()
+	defer func() { _ = fe.Close() }()
 	ver := ccfe.NewCVerifier(ccfe.WithEnableLSP(false))
 
 	scope1, err := ext.Extract(ctx, root, spi.ScopeOptions{})
@@ -476,7 +476,7 @@ public:
 
 	ext := ccscope.NewExtractor()
 	fe := ccfe.NewCPPFrontend(ccfe.WithEnableLSP(false))
-	defer fe.Close()
+	defer func() { _ = fe.Close() }()
 	ver := ccfe.NewCPPVerifier(ccfe.WithEnableLSP(false))
 
 	scope1, err := ext.Extract(ctx, root, spi.ScopeOptions{})
@@ -678,7 +678,7 @@ int run_calc(void) {
 	if clangdPath, err := exec.LookPath("clangd"); err == nil {
 		t.Logf("Testing live clangd at %s", clangdPath)
 		fe := ccfe.NewCFrontend(ccfe.WithEnableLSP(true))
-		defer fe.Close()
+		defer func() { _ = fe.Close() }()
 
 		unit, err := fe.EnrichSemantic(ctx, scope, nil)
 		if err != nil {

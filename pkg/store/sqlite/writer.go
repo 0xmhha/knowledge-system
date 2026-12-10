@@ -859,6 +859,7 @@ func (s *Store) MarkDriftSuspectBySymbol(symbolID, newCodeHash string) (int64, e
 		  AND (superseded_by IS NULL OR superseded_by = '')
 		  AND drift_status <> 'superseded'
 		  AND drift_status <> 'suspect_drift'
+		  AND drift_status <> 'orphaned_drift'
 		  AND drift_status <> 'quarantined_untrusted'
 		  AND author_type <> 'quarantined_untrusted'
 		  AND linked_code_hash <> ''

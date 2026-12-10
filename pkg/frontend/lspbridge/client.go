@@ -135,6 +135,10 @@ var blockedLSPEnvKeys = map[string]struct{}{
 	"ANTHROPIC_API_KEY":     {},
 	"LD_PRELOAD":            {},
 	"DYLD_INSERT_LIBRARIES": {},
+	"NODE_OPTIONS":          {},
+	"PYTHONPATH":            {},
+	"RUSTC_WRAPPER":         {},
+	"JAVA_TOOL_OPTIONS":     {},
 }
 
 // sanitizedLSPEnv constructs a minimal subprocess environment from
@@ -159,6 +163,9 @@ func sanitizedLSPEnv() []string {
 
 	env := make([]string, 0, len(keys))
 	for _, k := range keys {
+		if _, blocked := blockedLSPEnvKeys[strings.ToUpper(k)]; blocked {
+			continue
+		}
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}
@@ -257,8 +264,13 @@ func newClient(writer io.WriteCloser, reader io.ReadCloser, cmd *exec.Cmd) *Clie
 }
 
 func (c *Client) readLoop() {
-	defer close(c.done)
-	defer c.failAllPending(ErrClientClosed)
+	defer func() {
+		// Mark closed before signalling done/failing pending callers so Router.Session
+		// never observes a dead session as live and evicts it immediately.
+		c.closed.Store(true)
+		c.failAllPending(ErrClientClosed)
+		close(c.done)
+	}()
 
 	br := bufio.NewReaderSize(c.reader, 64*1024)
 	for {
@@ -579,6 +591,8 @@ func EncodeFrame(payload []byte) []byte {
 	return out
 }
 
+const maxLSPFrameBytes = 32 << 20 // 32 MiB
+
 // ReadFrame reads a single `Content-Length: N\r\n\r\n` framed JSON-RPC payload.
 func ReadFrame(r *bufio.Reader) ([]byte, error) {
 	contentLen := -1
@@ -602,9 +616,15 @@ func ReadFrame(r *bufio.Reader) ([]byte, error) {
 				if err != nil || n < 0 {
 					return nil, fmt.Errorf("lspbridge: invalid Content-Length %q", val)
 				}
+				if n > maxLSPFrameBytes {
+					return nil, fmt.Errorf("lspbridge: Content-Length %d exceeds maximum %d bytes", n, maxLSPFrameBytes)
+				}
 				contentLen = n
 			}
 		}
+	}
+	if contentLen > maxLSPFrameBytes {
+		return nil, fmt.Errorf("lspbridge: Content-Length %d exceeds maximum %d bytes", contentLen, maxLSPFrameBytes)
 	}
 	buf := make([]byte, contentLen)
 	if _, err := io.ReadFull(r, buf); err != nil {

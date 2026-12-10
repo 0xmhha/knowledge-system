@@ -117,10 +117,11 @@ type Router struct {
 	specs       map[string]ServerSpec
 	factory     func(ctx context.Context, lang, root string, cmd BinaryCommand) (*Client, error)
 
-	mu       sync.Mutex
-	sessions map[sessionKey]*sessionEntry
-	lru      *list.List // front = most recently used, back = least recently used
-	closed   bool
+	mu           sync.Mutex
+	sessions     map[sessionKey]*sessionEntry
+	lru          *list.List // front = most recently used, back = least recently used
+	peakSessions int
+	closed       bool
 }
 
 // NewRouter constructs a lazy LRU LSP Router.
@@ -152,12 +153,14 @@ func defaultClientFactory(ctx context.Context, _ string, root string, cmd Binary
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrServerUnavailable, cmd.Binary)
 	}
-	client, err := StartProcessClient(ctx, resolved, cmd.Args, root, nil)
+	// Govern the pooled child process lifetime by Router.Close() / LRU eviction
+	// rather than the first caller's per-request context.
+	client, err := StartProcessClient(context.Background(), resolved, cmd.Args, root, nil)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := client.Initialize(ctx, PathToURI(root)); err != nil {
-		_ = client.Shutdown(context.Background())
+		_ = client.Close()
 		return nil, err
 	}
 	return client, nil
@@ -205,19 +208,7 @@ func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error
 		return nil, ErrClientClosed
 	}
 
-	// Evict any expired idle sessions first.
-	if r.idleTimeout > 0 {
-		now := time.Now()
-		for e := r.lru.Back(); e != nil; {
-			prev := e.Prev()
-			ent := e.Value.(*sessionEntry)
-			if now.Sub(ent.lastUsed) > r.idleTimeout {
-				r.removeLocked(ent)
-				go func(c *Client) { _ = c.Shutdown(context.Background()) }(ent.client)
-			}
-			e = prev
-		}
-	}
+	expired := r.evictIdleLocked(time.Now())
 
 	if ent, ok := r.sessions[key]; ok {
 		if !ent.client.closed.Load() {
@@ -225,6 +216,7 @@ func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error
 			r.lru.MoveToFront(ent.elem)
 			c := ent.client
 			r.mu.Unlock()
+			shutdownClients(expired)
 			return c, nil
 		}
 		r.removeLocked(ent)
@@ -232,6 +224,11 @@ func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error
 
 	spec, ok := r.specs[normLang]
 	r.mu.Unlock()
+
+	// Shut down any expired idle sessions before launching a new process so live
+	// child count stays bounded.
+	shutdownClients(expired)
+
 	if !ok || len(spec.Candidates) == 0 {
 		return nil, fmt.Errorf("%w: %s", ErrServerUnavailable, lang)
 	}
@@ -270,7 +267,7 @@ func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		_ = client.Shutdown(context.Background())
+		_ = client.Close()
 		return nil, ErrClientClosed
 	}
 	// Re-check race: another goroutine may have created the session while we launched.
@@ -279,7 +276,7 @@ func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error
 		r.lru.MoveToFront(existing.elem)
 		c := existing.client
 		r.mu.Unlock()
-		_ = client.Shutdown(context.Background())
+		_ = client.Close()
 		return c, nil
 	}
 
@@ -300,16 +297,35 @@ func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error
 	}
 	ent.elem = r.lru.PushFront(ent)
 	r.sessions[key] = ent
+	if len(r.sessions) > r.peakSessions {
+		r.peakSessions = len(r.sessions)
+	}
 	r.mu.Unlock()
 
-	for _, c := range evicted {
-		_ = c.Shutdown(context.Background())
-	}
+	shutdownClients(evicted)
 	return client, nil
 }
 
-// ActiveCount returns the number of active cached sessions.
-func (r *Router) ActiveCount() int {
+// EvictIdle closes and removes any cached sessions whose idle duration exceeds
+// IdleTimeout, returning the number of evicted sessions.
+func (r *Router) EvictIdle() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return 0
+	}
+	expired := r.evictIdleLocked(time.Now())
+	r.mu.Unlock()
+
+	shutdownClients(expired)
+	return len(expired)
+}
+
+// ActiveSessions returns the number of currently open LSP sessions.
+func (r *Router) ActiveSessions() int {
 	if r == nil {
 		return 0
 	}
@@ -318,7 +334,23 @@ func (r *Router) ActiveCount() int {
 	return len(r.sessions)
 }
 
-// Close shuts down all active LSP sessions.
+// PeakSessions returns the high-water mark of concurrent open LSP sessions
+// observed over the lifetime of this Router.
+func (r *Router) PeakSessions() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.peakSessions
+}
+
+// ActiveCount returns the number of active cached sessions.
+func (r *Router) ActiveCount() int {
+	return r.ActiveSessions()
+}
+
+// Close shuts down all active LSP sessions and is idempotent.
 func (r *Router) Close() error {
 	if r == nil {
 		return nil
@@ -337,13 +369,38 @@ func (r *Router) Close() error {
 	r.lru.Init()
 	r.mu.Unlock()
 
-	var firstErr error
+	var errs []error
 	for _, c := range clients {
-		if err := c.Shutdown(context.Background()); err != nil && firstErr == nil {
-			firstErr = err
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return firstErr
+	return errors.Join(errs...)
+}
+
+func (r *Router) evictIdleLocked(now time.Time) []*Client {
+	if r.idleTimeout <= 0 {
+		return nil
+	}
+	var expired []*Client
+	for e := r.lru.Back(); e != nil; {
+		prev := e.Prev()
+		ent := e.Value.(*sessionEntry)
+		if now.Sub(ent.lastUsed) > r.idleTimeout {
+			r.removeLocked(ent)
+			expired = append(expired, ent.client)
+		}
+		e = prev
+	}
+	return expired
+}
+
+func shutdownClients(clients []*Client) {
+	for _, c := range clients {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
 }
 
 func (r *Router) removeLocked(ent *sessionEntry) {

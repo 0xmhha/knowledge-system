@@ -778,3 +778,262 @@ func TestBuilder_CustomChunkerEmbedderAndProjectDelta(t *testing.T) {
 		t.Fatalf("unexpected delta ProjectReport: %+v", rep)
 	}
 }
+
+type bodyOnlyChunker struct{}
+
+func (c *bodyOnlyChunker) ChunkSymbol(_ context.Context, in spi.ChunkInput) ([]model.VectorChunk, error) {
+	body := strings.TrimSpace(in.SourceBody)
+	if body == "" {
+		return nil, nil
+	}
+	return []model.VectorChunk{
+		{
+			ChunkID:    "code:" + in.Symbol.SymbolID,
+			SourceKind: "code",
+			Language:   in.Symbol.Language,
+			BodyText:   body,
+			SourcePath: in.FilePath,
+		},
+	}, nil
+}
+
+func TestTS13_GraphEnrichedChunkingRecallAndMRR(t *testing.T) {
+	type symSpec struct {
+		pk      int64
+		id      string
+		qname   string
+		file    string
+		sig     string
+		doc     string
+		body    string
+		callers []string
+		callees []string
+		query   string
+	}
+
+	specs := []symSpec{
+		{
+			pk: 1, id: "go:txpool:ReorgReset", qname: "txpool.(*TxPool).ReorgReset", file: "pkg/txpool/reorg.go",
+			sig:     "func (p *TxPool) ReorgReset(h uint64)",
+			doc:     "ReorgReset prevents tipCache eviction during chain reorganization",
+			body:    "func (p *TxPool) fn1(h uint64) {\n\tif h == 0 { return }\n\tp.m[h] = true\n}",
+			callers: []string{"consensus.HandleFork", "chain.SyncHead", "node.ApplyBlock", "p2p.OnNewHead", "miner.Refresh", "rpc.DebugReorg", "test.Extra7"},
+			callees: []string{"txpool.preserveTipCache", "txpool.lockPool", "metrics.IncReorg", "log.Trace", "pool.Sweep", "db.Flush6", "extra.Seven"},
+			query:   "prevent tipCache eviction during chain reorganization",
+		},
+		{
+			pk: 2, id: "go:settlement:AuthorizeTransfer", qname: "settlement.AuthorizeTransfer", file: "pkg/settlement/auth.go",
+			sig:     "func AuthorizeTransfer(tx []byte, k []byte) error",
+			doc:     "AuthorizeTransfer validates payment signature before ledger settlement",
+			body:    "func fn2(a, b []byte) error {\n\tif len(a) == 0 { return errBad }\n\treturn check(a, b)\n}",
+			callers: []string{"api.SubmitPayment"},
+			callees: []string{"crypto.VerifyEd25519"},
+			query:   "validate payment signature before ledger settlement",
+		},
+		{
+			pk: 3, id: "go:webhook:DispatchOnce", qname: "webhook.DispatchOnce", file: "pkg/webhook/dispatch.go",
+			sig:     "func DispatchOnce(id string, p []byte) error",
+			doc:     "DispatchOnce enforces idempotency key deduplication on webhook retry",
+			body:    "func fn3(s string, b []byte) error {\n\tif seen(s) { return nil }\n\treturn post(b)\n}",
+			callers: []string{"worker.RetryLoop"},
+			callees: []string{"idempotency.ClaimKey"},
+			query:   "enforce idempotency key on webhook retry dispatch",
+		},
+		{
+			pk: 4, id: "go:wal:RotateSegment", qname: "wal.RotateSegment", file: "pkg/wal/rotate.go",
+			sig:     "func RotateSegment(fd int) error",
+			doc:     "RotateSegment advances WAL segment safely after fsync checkpoint",
+			body:    "func fn4(fd int) error {\n\tif fd < 0 { return errFD }\n\treturn swap(fd)\n}",
+			callers: []string{"engine.FlushCheckpoint"},
+			callees: []string{"os.SyncDir"},
+			query:   "rotate wal segment after fsync checkpoint",
+		},
+		{
+			pk: 5, id: "go:ratelimit:AcquireSlot", qname: "ratelimit.AcquireSlot", file: "pkg/ratelimit/bucket.go",
+			sig:     "func AcquireSlot(peer string) bool",
+			doc:     "AcquireSlot throttles outbound RPC connections using token bucket",
+			body:    "func fn5(k string) bool {\n\tn := take(k)\n\treturn n > 0\n}",
+			callers: []string{"rpc.DialPeer"},
+			callees: []string{"clock.RefillBucket"},
+			query:   "throttle outbound rpc connections with token bucket",
+		},
+		{
+			pk: 6, id: "go:sanitizer:InspectPayload", qname: "sanitizer.InspectPayload", file: "pkg/security/inspect.go",
+			sig:     "func InspectPayload(raw string) bool",
+			doc:     "InspectPayload quarantines prompt injection payloads before vector indexing",
+			body:    "func fn6(s string) bool {\n\treturn scan(s) == 0\n}",
+			callers: []string{"pipeline.IngestDocs"},
+			callees: []string{"encoding.DecodeBase64"},
+			query:   "quarantine prompt injection payload before vector indexing",
+		},
+		{
+			pk: 7, id: "go:vector:ScoreSlab", qname: "vector.ScoreSlab", file: "pkg/vector/slab.go",
+			sig:     "func ScoreSlab(q []int8, v []int8) float32",
+			doc:     "ScoreSlab computes quantized INT8 cosine similarity across in-memory slabs",
+			body:    "func fn7(a, b []int8) float32 {\n\tvar s int32\n\tfor i := range a { s += int32(a[i]) * int32(b[i]) }\n\treturn float32(s)\n}",
+			callers: []string{"search.StageOneScan"},
+			callees: []string{"simd.DotInt8"},
+			query:   "compute quantized int8 cosine similarity slab",
+		},
+		{
+			pk: 8, id: "go:drift:PruneOrphans", qname: "drift.PruneOrphans", file: "internal/knowledge/prune.go",
+			sig:     "func PruneOrphans(gen int64) int64",
+			doc:     "PruneOrphans purges dangling symbol links after file deletion",
+			body:    "func fn8(g int64) int64 {\n\treturn execDel(g)\n}",
+			callers: []string{"sync.IncrementalRun"},
+			callees: []string{"sqlite.DeleteLinks"},
+			query:   "purge dangling symbol links when file deleted",
+		},
+		{
+			pk: 9, id: "go:identity:ComputeSymPK", qname: "identity.ComputeSymPK", file: "pkg/identity/pk.go",
+			sig:     "func ComputeSymPK(id string) int64",
+			doc:     "ComputeSymPK derives deterministic primary key hash for symbol identity",
+			body:    "func fn9(s string) int64 {\n\tvar h uint64 = 14695981039346656037\n\tfor i := 0; i < len(s); i++ { h = (h ^ uint64(s[i])) * 1099511628211 }\n\treturn int64(h)\n}",
+			callers: []string{"merge.PublishGen"},
+			callees: []string{"hash.FNV64a"},
+			query:   "derive deterministic symbol primary key hash",
+		},
+		{
+			pk: 10, id: "go:storage:EnqueueWrite", qname: "storage.EnqueueWrite", file: "pkg/store/queue.go",
+			sig:     "func EnqueueWrite(op func() error) error",
+			doc:     "EnqueueWrite serializes concurrent SQLite mutations through single writer",
+			body:    "func fn10(op func() error) error {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\treturn op()\n}",
+			callers: []string{"governance.ApproveDecision"},
+			callees: []string{"tx.CommitImmediate"},
+			query:   "serialize concurrent sqlite mutations through single writer",
+		},
+		{
+			pk: 11, id: "go:gitdag:MapDiffHunks", qname: "gitdag.MapDiffHunks", file: "internal/knowledge/hunks.go",
+			sig:     "func MapDiffHunks(patch string) []int",
+			doc:     "MapDiffHunks links git commit hunk line ranges to modified functions",
+			body:    "func fn11(p string) []int {\n\treturn splitLines(p)\n}",
+			callers: []string{"history.IngestCommits"},
+			callees: []string{"diff.ParseUnifiedHunk"},
+			query:   "link git commit hunk ranges to modified functions",
+		},
+		{
+			pk: 12, id: "go:analyzer:CheckLockGraph", qname: "analyzer.CheckLockGraph", file: "pkg/verify/lockgraph.go",
+			sig:     "func CheckLockGraph(root int64) bool",
+			doc:     "CheckLockGraph detects lock order inversion across mutex acquisition paths",
+			body:    "func fn12(r int64) bool {\n\treturn hasCycle(r)\n}",
+			callers: []string{"verify.SafetyPass"},
+			callees: []string{"cfg.TraverseCallEdges"},
+			query:   "detect lock order inversion across mutex acquisition",
+		},
+		{
+			pk: 13, id: "go:graph:TraceCallChain", qname: "graph.TraceCallChain", file: "pkg/graph/trace.go",
+			sig:     "func TraceCallChain(src, dst int64) []int64",
+			doc:     "TraceCallChain resolves shortest call path from entry handler to sink",
+			body:    "func fn13(a, b int64) []int64 {\n\treturn walk(a, b)\n}",
+			callers: []string{"composer.TraceFlow"},
+			callees: []string{"bfs.ExpandNeighbors"},
+			query:   "resolve shortest call path between entry and sink",
+		},
+		{
+			pk: 14, id: "go:adr:CloseValidityWindow", qname: "adr.CloseValidityWindow", file: "internal/knowledge/window.go",
+			sig:     "func CloseValidityWindow(oldID string, ts int64) error",
+			doc:     "CloseValidityWindow supersedes obsolete architecture decision records",
+			body:    "func fn14(id string, t int64) error {\n\treturn setUntil(id, t)\n}",
+			callers: []string{"doc.ApplySupersedes"},
+			callees: []string{"store.MarkSuperseded"},
+			query:   "supersede obsolete architecture decision validity window",
+		},
+		{
+			pk: 15, id: "go:audit:CheckHashChain", qname: "audit.CheckHashChain", file: "internal/knowledge/audit.go",
+			sig:     "func CheckHashChain(rows []string) error",
+			doc:     "CheckHashChain verifies tamper-evident SHA-256 governance audit log chain",
+			body:    "func fn15(xs []string) error {\n\tfor _, x := range xs { if x == \"\" { return errBad } }\n\treturn nil\n}",
+			callers: []string{"cli.VerifyGovernance"},
+			callees: []string{"crypto.DigestEntry"},
+			query:   "verify tamper evident sha256 audit log chain",
+		},
+	}
+
+	gr := &mockGraphReader{
+		viewGen: 1,
+		callers: make(map[int64][]spi.SymbolEdge, len(specs)),
+		callees: make(map[int64][]spi.SymbolEdge, len(specs)),
+	}
+	for _, sp := range specs {
+		lines := strings.Count(sp.body, "\n") + 1
+		gr.blobs = append(gr.blobs, model.FileBlob{
+			FileID: sp.pk, ViewGen: 1, FilePath: sp.file, Language: "go", Layer: model.LayerProduction, Content: []byte(sp.body),
+		})
+		gr.symbols = append(gr.symbols, model.Symbol{
+			SymPK: sp.pk, ViewGen: 1, SymbolID: sp.id, Language: "go", Kind: "callable",
+			Name: sp.qname, SimpleName: sp.qname, QualifiedName: sp.qname,
+			FileID: sp.pk, FilePath: sp.file, StartLine: 1, EndLine: lines,
+			Layer: model.LayerProduction, Signature: sp.sig, DocSummary: sp.doc,
+		})
+		for _, c := range sp.callers {
+			gr.callers[sp.pk] = append(gr.callers[sp.pk], spi.SymbolEdge{Symbol: model.Symbol{QualifiedName: c}})
+		}
+		for _, c := range sp.callees {
+			gr.callees[sp.pk] = append(gr.callees[sp.pk], spi.SymbolEdge{Symbol: model.Symbol{QualifiedName: c}})
+		}
+	}
+
+	evalBuilder := func(chunker spi.Chunker) (recallAt5, mrr float64, store *mockVectorStore) {
+		vs := newMockVectorStore()
+		b, err := vector.NewBuilder(
+			vector.WithGraphReader(gr),
+			vector.WithVectorStore(vs),
+			vector.WithChunker(chunker),
+			vector.WithEmbedder(vector.NewLocalHashEmbedder(256)),
+		)
+		if err != nil {
+			t.Fatalf("NewBuilder: %v", err)
+		}
+		ctx := context.Background()
+		if _, err := b.ProjectFromGraph(ctx, 1); err != nil {
+			t.Fatalf("ProjectFromGraph: %v", err)
+		}
+		var hits5 int
+		var rrSum float64
+		for _, sp := range specs {
+			wantID := "code:" + sp.id
+			results, err := b.SearchHybrid(ctx, sp.query, vector.SearchOptions{TopK: 5})
+			if err != nil {
+				t.Fatalf("SearchHybrid(%q): %v", sp.query, err)
+			}
+			for rank, h := range results {
+				if h.Chunk.ChunkID == wantID {
+					hits5++
+					rrSum += 1.0 / float64(rank+1)
+					break
+				}
+			}
+		}
+		n := float64(len(specs))
+		return float64(hits5) / n, rrSum / n, vs
+	}
+
+	bodyRecall, bodyMRR, _ := evalBuilder(&bodyOnlyChunker{})
+	enrichedRecall, enrichedMRR, enrichedVS := evalBuilder(vector.NewDefaultGraphChunker())
+
+	// Verify callers/callees bounding (top 5 max) and doc_summary inclusion on symbol 1.
+	reorgChunks, err := enrichedVS.GetVectorChunksByIDs([]string{"code:go:txpool:ReorgReset"})
+	if err != nil || len(reorgChunks) != 1 {
+		t.Fatalf("GetVectorChunksByIDs(ReorgReset): %+v err=%v", reorgChunks, err)
+	}
+	rc := reorgChunks[0]
+	if strings.Contains(rc.ContextPrefix, "rpc.DebugReorg") || strings.Contains(rc.ContextPrefix, "db.Flush6") {
+		t.Fatalf("expected callers/callees bounded to top 5, got %q", rc.ContextPrefix)
+	}
+	if !strings.Contains(rc.ContextPrefix, "doc_summary:") {
+		t.Fatalf("expected doc_summary in ContextPrefix, got %q", rc.ContextPrefix)
+	}
+
+	t.Logf("TS-13 Comparative Eval (15 symbols, 15 intent queries): bodyOnly Recall@5=%.3f MRR=%.3f | graphEnriched Recall@5=%.3f MRR=%.3f",
+		bodyRecall, bodyMRR, enrichedRecall, enrichedMRR)
+
+	if enrichedRecall < bodyRecall {
+		t.Fatalf("graph-enriched Recall@5 (%.3f) < body-only Recall@5 (%.3f)", enrichedRecall, bodyRecall)
+	}
+	if enrichedMRR < bodyMRR {
+		t.Fatalf("graph-enriched MRR (%.3f) < body-only MRR (%.3f)", enrichedMRR, bodyMRR)
+	}
+	if enrichedRecall < 0.85 {
+		t.Fatalf("graph-enriched Recall@5 = %.3f, want >= 0.85", enrichedRecall)
+	}
+}

@@ -7,9 +7,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
 // ImportSCIPFile reads a SCIP binary index file from disk and imports it into a
@@ -530,7 +530,7 @@ func canonicalLang(docLang, scopeLang, relPath string) string {
 		}
 	}
 	switch strings.ToLower(filepath.Ext(relPath)) {
-	case ".ts", ".tsx":
+	case ".ts", ".tsx", ".mts", ".cts":
 		return identity.LangTS
 	case ".js", ".jsx", ".mjs", ".cjs":
 		return identity.LangJS

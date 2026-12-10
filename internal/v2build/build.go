@@ -31,6 +31,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/frontends/linkers"
 	pyfe "github.com/0xmhha/knowledge-system/internal/frontends/python"
 	rsfe "github.com/0xmhha/knowledge-system/internal/frontends/rust"
+	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
 	tsfe "github.com/0xmhha/knowledge-system/internal/frontends/typescript"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	ccscope "github.com/0xmhha/knowledge-system/internal/scope/cc"
@@ -41,6 +42,7 @@ import (
 	tsscope "github.com/0xmhha/knowledge-system/internal/scope/typescript"
 	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/toolchain"
 	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/system/testpath"
@@ -166,6 +168,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	reg := NewRegistry(absSrc)
+	defer func() { _ = reg.Close() }()
 
 	var scope spi.BuildScope
 	if opts.Scope != nil {
@@ -544,10 +547,39 @@ func NewEmbedder(backend, modelName string, dim int, ollamaURL string) (vector.E
 	}
 }
 
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }
+
 // NewRegistry registers all available v2 language frontends, on-demand
-// analyzers, scope extractors, and cross-language linkers into a fresh SPI Registry.
+// analyzers, scope extractors, and cross-language linkers into a fresh SPI Registry
+// backed by a shared process-wide bounded ToolchainPool. Callers must invoke reg.Close().
 func NewRegistry(root string) *spi.Registry {
+	pool := toolchain.NewPool(toolchain.Options{
+		MaxSessions: toolchain.DefaultMaxSessions,
+		IdleTTL:     toolchain.DefaultIdleTTL,
+	})
+	return NewRegistryWithPool(root, pool)
+}
+
+// NewRegistryWithPool registers all available v2 language frontends, on-demand
+// analyzers, scope extractors, and cross-language linkers into a fresh SPI Registry
+// sharing pool across all LSP-capable frontends. Callers must invoke reg.Close().
+func NewRegistryWithPool(root string, pool *toolchain.Pool) *spi.Registry {
 	reg := spi.NewRegistry()
+	if pool == nil {
+		pool = toolchain.NewPool(toolchain.Options{
+			MaxSessions: toolchain.DefaultMaxSessions,
+			IdleTTL:     toolchain.DefaultIdleTTL,
+		})
+	}
+	reg.RegisterCloser(pool)
+
+	tsPool := treesitter.NewPool(treesitter.DefaultPoolOptions())
+	reg.RegisterCloser(closerFunc(func() error {
+		tsPool.Close()
+		return nil
+	}))
 
 	reg.RegisterScopeExtractor(goscope.NewExtractor())
 	reg.RegisterScopeExtractor(tsscope.NewExtractor())
@@ -556,14 +588,16 @@ func NewRegistry(root string) *spi.Registry {
 	reg.RegisterScopeExtractor(javascope.NewExtractor())
 	reg.RegisterScopeExtractor(ccscope.NewExtractor())
 
+	router := pool.Router()
 	frontends := []spi.LanguageFrontend{
 		gofe.NewFrontend(),
-		tsfe.NewFrontend(),
-		pyfe.NewFrontend(),
-		rsfe.NewFrontend(),
-		javafe.NewFrontend(),
-		ccfe.NewCFrontend(ccfe.WithEnableLSP(false)),
-		ccfe.NewCPPFrontend(ccfe.WithEnableLSP(false)),
+		tsfe.NewFrontend(tsfe.WithLSPRouter(router), tsfe.WithPool(tsPool)),
+		tsfe.NewJSFrontend(tsfe.WithLSPRouter(router), tsfe.WithPool(tsPool)),
+		pyfe.NewFrontend(pyfe.WithLSPRouter(router)),
+		rsfe.NewFrontend(rsfe.WithLSPRouter(router)),
+		javafe.NewFrontend(javafe.WithLSPRouter(router)),
+		ccfe.NewCFrontend(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(true)),
+		ccfe.NewCPPFrontend(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(true)),
 		linkers.NewProtoFrontend(),
 		linkers.NewSolidityFrontend(),
 	}
@@ -687,8 +721,10 @@ func buildLangFilter(langs []string) map[string]bool {
 				p = "go"
 			case "python":
 				p = "py"
-			case "typescript", "javascript", "js":
+			case "typescript":
 				p = "ts"
+			case "javascript":
+				p = "js"
 			case "rust":
 				p = "rs"
 			case "solidity":

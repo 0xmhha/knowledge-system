@@ -15,7 +15,11 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
-const defaultMaxChunkBytes = 16384
+const (
+	defaultMaxChunkBytes      = 16384
+	defaultMaxNeighborLabels  = 5
+	defaultMaxDocSummaryBytes = 256
+)
 
 // ChunkerOption configures a DefaultGraphChunker.
 type ChunkerOption func(*DefaultGraphChunker)
@@ -32,7 +36,7 @@ func WithMaxChunkBytes(maxBytes int) ChunkerOption {
 // DefaultGraphChunker implements spi.Chunker, transforming symbol metadata and
 // 1-hop neighborhood context into deterministic, graph-enriched VectorChunks:
 //
-//	[path | lang | kind | qname | signature | callers | callees]\n<body>
+//	[path | lang | kind | qname | signature | callers | callees | doc_summary]\n<body>
 type DefaultGraphChunker struct {
 	maxChunkBytes int
 }
@@ -90,10 +94,17 @@ func (c *DefaultGraphChunker) ChunkSymbol(ctx context.Context, in spi.ChunkInput
 		return nil, nil
 	}
 
-	callersStr := formatPeerList(in.Callers)
-	calleesStr := formatPeerList(in.Callees)
-	prefix := fmt.Sprintf("[%s | %s | %s | %s | %s | callers:%s | callees:%s]",
-		filePath, lang, kind, qname, sig, callersStr, calleesStr)
+	callersStr := formatPeerList(in.Callers, defaultMaxNeighborLabels)
+	calleesStr := formatPeerList(in.Callees, defaultMaxNeighborLabels)
+	docSummary := compactDocSummary(sym.DocSummary, defaultMaxDocSummaryBytes)
+	var prefix string
+	if docSummary != "" {
+		prefix = fmt.Sprintf("[%s | %s | %s | %s | %s | callers:%s | callees:%s | doc_summary:%s]",
+			filePath, lang, kind, qname, sig, callersStr, calleesStr, docSummary)
+	} else {
+		prefix = fmt.Sprintf("[%s | %s | %s | %s | %s | callers:%s | callees:%s]",
+			filePath, lang, kind, qname, sig, callersStr, calleesStr)
+	}
 
 	fullText := prefix + "\n" + body
 	if len(fullText) > c.maxChunkBytes {
@@ -102,7 +113,7 @@ func (c *DefaultGraphChunker) ChunkSymbol(ctx context.Context, in spi.ChunkInput
 
 	codeHash := sha256HexString(body)
 	tokens := dedupStrings(bm25.Tokenize(strings.Join([]string{
-		qname, sig, callersStr, calleesStr, filePath,
+		qname, sig, callersStr, calleesStr, docSummary, filePath, body,
 	}, " ")))
 
 	chunk := model.VectorChunk{
@@ -123,12 +134,26 @@ func (c *DefaultGraphChunker) ChunkSymbol(ctx context.Context, in spi.ChunkInput
 	return []model.VectorChunk{chunk}, nil
 }
 
-func formatPeerList(peers []string) string {
+func formatPeerList(peers []string, maxPeers int) string {
 	cleaned := dedupStrings(peers)
 	if len(cleaned) == 0 {
 		return "none"
 	}
+	if maxPeers > 0 && len(cleaned) > maxPeers {
+		cleaned = cleaned[:maxPeers]
+	}
 	return strings.Join(cleaned, ",")
+}
+
+func compactDocSummary(raw string, maxBytes int) string {
+	trimmed := strings.Join(strings.Fields(raw), " ")
+	if trimmed == "" {
+		return ""
+	}
+	if maxBytes > 0 && len(trimmed) > maxBytes {
+		return truncateUTF8Bytes(trimmed, maxBytes)
+	}
+	return trimmed
 }
 
 func dedupStrings(in []string) []string {

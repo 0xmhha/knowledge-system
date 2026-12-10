@@ -263,6 +263,7 @@ type Registry struct {
 	analyzers   map[string]OnDemandAnalyzer
 	verifiers   map[string]LanguageVerifier
 	linkers     map[string]CrossLangLinker
+	closers     []io.Closer
 }
 
 // NewRegistry returns an initialized empty SPI Registry.
@@ -332,6 +333,22 @@ func (r *Registry) RegisterLinker(l CrossLangLinker) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.linkers[l.Name()] = l
+}
+
+// RegisterCloser attaches an auxiliary io.Closer resource (such as a shared
+// process-wide ToolchainPool) to the Registry so Close() shuts it down cleanly
+// alongside registered providers.
+func (r *Registry) RegisterCloser(c io.Closer) {
+	if r == nil || c == nil {
+		return
+	}
+	rv := reflect.ValueOf(c)
+	if rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closers = append(r.closers, c)
 }
 
 // ScopeExtractor looks up a registered ScopeExtractor by build system name.
@@ -532,6 +549,10 @@ func (r *Registry) Close() error {
 		lnkKeys = append(lnkKeys, k)
 	}
 	collectSorted(lnkKeys, func(k string) any { return r.linkers[k] })
+
+	for _, c := range r.closers {
+		collect(c)
+	}
 	r.mu.RUnlock()
 
 	var errs []error

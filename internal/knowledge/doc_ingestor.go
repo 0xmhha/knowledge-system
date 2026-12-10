@@ -967,13 +967,16 @@ type anchoredNameCandidate struct {
 }
 
 type symbolMentionIndex struct {
-	byID          map[string]model.Symbol
-	byQName       map[string][]model.Symbol
-	bySimple      map[string][]model.Symbol
-	names         []string
-	pureIdentRank map[string]int
-	anchoredByTok map[string][]anchoredNameCandidate
-	noAnchorCands []anchoredNameCandidate
+	byID              map[string]model.Symbol
+	byQName           map[string][]model.Symbol
+	bySimple          map[string][]model.Symbol
+	autoByQName       map[string][]model.Symbol
+	autoBySimple      map[string][]model.Symbol
+	pureIdentTopLevel map[string]bool
+	names             []string
+	pureIdentRank     map[string]int
+	anchoredByTok     map[string][]anchoredNameCandidate
+	noAnchorCands     []anchoredNameCandidate
 }
 
 type matchedSymbol struct {
@@ -981,23 +984,212 @@ type matchedSymbol struct {
 	explicit bool
 }
 
+// bareSymbolStopWords contains common English and programming words that cause
+// false-positive symbol linking across unrelated Markdown documentation when
+// matched as bare unqualified identifiers. Explicit Linked-Symbols references
+// and qualified mentions (e.g. Record.name, OrderService.Process) are exempt.
+var bareSymbolStopWords = map[string]struct{}{
+	"name": {}, "body": {}, "lines": {}, "line": {}, "type": {}, "data": {}, "error": {},
+	"value": {}, "index": {}, "state": {}, "count": {}, "items": {}, "result": {},
+	"input": {}, "output": {}, "config": {}, "status": {}, "entry": {}, "field": {},
+	"token": {}, "match": {}, "query": {}, "limit": {}, "check": {}, "build": {},
+	"parse": {}, "write": {}, "close": {}, "start": {}, "valid": {}, "bytes": {},
+	"nodes": {}, "edges": {}, "files": {}, "paths": {}, "score": {}, "level": {},
+	"order": {}, "flags": {}, "layer": {}, "group": {}, "scope": {}, "table": {},
+	"store": {}, "cache": {}, "merge": {}, "split": {}, "clone": {}, "clean": {},
+	"fresh": {}, "drift": {}, "links": {}, "chunk": {}, "title": {}, "notes": {},
+	"label": {}, "event": {}, "phase": {}, "stage": {}, "specs": {}, "rules": {},
+	"tests": {}, "mocks": {}, "kind": {}, "path": {}, "file": {}, "text": {},
+	"size": {}, "time": {}, "mode": {}, "code": {}, "info": {}, "list": {},
+	"root": {}, "base": {}, "next": {}, "prev": {}, "head": {}, "tail": {},
+	"init": {}, "open": {}, "read": {}, "save": {}, "load": {}, "send": {},
+	"recv": {}, "wait": {}, "stop": {}, "run": {}, "get": {}, "set": {},
+	"add": {}, "put": {}, "del": {}, "new": {}, "len": {}, "cap": {},
+	"key": {}, "val": {}, "src": {}, "dst": {}, "err": {}, "ctx": {},
+	"cfg": {}, "req": {}, "res": {}, "msg": {}, "tag": {}, "ver": {},
+	"gen": {}, "sum": {}, "max": {}, "min": {}, "avg": {}, "top": {},
+	"ids": {}, "idx": {}, "map": {}, "doc": {}, "ref": {}, "sym": {},
+	"pkg": {}, "var": {}, "def": {}, "end": {}, "dir": {}, "raw": {},
+	"out": {}, "buf": {}, "fmt": {}, "log": {}, "opt": {}, "arg": {},
+	"ret": {}, "row": {}, "col": {}, "pos": {}, "num": {}, "str": {},
+	"int": {}, "bit": {}, "hex": {}, "url": {}, "uri": {}, "api": {},
+	"rpc": {}, "sql": {}, "cmd": {}, "cli": {}, "mcp": {}, "git": {},
+	"sha": {}, "pid": {}, "uid": {}, "env": {}, "pwd": {}, "tmp": {},
+	"bin": {}, "lib": {}, "app": {}, "web": {}, "css": {}, "ast": {},
+	"ssa": {}, "vta": {}, "cha": {}, "mro": {}, "lsp": {}, "fts": {},
+	"knn": {}, "rrf": {}, "mrl": {}, "default": {}, "handler": {}, "service": {},
+	"context": {}, "options": {}, "request": {}, "response": {}, "version": {},
+	"summary": {}, "message": {}, "content": {}, "headers": {}, "payload": {},
+	"records": {}, "targets": {}, "sources": {}, "changes": {}, "updates": {},
+	"deletes": {}, "creates": {}, "reports": {}, "metrics": {}, "results": {},
+	"details": {}, "objects": {}, "methods": {}, "structs": {}, "package": {},
+	"imports": {}, "exports": {}, "modules": {}, "process": {}, "threads": {},
+	"workers": {}, "clients": {}, "servers": {}, "storage": {}, "adapter": {},
+	"wrapper": {}, "builder": {}, "manager": {}, "factory": {}, "boolean": {},
+	"integer": {}, "strings": {}, "numbers": {}, "buffers": {}, "streams": {},
+	"readers": {}, "writers": {}, "folders": {}, "archive": {}, "testing": {},
+	"fixture": {}, "example": {}, "samples": {}, "comment": {}, "section": {},
+	"heading": {}, "pattern": {}, "matched": {}, "pending": {}, "current": {},
+	"updated": {}, "deleted": {}, "created": {}, "skipped": {}, "ignored": {},
+	"enabled": {}, "disable": {}, "warning": {}, "failure": {}, "success": {},
+	"unknown": {}, "invalid": {}, "missing": {}, "timeout": {}, "retries": {},
+	"backoff": {}, "latency": {}, "seconds": {}, "minutes": {}, "percent": {},
+	"average": {}, "minimum": {}, "maximum": {}, "pointer": {}, "channel": {},
+	"counter": {},
+}
+
+func isBareSymbolStopWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	_, ok := bareSymbolStopWords[strings.ToLower(s)]
+	return ok
+}
+
+func isAllLowerASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			return false
+		}
+		if b >= 'a' && b <= 'z' {
+			hasLetter = true
+		}
+	}
+	return hasLetter
+}
+
+func hasClosureFuncSegment(s string) bool {
+	idx := 0
+	for {
+		pos := strings.Index(s[idx:], ".func")
+		if pos < 0 {
+			return false
+		}
+		after := idx + pos + len(".func")
+		if after < len(s) && s[after] >= '0' && s[after] <= '9' {
+			return true
+		}
+		idx = idx + pos + 1
+	}
+}
+
+func isAnonymousOrLocalSymbol(s model.Symbol) bool {
+	if strings.ContainsAny(s.SymbolID, "@$") || strings.ContainsAny(s.QualifiedName, "@$") {
+		return true
+	}
+	if hasClosureFuncSegment(s.SymbolID) || hasClosureFuncSegment(s.QualifiedName) {
+		return true
+	}
+	if s.Name == "_" || s.SimpleName == "_" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(s.LangKind)) {
+	case "localvar", "anonymousfunc", "closure", "parameter",
+		"go blank variable", "go anonymous struct field":
+		return true
+	}
+	return false
+}
+
+func isTopLevelBareSymbol(s model.Symbol) bool {
+	if isAnonymousOrLocalSymbol(s) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(s.Kind)) {
+	case "field", "parameter", "param", "local", "property", "member",
+		"enum_member", "variable", "var", "constant", "const":
+		return false
+	}
+	return true
+}
+
+func extractShortQualifiedAliases(qname string) []string {
+	colon := strings.LastIndexByte(qname, ':')
+	if colon < 0 || colon+1 >= len(qname) {
+		return nil
+	}
+	mod := qname[:colon]
+	symPart := qname[colon+1:]
+	var aliases []string
+	if strings.HasPrefix(symPart, "(*") {
+		if end := strings.Index(symPart, ")."); end > 2 {
+			aliases = append(aliases, symPart[2:end]+"."+symPart[end+2:])
+		}
+	} else if strings.Contains(symPart, ".") {
+		aliases = append(aliases, symPart)
+	}
+	if isPureIdent(symPart) && mod != "" {
+		pkgBase := mod
+		if slash := strings.LastIndexByte(mod, '/'); slash >= 0 {
+			pkgBase = mod[slash+1:]
+		}
+		if isPureIdent(pkgBase) {
+			aliases = append(aliases, pkgBase+"."+symPart)
+		}
+	}
+	return aliases
+}
+
+func isBareAutoMentionAllowed(name string, isBackticked, isTopLevel bool) bool {
+	if isBareSymbolStopWord(name) {
+		return false
+	}
+	if isBackticked {
+		return true
+	}
+	if len(name) < 3 {
+		return false
+	}
+	if len(name) < 5 && isAllLowerASCII(name) && !isTopLevel {
+		return false
+	}
+	return true
+}
+
 func buildSymbolMentionIndex(symbols []model.Symbol) symbolMentionIndex {
 	idx := symbolMentionIndex{
-		byID:     make(map[string]model.Symbol, len(symbols)),
-		byQName:  make(map[string][]model.Symbol, len(symbols)),
-		bySimple: make(map[string][]model.Symbol, len(symbols)),
+		byID:              make(map[string]model.Symbol, len(symbols)),
+		byQName:           make(map[string][]model.Symbol, len(symbols)),
+		bySimple:          make(map[string][]model.Symbol, len(symbols)),
+		autoByQName:       make(map[string][]model.Symbol, len(symbols)),
+		autoBySimple:      make(map[string][]model.Symbol, len(symbols)),
+		pureIdentTopLevel: make(map[string]bool, len(symbols)),
 	}
 	nameSeen := make(map[string]struct{})
+	addAutoName := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := nameSeen[name]; !ok {
+			nameSeen[name] = struct{}{}
+			idx.names = append(idx.names, name)
+		}
+	}
 	for _, s := range symbols {
 		if s.SymbolID == "" || s.Kind == "file" || s.Kind == "module" {
 			continue
 		}
 		idx.byID[s.SymbolID] = s
+		isLocal := isAnonymousOrLocalSymbol(s)
+		var qAliases []string
 		if s.QualifiedName != "" {
 			idx.byQName[s.QualifiedName] = append(idx.byQName[s.QualifiedName], s)
-			if _, ok := nameSeen[s.QualifiedName]; !ok {
-				nameSeen[s.QualifiedName] = struct{}{}
-				idx.names = append(idx.names, s.QualifiedName)
+			if !isLocal {
+				idx.autoByQName[s.QualifiedName] = append(idx.autoByQName[s.QualifiedName], s)
+				addAutoName(s.QualifiedName)
+				qAliases = extractShortQualifiedAliases(s.QualifiedName)
+				for _, alias := range qAliases {
+					if alias != s.QualifiedName {
+						idx.byQName[alias] = append(idx.byQName[alias], s)
+						idx.autoByQName[alias] = append(idx.autoByQName[alias], s)
+						addAutoName(alias)
+					}
+				}
 			}
 		}
 		simple := s.SimpleName
@@ -1006,9 +1198,12 @@ func buildSymbolMentionIndex(symbols []model.Symbol) symbolMentionIndex {
 		}
 		if simple != "" {
 			idx.bySimple[simple] = append(idx.bySimple[simple], s)
-			if _, ok := nameSeen[simple]; !ok {
-				nameSeen[simple] = struct{}{}
-				idx.names = append(idx.names, simple)
+			if !isLocal {
+				idx.autoBySimple[simple] = append(idx.autoBySimple[simple], s)
+				addAutoName(simple)
+				if isTopLevelBareSymbol(s) {
+					idx.pureIdentTopLevel[simple] = true
+				}
 			}
 		}
 	}
@@ -1128,7 +1323,7 @@ func resolveMarkdownSymbols(explicitRefs []string, text string, idx symbolMentio
 
 	for tok, isBackticked := range textTokens {
 		if rank, ok := idx.pureIdentRank[tok]; ok {
-			if len(tok) >= 3 || isBackticked {
+			if isBareAutoMentionAllowed(tok, isBackticked, idx.pureIdentTopLevel[tok]) {
 				matchedRanks = append(matchedRanks, rank)
 			}
 		}
@@ -1139,8 +1334,11 @@ func resolveMarkdownSymbols(explicitRefs []string, text string, idx symbolMentio
 						continue
 					}
 				}
-				if !cand.isQName && len(cand.name) < 3 && !strings.Contains(text, "`"+cand.name+"`") {
-					continue
+				if !cand.isQName {
+					bt := strings.Contains(text, "`"+cand.name+"`")
+					if !isBareAutoMentionAllowed(cand.name, bt, idx.pureIdentTopLevel[cand.name]) {
+						continue
+					}
 				}
 				if containsIdentifier(text, cand.name) {
 					matchedRanks = append(matchedRanks, cand.rank)
@@ -1150,8 +1348,11 @@ func resolveMarkdownSymbols(explicitRefs []string, text string, idx symbolMentio
 	}
 
 	for _, cand := range idx.noAnchorCands {
-		if !cand.isQName && len(cand.name) < 3 && !strings.Contains(text, "`"+cand.name+"`") {
-			continue
+		if !cand.isQName {
+			bt := strings.Contains(text, "`"+cand.name+"`")
+			if !isBareAutoMentionAllowed(cand.name, bt, idx.pureIdentTopLevel[cand.name]) {
+				continue
+			}
 		}
 		if containsIdentifier(text, cand.name) {
 			matchedRanks = append(matchedRanks, cand.rank)
@@ -1162,11 +1363,11 @@ func resolveMarkdownSymbols(explicitRefs []string, text string, idx symbolMentio
 	for _, rank := range matchedRanks {
 		name := idx.names[rank]
 		isQName := strings.ContainsAny(name, ".:/")
-		for _, sym := range idx.byQName[name] {
+		for _, sym := range idx.autoByQName[name] {
 			add(sym, false)
 		}
 		if !isQName {
-			for _, sym := range idx.bySimple[name] {
+			for _, sym := range idx.autoBySimple[name] {
 				add(sym, false)
 			}
 		}

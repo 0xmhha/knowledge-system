@@ -136,8 +136,9 @@ func TestJavaFrontend_OverloadsDIRulesVerifierAndCompareCold(t *testing.T) {
 
 	ext := javascope.NewExtractor()
 	fe := javafe.NewFrontend()
-	defer fe.Close()
+	defer func() { _ = fe.Close() }()
 	ver := javafe.NewVerifier()
+	defer func() { _ = ver.Close() }()
 
 	scope1, err := ext.Extract(ctx, root, spi.ScopeOptions{})
 	if err != nil {

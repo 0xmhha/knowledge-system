@@ -2,8 +2,10 @@ package knowledge_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	gofe "github.com/0xmhha/knowledge-system/internal/frontends/golang"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
+	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 )
 
@@ -598,4 +601,483 @@ func Sum(a, b int) int {
 		cleanAfterRep.SymbolChangesAdded != 0 || cleanAfterRep.LinksWritten != 0 || emb.calls.Load() != 0 {
 		t.Fatalf("expected zero activity after new HEAD cached, got %+v embedCalls=%d", cleanAfterRep, emb.calls.Load())
 	}
+}
+
+func TestTS15_CleanNoOpAndStopwordCascadePrevention(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+
+	writeRepoFile(t, repoDir, "go.mod", "module example.com/incdemo\n\ngo 1.25.0\n")
+	writeRepoFile(t, repoDir, "pkg/order/service.go", `package order
+
+type OrderService struct{}
+
+func (s *OrderService) Process(orderID string) error {
+	if orderID == "" {
+		return nil
+	}
+	return nil
+}
+`)
+	writeRepoFile(t, repoDir, "pkg/ledger/ledger.go", `package ledger
+
+func SettleBatch(batchID string) int {
+	return len(batchID)
+}
+`)
+	writeRepoFile(t, repoDir, "pkg/cache/cache.go", `package cache
+
+func WarmBucket(bucketKey string) bool {
+	return bucketKey != ""
+}
+`)
+
+	// Create 20 Markdown docs whose prose naturally uses common English/programming words.
+	for i := 1; i <= 20; i++ {
+		rel := fmt.Sprintf("docs/notes/note-%02d.md", i)
+		body := fmt.Sprintf(`# Design Note %02d
+
+The name, body, and lines of each request payload carry the type, data, error,
+status, and config fields for the default handler. Check index, state, count,
+items, result, input, output, value, meta, buf, foo, and bar before write or close.
+`, i)
+		writeRepoFile(t, repoDir, rel, body)
+	}
+	// Plus 1 ADR explicitly referencing `OrderService.Process`.
+	writeRepoFile(t, repoDir, "docs/adr/ADR-015.md", "# ADR-015: Order Processing\n\nAll incoming orders must flow through `OrderService.Process` before settlement.\n")
+
+	runGit(t, repoDir, "init")
+	runGit(t, repoDir, "config", "user.name", "Tester")
+	runGit(t, repoDir, "config", "user.email", "tester@example.com")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "feat: initial workspace for TS-15")
+
+	st := openTestStore(t)
+	reg := spi.NewRegistry()
+	reg.RegisterFrontend(gofe.NewFrontend())
+
+	emb := &countingEmbedder{inner: vector.NewLocalHashEmbedder(64)}
+	bridge := vector.NewBridge(st, emb)
+
+	scope := buildGoScope(repoDir, "pkg/order/service.go", "pkg/ledger/ledger.go", "pkg/cache/cache.go")
+	orch := merge.NewOrchestrator(st, reg)
+	coldRep, err := orch.BuildCold(ctx, scope)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+	if _, err := knowledge.IngestWorkspace(ctx, st, bridge, knowledge.IngestOptions{
+		Root:          repoDir,
+		ViewGen:       coldRep.ViewGen,
+		MaxGitCommits: 20,
+	}); err != nil {
+		t.Fatalf("IngestWorkspace: %v", err)
+	}
+
+	// Verify ADR-015 is linked to (*OrderService).Process.
+	procSyms, err := st.FindSymbolsBySimpleName(coldRep.ViewGen, "Process", "", false, 10)
+	if err != nil || len(procSyms) == 0 {
+		t.Fatalf("FindSymbolsBySimpleName(Process): %+v err=%v", procSyms, err)
+	}
+	var orderProcSymID string
+	for _, s := range procSyms {
+		if strings.Contains(s.QualifiedName, "OrderService") {
+			orderProcSymID = s.SymbolID
+			break
+		}
+	}
+	if orderProcSymID == "" {
+		t.Fatalf("expected (*OrderService).Process symbol, got %+v", procSyms)
+	}
+	initialLinks, err := st.GetLinkedChunksForSymbol(orderProcSymID, []string{"motivates"}, 20)
+	if err != nil {
+		t.Fatalf("GetLinkedChunksForSymbol(Process): %v", err)
+	}
+	foundADRLink := false
+	for _, lc := range initialLinks {
+		if lc.Chunk.ChunkID == "adr:docs/adr/ADR-015.md" {
+			foundADRLink = true
+		}
+	}
+	if !foundADRLink {
+		t.Fatalf("expected adr:docs/adr/ADR-015.md linked to %q, got %+v", orderProcSymID, initialLinks)
+	}
+
+	// (1) Two clean no-op SyncWorkspaceIncremental passes must emit 0 doc churn and 0 embed calls.
+	for pass := 1; pass <= 2; pass++ {
+		emb.reset()
+		rep, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+			Root:          repoDir,
+			ViewGen:       coldRep.ViewGen,
+			MaxGitCommits: 20,
+		})
+		if err != nil {
+			t.Fatalf("clean SyncWorkspaceIncremental pass %d: %v", pass, err)
+		}
+		if rep.DocChunksUpdated != 0 || rep.DocChunksDeleted != 0 || rep.LinksWritten != 0 || emb.calls.Load() != 0 {
+			t.Fatalf("pass %d expected zero churn and 0 embed calls, got rep=%+v embedCalls=%d",
+				pass, rep, emb.calls.Load())
+		}
+	}
+
+	// (2) Add structs/local structs with noisy field names (name, lines, body, data, status, error, meta, buf, foo, bar)
+	// to all 3 Go files -> rebuild graph -> SyncWorkspaceIncremental -> assert DocChunksUpdated == 0!
+	writeRepoFile(t, repoDir, "pkg/order/service.go", `package order
+
+type OrderService struct {
+	name   string
+	status string
+	config string
+}
+
+type orderPayload struct {
+	body  []byte
+	lines []string
+	data  string
+	error string
+	meta  string
+}
+
+func (s *OrderService) Process(orderID string) error {
+	type localFrame struct {
+		buf string
+		foo int
+		bar int
+	}
+	_ = localFrame{}
+	if orderID == "" {
+		return nil
+	}
+	return nil
+}
+`)
+	writeRepoFile(t, repoDir, "pkg/ledger/ledger.go", `package ledger
+
+type ledgerRecord struct {
+	name   string
+	body   string
+	lines  int
+	data   []byte
+	status string
+	error  string
+}
+
+func SettleBatch(batchID string) int {
+	r := ledgerRecord{name: batchID}
+	return len(r.name)
+}
+`)
+	writeRepoFile(t, repoDir, "pkg/cache/cache.go", `package cache
+
+type cacheEntry struct {
+	name   string
+	body   []byte
+	lines  []string
+	data   string
+	status string
+	error  string
+	meta   string
+	buf    []byte
+}
+
+func WarmBucket(bucketKey string) bool {
+	e := cacheEntry{name: bucketKey}
+	return e.name != ""
+}
+`)
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "refactor: add struct fields with common names")
+
+	incBuild, err := orch.BuildIncremental(ctx, scope, coldRep.ViewGen)
+	if err != nil {
+		t.Fatalf("BuildIncremental: %v", err)
+	}
+	emb.reset()
+	cascadeRep, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+		Root:          repoDir,
+		ViewGen:       incBuild.ViewGen,
+		ChangedFiles:  incBuild.ChangedFiles,
+		DeletedFiles:  incBuild.DeletedFiles,
+		MaxGitCommits: 20,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceIncremental(noisy fields): %v", err)
+	}
+	if cascadeRep.DocChunksUpdated != 0 {
+		t.Fatalf("TS-15 expected 0 unrelated doc re-embeds after adding common-named fields, got DocChunksUpdated=%d (rep=%+v)",
+			cascadeRep.DocChunksUpdated, cascadeRep)
+	}
+	if cascadeRep.DocChunksUnchanged != 21 {
+		t.Fatalf("expected all 21 markdown docs unchanged, got %d", cascadeRep.DocChunksUnchanged)
+	}
+
+	// Verify ADR-015 stayed linked to (*OrderService).Process.
+	linksAfter, err := st.GetLinkedChunksForSymbol(orderProcSymID, []string{"motivates"}, 20)
+	if err != nil {
+		t.Fatalf("GetLinkedChunksForSymbol(after): %v", err)
+	}
+	foundAfter := false
+	for _, lc := range linksAfter {
+		if lc.Chunk.ChunkID == "adr:docs/adr/ADR-015.md" {
+			foundAfter = true
+		}
+	}
+	if !foundAfter {
+		t.Fatalf("expected adr:docs/adr/ADR-015.md to remain linked to %q after field additions, got %+v", orderProcSymID, linksAfter)
+	}
+	t.Logf("TS-15 verified: DocChunksUpdated=%d (0/21 re-embedded), ADR-015 link preserved", cascadeRep.DocChunksUpdated)
+}
+
+func TestTS14_FullIncrementalCRUDLifecycle(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+
+	writeRepoFile(t, repoDir, "go.mod", "module example.com/incdemo\n\ngo 1.25.0\n")
+	writeRepoFile(t, repoDir, "pkg/a/a.go", `package a
+
+func FuncA(v int) int {
+	return v + 1
+}
+`)
+	writeRepoFile(t, repoDir, "pkg/b/b.go", `package b
+
+func FuncB(v int) int {
+	return v * 2
+}
+`)
+	writeRepoFile(t, repoDir, "docs/adr/ADR-001.md", `# ADR-001: FuncA Contract
+
+Linked-Symbols: FuncA
+
+FuncA must increment deterministically.
+`)
+	writeRepoFile(t, repoDir, "docs/old.md", `# Old Guide
+
+Legacy documentation scheduled for removal.
+`)
+
+	st := openTestStore(t)
+	reg := spi.NewRegistry()
+	reg.RegisterFrontend(gofe.NewFrontend())
+
+	emb := &countingEmbedder{inner: vector.NewLocalHashEmbedder(64)}
+	bridge := vector.NewBridge(st, emb)
+
+	scope1 := buildGoScope(repoDir, "pkg/a/a.go", "pkg/b/b.go")
+	orch := merge.NewOrchestrator(st, reg)
+	coldRep, err := orch.BuildCold(ctx, scope1)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+	if _, err := knowledge.IngestWorkspace(ctx, st, bridge, knowledge.IngestOptions{
+		Root:    repoDir,
+		ViewGen: coldRep.ViewGen,
+		SkipGit: true,
+	}); err != nil {
+		t.Fatalf("IngestWorkspace: %v", err)
+	}
+
+	funcASyms, err := st.FindSymbolsBySimpleName(coldRep.ViewGen, "FuncA", "", false, 5)
+	if err != nil || len(funcASyms) == 0 {
+		t.Fatalf("FindSymbolsBySimpleName(FuncA): %+v err=%v", funcASyms, err)
+	}
+	funcASymID := funcASyms[0].SymbolID
+
+	funcBSyms, err := st.FindSymbolsBySimpleName(coldRep.ViewGen, "FuncB", "", false, 5)
+	if err != nil || len(funcBSyms) == 0 {
+		t.Fatalf("FindSymbolsBySimpleName(FuncB): %+v err=%v", funcBSyms, err)
+	}
+	funcBSymID := funcBSyms[0].SymbolID
+
+	gov, err := knowledge.NewGovernanceEngine(st, bridge, knowledge.GovernanceOptions{})
+	if err != nil {
+		t.Fatalf("NewGovernanceEngine: %v", err)
+	}
+	stageA, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
+		Title:         "Keep FuncA deterministic",
+		BodyText:      "FuncA increments input by one without global state.",
+		SymbolIDs:     []string{funcASymID},
+		RationaleSlot: "constraint",
+		Proposer:      "agent-a",
+	})
+	if err != nil {
+		t.Fatalf("StageDecision(A): %v", err)
+	}
+	chunkA, err := gov.ApproveDecision(ctx, stageA.DecisionID, "reviewer", "approved A")
+	if err != nil {
+		t.Fatalf("ApproveDecision(A): %v", err)
+	}
+
+	stageB, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
+		Title:         "Keep FuncB doubling pure",
+		BodyText:      "FuncB doubles input deterministically.",
+		SymbolIDs:     []string{funcBSymID},
+		RationaleSlot: "constraint",
+		Proposer:      "agent-b",
+	})
+	if err != nil {
+		t.Fatalf("StageDecision(B): %v", err)
+	}
+	chunkB, err := gov.ApproveDecision(ctx, stageB.DecisionID, "reviewer", "approved B")
+	if err != nil {
+		t.Fatalf("ApproveDecision(B): %v", err)
+	}
+
+	// Step 1 (Add): Add pkg/c/c.go with FuncC -> only FuncC embedded (0 re-embeds for FuncA/FuncB/docs).
+	writeRepoFile(t, repoDir, "pkg/c/c.go", `package c
+
+func FuncC(v int) int {
+	return v + 10
+}
+`)
+	scope2 := buildGoScope(repoDir, "pkg/a/a.go", "pkg/b/b.go", "pkg/c/c.go")
+	inc1, err := orch.BuildIncremental(ctx, scope2, coldRep.ViewGen)
+	if err != nil {
+		t.Fatalf("BuildIncremental(Step 1 Add): %v", err)
+	}
+	emb.reset()
+	rep1, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+		Root:         repoDir,
+		ViewGen:      inc1.ViewGen,
+		ChangedFiles: inc1.ChangedFiles,
+		DeletedFiles: inc1.DeletedFiles,
+		SkipGit:      true,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceIncremental(Step 1 Add): %v", err)
+	}
+	if rep1.CodeChunksUpdated != 1 || rep1.DocChunksUpdated != 0 || emb.texts.Load() != 1 {
+		t.Fatalf("Step 1 Add expected exactly 1 code embed (FuncC), got rep=%+v embedTexts=%d", rep1, emb.texts.Load())
+	}
+
+	// Step 2 (Update): Modify FuncA body -> only FuncA re-embedded, linked decision A -> suspect_drift (NOT deleted).
+	writeRepoFile(t, repoDir, "pkg/a/a.go", `package a
+
+func FuncA(v int) int {
+	return v + 2
+}
+`)
+	inc2, err := orch.BuildIncremental(ctx, scope2, inc1.ViewGen)
+	if err != nil {
+		t.Fatalf("BuildIncremental(Step 2 Update): %v", err)
+	}
+	emb.reset()
+	rep2, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+		Root:         repoDir,
+		ViewGen:      inc2.ViewGen,
+		ChangedFiles: inc2.ChangedFiles,
+		DeletedFiles: inc2.DeletedFiles,
+		SkipGit:      true,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceIncremental(Step 2 Update): %v", err)
+	}
+	if rep2.CodeChunksUpdated != 1 || emb.texts.Load() != 1 {
+		t.Fatalf("Step 2 Update expected 1 re-embed (FuncA), got rep=%+v embedTexts=%d", rep2, emb.texts.Load())
+	}
+	decARows, err := st.GetVectorChunksByIDs([]string{chunkA.ChunkID})
+	if err != nil || len(decARows) != 1 || decARows[0].DriftStatus != "suspect_drift" || decARows[0].AuthorType != "human_verified" {
+		t.Fatalf("Step 2 Update expected decision A suspect_drift & preserved, got %+v err=%v", decARows, err)
+	}
+
+	// Step 3 (Delete): Delete pkg/b/b.go -> FuncB code chunk deleted, 0 dangling links / FTS5 zombies,
+	// linked decision B transitions to orphaned_drift (NOT deleted!), audit log records "orphaned_drift",
+	// and VerifyAuditChain() passes!
+	if err := os.Remove(filepath.Join(repoDir, "pkg", "b", "b.go")); err != nil {
+		t.Fatalf("remove pkg/b/b.go: %v", err)
+	}
+	scope3 := buildGoScope(repoDir, "pkg/a/a.go", "pkg/c/c.go")
+	inc3, err := orch.BuildIncremental(ctx, scope3, inc2.ViewGen)
+	if err != nil {
+		t.Fatalf("BuildIncremental(Step 3 Delete): %v", err)
+	}
+	emb.reset()
+	rep3, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+		Root:         repoDir,
+		ViewGen:      inc3.ViewGen,
+		ChangedFiles: inc3.ChangedFiles,
+		DeletedFiles: inc3.DeletedFiles,
+		SkipGit:      true,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceIncremental(Step 3 Delete): %v", err)
+	}
+	if rep3.CodeChunksDeleted == 0 || rep3.DriftReport.ChunksMarkedOrphaned == 0 {
+		t.Fatalf("Step 3 Delete expected code chunk deleted and decision marked orphaned, got rep=%+v", rep3)
+	}
+	if funcBRows, err := st.GetVectorChunksByIDs([]string{"code:" + funcBSymID}); err != nil || len(funcBRows) != 0 {
+		t.Fatalf("Step 3 Delete expected FuncB code chunk deleted, got %+v err=%v", funcBRows, err)
+	}
+	if linksB, err := st.GetLinkedChunksForSymbol(funcBSymID, nil, 10); err != nil || len(linksB) != 0 {
+		t.Fatalf("Step 3 Delete expected 0 dangling links for FuncB, got %+v err=%v", linksB, err)
+	}
+	var ftsZombieCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM vector_chunks_fts WHERE chunk_id = ?`, "code:"+funcBSymID).Scan(&ftsZombieCount); err != nil {
+		t.Fatalf("query vector_chunks_fts for FuncB: %v", err)
+	}
+	if ftsZombieCount != 0 {
+		t.Fatalf("Step 3 Delete expected 0 FTS5 zombie rows for FuncB, got %d", ftsZombieCount)
+	}
+	ftsB, err := st.SearchVectorChunksFTS("FuncB", sqlite.VectorChunkSearchFilter{SourceKinds: []string{"code"}, Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchVectorChunksFTS(FuncB): %v", err)
+	}
+	for _, hit := range ftsB {
+		if hit.ChunkID == "code:"+funcBSymID {
+			t.Fatalf("Step 3 Delete expected FuncB excluded from FTS5 search results, got %+v", ftsB)
+		}
+	}
+	decBRows, err := st.GetVectorChunksByIDs([]string{chunkB.ChunkID})
+	if err != nil || len(decBRows) != 1 || decBRows[0].DriftStatus != "orphaned_drift" || decBRows[0].AuthorType != "human_verified" {
+		t.Fatalf("Step 3 Delete expected decision B preserved with orphaned_drift, got %+v err=%v", decBRows, err)
+	}
+	auditB, err := gov.ListAuditLog(stageB.DecisionID, 20)
+	if err != nil {
+		t.Fatalf("ListAuditLog(B): %v", err)
+	}
+	foundOrphanAudit := false
+	for _, entry := range auditB {
+		if entry.Action == "orphaned_drift" && entry.Actor == "system:drift_detector" {
+			foundOrphanAudit = true
+		}
+	}
+	if !foundOrphanAudit {
+		t.Fatalf("Step 3 Delete expected orphaned_drift audit entry for decision B, got %+v", auditB)
+	}
+	if err := gov.VerifyAuditChain(); err != nil {
+		t.Fatalf("Step 3 Delete VerifyAuditChain failed: %v", err)
+	}
+
+	// Step 4 (Doc Add/Update/Delete): Add docs/new.md, edit docs/adr/ADR-001.md, delete docs/old.md with NO Go changes.
+	writeRepoFile(t, repoDir, "docs/new.md", "# New Architecture Note\n\nDocuments FuncC integration.\n")
+	writeRepoFile(t, repoDir, "docs/adr/ADR-001.md", `# ADR-001: FuncA Contract (Updated)
+
+Linked-Symbols: FuncA
+
+FuncA now increments input by two deterministically.
+`)
+	if err := os.Remove(filepath.Join(repoDir, "docs", "old.md")); err != nil {
+		t.Fatalf("remove docs/old.md: %v", err)
+	}
+
+	emb.reset()
+	rep4, err := knowledge.SyncWorkspaceIncremental(ctx, st, bridge, knowledge.IncrementalSyncOptions{
+		Root:    repoDir,
+		ViewGen: inc3.ViewGen,
+		SkipGit: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceIncremental(Step 4 Docs): %v", err)
+	}
+	if rep4.CodeChunksUpdated != 0 || rep4.DocChunksUpdated != 2 || rep4.DocChunksDeleted != 1 || emb.texts.Load() != 2 {
+		t.Fatalf("Step 4 Docs expected CodeChunksUpdated=0 DocChunksUpdated=2 DocChunksDeleted=1 embedTexts=2, got rep=%+v embedTexts=%d",
+			rep4, emb.texts.Load())
+	}
+	if oldRows, err := st.GetVectorChunksByIDs([]string{"doc:docs/old.md"}); err != nil || len(oldRows) != 0 {
+		t.Fatalf("Step 4 Docs expected docs/old.md deleted, got %+v err=%v", oldRows, err)
+	}
+	if err := gov.VerifyAuditChain(); err != nil {
+		t.Fatalf("Step 4 Docs VerifyAuditChain failed: %v", err)
+	}
+	t.Logf("TS-14 CRUD verified: Add=%d Update=%d DeleteCode=%d Orphaned=%d DocUpd=%d DocDel=%d",
+		rep1.CodeChunksUpdated, rep2.CodeChunksUpdated, rep3.CodeChunksDeleted, rep3.DriftReport.ChunksMarkedOrphaned, rep4.DocChunksUpdated, rep4.DocChunksDeleted)
 }

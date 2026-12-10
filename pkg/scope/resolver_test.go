@@ -455,3 +455,68 @@ func TestResolver_PolyglotAutoWalk_SubprojectsAndExclusions(t *testing.T) {
 		}
 	}
 }
+
+func TestResolver_SeparateJSAndTSIdentity(t *testing.T) {
+	root := t.TempDir()
+	writeFixtureFile(t, root, "src/app.ts", "export const a: number = 1;\n")
+	writeFixtureFile(t, root, "src/comp.tsx", "export const Comp = () => null;\n")
+	writeFixtureFile(t, root, "src/mod.mts", "export const m = 1;\n")
+	writeFixtureFile(t, root, "src/cjs.cts", "export const c = 1;\n")
+	writeFixtureFile(t, root, "src/legacy.js", "module.exports = { x: 1 };\n")
+	writeFixtureFile(t, root, "src/view.jsx", "export function View() { return null; }\n")
+	writeFixtureFile(t, root, "src/esm.mjs", "export function hello() { return 'hi'; }\n")
+	writeFixtureFile(t, root, "src/common.cjs", "exports.run = () => 42;\n")
+
+	resolver := scope.NewResolver(spi.NewRegistry())
+	ctx := context.Background()
+
+	sc, err := resolver.Resolve(ctx, root, scope.ResolveOptions{})
+	if err != nil {
+		t.Fatalf("Resolve(all): %v", err)
+	}
+	got := make(map[string]string, len(sc.Files))
+	for _, f := range sc.Files {
+		got[f.Path] = f.Language
+	}
+	want := map[string]string{
+		"src/app.ts":     "ts",
+		"src/comp.tsx":   "ts",
+		"src/mod.mts":    "ts",
+		"src/cjs.cts":    "ts",
+		"src/legacy.js":  "js",
+		"src/view.jsx":   "js",
+		"src/esm.mjs":    "js",
+		"src/common.cjs": "js",
+	}
+	for path, wantLang := range want {
+		if got[path] != wantLang {
+			t.Errorf("%s language = %q, want %q", path, got[path], wantLang)
+		}
+	}
+
+	jsOnly, err := resolver.Resolve(ctx, root, scope.ResolveOptions{Languages: []string{"javascript"}})
+	if err != nil {
+		t.Fatalf("Resolve(javascript): %v", err)
+	}
+	if len(jsOnly.Files) != 4 {
+		t.Fatalf("Languages=[javascript] returned %d files, want 4: %+v", len(jsOnly.Files), jsOnly.Files)
+	}
+	for _, f := range jsOnly.Files {
+		if f.Language != "js" {
+			t.Errorf("expected Language=js for %s, got %q", f.Path, f.Language)
+		}
+	}
+
+	tsOnly, err := resolver.Resolve(ctx, root, scope.ResolveOptions{Languages: []string{"typescript"}})
+	if err != nil {
+		t.Fatalf("Resolve(typescript): %v", err)
+	}
+	if len(tsOnly.Files) != 4 {
+		t.Fatalf("Languages=[typescript] returned %d files, want 4: %+v", len(tsOnly.Files), tsOnly.Files)
+	}
+	for _, f := range tsOnly.Files {
+		if f.Language != "ts" {
+			t.Errorf("expected Language=ts for %s, got %q", f.Path, f.Language)
+		}
+	}
+}

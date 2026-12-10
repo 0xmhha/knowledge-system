@@ -127,8 +127,9 @@ func TestPythonFrontend_MRODecoratorsRulesAndCompareCold(t *testing.T) {
 
 	ext := pyscope.NewExtractor()
 	fe := pyfe.NewFrontend()
-	defer fe.Close()
+	defer func() { _ = fe.Close() }()
 	ver := pyfe.NewVerifier()
+	defer func() { _ = ver.Close() }()
 
 	scope1, err := ext.Extract(ctx, root, spi.ScopeOptions{})
 	if err != nil {

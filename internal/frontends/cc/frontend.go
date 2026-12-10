@@ -31,19 +31,22 @@ func WithEnableLSP(enabled bool) Option {
 }
 
 // WithLSPRouter injects a custom lspbridge.Router (useful for testing or shared routers).
+// The caller retains ownership; Frontend.Close will not close it.
 func WithLSPRouter(r *lspbridge.Router) Option {
 	return func(f *Frontend) {
 		if r != nil {
 			f.lspRouter = r
+			f.ownsRouter = false
 		}
 	}
 }
 
 // Frontend implements spi.LanguageFrontend and spi.OnDemandAnalyzer for C or C++.
 type Frontend struct {
-	lang      string
-	enableLSP bool
-	lspRouter *lspbridge.Router
+	lang       string
+	enableLSP  bool
+	lspRouter  *lspbridge.Router
+	ownsRouter bool
 }
 
 // NewCFrontend returns a LanguageFrontend for C ("c").
@@ -60,21 +63,25 @@ func newFrontend(lang string, opts ...Option) *Frontend {
 	f := &Frontend{
 		lang:      lang,
 		enableLSP: true,
-		lspRouter: lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(f)
 		}
 	}
+	if f.lspRouter == nil {
+		f.lspRouter = lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions})
+		f.ownsRouter = true
+	}
 	return f
 }
 
-// Close shuts down any active clangd LSP sessions held by this Frontend.
-func (f *Frontend) Close() {
-	if f != nil && f.lspRouter != nil {
-		_ = f.lspRouter.Close()
+// Close shuts down any owned clangd LSP sessions held by this Frontend (implementing io.Closer).
+func (f *Frontend) Close() error {
+	if f != nil && f.lspRouter != nil && f.ownsRouter {
+		return f.lspRouter.Close()
 	}
+	return nil
 }
 
 // Language returns "c" or "cpp".
@@ -350,6 +357,14 @@ func (v *Verifier) Language() string {
 	return v.fe.Language()
 }
 
+// Close releases resources owned by the underlying Frontend.
+func (v *Verifier) Close() error {
+	if v == nil || v.fe == nil {
+		return nil
+	}
+	return v.fe.Close()
+}
+
 // ComputeTruth independently parses scope and yields TruthFacts for declarations
 // and resolved calls/overrides.
 func (v *Verifier) ComputeTruth(ctx context.Context, scope spi.BuildScope) (iter.Seq[spi.TruthFact], error) {
@@ -414,13 +429,13 @@ func (f *Frontend) enrichWithClangd(
 	symSet map[string]model.Symbol,
 	allEdges *[]spi.EdgeSpec,
 ) {
-	lspCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-
-	client, err := f.lspRouter.Session(lspCtx, f.lang, scope.Root)
+	client, err := f.lspRouter.Session(ctx, f.lang, scope.Root)
 	if err != nil {
 		return
 	}
+
+	lspCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
 
 	absByRel := make(map[string]string, len(parsedList))
 	uriByRel := make(map[string]string, len(parsedList))

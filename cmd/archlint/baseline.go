@@ -48,12 +48,9 @@ var af06TransitionalPackages = map[string]bool{
 	"pkg/vector/mcp":          true,
 }
 
-// af02TransitionalEdges enumerates known remaining Wave 2-3 layer-order and
-// scope->frontend transitional edges allowed only while
-// EnforceNoTransitional is false.
+// af02TransitionalEdges enumerates known remaining Wave 2-3 layer-order
+// transitional edges allowed only while EnforceNoTransitional is false.
 var af02TransitionalEdges = map[edgeKey]bool{
-	// Existing scope -> frontend dependency until treesitter scope adapter moves.
-	{from: "internal/scope/typescript", to: "internal/frontends/treesitter"}: true,
 	// Wave 2-3 orchestrator transitional coupling.
 	{from: "internal/v2build", to: "internal/knowledge"}: true,
 }

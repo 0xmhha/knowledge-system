@@ -2,9 +2,12 @@ package rust_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
@@ -140,6 +143,123 @@ core-net = { path = "../core-net" }
 	}
 	if f := byPath["crates/app-bin/src/main.rs"]; f.Package != "app_bin" {
 		t.Fatalf("app-bin package = %q, want app_bin", f.Package)
+	}
+}
+
+func TestRustScopeExtractor_CargoExecguardIsolationAndOffline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script shim")
+	}
+
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	realHome := t.TempDir()
+	binDir := t.TempDir()
+	logDir := t.TempDir()
+	envLog := filepath.Join(logDir, "cargo-env.log")
+	argsLog := filepath.Join(logDir, "cargo-args.log")
+	metaOut := filepath.Join(logDir, "metadata.json")
+
+	writeFile(t, filepath.Join(root, "Cargo.toml"), "[package]\nname = \"isolated-crate\"\nversion = \"0.1.0\"\n")
+	writeFile(t, filepath.Join(root, "src/lib.rs"), "pub fn ok() {}\n")
+
+	metaPayload := map[string]any{
+		"packages": []map[string]any{
+			{
+				"id":            "isolated-crate 0.1.0",
+				"name":          "isolated-crate",
+				"version":       "0.1.0",
+				"manifest_path": filepath.Join(root, "Cargo.toml"),
+				"dependencies":  []map[string]any{},
+			},
+		},
+		"workspace_members": []string{"isolated-crate 0.1.0"},
+		"workspace_root":    root,
+	}
+	metaJSON, err := json.Marshal(metaPayload)
+	if err != nil {
+		t.Fatalf("marshal metadata: %v", err)
+	}
+	writeFile(t, metaOut, string(metaJSON))
+
+	cargoScript := "#!/bin/sh\n" +
+		"env >> '" + envLog + "'\n" +
+		"echo \"$*\" >> '" + argsLog + "'\n" +
+		"if [ \"$1\" = \"--version\" ]; then\n" +
+		"  echo \"cargo 1.82.0\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$1\" = \"metadata\" ]; then\n" +
+		"  cat '" + metaOut + "'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(binDir, "cargo"), []byte(cargoScript), 0o755); err != nil {
+		t.Fatalf("write fake cargo: %v", err)
+	}
+
+	rustcScript := "#!/bin/sh\n" +
+		"env >> '" + envLog + "'\n" +
+		"echo \"rustc 1.82.0\"\n" +
+		"echo \"host: aarch64-apple-darwin\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "rustc"), []byte(rustcScript), 0o755); err != nil {
+		t.Fatalf("write fake rustc: %v", err)
+	}
+
+	secrets := map[string]string{
+		"AWS_SECRET_ACCESS_KEY": "aws-secret-value-should-not-leak",
+		"GITHUB_TOKEN":          "ghp-secret-value-should-not-leak",
+		"CARGO_REGISTRY_TOKEN":  "cargo-secret-value-should-not-leak",
+	}
+	for k, v := range secrets {
+		t.Setenv(k, v)
+	}
+	t.Setenv("RUSTC_WRAPPER", "/tmp/evil-wrapper")
+	t.Setenv("HOME", realHome)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	scope, err := rustscope.NewExtractor().Extract(context.Background(), root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if scope.TargetTriple != "aarch64-apple-darwin" {
+		t.Fatalf("TargetTriple = %q, want aarch64-apple-darwin", scope.TargetTriple)
+	}
+	if len(scope.Files) != 1 || scope.Files[0].Package != "isolated_crate" {
+		t.Fatalf("unexpected Files = %+v", scope.Files)
+	}
+
+	argsBytes, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read argsLog: %v", err)
+	}
+	argsText := string(argsBytes)
+	if !strings.Contains(argsText, "metadata --format-version 1 --no-deps --offline") {
+		t.Fatalf("expected cargo metadata --offline flag, got:\n%s", argsText)
+	}
+
+	envBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatalf("read envLog: %v", err)
+	}
+	envText := string(envBytes)
+	for k, v := range secrets {
+		if strings.Contains(envText, k+"=") || strings.Contains(envText, v) {
+			t.Fatalf("parent secret %s leaked to cargo/rustc subprocess:\n%s", k, envText)
+		}
+	}
+	if strings.Contains(envText, "/tmp/evil-wrapper") {
+		t.Fatalf("RUSTC_WRAPPER leaked to cargo/rustc subprocess:\n%s", envText)
+	}
+	if !strings.Contains(envText, "CARGO_NET_OFFLINE=true") {
+		t.Fatalf("expected CARGO_NET_OFFLINE=true in subprocess env:\n%s", envText)
+	}
+	for _, line := range strings.Split(envText, "\n") {
+		if line == "HOME="+realHome {
+			t.Fatalf("real HOME leaked despite IsolatedHome=true:\n%s", envText)
+		}
 	}
 }
 

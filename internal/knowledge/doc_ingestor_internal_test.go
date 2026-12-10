@@ -41,17 +41,17 @@ func resolveMarkdownSymbolsBruteForce(explicitRefs []string, text string, idx sy
 	for _, name := range idx.names {
 		isQName := strings.ContainsAny(name, ".:/")
 		isBackticked := strings.Contains(text, "`"+name+"`")
-		if !isQName && !isBackticked && len(name) < 3 {
+		if !isQName && !isBareAutoMentionAllowed(name, isBackticked, idx.pureIdentTopLevel[name]) {
 			continue
 		}
 		if !containsIdentifier(text, name) {
 			continue
 		}
-		for _, sym := range idx.byQName[name] {
+		for _, sym := range idx.autoByQName[name] {
 			add(sym, false)
 		}
 		if !isQName {
-			for _, sym := range idx.bySimple[name] {
+			for _, sym := range idx.autoBySimple[name] {
 				add(sym, false)
 			}
 		}
@@ -138,5 +138,54 @@ func TestResolveMarkdownSymbols_40KSymbolsScaleLatency(t *testing.T) {
 	t.Logf("40K symbols x %d markdown docs resolved in %v", numDocs, elapsed)
 	if elapsed > 3*time.Second {
 		t.Fatalf("resolveMarkdownSymbols took %v for 40K symbols x %d docs; expected < 3s", elapsed, numDocs)
+	}
+}
+
+func TestResolveMarkdownSymbols_NoiseFilterPreservesExplicitAndQualified(t *testing.T) {
+	syms := []model.Symbol{
+		{SymbolID: "go:app:Record.name", SimpleName: "name", QualifiedName: "example.com/app:Record.name", Kind: "field", LangKind: "Go Field"},
+		{SymbolID: "go:app:Record.body", SimpleName: "body", QualifiedName: "example.com/app:Record.body", Kind: "field", LangKind: "Go Field"},
+		{SymbolID: "go:app:Record.meta", SimpleName: "meta", QualifiedName: "example.com/app:Record.meta", Kind: "field", LangKind: "Go Field"},
+		{SymbolID: "go:app:OrderService.Process", SimpleName: "Process", QualifiedName: "example.com/app:(*OrderService).Process", Kind: "callable"},
+		{SymbolID: "go:app:OrderService", SimpleName: "OrderService", QualifiedName: "example.com/app:OrderService", Kind: "type"},
+		{SymbolID: "go:app:VerifyAndWriteV2Manifest", SimpleName: "VerifyAndWriteV2Manifest", QualifiedName: "example.com/app:VerifyAndWriteV2Manifest", Kind: "callable"},
+		{SymbolID: "go:app:build_scope", SimpleName: "build_scope", QualifiedName: "example.com/app:build_scope", Kind: "callable"},
+		// Local and anonymous symbols that must never match bare prose.
+		{SymbolID: "go:app:Foo@a.go:12", SimpleName: "DistinctLocalHelper", QualifiedName: "example.com/app:Foo.DistinctLocalHelper@a.go:12", Kind: "callable", LangKind: "LocalVar"},
+		{SymbolID: "go:app:Foo.func1", SimpleName: "ClosureHelper", QualifiedName: "example.com/app:Foo.func1", Kind: "callable", LangKind: "Closure"},
+		{SymbolID: "go:app:Foo$anon", SimpleName: "AnonSym", QualifiedName: "example.com/app:Foo$anon", Kind: "callable", LangKind: "AnonymousFunc"},
+		{SymbolID: "go:app:ParamSym", SimpleName: "ParamDistinct", QualifiedName: "example.com/app:ParamDistinct", Kind: "variable", LangKind: "Parameter"},
+	}
+	idx := buildSymbolMentionIndex(syms)
+
+	// 1. Prose containing stopwords, short non-top-level lowercase words, and local/anonymous symbol names must produce 0 links.
+	proseMatches := resolveMarkdownSymbols(nil, "The name, body, lines, data, error, meta, Process, DistinctLocalHelper, ClosureHelper, AnonSym, and ParamDistinct appear in prose.", idx)
+	if len(proseMatches) != 0 {
+		t.Fatalf("expected 0 matches from noisy prose, got %+v", proseMatches)
+	}
+
+	// 2. Qualified mentions, backticked non-stopwords, and distinctive CamelCase/snake_case symbols must resolve.
+	richDoc := "See `OrderService.Process`, `Record.name`, `meta`, VerifyAndWriteV2Manifest, and build_scope."
+	richMatches := resolveMarkdownSymbols(nil, richDoc, idx)
+	gotIDs := make(map[string]bool, len(richMatches))
+	for _, m := range richMatches {
+		gotIDs[m.sym.SymbolID] = true
+	}
+	for _, wantID := range []string{
+		"go:app:OrderService.Process",
+		"go:app:Record.name",
+		"go:app:Record.meta",
+		"go:app:VerifyAndWriteV2Manifest",
+		"go:app:build_scope",
+	} {
+		if !gotIDs[wantID] {
+			t.Fatalf("expected %q to resolve in richDoc, got %+v", wantID, richMatches)
+		}
+	}
+
+	// 3. Explicit Linked-Symbols references must ALWAYS resolve even for stopwords and local symbols.
+	explicitMatches := resolveMarkdownSymbols([]string{"name", "go:app:Foo@a.go:12"}, "unrelated prose", idx)
+	if len(explicitMatches) != 2 || !explicitMatches[0].explicit || !explicitMatches[1].explicit {
+		t.Fatalf("expected 2 explicit matches, got %+v", explicitMatches)
 	}
 }

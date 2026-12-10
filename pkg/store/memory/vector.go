@@ -241,7 +241,7 @@ func (s *Store) MarkDriftSuspectBySymbol(symbolID, newCodeHash string) (int64, e
 		if isQuarantinedChunk(ch) {
 			continue
 		}
-		if ch.DriftStatus == "superseded" || ch.DriftStatus == "suspect_drift" {
+		if ch.DriftStatus == "superseded" || ch.DriftStatus == "suspect_drift" || ch.DriftStatus == "orphaned_drift" {
 			continue
 		}
 		if ch.LinkedCodeHash == "" || ch.LinkedCodeHash == newCodeHash {

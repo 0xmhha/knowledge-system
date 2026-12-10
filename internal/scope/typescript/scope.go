@@ -16,12 +16,29 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
-	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
+	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
+
+const (
+	tscVersionTimeout   = 5 * time.Second
+	tscMetadataTimeout  = 30 * time.Second
+	tscVersionMaxBytes  = 64 << 10
+	tscMetadataMaxBytes = 16 << 20
+)
+
+var tscRunner = execguard.NewRunner()
+
+func tscIsolatedEnv() map[string]string {
+	return map[string]string{
+		"NODE_OPTIONS": "",
+	}
+}
 
 // TSConfig represents relevant fields parsed from tsconfig.json / jsconfig.json.
 type TSConfig struct {
@@ -214,7 +231,7 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		scope.Files = append(scope.Files, spi.ScopedFile{
 			Path:     relSlash,
 			AbsPath:  absFile,
-			Language: identity.LangTS,
+			Language: languageForTSOrJS(relSlash),
 			Package:  pkg,
 			Layer:    layer,
 			SHA256:   sha,
@@ -229,12 +246,20 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 }
 
 func runTSCListFiles(ctx context.Context, tscPath, absRoot string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, tscPath, "--noEmit", "--listFilesOnly")
-	cmd.Dir = absRoot
-	out, err := cmd.Output()
-	if err != nil && len(out) == 0 {
+	res, err := tscRunner.Run(ctx, tscPath, []string{"--noEmit", "--listFilesOnly"}, execguard.Options{
+		Dir:            absRoot,
+		Timeout:        tscMetadataTimeout,
+		MaxOutputBytes: tscMetadataMaxBytes,
+		IsolatedHome:   true,
+		ExtraEnv:       tscIsolatedEnv(),
+	})
+	if res.Truncated {
+		return nil, errors.New("scope/typescript: tsc output exceeded capture limit")
+	}
+	if err != nil && len(res.Stdout) == 0 {
 		return nil, err
 	}
+	out := res.Stdout
 	var rels []string
 	for _, line := range strings.Split(string(out), "\n") {
 		p := strings.TrimSpace(line)
@@ -350,13 +375,13 @@ func isHardExcludedMinifiedOrDecl(relSlash string, content []byte) bool {
 	start := 0
 	for i := 0; i < len(content); i++ {
 		if content[i] == '\n' {
-			if i-start > treesitter.MinifiedLineBytes {
+			if i-start > pkgscope.MinifiedLineBytes {
 				return true
 			}
 			start = i + 1
 		}
 	}
-	return len(content)-start > treesitter.MinifiedLineBytes
+	return len(content)-start > pkgscope.MinifiedLineBytes
 }
 
 func classifyLayer(relSlash string, content []byte) model.Layer {
@@ -367,12 +392,20 @@ func classifyLayer(relSlash string, content []byte) model.Layer {
 		strings.Contains(lower, "/__mocks__/") ||
 		strings.HasSuffix(base, ".test.ts") ||
 		strings.HasSuffix(base, ".test.tsx") ||
+		strings.HasSuffix(base, ".test.mts") ||
+		strings.HasSuffix(base, ".test.cts") ||
 		strings.HasSuffix(base, ".spec.ts") ||
 		strings.HasSuffix(base, ".spec.tsx") ||
+		strings.HasSuffix(base, ".spec.mts") ||
+		strings.HasSuffix(base, ".spec.cts") ||
 		strings.HasSuffix(base, ".test.js") ||
 		strings.HasSuffix(base, ".test.jsx") ||
+		strings.HasSuffix(base, ".test.mjs") ||
+		strings.HasSuffix(base, ".test.cjs") ||
 		strings.HasSuffix(base, ".spec.js") ||
-		strings.HasSuffix(base, ".spec.jsx") {
+		strings.HasSuffix(base, ".spec.jsx") ||
+		strings.HasSuffix(base, ".spec.mjs") ||
+		strings.HasSuffix(base, ".spec.cjs") {
 		return model.LayerTest
 	}
 	if strings.HasSuffix(base, ".gen.ts") ||
@@ -381,7 +414,7 @@ func classifyLayer(relSlash string, content []byte) model.Layer {
 		strings.HasSuffix(base, ".generated.js") ||
 		strings.HasSuffix(base, ".pb.ts") ||
 		strings.HasSuffix(base, ".pb.js") ||
-		treesitter.IsMinifiedOrGenerated(relSlash, content) {
+		pkgscope.IsMinifiedOrGenerated(relSlash, content) {
 		return model.LayerGenerated
 	}
 	return model.LayerProduction
@@ -389,10 +422,19 @@ func classifyLayer(relSlash string, content []byte) model.Layer {
 
 func isTSSourceExt(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs":
+	case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs":
 		return true
 	default:
 		return false
+	}
+}
+
+func languageForTSOrJS(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return identity.LangJS
+	default:
+		return identity.LangTS
 	}
 }
 
@@ -451,7 +493,8 @@ func detectEntryPoints(absRoot string, files []spi.ScopedFile) []string {
 	}
 	if len(out) == 0 {
 		for _, f := range files {
-			if f.Path == "src/index.ts" || f.Path == "index.ts" || f.Path == "src/main.ts" {
+			if f.Path == "src/index.ts" || f.Path == "index.ts" || f.Path == "src/main.ts" ||
+				f.Path == "src/index.js" || f.Path == "index.js" || f.Path == "src/main.js" {
 				out = append(out, f.Path)
 			}
 		}
@@ -490,13 +533,17 @@ func readPackageDeps(absRoot string) []spi.ExternalModule {
 }
 
 func readTSCVersion(ctx context.Context, tscPath, dir string) string {
-	cmd := exec.CommandContext(ctx, tscPath, "--version")
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	if err != nil {
+	res, err := tscRunner.Run(ctx, tscPath, []string{"--version"}, execguard.Options{
+		Dir:            dir,
+		Timeout:        tscVersionTimeout,
+		MaxOutputBytes: tscVersionMaxBytes,
+		IsolatedHome:   true,
+		ExtraEnv:       tscIsolatedEnv(),
+	})
+	if err != nil || res.Truncated {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(res.Stdout))
 }
 
 func stripJSONC(src []byte) []byte {

@@ -1,5 +1,5 @@
 // Package rust implements the Rust BuildScope Extractor (Layer 0) over
-// Cargo.toml / workspace manifests and optional `cargo metadata --format-version 1 --no-deps`,
+// Cargo.toml / workspace manifests and optional `cargo metadata --format-version 1 --no-deps --offline`,
 // with clean filesystem fallback when cargo is absent.
 package rust
 
@@ -17,11 +17,41 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/core/spi"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
+
+const (
+	cargoVersionTimeout   = 5 * time.Second
+	cargoMetadataTimeout  = 30 * time.Second
+	cargoVersionMaxBytes  = 64 << 10
+	cargoMetadataMaxBytes = 16 << 20
+)
+
+var cargoRunner = execguard.NewRunner()
+
+func cargoIsolatedEnv() map[string]string {
+	env := execguard.CargoIsolatedEnv()
+	env["RUSTC_WRAPPER"] = ""
+	env["RUSTC_WORKSPACE_WRAPPER"] = ""
+	// Preserve CARGO_HOME and RUSTUP_HOME (or resolve from UserHomeDir) so
+	// rustup proxy shims can locate the installed toolchain under IsolatedHome.
+	if v, ok := os.LookupEnv("CARGO_HOME"); ok && v != "" {
+		env["CARGO_HOME"] = v
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		env["CARGO_HOME"] = filepath.Join(home, ".cargo")
+	}
+	if v, ok := os.LookupEnv("RUSTUP_HOME"); ok && v != "" {
+		env["RUSTUP_HOME"] = v
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		env["RUSTUP_HOME"] = filepath.Join(home, ".rustup")
+	}
+	return env
+}
 
 // CrateInfo describes a Cargo crate discovered from Cargo.toml or cargo metadata.
 type CrateInfo struct {
@@ -364,12 +394,17 @@ func discoverWithCargoMetadata(ctx context.Context, absRoot string) ([]CrateInfo
 	if err != nil {
 		return nil, nil, "", ""
 	}
-	cmd := exec.CommandContext(ctx, cargoPath, "metadata", "--format-version", "1", "--no-deps")
-	cmd.Dir = absRoot
-	out, err := cmd.Output()
-	if err != nil || len(out) == 0 {
+	res, err := cargoRunner.Run(ctx, cargoPath, []string{"metadata", "--format-version", "1", "--no-deps", "--offline"}, execguard.Options{
+		Dir:            absRoot,
+		Timeout:        cargoMetadataTimeout,
+		MaxOutputBytes: cargoMetadataMaxBytes,
+		IsolatedHome:   true,
+		ExtraEnv:       cargoIsolatedEnv(),
+	})
+	if err != nil || res.Truncated || len(res.Stdout) == 0 {
 		return nil, nil, "", ""
 	}
+	out := res.Stdout
 	var meta cargoMetadataOut
 	if err := json.Unmarshal(out, &meta); err != nil {
 		return nil, nil, "", ""
@@ -720,13 +755,17 @@ func detectRustcHostTriple(ctx context.Context, absRoot string) string {
 	if err != nil {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, rustcPath, "-vV")
-	cmd.Dir = absRoot
-	out, err := cmd.Output()
-	if err != nil {
+	res, err := cargoRunner.Run(ctx, rustcPath, []string{"-vV"}, execguard.Options{
+		Dir:            absRoot,
+		Timeout:        cargoVersionTimeout,
+		MaxOutputBytes: cargoVersionMaxBytes,
+		IsolatedHome:   true,
+		ExtraEnv:       cargoIsolatedEnv(),
+	})
+	if err != nil || res.Truncated {
 		return ""
 	}
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(string(res.Stdout), "\n") {
 		if strings.HasPrefix(line, "host:") {
 			return strings.TrimSpace(strings.TrimPrefix(line, "host:"))
 		}
@@ -735,13 +774,17 @@ func detectRustcHostTriple(ctx context.Context, absRoot string) string {
 }
 
 func readCmdLine(ctx context.Context, bin, dir string, args ...string) string {
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	if err != nil {
+	res, err := cargoRunner.Run(ctx, bin, args, execguard.Options{
+		Dir:            dir,
+		Timeout:        cargoVersionTimeout,
+		MaxOutputBytes: cargoVersionMaxBytes,
+		IsolatedHome:   true,
+		ExtraEnv:       cargoIsolatedEnv(),
+	})
+	if err != nil || res.Truncated {
 		return ""
 	}
-	return strings.TrimSpace(string(bytes.TrimSpace(out)))
+	return strings.TrimSpace(string(bytes.TrimSpace(res.Stdout)))
 }
 
 func stripTOMLComment(line string) string {

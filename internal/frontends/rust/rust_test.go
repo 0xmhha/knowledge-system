@@ -166,8 +166,9 @@ func TestRustFrontend_TraitMacroRulesVerifierAndCompareCold(t *testing.T) {
 
 	ext := rsscope.NewExtractor()
 	fe := rsfe.NewFrontend()
-	defer fe.Close()
+	defer func() { _ = fe.Close() }()
 	ver := rsfe.NewVerifier()
+	defer func() { _ = ver.Close() }()
 
 	scope1, err := ext.Extract(ctx, root, spi.ScopeOptions{})
 	if err != nil {

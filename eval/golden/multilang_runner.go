@@ -138,6 +138,7 @@ func NewFullRegistry(root string) *spi.Registry {
 	// LanguageFrontends (including OnDemandAnalyzers)
 	goFE := gofe.NewFrontend()
 	tsFE := tsfe.NewFrontend()
+	jsFE := tsfe.NewJSFrontend()
 	pyFE := pyfe.NewFrontend()
 	rsFE := rsfe.NewFrontend()
 	jvFE := javafe.NewFrontend()
@@ -146,7 +147,7 @@ func NewFullRegistry(root string) *spi.Registry {
 	protoFE := linkers.NewProtoFrontend()
 	solFE := linkers.NewSolidityFrontend()
 
-	for _, fe := range []spi.LanguageFrontend{goFE, tsFE, pyFE, rsFE, jvFE, cFE, cppFE, protoFE, solFE} {
+	for _, fe := range []spi.LanguageFrontend{goFE, tsFE, jsFE, pyFE, rsFE, jvFE, cFE, cppFE, protoFE, solFE} {
 		reg.RegisterFrontend(fe)
 		if oda, ok := fe.(spi.OnDemandAnalyzer); ok {
 			reg.RegisterAnalyzer(oda)
@@ -715,6 +716,7 @@ func buildSingleWorkspace(ctx context.Context, sp wsSpec, wsRoot, dbDir string) 
 		return nil, err
 	}
 	reg := NewFullRegistry(wsRoot)
+	defer func() { _ = reg.Close() }()
 	scope, err := extractCombinedScope(ctx, reg, wsRoot, sp.langs, sp.scopeOpts)
 	if err != nil {
 		return nil, err
@@ -861,6 +863,7 @@ func buildIncrementalParityWorkspace(ctx context.Context, srcFixtureDir, workDir
 	}
 
 	reg := NewFullRegistry(repoCopy)
+	defer func() { _ = reg.Close() }()
 	langs := []string{"go", "ts"}
 	scopeBefore, err := extractCombinedScope(ctx, reg, repoCopy, langs, spi.ScopeOptions{})
 	if err != nil {
