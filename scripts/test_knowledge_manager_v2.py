@@ -9,6 +9,7 @@ Exercises real bin/cks and bin/ckg binaries end-to-end:
 - refusal on v1 registrations (v2_engine_required) and foreign dataset owners
 - post_commit_hook.sh manager registration path (log-only, no ckg/cks in PATH)
 """
+import ast
 import json
 import os
 from pathlib import Path
@@ -220,6 +221,22 @@ class KnowledgeManagerV2Tests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(json.loads(proc.stderr)['code'], 'project_mismatch')
+
+    def test_v2_no_sqlite3_imports_in_knowledge_manager(self):
+        plugin_dir = ROOT / 'plugins/knowledge-manager'
+        py_files = sorted(plugin_dir.rglob('*.py'))
+        self.assertTrue(py_files, 'expected Python files under plugins/knowledge-manager')
+        for py_file in py_files:
+            src = py_file.read_text(encoding='utf-8')
+            self.assertNotIn('sqlite3', src, f'{py_file} must not reference sqlite3 (use CKS-EXT-1)')
+            tree = ast.parse(src, filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotEqual(alias.name.split('.')[0], 'sqlite3', f'{py_file} imports sqlite3')
+                elif isinstance(node, ast.ImportFrom):
+                    mod = (node.module or '').split('.')[0]
+                    self.assertNotEqual(mod, 'sqlite3', f'{py_file} imports from sqlite3')
 
 
 if __name__ == '__main__':

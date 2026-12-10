@@ -22,6 +22,7 @@ func TestStore_ContractSuite_TS04(t *testing.T) {
 			Graph:      st.Graph(),
 			Vector:     st.Vector(),
 			Governance: st.Governance(),
+			Ontology:   st.Ontology(),
 			Close:      st.Close,
 		}
 	})

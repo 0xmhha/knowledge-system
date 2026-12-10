@@ -54,6 +54,72 @@ var auditLogV26Columns = []struct {
 	{"payload_sha256", "TEXT NOT NULL DEFAULT ''"},
 }
 
+const schemaV3OntologySQL = `
+CREATE TABLE IF NOT EXISTS ontology_concepts (
+  concept_id   TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  kind         TEXT NOT NULL,
+  description  TEXT NOT NULL DEFAULT '',
+  parent_id    TEXT NOT NULL DEFAULT '',
+  pack_id      TEXT NOT NULL DEFAULT '',
+  pack_version TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'proposed',
+  reviewed_by  TEXT NOT NULL DEFAULT '',
+  attrs_json   TEXT NOT NULL DEFAULT '{}',
+  created_at   INTEGER NOT NULL DEFAULT 0,
+  updated_at   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ontology_terms (
+  term_id    TEXT PRIMARY KEY,
+  concept_id TEXT NOT NULL REFERENCES ontology_concepts(concept_id) ON DELETE CASCADE,
+  lang       TEXT NOT NULL DEFAULT 'en',
+  value      TEXT NOT NULL,
+  norm_value TEXT NOT NULL,
+  preferred  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ont_terms_norm ON ontology_terms(norm_value);
+CREATE INDEX IF NOT EXISTS idx_ont_terms_concept ON ontology_terms(concept_id);
+CREATE TABLE IF NOT EXISTS ontology_requirements (
+  requirement_id   TEXT PRIMARY KEY,
+  pack_id          TEXT NOT NULL DEFAULT '',
+  title            TEXT NOT NULL,
+  statement        TEXT NOT NULL DEFAULT '',
+  status           TEXT NOT NULL DEFAULT 'proposed',
+  concept_ids_json TEXT NOT NULL DEFAULT '[]',
+  criteria_json    TEXT NOT NULL DEFAULT '[]',
+  reviewed_by      TEXT NOT NULL DEFAULT '',
+  created_at       INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ontology_evidence_spans (
+  evidence_id    TEXT PRIMARY KEY,
+  kind           TEXT NOT NULL DEFAULT 'code',
+  path           TEXT NOT NULL DEFAULT '',
+  start_line     INTEGER NOT NULL DEFAULT 0,
+  end_line       INTEGER NOT NULL DEFAULT 0,
+  content_sha256 TEXT NOT NULL DEFAULT '',
+  symbol_id      TEXT NOT NULL DEFAULT '',
+  chunk_id       TEXT NOT NULL DEFAULT '',
+  created_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ontology_assertions (
+  assertion_id TEXT PRIMARY KEY,
+  concept_id   TEXT NOT NULL REFERENCES ontology_concepts(concept_id) ON DELETE CASCADE,
+  symbol_id    TEXT NOT NULL DEFAULT '',
+  object_id    TEXT NOT NULL DEFAULT '',
+  predicate    TEXT NOT NULL,
+  confidence   REAL NOT NULL DEFAULT 1.0,
+  provenance   TEXT NOT NULL DEFAULT '',
+  evidence     TEXT NOT NULL DEFAULT '',
+  evidence_id  TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'proposed',
+  drift_status TEXT NOT NULL DEFAULT 'fresh',
+  reviewed_by  TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ont_assert_symbol ON ontology_assertions(symbol_id);
+CREATE INDEX IF NOT EXISTS idx_ont_assert_concept ON ontology_assertions(concept_id);
+CREATE INDEX IF NOT EXISTS idx_ont_assert_status ON ontology_assertions(status);`
+
 func schemaMigrations() []schemaMigration {
 	return []schemaMigration{
 		{
@@ -67,6 +133,12 @@ func schemaMigrations() []schemaMigration {
 			name:     "v2_6_audit_hash_chain_and_quarantine",
 			checksum: migrationChecksum("v2_6_audit_hash_chain_and_quarantine|decision_audit_log:prev_hash,entry_hash,payload_sha256|vector_chunks:drift_status"),
 			apply:    applyMigrationV2AuditAndQuarantine,
+		},
+		{
+			version:  3,
+			name:     "v2_7_ontology_tables",
+			checksum: migrationChecksum("v2_7_ontology_tables\n" + schemaV3OntologySQL),
+			apply:    applyMigrationV3Ontology,
 		},
 	}
 }
@@ -274,6 +346,13 @@ func applyMigrationV2AuditAndQuarantine(tx *sql.Tx) error {
 		}
 	}
 	return upgradeVectorCheckConstraintsTx(tx)
+}
+
+func applyMigrationV3Ontology(tx *sql.Tx) error {
+	if _, err := tx.Exec(schemaV3OntologySQL); err != nil {
+		return fmt.Errorf("apply ontology tables v3: %w", err)
+	}
+	return nil
 }
 
 func tableExistsTx(tx *sql.Tx, name string) (bool, error) {

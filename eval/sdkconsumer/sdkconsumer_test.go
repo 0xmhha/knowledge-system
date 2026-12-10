@@ -848,6 +848,7 @@ func TestTS04_StoreBackendParity_SQLiteVsMemory(t *testing.T) {
 				Graph:      st.Graph(),
 				Vector:     st.Vector(),
 				Governance: st.Governance(),
+				Ontology:   st.Ontology(),
 				Close:      st.Close,
 			}
 		})
@@ -861,6 +862,7 @@ func TestTS04_StoreBackendParity_SQLiteVsMemory(t *testing.T) {
 				Graph:      st.Graph(),
 				Vector:     st.Vector(),
 				Governance: st.Governance(),
+				Ontology:   st.Ontology(),
 				Close:      st.Close,
 			}
 		})

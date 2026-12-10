@@ -19,9 +19,11 @@ var (
 	_ spi.GraphStore      = (*Store)(nil)
 	_ spi.VectorStore     = (*Store)(nil)
 	_ spi.GovernanceStore = (*Store)(nil)
+	_ spi.OntologyStore   = (*Store)(nil)
 	_ spi.GraphStore      = (*graphPort)(nil)
 	_ spi.VectorStore     = (*vectorPort)(nil)
 	_ spi.GovernanceStore = (*governancePort)(nil)
+	_ spi.OntologyStore   = (*ontologyPort)(nil)
 )
 
 // Graph returns a narrow spi.GraphStore view over s whose Close() is a safe
@@ -43,6 +45,12 @@ func (s *Store) Governance() spi.GovernanceStore {
 	return &governancePort{Store: s}
 }
 
+// Ontology returns a narrow spi.OntologyStore view over s whose Close() is a
+// safe no-op while Store.Close() owns the underlying database connection.
+func (s *Store) Ontology() spi.OntologyStore {
+	return &ontologyPort{Store: s}
+}
+
 type graphPort struct{ *Store }
 
 func (p *graphPort) Close() error { return nil }
@@ -54,6 +62,10 @@ func (p *vectorPort) Close() error { return nil }
 type governancePort struct{ *Store }
 
 func (p *governancePort) Close() error { return nil }
+
+type ontologyPort struct{ *Store }
+
+func (p *ontologyPort) Close() error { return nil }
 
 // ---------------------------------------------------------------------------
 // GovernanceStore Implementation (pending_decisions & decision_audit_log)

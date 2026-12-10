@@ -34,8 +34,8 @@ func TestMigrations_FreshAndIdempotent_TS16(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion after Migrate: %v", err)
 	}
-	if ver != 2 {
-		t.Fatalf("SchemaVersion after Migrate = %d, want 2", ver)
+	if ver != 3 {
+		t.Fatalf("SchemaVersion after Migrate = %d, want 3", ver)
 	}
 
 	if err := st.VerifyForeignKeys(); err != nil {
@@ -65,14 +65,30 @@ func TestMigrations_FreshAndIdempotent_TS16(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate schema_migrations: %v", err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("schema_migrations row count = %d, want 2", len(got))
+	if len(got) != 3 {
+		t.Fatalf("schema_migrations row count = %d, want 3", len(got))
 	}
 	if got[0].version != 1 || got[0].name != "v2_5_baseline" || got[0].checksum == "" || got[0].appliedAt <= 0 {
 		t.Fatalf("unexpected migration 1 row: %+v", got[0])
 	}
 	if got[1].version != 2 || got[1].name != "v2_6_audit_hash_chain_and_quarantine" || got[1].checksum == "" || got[1].appliedAt <= 0 {
 		t.Fatalf("unexpected migration 2 row: %+v", got[1])
+	}
+	if got[2].version != 3 || got[2].name != "v2_7_ontology_tables" || got[2].checksum == "" || got[2].appliedAt <= 0 {
+		t.Fatalf("unexpected migration 3 row: %+v", got[2])
+	}
+
+	for _, tbl := range []string{"ontology_concepts", "ontology_terms", "ontology_requirements", "ontology_evidence_spans", "ontology_assertions"} {
+		ok, err := st.tableExists(tbl)
+		if err != nil || !ok {
+			t.Fatalf("expected ontology table %s to exist (ok=%v, err=%v)", tbl, ok, err)
+		}
+	}
+	if _, err := st.DB().Exec(`INSERT INTO ontology_terms (term_id, concept_id, value, norm_value) VALUES ('t:orphan', 'c:missing', 'Orphan', 'orphan')`); err == nil {
+		t.Fatalf("expected foreign key failure inserting ontology_terms with missing concept_id")
+	}
+	if err := st.VerifyForeignKeys(); err != nil {
+		t.Fatalf("VerifyForeignKeys after ontology check: %v", err)
 	}
 
 	// Verify drift_status CHECK constraint allows new quarantine/orphan states and rejects invalid ones.
@@ -218,8 +234,8 @@ END;`
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 2 {
-		t.Fatalf("SchemaVersion = %d, want 2", ver)
+	if ver != 3 {
+		t.Fatalf("SchemaVersion = %d, want 3", ver)
 	}
 	if err := st.VerifyForeignKeys(); err != nil {
 		t.Fatalf("VerifyForeignKeys: %v", err)
@@ -366,12 +382,12 @@ func TestMigrations_FaultInjectionAtomicRollback_TS16(t *testing.T) {
 			t.Fatalf("VerifyForeignKeys after v2 rollback: %v", err)
 		}
 
-		// Now run normal Migrate() without hook and confirm clean upgrade to v2.
+		// Now run normal Migrate() without hook and confirm clean upgrade to v3.
 		if err := st.Migrate(); err != nil {
 			t.Fatalf("recovery Migrate: %v", err)
 		}
-		if ver, err := st.SchemaVersion(); err != nil || ver != 2 {
-			t.Fatalf("SchemaVersion after recovery = %d (err=%v), want 2", ver, err)
+		if ver, err := st.SchemaVersion(); err != nil || ver != 3 {
+			t.Fatalf("SchemaVersion after recovery = %d (err=%v), want 3", ver, err)
 		}
 		if err := st.VerifyForeignKeys(); err != nil {
 			t.Fatalf("VerifyForeignKeys after recovery: %v", err)
@@ -384,6 +400,53 @@ func TestMigrations_FaultInjectionAtomicRollback_TS16(t *testing.T) {
 		links, err := st.GetLinkedChunksForSymbol("go:app:Fn", nil, 10)
 		if err != nil || len(links) != 1 || links[0].Chunk.ChunkID != "vc:v1" {
 			t.Fatalf("expected vc:v1 link preserved after recovery, got %+v err=%v", links, err)
+		}
+	})
+
+	// Case 3: Fault during v3 after v1+v2 committed leaves v2 intact, no ontology tables,
+	// and recovery Migrate() completes v3 cleanly with zero FK violations.
+	t.Run("rollback_v3_preserves_v2_and_data", func(t *testing.T) {
+		st, err := Open(filepath.Join(t.TempDir(), "rollback_v3.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		injected := errors.New("injected v3 failure")
+		err = st.migrateWithHook(func(version int) error {
+			if version == 3 {
+				return injected
+			}
+			return nil
+		})
+		if !errors.Is(err, injected) {
+			t.Fatalf("expected injected v3 error, got %v", err)
+		}
+		if ver, err := st.SchemaVersion(); err != nil || ver != 2 {
+			t.Fatalf("SchemaVersion after v3 rollback = %d (err=%v), want 2", ver, err)
+		}
+		for _, tbl := range []string{"ontology_concepts", "ontology_terms", "ontology_requirements", "ontology_evidence_spans", "ontology_assertions"} {
+			if exists, err := st.tableExists(tbl); err != nil || exists {
+				t.Fatalf("expected %s rolled back on v3 failure (exists=%v, err=%v)", tbl, exists, err)
+			}
+		}
+		if err := st.VerifyForeignKeys(); err != nil {
+			t.Fatalf("VerifyForeignKeys after v3 rollback: %v", err)
+		}
+
+		if err := st.Migrate(); err != nil {
+			t.Fatalf("recovery Migrate v3: %v", err)
+		}
+		if ver, err := st.SchemaVersion(); err != nil || ver != 3 {
+			t.Fatalf("SchemaVersion after v3 recovery = %d (err=%v), want 3", ver, err)
+		}
+		if err := st.VerifyForeignKeys(); err != nil {
+			t.Fatalf("VerifyForeignKeys after v3 recovery: %v", err)
+		}
+		for _, tbl := range []string{"ontology_concepts", "ontology_terms", "ontology_requirements", "ontology_evidence_spans", "ontology_assertions"} {
+			if exists, err := st.tableExists(tbl); err != nil || !exists {
+				t.Fatalf("expected %s after v3 recovery (exists=%v, err=%v)", tbl, exists, err)
+			}
 		}
 	})
 }

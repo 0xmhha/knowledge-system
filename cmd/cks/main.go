@@ -27,9 +27,11 @@ import (
 	"github.com/0xmhha/knowledge-system/cmd/cks/domaincli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/evalcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/evalgatecli"
+	"github.com/0xmhha/knowledge-system/cmd/cks/extcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/filelistcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/knowledgecli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/mcpcli"
+	"github.com/0xmhha/knowledge-system/cmd/cks/ontologycli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/packagecli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/patchcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/reindexcli"
@@ -73,6 +75,8 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(filelistcli.NewCmd())
 	root.AddCommand(evalgatecli.NewCmd())
 	root.AddCommand(viewercli.NewCmd())
+	root.AddCommand(ontologycli.NewCmd())
+	root.AddCommand(extcli.NewCmd())
 	return root
 }
 

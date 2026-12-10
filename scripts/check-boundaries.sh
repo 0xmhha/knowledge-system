@@ -74,13 +74,7 @@ fi
 # simply a leak:
 #   pkg/mcp/namespace.go   documents the branding mechanism itself; the example
 #                          has to name some distribution to be an example.
-#   cmd/cks/domaincli/worksheet.go
-#                          its promotion catalog is pack-level domain knowledge
-#                          living in engine code — a real violation, but one
-#                          that needs the catalog extracted into the pack
-#                          rather than the name filed off. See
-#                          docs/dev/2026-08-14-pack-knowledge-in-engine-code.md.
-name_exempt='pkg/mcp/namespace.go|cmd/cks/domaincli/worksheet.go'
+name_exempt='pkg/mcp/namespace.go'
 for pack in $(ls -1 projects 2>/dev/null); do
   [ -d "projects/$pack" ] || continue
   # A quoted example inside a comment is still a comment, so drop lines whose

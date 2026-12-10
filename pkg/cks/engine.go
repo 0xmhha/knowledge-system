@@ -9,6 +9,7 @@ import (
 
 	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
 	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/ontology"
 	goscp "github.com/0xmhha/knowledge-system/pkg/scope/golang"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
@@ -24,6 +25,8 @@ type Config struct {
 	GraphStore      spi.GraphStore
 	VectorStore     spi.VectorStore
 	GovernanceStore spi.GovernanceStore
+	OntologyStore   spi.OntologyStore
+	OntologyPack    string
 	Registry        *spi.Registry
 	ScopePolicies   []spi.ScopePolicy
 	Embedder        spi.Embedder
@@ -46,6 +49,9 @@ type Engine struct {
 	graphStore    spi.GraphStore
 	vectorStore   spi.VectorStore
 	govStore      spi.GovernanceStore
+	ontologyStore spi.OntologyStore
+	ontologyMu    sync.Mutex
+	ontologyRes   *ontology.Resolver
 	registry      *spi.Registry
 	policies      []spi.ScopePolicy
 	embedder      spi.Embedder
@@ -76,16 +82,17 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	caps := mode.Capabilities()
 
 	e := &Engine{
-		mode:        mode,
-		caps:        caps,
-		readOnly:    cfg.ReadOnly,
-		graphStore:  cfg.GraphStore,
-		vectorStore: cfg.VectorStore,
-		govStore:    cfg.GovernanceStore,
-		policies:    append([]spi.ScopePolicy(nil), cfg.ScopePolicies...),
-		sanitizer:   cfg.Sanitizer,
-		chunker:     cfg.Chunker,
-		reranker:    cfg.Reranker,
+		mode:          mode,
+		caps:          caps,
+		readOnly:      cfg.ReadOnly,
+		graphStore:    cfg.GraphStore,
+		vectorStore:   cfg.VectorStore,
+		govStore:      cfg.GovernanceStore,
+		ontologyStore: cfg.OntologyStore,
+		policies:      append([]spi.ScopePolicy(nil), cfg.ScopePolicies...),
+		sanitizer:     cfg.Sanitizer,
+		chunker:       cfg.Chunker,
+		reranker:      cfg.Reranker,
 	}
 	if e.sanitizer == nil {
 		e.sanitizer = sanitizer.Default()
@@ -98,6 +105,12 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	cleanupOnErr := func(cause error) (*Engine, error) {
 		_ = e.Close()
 		return nil, cause
+	}
+
+	if strings.TrimSpace(cfg.OntologyPack) != "" && !cfg.ReadOnly {
+		if _, err := e.LoadOntologyPack(cfg.OntologyPack); err != nil {
+			return cleanupOnErr(fmt.Errorf("cks.Open: load ontology pack: %w", err))
+		}
 	}
 
 	e.registry = cfg.Registry
@@ -187,6 +200,9 @@ func (e *Engine) initStores(cfg Config) error {
 		if e.govStore == nil {
 			e.govStore = sqlStore.Governance()
 		}
+		if e.ontologyStore == nil {
+			e.ontologyStore = sqlStore.Ontology()
+		}
 	}
 
 	if e.caps.GraphEnabled && e.graphStore == nil {
@@ -205,6 +221,9 @@ func (e *Engine) needsSQLiteStore(cfg Config) bool {
 		return true
 	}
 	if e.caps.VectorEnabled && e.vectorStore == nil {
+		return true
+	}
+	if strings.TrimSpace(cfg.DBPath) != "" && e.ontologyStore == nil && strings.TrimSpace(cfg.OntologyPack) != "" {
 		return true
 	}
 	if strings.TrimSpace(cfg.DBPath) != "" && e.govStore == nil &&
