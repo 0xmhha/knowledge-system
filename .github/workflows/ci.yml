@@ -10,6 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          # Full history is required so `make refactoring-check` can verify retired historical ledger commits via `git show`.
+          fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
           # Pinned golangci-lint requires Go 1.26; retain go.mod compatibility
