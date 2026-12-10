@@ -67,9 +67,7 @@ var af07PermanentExemptFiles = map[string]bool{
 
 // af07TransitionalExemptFiles lists transitional files carrying pack-level
 // references until extracted into project packs (aligned with scripts/check-boundaries.sh).
-var af07TransitionalExemptFiles = map[string]bool{
-	"cmd/cks/domaincli/worksheet.go": true,
-}
+var af07TransitionalExemptFiles = map[string]bool{}
 
 func isAF01Transitional(from, to string) bool {
 	return af01TransitionalEdges[edgeKey{from: from, to: to}]

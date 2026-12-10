@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -96,53 +97,75 @@ func (s *Store) prepareCached(query string) (*sql.Stmt, error) {
 	return s.stmts.putOrClose(s.db, query)
 }
 
+type openMode int
+
+const (
+	openReadWrite openMode = iota
+	openReadOnly
+	openImmutableReadOnly
+)
+
 // Open opens or creates a SQLite v2.0 database at path with WAL, foreign keys,
 // 256MB mmap, 64MB page cache, in-memory temp store, and 5s busy timeout.
 func Open(path string) (*Store, error) {
-	dsn, err := buildDSN(path, false)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite v2 at %s: %w", path, err)
-	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite v2 at %s: %w", path, err)
-	}
-	// SQLite allows one writer at a time; bounding open connections on writable
-	// stores eliminates intra-process SQLITE_BUSY contention under -race while
-	// preserving WAL concurrent readers via OpenReadOnly.
-	db.SetMaxOpenConns(1)
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("ping sqlite v2 at %s: %w", path, err)
-	}
-	return &Store{db: db}, nil
+	return openWithMode(path, openReadWrite, "sqlite v2")
 }
 
-// OpenReadOnly opens an existing SQLite v2.0 database in immutable read-only
-// mode with foreign keys, 256MB mmap, and 64MB page cache.
+// OpenReadOnly opens an existing SQLite v2.0 database in concurrent-safe
+// read-only mode (mode=ro&_pragma=query_only(1), without immutable=1). Safe for
+// long-lived servers (cks mcp, cks.Open(ReadOnly: true)) while concurrent
+// writers update the database.
 func OpenReadOnly(path string) (*Store, error) {
-	dsn, err := buildDSN(path, true)
+	return openWithMode(path, openReadOnly, "sqlite v2 ro")
+}
+
+// OpenImmutableReadOnly opens an existing SQLite v2.0 database using
+// mode=ro&immutable=1 when no non-empty -wal sidecar is present (preventing
+// -wal/-shm creation on checkpointed snapshots), falling back to mode=ro when a
+// non-empty -wal exists.
+//
+// ONLY for short-lived, sidecar-free CLI/bridge probes (e.g. `cks ext bridge`
+// read-only mode, `cks ontology list/resolve`). Never use in long-lived servers
+// or alongside concurrent writers because immutable=1 disables change detection.
+func OpenImmutableReadOnly(path string) (*Store, error) {
+	return openWithMode(path, openImmutableReadOnly, "sqlite v2 ro-immutable")
+}
+
+func openWithMode(path string, mode openMode, label string) (*Store, error) {
+	dsn, err := buildDSN(path, mode)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite v2 ro at %s: %w", path, err)
+		return nil, fmt.Errorf("open %s at %s: %w", label, path, err)
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite v2 ro at %s: %w", path, err)
+		return nil, fmt.Errorf("open %s at %s: %w", label, path, err)
+	}
+	if mode == openReadWrite {
+		// SQLite allows one writer at a time; bounding open connections on writable
+		// stores eliminates intra-process SQLITE_BUSY contention under -race while
+		// preserving WAL concurrent readers via OpenReadOnly.
+		db.SetMaxOpenConns(1)
 	}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ping sqlite v2 ro at %s: %w", path, err)
+		return nil, fmt.Errorf("ping %s at %s: %w", label, path, err)
 	}
 	return &Store{db: db}, nil
 }
 
-func buildDSN(path string, readOnly bool) (string, error) {
-	const rwPragmas = "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=mmap_size(268435456)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(5000)"
-	const roPragmas = "mode=ro&immutable=1&_pragma=foreign_keys(1)&_pragma=mmap_size(268435456)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(5000)"
+func buildDSN(path string, mode openMode) (string, error) {
+	const (
+		rwPragmas          = "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=mmap_size(268435456)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(5000)"
+		roPragmas          = "mode=ro&_pragma=query_only(1)&_pragma=foreign_keys(1)&_pragma=mmap_size(268435456)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(5000)"
+		roPragmasImmutable = "mode=ro&immutable=1&_pragma=query_only(1)&_pragma=foreign_keys(1)&_pragma=mmap_size(268435456)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(5000)"
+	)
 
 	rawQuery := rwPragmas
-	if readOnly {
+	switch mode {
+	case openReadOnly:
 		rawQuery = roPragmas
+	case openImmutableReadOnly:
+		rawQuery = roPragmasImmutable
 	}
 	if path == ":memory:" {
 		return ":memory:?" + rawQuery, nil
@@ -150,6 +173,11 @@ func buildDSN(path string, readOnly bool) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
+	}
+	if mode == openImmutableReadOnly {
+		if info, statErr := os.Stat(abs + "-wal"); statErr == nil && info.Size() > 0 {
+			rawQuery = roPragmas
+		}
 	}
 	uri := url.URL{
 		Scheme:   "file",

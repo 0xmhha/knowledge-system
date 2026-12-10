@@ -45,6 +45,7 @@ type V2ServeOptions struct {
 	OllamaURL             string
 	CompatV1Tools         bool
 	EnableGovernanceTools bool
+	EnableOntologyTools   bool
 	OllamaSet             bool
 	EmbedderSet           bool
 	EmbedModelSet         bool
@@ -70,6 +71,7 @@ func NewV2MCPCmd(version string, defaultMode cks.EngineMode) *cobra.Command {
 		ollamaURL             string
 		compatV1Tools         bool
 		enableGovernanceTools bool
+		enableOntologyTools   bool
 	)
 	modeFlag = normDefault.String()
 
@@ -110,6 +112,7 @@ func NewV2MCPCmd(version string, defaultMode cks.EngineMode) *cobra.Command {
 				OllamaURL:             ollamaURL,
 				CompatV1Tools:         compatV1Tools,
 				EnableGovernanceTools: enableGovernanceTools,
+				EnableOntologyTools:   enableOntologyTools,
 				OllamaSet:             cmd.Flags().Changed("ollama-model"),
 				EmbedderSet:           cmd.Flags().Changed("embedder"),
 				EmbedModelSet:         cmd.Flags().Changed("embed-model"),
@@ -132,6 +135,7 @@ func NewV2MCPCmd(version string, defaultMode cks.EngineMode) *cobra.Command {
 	mcpCmd.Flags().StringVar(&ollamaURL, "ollama-url", v2vector.DefaultOllamaEndpoint, "Ollama API base URL when --embedder=ollama")
 	mcpCmd.Flags().BoolVar(&compatV1Tools, "compat-v1-tools", false, "also register legacy cks.context.* compatibility shims over v2")
 	mcpCmd.Flags().BoolVar(&enableGovernanceTools, "enable-governance-tools", false, "also register opt-in knowledge governance tools over v2 (opens DB read-write)")
+	mcpCmd.Flags().BoolVar(&enableOntologyTools, "enable-ontology-tools", false, "also register opt-in read-only ontology tools (ontology_lookup, ontology_assertions) over v2")
 
 	return mcpCmd
 }
@@ -368,7 +372,7 @@ func InitV2Server(opts V2ServeOptions) (*mcpgoServer.MCPServer, func() error, er
 		return nil, nil, fmt.Errorf("init v2 composer engine: %w", err)
 	}
 
-	instructions := modeInstructions(mode, opts.CompatV1Tools, opts.EnableGovernanceTools)
+	instructions := modeInstructions(mode, opts.CompatV1Tools, opts.EnableGovernanceTools, opts.EnableOntologyTools)
 	ver := strings.TrimSpace(opts.Version)
 	if ver == "" {
 		ver = "cks-mcp/0.0.1-dev"
@@ -387,10 +391,13 @@ func InitV2Server(opts V2ServeOptions) (*mcpgoServer.MCPServer, func() error, er
 		}
 		facade.RegisterGovernanceTools(srv, gov)
 	}
+	if opts.EnableOntologyTools {
+		facade.RegisterOntologyTools(srv, v2Store.Ontology(), facade.Options{Mode: mode})
+	}
 	return srv, cleanup, nil
 }
 
-func modeInstructions(mode cks.EngineMode, compatV1, governance bool) string {
+func modeInstructions(mode cks.EngineMode, compatV1, governance, ontologyTools bool) string {
 	var base string
 	switch mode {
 	case cks.ModeGraphOnly:
@@ -405,6 +412,9 @@ func modeInstructions(mode cks.EngineMode, compatV1, governance bool) string {
 	}
 	if governance {
 		base += " Opt-in governance tools (code_record_decision, code_check_intent_conflict, code_prepare_commit_rationale) are enabled; staged decisions remain quarantined until human approval."
+	}
+	if ontologyTools {
+		base += " Opt-in read-only ontology tools (ontology_lookup, ontology_assertions) are enabled."
 	}
 	return base
 }

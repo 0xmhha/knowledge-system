@@ -45,7 +45,7 @@ func TestRootHelpListsBuildAndPersistentModeDefaultCKS(t *testing.T) {
 	}
 
 	helpOut := stdout.String()
-	for _, want := range []string{"build", "reindex", "setup", "mcp", "--mode", `(default "cks")`} {
+	for _, want := range []string{"build", "reindex", "setup", "mcp", "ontology", "ext", "--mode", `(default "cks")`} {
 		if !strings.Contains(helpOut, want) {
 			t.Fatalf("expected %q in cks --help output:\n%s", want, helpOut)
 		}

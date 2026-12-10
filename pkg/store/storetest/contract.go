@@ -13,12 +13,13 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
 
-// StoreBundle groups the three narrow storage ports and a cleanup hook for a
+// StoreBundle groups the narrow storage ports and a cleanup hook for a
 // single backend instance under contract verification.
 type StoreBundle struct {
 	Graph      spi.GraphStore
 	Vector     spi.VectorStore
 	Governance spi.GovernanceStore
+	Ontology   spi.OntologyStore
 	Close      func() error
 }
 
@@ -36,6 +37,9 @@ func RunContractSuite(t *testing.T, newStore func(t *testing.T) StoreBundle) {
 	t.Run("GovernanceLifecycleAndAuditChain", func(t *testing.T) {
 		runGovernanceContract(t, newStore)
 	})
+	t.Run("OntologyLifecycleTermsRequirementsAndDrift", func(t *testing.T) {
+		runOntologyContract(t, newStore)
+	})
 }
 
 func openBundle(t *testing.T, newStore func(t *testing.T) StoreBundle) StoreBundle {
@@ -50,6 +54,9 @@ func openBundle(t *testing.T, newStore func(t *testing.T) StoreBundle) StoreBund
 		}
 		if b.Governance != nil {
 			_ = b.Governance.Close()
+		}
+		if b.Ontology != nil {
+			_ = b.Ontology.Close()
 		}
 		if b.Close != nil {
 			_ = b.Close()
@@ -690,5 +697,221 @@ func runGovernanceContract(t *testing.T, newStore func(t *testing.T) StoreBundle
 
 	if err := gov.VerifyAuditChain(); err != nil {
 		t.Fatalf("VerifyAuditChain failed: %v", err)
+	}
+}
+
+func runOntologyContract(t *testing.T, newStore func(t *testing.T) StoreBundle) {
+	t.Helper()
+	b := openBundle(t, newStore)
+	ont := b.Ontology
+	if ont == nil {
+		t.Skip("OntologyStore not provided in StoreBundle")
+	}
+
+	c1 := spi.OntologyConcept{
+		ConceptID:   "concept:circuit-breaker",
+		Name:        "Circuit Breaker",
+		Kind:        "invariant",
+		Description: "Trips after consecutive downstream failures.",
+		PackID:      "core-resilience",
+		PackVersion: "1.0.0",
+		Status:      "verified",
+		ReviewedBy:  "arch-lead",
+		AttrsJSON:   `{"threshold":5}`,
+		CreatedAt:   1700000100,
+		UpdatedAt:   1700000100,
+	}
+	c2 := spi.OntologyConcept{
+		ConceptID:   "concept:order-lock",
+		Name:        "Order Lock",
+		Kind:        "boundary",
+		Description: "Serializes order mutation per order_id.",
+		PackID:      "core-orders",
+		PackVersion: "1.0.0",
+		Status:      "proposed",
+		CreatedAt:   1700000200,
+		UpdatedAt:   1700000200,
+	}
+	if err := ont.UpsertConcept(c1); err != nil {
+		t.Fatalf("UpsertConcept c1: %v", err)
+	}
+	if err := ont.UpsertConcept(c2); err != nil {
+		t.Fatalf("UpsertConcept c2: %v", err)
+	}
+
+	gotC1, ok, err := ont.GetConcept(c1.ConceptID)
+	if err != nil || !ok || gotC1.Name != c1.Name || gotC1.PackID != "core-resilience" || gotC1.Status != "verified" || gotC1.ReviewedBy != "arch-lead" {
+		t.Fatalf("GetConcept(c1) = (%+v, %v, %v)", gotC1, ok, err)
+	}
+	if _, ok, err := ont.GetConcept("concept:missing"); err != nil || ok {
+		t.Fatalf("GetConcept(missing) = (ok=%v, err=%v); want (false, nil)", ok, err)
+	}
+
+	// UpsertConcept update with CreatedAt=0 preserves original CreatedAt.
+	c1Updated := c1
+	c1Updated.Description = "Updated circuit breaker description."
+	c1Updated.CreatedAt = 0
+	c1Updated.UpdatedAt = 1700000300
+	if err := ont.UpsertConcept(c1Updated); err != nil {
+		t.Fatalf("UpsertConcept update c1: %v", err)
+	}
+	gotC1After, ok, err := ont.GetConcept(c1.ConceptID)
+	if err != nil || !ok || gotC1After.CreatedAt != 1700000100 || gotC1After.Description != c1Updated.Description {
+		t.Fatalf("GetConcept after update = (%+v, %v, %v)", gotC1After, ok, err)
+	}
+
+	invConcepts, err := ont.ListConcepts("invariant", 10)
+	if err != nil || len(invConcepts) != 1 || invConcepts[0].ConceptID != c1.ConceptID {
+		t.Fatalf("ListConcepts(invariant) = (%+v, %v)", invConcepts, err)
+	}
+	allConcepts, err := ont.ListConcepts("all", 10)
+	if err != nil || len(allConcepts) != 2 || allConcepts[0].ConceptID != c2.ConceptID {
+		t.Fatalf("ListConcepts(all) = (%+v, %v)", allConcepts, err)
+	}
+
+	// Terms in both en and ko, plus FK check for missing concept.
+	if err := ont.UpsertTerm(spi.OntologyTerm{TermID: "t:orphan", ConceptID: "concept:missing", Lang: "en", Value: "Orphan"}); err == nil {
+		t.Fatalf("expected error upserting term for missing concept")
+	}
+	termsToInsert := []spi.OntologyTerm{
+		{TermID: "t:cb-en", ConceptID: c1.ConceptID, Lang: "en", Value: "Circuit Breaker", Preferred: true},
+		{TermID: "t:cb-ko", ConceptID: c1.ConceptID, Lang: "ko", Value: "서킷 브레이커", Preferred: false},
+		{TermID: "t:lock-ko", ConceptID: c2.ConceptID, Lang: "ko", Value: "주문 잠금", Preferred: true},
+	}
+	for _, tm := range termsToInsert {
+		if err := ont.UpsertTerm(tm); err != nil {
+			t.Fatalf("UpsertTerm(%s): %v", tm.TermID, err)
+		}
+	}
+	cbTerms, err := ont.ListTermsForConcept(c1.ConceptID)
+	if err != nil || len(cbTerms) != 2 || !cbTerms[0].Preferred || cbTerms[0].TermID != "t:cb-en" {
+		t.Fatalf("ListTermsForConcept(c1) = (%+v, %v)", cbTerms, err)
+	}
+	allTerms, err := ont.ListAllTerms()
+	if err != nil || len(allTerms) != 3 {
+		t.Fatalf("ListAllTerms = (%+v, %v); want 3", allTerms, err)
+	}
+	enHits, err := ont.FindTerms("why did CIRCUIT BREAKER trip?")
+	if err != nil || len(enHits) != 1 || enHits[0].TermID != "t:cb-en" {
+		t.Fatalf("FindTerms(en query) = (%+v, %v)", enHits, err)
+	}
+	koHits, err := ont.FindTerms("서킷 브레이커 상태 확인")
+	if err != nil || len(koHits) != 1 || koHits[0].TermID != "t:cb-ko" {
+		t.Fatalf("FindTerms(ko query) = (%+v, %v)", koHits, err)
+	}
+	koSubHits, err := ont.FindTerms("주문")
+	if err != nil || len(koSubHits) != 1 || koSubHits[0].TermID != "t:lock-ko" {
+		t.Fatalf("FindTerms(ko substring) = (%+v, %v)", koSubHits, err)
+	}
+
+	// Requirements.
+	req1 := spi.OntologyRequirement{
+		RequirementID:  "req:001",
+		PackID:         "core-resilience",
+		Title:          "Trip circuit on 5xx streak",
+		Statement:      "Downstream clients must open circuit after 5 consecutive 5xx errors.",
+		Status:         "verified",
+		ConceptIDsJSON: `["concept:circuit-breaker"]`,
+		CriteriaJSON:   `["open_threshold==5"]`,
+		ReviewedBy:     "arch-lead",
+		CreatedAt:      1700000400,
+	}
+	req2 := spi.OntologyRequirement{
+		RequirementID:  "req:002",
+		PackID:         "core-orders",
+		Title:          "Lock order before refund",
+		Statement:      "Refund must acquire order lock.",
+		Status:         "proposed",
+		ConceptIDsJSON: `["concept:order-lock"]`,
+		CreatedAt:      1700000500,
+	}
+	if err := ont.UpsertRequirement(req1); err != nil {
+		t.Fatalf("UpsertRequirement req1: %v", err)
+	}
+	if err := ont.UpsertRequirement(req2); err != nil {
+		t.Fatalf("UpsertRequirement req2: %v", err)
+	}
+	verifiedReqs, err := ont.ListRequirements("verified", 10)
+	if err != nil || len(verifiedReqs) != 1 || verifiedReqs[0].RequirementID != "req:001" {
+		t.Fatalf("ListRequirements(verified) = (%+v, %v)", verifiedReqs, err)
+	}
+	allReqs, err := ont.ListRequirements("all", 10)
+	if err != nil || len(allReqs) != 2 || allReqs[0].RequirementID != "req:002" {
+		t.Fatalf("ListRequirements(all) = (%+v, %v)", allReqs, err)
+	}
+
+	// EvidenceSpans.
+	span := spi.OntologyEvidenceSpan{
+		EvidenceID:    "ev:cb-01",
+		Kind:          "code",
+		Path:          "pkg/resilience/breaker.go",
+		StartLine:     12,
+		EndLine:       48,
+		ContentSHA256: "sha256-cb-01",
+		SymbolID:      "go:acme/resilience:Breaker.Trip",
+		ChunkID:       "chk:cb-01",
+		CreatedAt:     1700000600,
+	}
+	if err := ont.UpsertEvidenceSpan(span); err != nil {
+		t.Fatalf("UpsertEvidenceSpan: %v", err)
+	}
+	gotSpan, ok, err := ont.GetEvidenceSpan(span.EvidenceID)
+	if err != nil || !ok || gotSpan != span {
+		t.Fatalf("GetEvidenceSpan = (%+v, %v, %v)", gotSpan, ok, err)
+	}
+	if _, ok, err := ont.GetEvidenceSpan("ev:missing"); err != nil || ok {
+		t.Fatalf("GetEvidenceSpan(missing) = (ok=%v, err=%v); want (false, nil)", ok, err)
+	}
+
+	// Assertions: proposed -> verified + drift marking.
+	symID := "go:acme/resilience:Breaker.Trip"
+	a1 := spi.OntologyAssertion{
+		AssertionID: "assert:001",
+		ConceptID:   c1.ConceptID,
+		SymbolID:    symID,
+		ObjectID:    "obj:breaker",
+		Predicate:   "implements",
+		Confidence:  0.95,
+		Provenance:  "static_analysis",
+		Evidence:    "Trip increments failure counter and transitions to Open.",
+		EvidenceID:  span.EvidenceID,
+		Status:      "proposed",
+		DriftStatus: "fresh",
+		CreatedAt:   1700000700,
+	}
+	if err := ont.UpsertAssertion(a1); err != nil {
+		t.Fatalf("UpsertAssertion a1: %v", err)
+	}
+	if err := ont.UpsertAssertion(spi.OntologyAssertion{AssertionID: "assert:bad", ConceptID: "concept:missing", Predicate: "implements"}); err == nil {
+		t.Fatalf("expected error upserting assertion for missing concept")
+	}
+
+	proposedAssertions, err := ont.ListAssertions("proposed", 10)
+	if err != nil || len(proposedAssertions) != 1 || proposedAssertions[0].AssertionID != a1.AssertionID {
+		t.Fatalf("ListAssertions(proposed) = (%+v, %v)", proposedAssertions, err)
+	}
+
+	if err := ont.UpdateAssertionStatus(a1.AssertionID, "verified", "domain-reviewer"); err != nil {
+		t.Fatalf("UpdateAssertionStatus: %v", err)
+	}
+	if err := ont.UpdateAssertionStatus("assert:missing", "verified", "domain-reviewer"); err == nil {
+		t.Fatalf("expected error updating missing assertion status")
+	}
+	verifiedAssertions, err := ont.ListAssertions("verified", 10)
+	if err != nil || len(verifiedAssertions) != 1 || verifiedAssertions[0].ReviewedBy != "domain-reviewer" || verifiedAssertions[0].ObjectID != "obj:breaker" || verifiedAssertions[0].EvidenceID != span.EvidenceID {
+		t.Fatalf("ListAssertions(verified) = (%+v, %v)", verifiedAssertions, err)
+	}
+
+	drifted, err := ont.MarkAssertionDriftBySymbol(symID, "suspect_drift")
+	if err != nil || drifted != 1 {
+		t.Fatalf("MarkAssertionDriftBySymbol = (%d, %v); want (1, nil)", drifted, err)
+	}
+	driftedAgain, err := ont.MarkAssertionDriftBySymbol(symID, "suspect_drift")
+	if err != nil || driftedAgain != 0 {
+		t.Fatalf("MarkAssertionDriftBySymbol(idempotent) = (%d, %v); want (0, nil)", driftedAgain, err)
+	}
+	bySym, err := ont.ListAssertionsForSymbol(symID)
+	if err != nil || len(bySym) != 1 || bySym[0].Status != "verified" || bySym[0].DriftStatus != "suspect_drift" {
+		t.Fatalf("ListAssertionsForSymbol = (%+v, %v)", bySym, err)
 	}
 }

@@ -3,14 +3,15 @@
 Preserves registration.json schema v1 integrity and approval-first governance:
 - v2-sync runs in-place incremental `cks reindex --v2` (never auto-promotes
   pending_decisions and never mutates source files).
-- v2-status opens graph_v2.db with mode=ro&immutable=1 (never creates WAL/SHM).
+- v2-status inspects graph_v2.db strictly via the CKS-EXT-1 stdio JSON-RPC 2.0
+  read-only bridge (`cks ext bridge --db <path>`, never opens SQLite directly
+  and never creates WAL/SHM sidecar files).
 - v2-serve/v2-connect launch the pinned `cks mcp --engine=v2` over stdio.
 """
 import json
 import os
 from pathlib import Path
 import queue
-import sqlite3
 import subprocess
 import threading
 
@@ -146,12 +147,77 @@ def v2_sync(r, force=False, max_git_commits=200, with_knowledge=True):
     }
 
 
-def _one(conn, sql, params=()):
+def _rpc_bridge_status(cks_bin, db_path):
+    """Query workspace status over stdio JSON-RPC 2.0 via `cks ext bridge`."""
+    argv = [cks_bin, 'ext', 'bridge', '--db', str(db_path)]
+    requests = [
+        {
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'cks.ext.handshake',
+            'params': {
+                'name': 'knowledge-manager',
+                'version': '1.0.0',
+                'protocol': 'CKS-EXT-1',
+                'capabilities': ['read_graph', 'read_vector', 'read_ontology'],
+            },
+        },
+        {
+            'jsonrpc': '2.0',
+            'id': 2,
+            'method': 'cks.host.get_status',
+        },
+    ]
+    child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    replies = queue.Queue()
+
+    def read():
+        try:
+            while True:
+                line = child.stdout.readline(4 * 1024 * 1024 + 1)
+                if not line or len(line) > 4 * 1024 * 1024:
+                    break
+                replies.put(json.loads(line))
+        except (OSError, ValueError):
+            pass
+        finally:
+            replies.put(None)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    by_id = {}
     try:
-        row = conn.execute(sql, params).fetchone()
-    except sqlite3.Error:
-        return 0
-    return row[0] if row and row[0] is not None else 0
+        for req in requests:
+            child.stdin.write(canonical(req) + b'\n')
+            child.stdin.flush()
+            while True:
+                reply = replies.get(timeout=30)
+                require(reply is not None, 'v2_status_failed')
+                if reply.get('id') == req['id']:
+                    require('error' not in reply or reply['error'] is None, 'v2_status_failed')
+                    by_id[req['id']] = reply
+                    break
+        child.stdin.close()
+        code = child.wait(timeout=10)
+        require(code == 0, 'v2_status_failed')
+    except (OSError, queue.Empty, subprocess.TimeoutExpired):
+        raise Failure('v2_status_failed')
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+        child.stdout.close()
+        reader.join(timeout=1)
+
+    hs = by_id.get(1, {}).get('result') or {}
+    require(hs.get('protocol') == 'CKS-EXT-1' and hs.get('read_only') is True, 'v2_status_failed')
+    snap = by_id.get(2, {}).get('result')
+    require(isinstance(snap, dict), 'v2_status_failed')
+    return snap
 
 
 def v2_status(r):
@@ -169,54 +235,32 @@ def v2_status(r):
             'embedder': setup.get('embedder'),
             'model_name': setup.get('model_name'),
         }
-    wal = db_path.parent / (db_path.name + '-wal')
-    uri = f'file:{db_path}?mode=ro' if (wal.is_file() and wal.stat().st_size > 0) else f'file:{db_path}?mode=ro&immutable=1'
-    conn = sqlite3.connect(uri, uri=True)
-    try:
-        row = conn.execute(
-            "SELECT view_gen, COALESCE(commit_sha, '') FROM view_generations "
-            "WHERE state = 'active' ORDER BY view_gen DESC LIMIT 1"
-        ).fetchone()
-        view_gen = int(row[0]) if row else 0
-        commit_sha = str(row[1]) if row else ''
-        embed_row = conn.execute(
-            "SELECT embed_model, dims FROM vector_chunks WHERE embed_model != '' AND dims > 0 LIMIT 1"
-        ).fetchone()
-        embed_model = str(embed_row[0]) if embed_row else ''
-        embed_dim = int(embed_row[1]) if embed_row else 0
-        out = {
-            'schema_version': 1,
-            'stage': 'v2_ready' if view_gen > 0 else 'v2_empty',
-            'engine': 'v2',
-            'project_id': r['project_id'],
-            'profile_id': r['profile_id'],
-            'db_path': str(db_path),
-            'exists': True,
-            'db_bytes': db_path.stat().st_size,
-            'view_gen': view_gen,
-            'commit_sha': commit_sha,
-            'files': _one(conn, 'SELECT COUNT(*) FROM file_blobs WHERE view_gen = ?', (view_gen,)),
-            'symbols': _one(conn, 'SELECT COUNT(*) FROM symbols WHERE view_gen = ?', (view_gen,)),
-            'edges': _one(conn, 'SELECT COUNT(*) FROM edges WHERE view_gen = ?', (view_gen,)),
-            'vector_chunks': _one(conn, 'SELECT COUNT(*) FROM vector_chunks'),
-            'chunk_symbol_links': _one(conn, 'SELECT COUNT(*) FROM chunk_symbol_links'),
-            'change_requests': _one(conn, 'SELECT COUNT(*) FROM change_requests'),
-            'safety_findings': _one(conn, 'SELECT COUNT(*) FROM safety_findings WHERE view_gen = ?', (view_gen,)),
-            'pending_decisions': _one(conn, "SELECT COUNT(*) FROM pending_decisions WHERE status = 'pending'"),
-            'approved_decisions': _one(
-                conn,
-                "SELECT COUNT(*) FROM vector_chunks WHERE source_kind = 'decision' AND author_type = 'human_verified'",
-            ),
-            'suspect_drift_chunks': _one(
-                conn,
-                "SELECT COUNT(*) FROM vector_chunks WHERE drift_status = 'suspect_drift'",
-            ),
-            'embed_model': embed_model,
-            'embed_dim': embed_dim,
-        }
-    finally:
-        conn.close()
-    return out
+    snap = _rpc_bridge_status(r['binaries']['cks']['path'], db_path)
+    view_gen = int(snap.get('view_gen') or 0)
+    return {
+        'schema_version': 1,
+        'stage': 'v2_ready' if view_gen > 0 else 'v2_empty',
+        'engine': 'v2',
+        'project_id': r['project_id'],
+        'profile_id': r['profile_id'],
+        'db_path': str(db_path),
+        'exists': True,
+        'db_bytes': db_path.stat().st_size,
+        'view_gen': view_gen,
+        'commit_sha': str(snap.get('commit_sha') or ''),
+        'files': int(snap.get('files') or 0),
+        'symbols': int(snap.get('symbols') or 0),
+        'edges': int(snap.get('edges') or 0),
+        'vector_chunks': int(snap.get('vector_chunks') or 0),
+        'chunk_symbol_links': int(snap.get('chunk_symbol_links') or 0),
+        'change_requests': int(snap.get('change_requests') or 0),
+        'safety_findings': int(snap.get('safety_findings') or 0),
+        'pending_decisions': int(snap.get('pending_decisions') or 0),
+        'approved_decisions': int(snap.get('approved_decisions') or 0),
+        'suspect_drift_chunks': int(snap.get('suspect_drift_chunks') or 0),
+        'embed_model': str(snap.get('embed_model') or ''),
+        'embed_dim': int(snap.get('embed_dim') or 0),
+    }
 
 
 def v2_connect(r):

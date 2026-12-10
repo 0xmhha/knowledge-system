@@ -112,6 +112,7 @@ func NewCmdWithDefaultMode(version string, defaultMode cks.EngineMode) *cobra.Co
 		ollamaURL             string
 		compatV1Tools         bool
 		enableGovernanceTools bool
+		enableOntologyTools   bool
 	)
 	modeFlag = normDefault.String()
 
@@ -186,6 +187,7 @@ func NewCmdWithDefaultMode(version string, defaultMode cks.EngineMode) *cobra.Co
 				OllamaURL:             ollamaURL,
 				CompatV1Tools:         compatV1Tools,
 				EnableGovernanceTools: enableGovernanceTools,
+				EnableOntologyTools:   enableOntologyTools,
 				OllamaSet:             cmd.Flags().Changed("ollama-model"),
 				EmbedderSet:           cmd.Flags().Changed("embedder"),
 				EmbedModelSet:         cmd.Flags().Changed("embed-model"),
@@ -209,6 +211,7 @@ func NewCmdWithDefaultMode(version string, defaultMode cks.EngineMode) *cobra.Co
 	mcpCmd.Flags().StringVar(&ollamaURL, "ollama-url", v2vector.DefaultOllamaEndpoint, "Ollama API base URL for --engine=v2 --embedder=ollama")
 	mcpCmd.Flags().BoolVar(&compatV1Tools, "compat-v1-tools", false, "also register the 3 legacy cks.context.* compatibility shims over v2")
 	mcpCmd.Flags().BoolVar(&enableGovernanceTools, "enable-governance-tools", false, "also register the 3 opt-in knowledge governance tools over v2 (opens graph_v2.db read-write)")
+	mcpCmd.Flags().BoolVar(&enableOntologyTools, "enable-ontology-tools", false, "also register the 2 opt-in read-only ontology tools (ontology_lookup, ontology_assertions) over v2")
 
 	// The daemon verbs (supervised HTTP instances of this same binary) and the
 	// config helpers keep their existing pflag-based run functions and tests;
@@ -1027,6 +1030,7 @@ type v2ServeOptions struct {
 	OllamaURL             string
 	CompatV1Tools         bool
 	EnableGovernanceTools bool
+	EnableOntologyTools   bool
 	OllamaSet             bool
 	EmbedderSet           bool
 	EmbedModelSet         bool
@@ -1087,6 +1091,7 @@ func initV2Server(opts v2ServeOptions) (*mcpserver.MCPServer, func() error, erro
 		OllamaURL:             opts.OllamaURL,
 		CompatV1Tools:         opts.CompatV1Tools,
 		EnableGovernanceTools: opts.EnableGovernanceTools,
+		EnableOntologyTools:   opts.EnableOntologyTools,
 		OllamaSet:             opts.OllamaSet,
 		EmbedderSet:           opts.EmbedderSet,
 		EmbedModelSet:         opts.EmbedModelSet,

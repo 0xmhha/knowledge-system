@@ -41,9 +41,16 @@ func Open(path string) (*Store, error) {
 	return pkgsqlite.Open(path)
 }
 
-// OpenReadOnly opens an existing SQLite v2.0 database in immutable read-only mode.
+// OpenReadOnly opens an existing SQLite v2.0 database in concurrent-safe read-only mode.
 func OpenReadOnly(path string) (*Store, error) {
 	return pkgsqlite.OpenReadOnly(path)
+}
+
+// OpenImmutableReadOnly opens an existing SQLite v2.0 database using
+// mode=ro&immutable=1 when no non-empty -wal sidecar is present. ONLY for
+// short-lived, sidecar-free CLI/bridge probes.
+func OpenImmutableReadOnly(path string) (*Store, error) {
+	return pkgsqlite.OpenImmutableReadOnly(path)
 }
 
 // CompressBlob compresses raw file content with zlib and prefixes a CKB1 framing header.

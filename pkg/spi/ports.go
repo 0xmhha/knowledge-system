@@ -405,30 +405,85 @@ type OntologyConcept struct {
 	Kind        string
 	Description string
 	ParentID    string
+	PackID      string
+	PackVersion string
+	Status      string
+	ReviewedBy  string
 	AttrsJSON   string
 	CreatedAt   int64
 	UpdatedAt   int64
 }
 
-// OntologyAssertion links an OntologyConcept to a canonical SymbolID with a typed predicate.
+// OntologyTerm represents a multilingual or alias term mapped to an OntologyConcept.
+type OntologyTerm struct {
+	TermID    string
+	ConceptID string
+	Lang      string
+	Value     string
+	Preferred bool
+}
+
+// OntologyRequirement represents a domain or architectural requirement tied to concepts.
+type OntologyRequirement struct {
+	RequirementID  string
+	PackID         string
+	Title          string
+	Statement      string
+	Status         string
+	ConceptIDsJSON string
+	CriteriaJSON   string
+	ReviewedBy     string
+	CreatedAt      int64
+}
+
+// OntologyEvidenceSpan represents a source code or document span backing an ontology claim.
+type OntologyEvidenceSpan struct {
+	EvidenceID    string
+	Kind          string
+	Path          string
+	StartLine     int
+	EndLine       int
+	ContentSHA256 string
+	SymbolID      string
+	ChunkID       string
+	CreatedAt     int64
+}
+
+// OntologyAssertion links an OntologyConcept to a canonical SymbolID or object with a typed predicate.
 type OntologyAssertion struct {
 	AssertionID string
 	ConceptID   string
 	SymbolID    string
+	ObjectID    string
 	Predicate   string
 	Confidence  float64
 	Provenance  string
 	Evidence    string
+	EvidenceID  string
+	Status      string
+	DriftStatus string
+	ReviewedBy  string
 	CreatedAt   int64
 }
 
-// OntologyStore provides a minimal forward-compatible port for ontology concepts and assertions.
+// OntologyStore provides a port for ontology concepts, terms, requirements, evidence spans, and assertions.
 type OntologyStore interface {
 	UpsertConcept(concept OntologyConcept) error
 	GetConcept(conceptID string) (OntologyConcept, bool, error)
 	ListConcepts(kind string, limit int) ([]OntologyConcept, error)
+	UpsertTerm(term OntologyTerm) error
+	ListTermsForConcept(conceptID string) ([]OntologyTerm, error)
+	FindTerms(normalizedQuery string) ([]OntologyTerm, error)
+	ListAllTerms() ([]OntologyTerm, error)
+	UpsertRequirement(req OntologyRequirement) error
+	ListRequirements(status string, limit int) ([]OntologyRequirement, error)
+	UpsertEvidenceSpan(span OntologyEvidenceSpan) error
+	GetEvidenceSpan(evidenceID string) (OntologyEvidenceSpan, bool, error)
 	UpsertAssertion(assertion OntologyAssertion) error
 	ListAssertionsForSymbol(symbolID string) ([]OntologyAssertion, error)
+	ListAssertions(status string, limit int) ([]OntologyAssertion, error)
+	UpdateAssertionStatus(assertionID, status, reviewer string) error
+	MarkAssertionDriftBySymbol(symbolID, driftStatus string) (int64, error)
 	Close() error
 }
 

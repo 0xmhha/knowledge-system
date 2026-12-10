@@ -654,4 +654,5 @@ func TestLiveRepository(t *testing.T) {
 	assertHasRule(t, strictRep, "AF-02")
 	assertNoRule(t, strictRep, "AF-04")
 	assertHasRule(t, strictRep, "AF-06")
+	assertNoRule(t, strictRep, "AF-07")
 }

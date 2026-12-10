@@ -22,9 +22,11 @@ var (
 	_ spi.GraphStore      = (*Store)(nil)
 	_ spi.VectorStore     = (*Store)(nil)
 	_ spi.GovernanceStore = (*Store)(nil)
+	_ spi.OntologyStore   = (*Store)(nil)
 	_ spi.GraphStore      = (*graphPort)(nil)
 	_ spi.VectorStore     = (*vectorPort)(nil)
 	_ spi.GovernanceStore = (*governancePort)(nil)
+	_ spi.OntologyStore   = (*ontologyPort)(nil)
 )
 
 type fileKey struct {
@@ -129,6 +131,12 @@ type Store struct {
 
 	pendingDecisions map[string]spi.GovernanceProposal
 	auditLog         []spi.GovernanceAuditEntry
+
+	ontConcepts      map[string]spi.OntologyConcept
+	ontTerms         map[string]spi.OntologyTerm
+	ontRequirements  map[string]spi.OntologyRequirement
+	ontEvidenceSpans map[string]spi.OntologyEvidenceSpan
+	ontAssertions    map[string]spi.OntologyAssertion
 }
 
 // New constructs a new empty in-memory Store.
@@ -155,10 +163,15 @@ func New() *Store {
 		vectorFTSDirty:   true,
 		chunkLinks:       make(map[chunkLinkKey]model.ChunkSymbolLink),
 		pendingDecisions: make(map[string]spi.GovernanceProposal),
+		ontConcepts:      make(map[string]spi.OntologyConcept),
+		ontTerms:         make(map[string]spi.OntologyTerm),
+		ontRequirements:  make(map[string]spi.OntologyRequirement),
+		ontEvidenceSpans: make(map[string]spi.OntologyEvidenceSpan),
+		ontAssertions:    make(map[string]spi.OntologyAssertion),
 	}
 }
 
-// Close satisfies GraphStore, VectorStore, and GovernanceStore.
+// Close satisfies GraphStore, VectorStore, GovernanceStore, and OntologyStore.
 func (s *Store) Close() error { return nil }
 
 // Graph returns a narrow spi.GraphStore view over s.
@@ -169,6 +182,9 @@ func (s *Store) Vector() spi.VectorStore { return &vectorPort{Store: s} }
 
 // Governance returns a narrow spi.GovernanceStore view over s.
 func (s *Store) Governance() spi.GovernanceStore { return &governancePort{Store: s} }
+
+// Ontology returns a narrow spi.OntologyStore view over s.
+func (s *Store) Ontology() spi.OntologyStore { return &ontologyPort{Store: s} }
 
 type graphPort struct{ *Store }
 
@@ -181,6 +197,10 @@ func (p *vectorPort) Close() error { return nil }
 type governancePort struct{ *Store }
 
 func (p *governancePort) Close() error { return nil }
+
+type ontologyPort struct{ *Store }
+
+func (p *ontologyPort) Close() error { return nil }
 
 // ActiveViewGen returns the currently published ('active') view_gen, or 0 if none.
 func (s *Store) ActiveViewGen() (int64, error) {

@@ -3,6 +3,7 @@ package sqlite
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1313,5 +1314,132 @@ func TestStore_IncrementalHelpers_PreserveHumanDecisions(t *testing.T) {
 	}
 	if len(rem) != 1 || rem[0].ChunkID != "decision:dec-keep" {
 		t.Fatalf("expected only human_verified decision:dec-keep to survive, got %+v", rem)
+	}
+}
+
+func TestOpenReadOnly_SeesConcurrentWritesAndRejectsMutations(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "concurrent-ro.db")
+	w, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open writable: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := w.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	g1, err := w.BeginViewGen(0, "commit-1", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen g1: %v", err)
+	}
+	if err := w.PublishViewGen(g1); err != nil {
+		t.Fatalf("PublishViewGen g1: %v", err)
+	}
+
+	ro, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	if got, err := ro.ActiveViewGen(); err != nil || got != g1 {
+		t.Fatalf("ro.ActiveViewGen before write = (%d, %v), want (%d, nil)", got, err, g1)
+	}
+
+	var queryOnly int
+	if err := ro.DB().QueryRow(`PRAGMA query_only`).Scan(&queryOnly); err != nil || queryOnly != 1 {
+		t.Fatalf("PRAGMA query_only = (%d, %v), want (1, nil)", queryOnly, err)
+	}
+	if _, err := ro.DB().Exec(`CREATE TABLE ro_mutation_forbidden (id INTEGER PRIMARY KEY)`); err == nil {
+		t.Fatalf("expected write via OpenReadOnly to fail")
+	}
+
+	// Commit a subsequent generation on the separate writer handle and verify the
+	// existing OpenReadOnly connection observes it without reopening.
+	g2, err := w.BeginViewGen(g1, "commit-2", true)
+	if err != nil {
+		t.Fatalf("BeginViewGen g2: %v", err)
+	}
+	if err := w.PublishViewGen(g2); err != nil {
+		t.Fatalf("PublishViewGen g2: %v", err)
+	}
+
+	if got, err := ro.ActiveViewGen(); err != nil || got != g2 {
+		t.Fatalf("ro.ActiveViewGen after concurrent write = (%d, %v), want (%d, nil)", got, err, g2)
+	}
+}
+
+func TestOpenImmutableReadOnly_NoSidecarsAndWALFallback(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "immutable-ro.db")
+	w, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open writable: %v", err)
+	}
+	if err := w.Migrate(); err != nil {
+		_ = w.Close()
+		t.Fatalf("Migrate: %v", err)
+	}
+	g1, err := w.BeginViewGen(0, "commit-1", false)
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("BeginViewGen g1: %v", err)
+	}
+	if err := w.PublishViewGen(g1); err != nil {
+		_ = w.Close()
+		t.Fatalf("PublishViewGen g1: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writable: %v", err)
+	}
+
+	assertNoSidecars := func(stage string) {
+		t.Helper()
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, statErr := os.Stat(dbPath + suffix); !os.IsNotExist(statErr) {
+				t.Fatalf("%s: unexpected sidecar %s (statErr=%v)", stage, dbPath+suffix, statErr)
+			}
+		}
+	}
+	assertNoSidecars("after writer close")
+
+	imm, err := OpenImmutableReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenImmutableReadOnly (no wal): %v", err)
+	}
+	if got, err := imm.ActiveViewGen(); err != nil || got != g1 {
+		_ = imm.Close()
+		t.Fatalf("imm.ActiveViewGen = (%d, %v), want (%d, nil)", got, err, g1)
+	}
+	assertNoSidecars("while OpenImmutableReadOnly open")
+	if err := imm.Close(); err != nil {
+		t.Fatalf("Close immutable: %v", err)
+	}
+	assertNoSidecars("after OpenImmutableReadOnly close")
+
+	// When a concurrent writer holds an active non-empty -wal, OpenImmutableReadOnly
+	// falls back to mode=ro and observes the uncheckpointed WAL state.
+	w2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open writable 2: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+	g2, err := w2.BeginViewGen(g1, "commit-2", true)
+	if err != nil {
+		t.Fatalf("BeginViewGen g2: %v", err)
+	}
+	if err := w2.PublishViewGen(g2); err != nil {
+		t.Fatalf("PublishViewGen g2: %v", err)
+	}
+	if info, statErr := os.Stat(dbPath + "-wal"); statErr != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty -wal while writer is open (statErr=%v)", statErr)
+	}
+
+	immWAL, err := OpenImmutableReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenImmutableReadOnly (with wal): %v", err)
+	}
+	defer func() { _ = immWAL.Close() }()
+	if got, err := immWAL.ActiveViewGen(); err != nil || got != g2 {
+		t.Fatalf("immWAL.ActiveViewGen = (%d, %v), want (%d, nil)", got, err, g2)
 	}
 }
