@@ -1,4 +1,4 @@
-.PHONY: all build test test-race sdk-test manager-test vet fmt fmt-check lint tidy clean vuln boundaries docs-check refactoring-check build-bins install-hooks sync-domain-artifacts check-domain-artifacts golangci
+.PHONY: all build test test-race sdk-test manager-test vet fmt fmt-check lint tidy clean vuln boundaries docs-check refactoring-check sbom build-bins install-hooks sync-domain-artifacts check-domain-artifacts golangci
 
 GO ?= go
 
@@ -18,9 +18,9 @@ test-race:
 	$(GO) test -race ./...
 
 # sdk-test: verify zero-CGO compilation of public pkg/ SDK surfaces and run
-# standalone external consumer integration tests (TS-01..TS-04) under -race.
+# standalone external consumer integration tests (TS-01..TS-05) under -race.
 sdk-test:
-	CGO_ENABLED=0 $(GO) build ./pkg/model ./pkg/identity ./pkg/spi ./pkg/wire ./pkg/trigram ./pkg/bm25 ./pkg/sourcepath ./pkg/mcp ./pkg/security/... ./pkg/store/... ./pkg/analysis/... ./pkg/scope ./pkg/scope/golang ./pkg/frontend/golang ./pkg/frontend/lspbridge ./pkg/frontend/scipbridge ./pkg/frontend/toolchain ./pkg/graph ./pkg/vector ./pkg/vector/ollama ./pkg/cks ./pkg/mcpserver ./pkg/ontology ./pkg/ext ./pkg/ext/rpcplugin ./pkg/viewerapi ./pkg/system/...
+	CGO_ENABLED=0 $(GO) build ./pkg/...
 	(cd eval/sdkconsumer && GOWORK=off CGO_ENABLED=0 $(GO) test -count=1 -v ./...)
 	(cd eval/sdkconsumer && GOWORK=off $(GO) test -count=1 -race -v ./...)
 
@@ -113,6 +113,11 @@ build-bins:
 # vuln: scan for known vulnerabilities reachable from this module's code.
 vuln:
 	$(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+# sbom: generate a Pure-Go CycloneDX 1.5 JSON SBOM and assert 0 banned CGO deps (TS-26).
+SBOM_OUT ?= /tmp/cks-sbom.cdx.json
+sbom:
+	@python3 ./scripts/generate-sbom.py --out $(SBOM_OUT)
 
 clean:
 	rm -rf bin

@@ -6,14 +6,36 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"sort"
 	"strings"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 // Bound cold builds in repositories with many GC-pending commits. CKG and
 // CKS must use this same limit for the graph input and its digest.
 const defaultRecoveryCommits = 100
+
+var gitRunner = &execguard.Runner{
+	DefaultTimeout: execguard.DefaultTimeout,
+	MaxOutputBytes: 64 * 1024 * 1024,
+	AllowedEnvKeys: execguard.DefaultAllowedEnvKeys(),
+}
+
+func runGit(ctx context.Context, repoRoot string, args ...string) (execguard.Result, error) {
+	fullArgs := append([]string{"-C", repoRoot}, args...)
+	res, err := gitRunner.Run(ctx, "git", fullArgs, execguard.Options{
+		IsolatedHome: true,
+		ExtraEnv:     execguard.GitIsolatedEnv(),
+	})
+	if err != nil {
+		return res, err
+	}
+	if res.Truncated {
+		return res, fmt.Errorf("git %s: subprocess output exceeded capture limit", strings.Join(args, " "))
+	}
+	return res, nil
+}
 
 // RecoveryCommitIDs returns the sorted commits visible through local reflogs
 // or fsck but unreachable from HEAD. The same cap and selection must be used
@@ -30,7 +52,7 @@ func RecoveryCommitIDsContext(ctx context.Context, repoRoot string, maxCommits i
 	if maxCommits <= 0 {
 		maxCommits = defaultRecoveryCommits
 	}
-	if out, err := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "--show-toplevel").Output(); err != nil || strings.TrimSpace(string(out)) == "" {
+	if res, err := runGit(ctx, repoRoot, "rev-parse", "--show-toplevel"); err != nil || strings.TrimSpace(string(res.Stdout)) == "" {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -65,12 +87,12 @@ func RecoveryCommitIDsContext(ctx context.Context, repoRoot string, maxCommits i
 }
 
 func reachableSet(ctx context.Context, root string) (map[string]struct{}, error) {
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "rev-list", "HEAD", "--").Output()
+	res, err := runGit(ctx, root, "rev-list", "HEAD", "--")
 	if err != nil {
 		return nil, err
 	}
 	set := make(map[string]struct{}, 4096)
-	for _, line := range bytes.Split(out, []byte{'\n'}) {
+	for _, line := range bytes.Split(res.Stdout, []byte{'\n'}) {
 		sha := strings.TrimSpace(string(line))
 		if len(sha) == 40 {
 			set[sha] = struct{}{}
@@ -80,12 +102,12 @@ func reachableSet(ctx context.Context, root string) (map[string]struct{}, error)
 }
 
 func reflogSHAs(ctx context.Context, root string) (map[string]struct{}, error) {
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "reflog", "--all", "--pretty=%H").CombinedOutput()
+	res, err := runGit(ctx, root, "reflog", "--all", "--pretty=%H")
 	if err != nil {
-		return nil, fmt.Errorf("git reflog: %w: %s", err, out)
+		return nil, fmt.Errorf("git reflog: %w: %s", err, bytes.TrimSpace(res.Stderr))
 	}
 	set := map[string]struct{}{}
-	for _, line := range bytes.Split(out, []byte{'\n'}) {
+	for _, line := range bytes.Split(res.Stdout, []byte{'\n'}) {
 		sha := strings.TrimSpace(string(line))
 		if len(sha) == 40 {
 			set[sha] = struct{}{}
@@ -96,12 +118,16 @@ func reflogSHAs(ctx context.Context, root string) (map[string]struct{}, error) {
 
 func fsckUnreachable(ctx context.Context, root string) (map[string]struct{}, error) {
 	// Git versions differ in which stream carries fsck findings.
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "fsck", "--no-reflogs", "--unreachable").CombinedOutput()
+	res, err := runGit(ctx, root, "fsck", "--no-reflogs", "--unreachable")
 	if err != nil {
-		return nil, fmt.Errorf("git fsck: %w: %s", err, out)
+		return nil, fmt.Errorf("git fsck: %w: %s", err, bytes.TrimSpace(res.Stderr))
 	}
+	combined := make([]byte, 0, len(res.Stdout)+1+len(res.Stderr))
+	combined = append(combined, res.Stdout...)
+	combined = append(combined, '\n')
+	combined = append(combined, res.Stderr...)
 	set := map[string]struct{}{}
-	for _, line := range bytes.Split(out, []byte{'\n'}) {
+	for _, line := range bytes.Split(combined, []byte{'\n'}) {
 		fields := strings.Fields(string(line))
 		if len(fields) == 3 && (fields[0] == "unreachable" || fields[0] == "dangling") &&
 			fields[1] == "commit" && len(fields[2]) == 40 {

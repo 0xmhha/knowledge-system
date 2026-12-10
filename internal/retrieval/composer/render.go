@@ -17,7 +17,20 @@ import (
 
 const defaultBudgetTokens = 2800
 
+func formatCardWithSections(card wire.Card, extraSections []wire.Section) string {
+	if len(extraSections) == 0 {
+		return wire.FormatCard(card)
+	}
+	doc := wire.BuildCardDocument(card)
+	doc.Sections = append(doc.Sections, extraSections...)
+	return wire.Encode(doc)
+}
+
 func renderBudgetedCard(card wire.Card, budgetTokens int) (string, wire.Card, int) {
+	return renderBudgetedCardWithSections(card, nil, budgetTokens)
+}
+
+func renderBudgetedCardWithSections(card wire.Card, extraSections []wire.Section, budgetTokens int) (string, wire.Card, int) {
 	if budgetTokens <= 0 {
 		budgetTokens = defaultBudgetTokens
 	}
@@ -29,36 +42,36 @@ func renderBudgetedCard(card wire.Card, budgetTokens int) (string, wire.Card, in
 		card.Header.Extra = cloneHeaderExtra(card.Header.Extra)
 	}
 	if card.Compact {
-		return renderCompactBudgetedCard(card, budgetTokens, len(card.Relations), false)
+		return renderCompactBudgetedCardWithSections(card, extraSections, budgetTokens, len(card.Relations), false)
 	}
 
 	// Account for hash and used_tokens header attributes during trimming so
 	// finalizing the header does not push the encoded card over budgetTokens.
 	card.Header.Hash = "sha256:a1b2c3"
 	card.Header.UsedTokens = budgetTokens
-	encoded := wire.FormatCard(card)
+	encoded := formatCardWithSections(card, extraSections)
 	used := EstimateTokens(encoded)
 
 	for used > budgetTokens {
 		if !trimCardStep(&card) {
 			break
 		}
-		encoded = wire.FormatCard(card)
+		encoded = formatCardWithSections(card, extraSections)
 		used = EstimateTokens(encoded)
 	}
 
 	for {
 		card.Header.Hash = ""
 		card.Header.UsedTokens = 0
-		baseEncoded := wire.FormatCard(card)
+		baseEncoded := formatCardWithSections(card, extraSections)
 		sum := sha256.Sum256([]byte(baseEncoded))
 		card.Header.Hash = "sha256:" + hex.EncodeToString(sum[:3])
 		card.Header.UsedTokens = used
-		encoded = wire.FormatCard(card)
+		encoded = formatCardWithSections(card, extraSections)
 		used = EstimateTokens(encoded)
 		if used != card.Header.UsedTokens {
 			card.Header.UsedTokens = used
-			encoded = wire.FormatCard(card)
+			encoded = formatCardWithSections(card, extraSections)
 			used = EstimateTokens(encoded)
 		}
 		if used <= budgetTokens || !trimCardStep(&card) {
@@ -108,9 +121,13 @@ func prepareCompactWireCard(card wire.Card, budgetTokens int, trimmed bool, used
 }
 
 func renderCompactBudgetedCard(card wire.Card, budgetTokens, initialRelCount int, forceTrimmed bool) (string, wire.Card, int) {
+	return renderCompactBudgetedCardWithSections(card, nil, budgetTokens, initialRelCount, forceTrimmed)
+}
+
+func renderCompactBudgetedCardWithSections(card wire.Card, extraSections []wire.Section, budgetTokens, initialRelCount int, forceTrimmed bool) (string, wire.Card, int) {
 	if !forceTrimmed {
 		wc := prepareCompactWireCard(card, budgetTokens, false, 0, "", initialRelCount)
-		encoded := wire.FormatCard(wc)
+		encoded := formatCardWithSections(wc, extraSections)
 		used := EstimateTokens(encoded)
 		if used <= budgetTokens {
 			card.Header.UsedTokens = used
@@ -120,7 +137,7 @@ func renderCompactBudgetedCard(card wire.Card, budgetTokens, initialRelCount int
 
 	trimmed := forceTrimmed
 	wc := prepareCompactWireCard(card, budgetTokens, true, budgetTokens, "sha256:a1b2c3", initialRelCount)
-	encoded := wire.FormatCard(wc)
+	encoded := formatCardWithSections(wc, extraSections)
 	used := EstimateTokens(encoded)
 	for used > budgetTokens {
 		if !trimCardStep(&card) {
@@ -128,12 +145,12 @@ func renderCompactBudgetedCard(card wire.Card, budgetTokens, initialRelCount int
 		}
 		trimmed = true
 		wc = prepareCompactWireCard(card, budgetTokens, true, budgetTokens, "sha256:a1b2c3", initialRelCount)
-		encoded = wire.FormatCard(wc)
+		encoded = formatCardWithSections(wc, extraSections)
 		used = EstimateTokens(encoded)
 	}
 	if !trimmed {
 		wc = prepareCompactWireCard(card, budgetTokens, false, 0, "", initialRelCount)
-		encoded = wire.FormatCard(wc)
+		encoded = formatCardWithSections(wc, extraSections)
 		used = EstimateTokens(encoded)
 		card.Header.UsedTokens = used
 		return encoded, card, used
@@ -141,16 +158,16 @@ func renderCompactBudgetedCard(card wire.Card, budgetTokens, initialRelCount int
 
 	for {
 		baseWC := prepareCompactWireCard(card, budgetTokens, true, 0, "", initialRelCount)
-		baseEncoded := wire.FormatCard(baseWC)
+		baseEncoded := formatCardWithSections(baseWC, extraSections)
 		sum := sha256.Sum256([]byte(baseEncoded))
 		hash := "sha256:" + hex.EncodeToString(sum[:3])
 
 		wc = prepareCompactWireCard(card, budgetTokens, true, used, hash, initialRelCount)
-		encoded = wire.FormatCard(wc)
+		encoded = formatCardWithSections(wc, extraSections)
 		used = EstimateTokens(encoded)
 		if used != wc.Header.UsedTokens {
 			wc = prepareCompactWireCard(card, budgetTokens, true, used, hash, initialRelCount)
-			encoded = wire.FormatCard(wc)
+			encoded = formatCardWithSections(wc, extraSections)
 			used = EstimateTokens(encoded)
 		}
 		if used <= budgetTokens || !trimCardStep(&card) {

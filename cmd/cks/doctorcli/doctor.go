@@ -3,18 +3,19 @@
 package doctorcli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/0xmhha/knowledge-system/internal/setup"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 type Report struct {
@@ -85,10 +86,13 @@ func Inspect(src, dataset string) (Report, error) {
 		return Report{}, fmt.Errorf("doctor: source root is not a directory: %s", root)
 	}
 	report := Report{SourceRoot: root, Languages: map[string]int{}, Issues: []string{}, Status: "ready"}
+	gitRunner := execguard.NewRunner()
 	git := func(args ...string) (string, error) {
-		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
-		out, err := cmd.Output()
-		return strings.TrimSpace(string(out)), err
+		res, err := gitRunner.Run(context.Background(), "git", append([]string{"-C", root}, args...), execguard.Options{
+			IsolatedHome: true,
+			ExtraEnv:     execguard.GitIsolatedEnv(),
+		})
+		return strings.TrimSpace(string(res.Stdout)), err
 	}
 	gitRoot, gitErr := git("rev-parse", "--show-toplevel")
 	if gitErr == nil {

@@ -139,8 +139,8 @@ func TestServeV2_FlagDefaultsAndValidation(t *testing.T) {
 	if got, err := cmd.Flags().GetBool("compat-v1-tools"); err != nil || got {
 		t.Fatalf("default --compat-v1-tools = %v, err=%v; want false", got, err)
 	}
-	if got, err := cmd.Flags().GetString("embedder"); err != nil || got != "hash" {
-		t.Fatalf("default --embedder = %q, err=%v; want hash", got, err)
+	if got, err := cmd.Flags().GetString("embedder"); err != nil || got != "auto" {
+		t.Fatalf("default --embedder = %q, err=%v; want auto", got, err)
 	}
 	if got, err := cmd.Flags().GetString("embed-model"); err != nil || got != v2vector.DefaultOllamaModel {
 		t.Fatalf("default --embed-model = %q, err=%v; want %q", got, err, v2vector.DefaultOllamaModel)

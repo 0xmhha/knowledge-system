@@ -153,7 +153,7 @@ func NewCmdWithDefaultMode(version string, defaultMode cks.EngineMode) *cobra.Co
 	mcpCmd.Flags().StringVar(&v2DBPath, "v2-db", "", "alias for --db: path to unified graph_v2.db (or directory containing it) when --engine=v2")
 	mcpCmd.Flags().StringVar(&datasetDir, "dataset", "", "dataset directory (<dataset>/graph_v2.db) when --engine=v2")
 	mcpCmd.Flags().StringVar(&ckgPath, "ckg", "", "fallback path to graph_v2.db or graph directory when --engine=v2")
-	mcpCmd.Flags().StringVar(&embedderKind, "embedder", "hash", "dense embedder backend for --engine=v2 (hash|ollama|auto; defaults to ollama when --ollama-model is set)")
+	mcpCmd.Flags().StringVar(&embedderKind, "embedder", "auto", "dense embedder backend for --engine=v2 (auto|hash|ollama; defaults to ollama when --ollama-model is set)")
 	mcpCmd.Flags().StringVar(&embedModel, "embed-model", v2vector.DefaultOllamaModel, "Ollama embedding model name for --engine=v2 (default: qwen3-embedding:0.6b; recommended high-precision: qwen3-embedding:4b with --embed-dim 512)")
 	mcpCmd.Flags().StringVar(&ollamaModel, "ollama-model", "", "Ollama model name (implies --embedder=ollama unless --embedder is explicitly set)")
 	mcpCmd.Flags().IntVar(&embedDim, "embed-dim", 0, "embedding dimension (0 = native Ollama dim or 256 for hash; recommended high-precision: 512 with qwen3-embedding:4b)")

@@ -1,0 +1,357 @@
+package postgres
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/jackc/pgx/v5"
+)
+
+const (
+	pgOntConceptCols  = `concept_id, name, kind, description, parent_id, pack_id, pack_version, status, reviewed_by, attrs_json, created_at, updated_at`
+	pgOntTermCols     = `term_id, concept_id, lang, value, preferred`
+	pgOntReqCols      = `requirement_id, pack_id, title, statement, status, concept_ids_json, criteria_json, reviewed_by, created_at`
+	pgOntEvidenceCols = `evidence_id, kind, path, start_line, end_line, content_sha256, symbol_id, chunk_id, created_at`
+	pgOntAssertCols   = `assertion_id, concept_id, symbol_id, object_id, predicate, confidence, provenance, evidence, evidence_id, status, drift_status, reviewed_by, created_at`
+)
+
+func (s *Store) UpsertConcept(c spi.OntologyConcept) error {
+	id := strings.TrimSpace(c.ConceptID)
+	name := strings.TrimSpace(c.Name)
+	if id == "" || name == "" {
+		return errors.New("postgres.UpsertConcept: concept_id and name are required")
+	}
+	now := time.Now().UTC().Unix()
+	createdAt := positiveOr(c.CreatedAt, now)
+	updatedAt := positiveOr(c.UpdatedAt, now)
+	_, err := s.pool.Exec(s.ctx,
+		`INSERT INTO ontology_concepts (`+pgOntConceptCols+`)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		 ON CONFLICT(concept_id) DO UPDATE SET
+		   name = excluded.name, kind = excluded.kind, description = excluded.description,
+		   parent_id = excluded.parent_id, pack_id = excluded.pack_id, pack_version = excluded.pack_version,
+		   status = excluded.status, reviewed_by = excluded.reviewed_by, attrs_json = excluded.attrs_json,
+		   created_at = CASE WHEN $13 > 0 THEN excluded.created_at ELSE ontology_concepts.created_at END,
+		   updated_at = excluded.updated_at`,
+		id, name, strings.TrimSpace(c.Kind), c.Description, strings.TrimSpace(c.ParentID),
+		strings.TrimSpace(c.PackID), strings.TrimSpace(c.PackVersion),
+		defaultStr(strings.ToLower(c.Status), "proposed"), strings.TrimSpace(c.ReviewedBy),
+		defaultStr(c.AttrsJSON, "{}"), createdAt, updatedAt, c.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) GetConcept(conceptID string) (spi.OntologyConcept, bool, error) {
+	id := strings.TrimSpace(conceptID)
+	if id == "" {
+		return spi.OntologyConcept{}, false, nil
+	}
+	row := s.pool.QueryRow(s.ctx, `SELECT `+pgOntConceptCols+` FROM ontology_concepts WHERE concept_id = $1 LIMIT 1`, id)
+	var c spi.OntologyConcept
+	err := row.Scan(&c.ConceptID, &c.Name, &c.Kind, &c.Description, &c.ParentID, &c.PackID, &c.PackVersion, &c.Status, &c.ReviewedBy, &c.AttrsJSON, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return spi.OntologyConcept{}, false, nil
+	}
+	return c, err == nil, err
+}
+
+func (s *Store) ListConcepts(kind string, limit int) ([]spi.OntologyConcept, error) {
+	kind = strings.TrimSpace(kind)
+	limit = normLimit(limit, 100)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if kind == "" || kind == "all" || kind == "*" {
+		rows, err = s.pool.Query(s.ctx, `SELECT `+pgOntConceptCols+` FROM ontology_concepts ORDER BY created_at DESC, concept_id ASC LIMIT $1`, limit)
+	} else {
+		rows, err = s.pool.Query(s.ctx, `SELECT `+pgOntConceptCols+` FROM ontology_concepts WHERE kind = $1 ORDER BY created_at DESC, concept_id ASC LIMIT $2`, kind, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []spi.OntologyConcept
+	for rows.Next() {
+		var c spi.OntologyConcept
+		if err := rows.Scan(&c.ConceptID, &c.Name, &c.Kind, &c.Description, &c.ParentID, &c.PackID, &c.PackVersion, &c.Status, &c.ReviewedBy, &c.AttrsJSON, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertTerm(term spi.OntologyTerm) error {
+	id := strings.TrimSpace(term.TermID)
+	cid := strings.TrimSpace(term.ConceptID)
+	val := strings.TrimSpace(term.Value)
+	if id == "" || cid == "" || val == "" {
+		return errors.New("postgres.UpsertTerm: term_id, concept_id, and value are required")
+	}
+	_, err := s.pool.Exec(s.ctx,
+		`INSERT INTO ontology_terms (term_id, concept_id, lang, value, norm_value, preferred)
+		 VALUES ($1,$2,$3,$4,$5,$6)
+		 ON CONFLICT(term_id) DO UPDATE SET
+		   concept_id = excluded.concept_id, lang = excluded.lang, value = excluded.value,
+		   norm_value = excluded.norm_value, preferred = excluded.preferred`,
+		id, cid, defaultStr(strings.ToLower(term.Lang), "en"), val, normalizeOntTerm(val), term.Preferred,
+	)
+	return err
+}
+
+func (s *Store) ListTermsForConcept(conceptID string) ([]spi.OntologyTerm, error) {
+	cid := strings.TrimSpace(conceptID)
+	if cid == "" {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(s.ctx, `SELECT `+pgOntTermCols+` FROM ontology_terms WHERE concept_id = $1 ORDER BY preferred DESC, lang ASC, term_id ASC`, cid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectOntTerms(rows)
+}
+
+func (s *Store) FindTerms(normalizedQuery string) ([]spi.OntologyTerm, error) {
+	q := normalizeOntTerm(normalizedQuery)
+	if q == "" {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(s.ctx,
+		`SELECT `+pgOntTermCols+` FROM ontology_terms
+		 WHERE norm_value <> '' AND (strpos(norm_value, $1) > 0 OR strpos($1, norm_value) > 0)
+		 ORDER BY (norm_value = $1) DESC, preferred DESC, term_id ASC`, q,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectOntTerms(rows)
+}
+
+func (s *Store) ListAllTerms() ([]spi.OntologyTerm, error) {
+	rows, err := s.pool.Query(s.ctx, `SELECT `+pgOntTermCols+` FROM ontology_terms ORDER BY concept_id ASC, preferred DESC, lang ASC, term_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectOntTerms(rows)
+}
+
+func (s *Store) UpsertRequirement(req spi.OntologyRequirement) error {
+	id := strings.TrimSpace(req.RequirementID)
+	title := strings.TrimSpace(req.Title)
+	if id == "" || title == "" {
+		return errors.New("postgres.UpsertRequirement: requirement_id and title are required")
+	}
+	createdAt := positiveOr(req.CreatedAt, time.Now().UTC().Unix())
+	_, err := s.pool.Exec(s.ctx,
+		`INSERT INTO ontology_requirements (`+pgOntReqCols+`)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		 ON CONFLICT(requirement_id) DO UPDATE SET
+		   pack_id = excluded.pack_id, title = excluded.title, statement = excluded.statement,
+		   status = excluded.status, concept_ids_json = excluded.concept_ids_json,
+		   criteria_json = excluded.criteria_json, reviewed_by = excluded.reviewed_by,
+		   created_at = CASE WHEN $10 > 0 THEN excluded.created_at ELSE ontology_requirements.created_at END`,
+		id, strings.TrimSpace(req.PackID), title, req.Statement,
+		defaultStr(strings.ToLower(req.Status), "proposed"),
+		defaultStr(req.ConceptIDsJSON, "[]"), defaultStr(req.CriteriaJSON, "[]"),
+		strings.TrimSpace(req.ReviewedBy), createdAt, req.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) ListRequirements(status string, limit int) ([]spi.OntologyRequirement, error) {
+	st := strings.ToLower(strings.TrimSpace(status))
+	limit = normLimit(limit, 100)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if st == "" || st == "all" || st == "*" {
+		rows, err = s.pool.Query(s.ctx, `SELECT `+pgOntReqCols+` FROM ontology_requirements ORDER BY created_at DESC, requirement_id ASC LIMIT $1`, limit)
+	} else {
+		rows, err = s.pool.Query(s.ctx, `SELECT `+pgOntReqCols+` FROM ontology_requirements WHERE status = $1 ORDER BY created_at DESC, requirement_id ASC LIMIT $2`, st, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []spi.OntologyRequirement
+	for rows.Next() {
+		var r spi.OntologyRequirement
+		if err := rows.Scan(&r.RequirementID, &r.PackID, &r.Title, &r.Statement, &r.Status, &r.ConceptIDsJSON, &r.CriteriaJSON, &r.ReviewedBy, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertEvidenceSpan(span spi.OntologyEvidenceSpan) error {
+	id := strings.TrimSpace(span.EvidenceID)
+	if id == "" {
+		return errors.New("postgres.UpsertEvidenceSpan: evidence_id is required")
+	}
+	createdAt := positiveOr(span.CreatedAt, time.Now().UTC().Unix())
+	_, err := s.pool.Exec(s.ctx,
+		`INSERT INTO ontology_evidence_spans (`+pgOntEvidenceCols+`)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		 ON CONFLICT(evidence_id) DO UPDATE SET
+		   kind = excluded.kind, path = excluded.path, start_line = excluded.start_line,
+		   end_line = excluded.end_line, content_sha256 = excluded.content_sha256,
+		   symbol_id = excluded.symbol_id, chunk_id = excluded.chunk_id,
+		   created_at = CASE WHEN $10 > 0 THEN excluded.created_at ELSE ontology_evidence_spans.created_at END`,
+		id, defaultStr(strings.TrimSpace(span.Kind), "code"), strings.TrimSpace(span.Path),
+		span.StartLine, span.EndLine, strings.TrimSpace(span.ContentSHA256),
+		strings.TrimSpace(span.SymbolID), strings.TrimSpace(span.ChunkID), createdAt, span.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) GetEvidenceSpan(evidenceID string) (spi.OntologyEvidenceSpan, bool, error) {
+	id := strings.TrimSpace(evidenceID)
+	if id == "" {
+		return spi.OntologyEvidenceSpan{}, false, nil
+	}
+	row := s.pool.QueryRow(s.ctx, `SELECT `+pgOntEvidenceCols+` FROM ontology_evidence_spans WHERE evidence_id = $1 LIMIT 1`, id)
+	var sp spi.OntologyEvidenceSpan
+	err := row.Scan(&sp.EvidenceID, &sp.Kind, &sp.Path, &sp.StartLine, &sp.EndLine, &sp.ContentSHA256, &sp.SymbolID, &sp.ChunkID, &sp.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return spi.OntologyEvidenceSpan{}, false, nil
+	}
+	return sp, err == nil, err
+}
+
+func (s *Store) UpsertAssertion(a spi.OntologyAssertion) error {
+	id := strings.TrimSpace(a.AssertionID)
+	cid := strings.TrimSpace(a.ConceptID)
+	pred := strings.TrimSpace(a.Predicate)
+	if id == "" || cid == "" || pred == "" {
+		return errors.New("postgres.UpsertAssertion: assertion_id, concept_id, and predicate are required")
+	}
+	createdAt := positiveOr(a.CreatedAt, time.Now().UTC().Unix())
+	_, err := s.pool.Exec(s.ctx,
+		`INSERT INTO ontology_assertions (`+pgOntAssertCols+`)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		 ON CONFLICT(assertion_id) DO UPDATE SET
+		   concept_id = excluded.concept_id, symbol_id = excluded.symbol_id, object_id = excluded.object_id,
+		   predicate = excluded.predicate, confidence = excluded.confidence, provenance = excluded.provenance,
+		   evidence = excluded.evidence, evidence_id = excluded.evidence_id, status = excluded.status,
+		   drift_status = excluded.drift_status, reviewed_by = excluded.reviewed_by,
+		   created_at = CASE WHEN $14 > 0 THEN excluded.created_at ELSE ontology_assertions.created_at END`,
+		id, cid, strings.TrimSpace(a.SymbolID), strings.TrimSpace(a.ObjectID), pred, a.Confidence,
+		strings.TrimSpace(a.Provenance), a.Evidence, strings.TrimSpace(a.EvidenceID),
+		defaultStr(strings.ToLower(a.Status), "proposed"),
+		defaultStr(strings.ToLower(a.DriftStatus), "fresh"),
+		strings.TrimSpace(a.ReviewedBy), createdAt, a.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) ListAssertionsForSymbol(symbolID string) ([]spi.OntologyAssertion, error) {
+	sid := strings.TrimSpace(symbolID)
+	if sid == "" {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(s.ctx, `SELECT `+pgOntAssertCols+` FROM ontology_assertions WHERE symbol_id = $1 ORDER BY created_at DESC, assertion_id ASC`, sid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectOntAssertions(rows)
+}
+
+func (s *Store) ListAssertions(status string, limit int) ([]spi.OntologyAssertion, error) {
+	st := strings.ToLower(strings.TrimSpace(status))
+	limit = normLimit(limit, 100)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if st == "" || st == "all" || st == "*" {
+		rows, err = s.pool.Query(s.ctx, `SELECT `+pgOntAssertCols+` FROM ontology_assertions ORDER BY created_at DESC, assertion_id ASC LIMIT $1`, limit)
+	} else {
+		rows, err = s.pool.Query(s.ctx, `SELECT `+pgOntAssertCols+` FROM ontology_assertions WHERE status = $1 ORDER BY created_at DESC, assertion_id ASC LIMIT $2`, st, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectOntAssertions(rows)
+}
+
+func (s *Store) UpdateAssertionStatus(assertionID, status, reviewer string) error {
+	id := strings.TrimSpace(assertionID)
+	st := strings.ToLower(strings.TrimSpace(status))
+	if id == "" || st == "" {
+		return errors.New("postgres.UpdateAssertionStatus: assertion_id and status are required")
+	}
+	tag, err := s.pool.Exec(s.ctx, `UPDATE ontology_assertions SET status = $1, reviewed_by = $2 WHERE assertion_id = $3`, st, strings.TrimSpace(reviewer), id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("postgres.UpdateAssertionStatus: assertion %q not found", id)
+	}
+	return nil
+}
+
+func (s *Store) MarkAssertionDriftBySymbol(symbolID, driftStatus string) (int64, error) {
+	sid := strings.TrimSpace(symbolID)
+	ds := strings.ToLower(strings.TrimSpace(driftStatus))
+	if sid == "" || ds == "" {
+		return 0, nil
+	}
+	tag, err := s.pool.Exec(s.ctx, `UPDATE ontology_assertions SET drift_status = $1 WHERE symbol_id = $2 AND drift_status <> $1`, ds, sid)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+func collectOntTerms(rows pgx.Rows) ([]spi.OntologyTerm, error) {
+	var out []spi.OntologyTerm
+	for rows.Next() {
+		var t spi.OntologyTerm
+		if err := rows.Scan(&t.TermID, &t.ConceptID, &t.Lang, &t.Value, &t.Preferred); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func collectOntAssertions(rows pgx.Rows) ([]spi.OntologyAssertion, error) {
+	var out []spi.OntologyAssertion
+	for rows.Next() {
+		var a spi.OntologyAssertion
+		if err := rows.Scan(&a.AssertionID, &a.ConceptID, &a.SymbolID, &a.ObjectID, &a.Predicate, &a.Confidence, &a.Provenance, &a.Evidence, &a.EvidenceID, &a.Status, &a.DriftStatus, &a.ReviewedBy, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func normalizeOntTerm(v string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(v))), " ")
+}
+
+func defaultStr(v, dflt string) string {
+	if s := strings.TrimSpace(v); s != "" {
+		return s
+	}
+	return dflt
+}
+
+func positiveOr(v, dflt int64) int64 {
+	if v > 0 {
+		return v
+	}
+	return dflt
+}

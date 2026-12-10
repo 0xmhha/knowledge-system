@@ -269,3 +269,66 @@ func TestWithPkgAttr(t *testing.T) {
 		t.Fatalf("merged attrs = %v, want role=entry and pkg=custompkg", m)
 	}
 }
+
+func TestBuildEnvSlice_SanitizationAndIsolation(t *testing.T) {
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "super-secret-host-key")
+	t.Setenv("GOFLAGS", "-toolexec=/tmp/evil")
+	t.Setenv("GOWORK", "/tmp/evil.work")
+	t.Setenv("GOPROXY", "https://evil.example")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+
+	env := buildEnvSlice(map[string]string{
+		"CGO_ENABLED":           "1",
+		"AWS_SECRET_ACCESS_KEY": "override-secret-attempt",
+		"GOFLAGS":               "-toolexec=/tmp/override-evil",
+		"GOWORK":                "/tmp/override-evil.work",
+		"GIT_CONFIG_COUNT":      "0",
+	})
+
+	kv := make(map[string]string, len(env))
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			kv[k] = v
+		}
+	}
+
+	if _, leaked := kv["AWS_SECRET_ACCESS_KEY"]; leaked {
+		t.Fatalf("AWS_SECRET_ACCESS_KEY leaked into sanitized env")
+	}
+	if kv["GOFLAGS"] != "" {
+		t.Fatalf("GOFLAGS = %q, want empty", kv["GOFLAGS"])
+	}
+	if kv["GOWORK"] != "off" {
+		t.Fatalf("GOWORK = %q, want off", kv["GOWORK"])
+	}
+	if kv["GOPROXY"] != "off" {
+		t.Fatalf("GOPROXY = %q, want off even when host GOPROXY is set", kv["GOPROXY"])
+	}
+	if kv["CGO_ENABLED"] != "1" {
+		t.Fatalf("CGO_ENABLED = %q, want 1", kv["CGO_ENABLED"])
+	}
+	if kv["GIT_CONFIG_NOSYSTEM"] != "1" || kv["GIT_CONFIG_GLOBAL"] != os.DevNull ||
+		kv["GIT_CONFIG_COUNT"] != "2" || kv["GIT_CONFIG_KEY_0"] != "core.fsmonitor" ||
+		kv["GIT_CONFIG_VALUE_0"] != "false" || kv["GIT_CONFIG_KEY_1"] != "core.hooksPath" ||
+		kv["GIT_CONFIG_VALUE_1"] != os.DevNull || kv["GIT_TERMINAL_PROMPT"] != "0" {
+		t.Fatalf("missing expected Git isolation keys in env: %+v", kv)
+	}
+
+	overrideEnv := buildEnvSlice(map[string]string{"GOPROXY": "file:///local/cache"})
+	overrideKV := make(map[string]string, len(overrideEnv))
+	for _, entry := range overrideEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			overrideKV[k] = v
+		}
+	}
+	if overrideKV["GOPROXY"] != "file:///local/cache" {
+		t.Fatalf("explicit GOPROXY override = %q, want file:///local/cache", overrideKV["GOPROXY"])
+	}
+	if !hasBuildVCSFlag([]string{"-tags=foo", "-buildvcs=false"}) {
+		t.Fatalf("hasBuildVCSFlag failed to detect -buildvcs=false")
+	}
+	if hasBuildVCSFlag([]string{"-tags=foo"}) {
+		t.Fatalf("hasBuildVCSFlag falsely detected -buildvcs")
+	}
+}

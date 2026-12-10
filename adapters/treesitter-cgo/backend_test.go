@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/treesitter"
 )
 
 func TestBackendAndPoolIntegration(t *testing.T) {

@@ -1,9 +1,12 @@
 package httpguard
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -172,5 +175,49 @@ func TestValidateLoopbackURL(t *testing.T) {
 		if _, err := ValidateLoopbackURL(raw, true); err == nil {
 			t.Fatalf("ValidateLoopbackURL(%q, true) unexpectedly succeeded", raw)
 		}
+	}
+}
+
+func TestContentSecurityPolicyWithScriptHashes(t *testing.T) {
+	sum := sha256.Sum256([]byte("self.__next_f.push([0])"))
+	validHash := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+
+	csp := ContentSecurityPolicyWithScriptHashes([]string{
+		validHash,
+		validHash, // duplicate ignored
+		"'unsafe-inline'",
+		"'unsafe-eval'",
+		"'sha256-invalid; script-src *'",
+		"'sha256-not32bytes'",
+	})
+
+	if !strings.Contains(csp, "script-src 'self' "+validHash+";") {
+		t.Fatalf("unexpected script-src in CSP: %q", csp)
+	}
+	if strings.Contains(csp, "unsafe-eval") {
+		t.Fatalf("CSP must never contain unsafe-eval: %q", csp)
+	}
+	if strings.Count(csp, "unsafe-inline") != 1 || !strings.Contains(csp, "style-src 'self' 'unsafe-inline'") {
+		t.Fatalf("script-src must not allow unsafe-inline: %q", csp)
+	}
+	if !strings.Contains(csp, "object-src 'none'") {
+		t.Fatalf("CSP must restrict object-src 'none': %q", csp)
+	}
+
+	h := WrapLocalServerWithCSP(csp, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil)
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if got := rec.Header().Get("Content-Security-Policy"); got != csp {
+		t.Fatalf("CSP header = %q, want %q", got, csp)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options = %q, want DENY", got)
 	}
 }

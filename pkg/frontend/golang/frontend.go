@@ -23,6 +23,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/analysis/rules"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -3340,14 +3341,52 @@ func unwrapParensExpr(e ast.Expr) ast.Expr {
 	}
 }
 
-func loadGoPackages(ctx context.Context, scope spi.BuildScope, patterns []string, tests bool) ([]*packages.Package, error) {
-	var env []string
-	if len(scope.Env) > 0 {
-		env = buildEnvSlice(scope.Env)
+var goAllowedEnvKeys = append(
+	execguard.DefaultAllowedEnvKeys(),
+	"HOME",
+	"XDG_CACHE_HOME",
+	"GOROOT",
+	"GOPATH",
+	"GOMODCACHE",
+	"GOCACHE",
+	"GOTMPDIR",
+	"GOTOOLCHAIN",
+	"GOPROXY",
+	"GONOPROXY",
+	"GOSUMDB",
+	"GONOSUMDB",
+	"GOPRIVATE",
+	"GOENV",
+	"TMP",
+	"TEMP",
+	"GOOS",
+	"GOARCH",
+	"GOARM",
+	"GOAMD64",
+	"CGO_ENABLED",
+	"CC",
+	"CXX",
+	"AR",
+	"SDKROOT",
+	"DEVELOPER_DIR",
+)
+
+var allowedGoEnvSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(goAllowedEnvKeys))
+	for _, k := range goAllowedEnvKeys {
+		m[k] = struct{}{}
 	}
+	return m
+}()
+
+func loadGoPackages(ctx context.Context, scope spi.BuildScope, patterns []string, tests bool) ([]*packages.Package, error) {
+	env := buildEnvSlice(scope.Env)
 	var buildFlags []string
 	if len(scope.BuildTags) > 0 {
-		buildFlags = []string{"-tags=" + strings.Join(scope.BuildTags, ",")}
+		buildFlags = append(buildFlags, "-tags="+strings.Join(scope.BuildTags, ","))
+	}
+	if !hasBuildVCSFlag(buildFlags) {
+		buildFlags = append(buildFlags, "-buildvcs=false")
 	}
 	cfg := &packages.Config{
 		Mode: packages.NeedName |
@@ -3372,15 +3411,38 @@ func loadGoPackages(ctx context.Context, scope spi.BuildScope, patterns []string
 	return pkgs, nil
 }
 
+func hasBuildVCSFlag(flags []string) bool {
+	for _, f := range flags {
+		if f == "-buildvcs" || f == "--buildvcs" ||
+			strings.HasPrefix(f, "-buildvcs=") || strings.HasPrefix(f, "--buildvcs=") {
+			return true
+		}
+	}
+	return false
+}
+
 func buildEnvSlice(overrides map[string]string) []string {
-	base := os.Environ()
-	envMap := make(map[string]string, len(base)+len(overrides))
-	for _, kv := range base {
-		if k, v, ok := strings.Cut(kv, "="); ok {
+	envMap := make(map[string]string, len(goAllowedEnvKeys)+16)
+	for _, k := range goAllowedEnvKeys {
+		if k == "GOPROXY" {
+			continue
+		}
+		if v, ok := os.LookupEnv(k); ok {
 			envMap[k] = v
 		}
 	}
+	// Default GOPROXY=off so untrusted repositories cannot trigger network module
+	// fetches unless the caller explicitly passes GOPROXY in overrides.
+	envMap["GOPROXY"] = "off"
 	for k, v := range overrides {
+		if _, ok := allowedGoEnvSet[k]; ok {
+			envMap[k] = v
+		}
+	}
+	for k, v := range execguard.GoIsolatedEnv() {
+		envMap[k] = v
+	}
+	for k, v := range execguard.GitIsolatedEnv() {
 		envMap[k] = v
 	}
 	keys := make([]string, 0, len(envMap))

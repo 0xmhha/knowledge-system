@@ -173,7 +173,19 @@ func (s *Store) VerifyForeignKeys() error {
 		return fmt.Errorf("pragma foreign_key_check: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
+	return scanForeignKeyCheck(rows)
+}
 
+func verifyForeignKeysTx(tx *sql.Tx) error {
+	rows, err := tx.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		return fmt.Errorf("pragma foreign_key_check: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	return scanForeignKeyCheck(rows)
+}
+
+func scanForeignKeyCheck(rows *sql.Rows) error {
 	var violations []string
 	for rows.Next() {
 		var table, parent string
@@ -212,22 +224,7 @@ func (s *Store) migrateWithHook(beforeCommit func(version int) error) error {
 		}
 	}
 	if !pending {
-		return nil
-	}
-
-	// Disable foreign_keys outside transactions so table-rebuild migrations do
-	// not trigger ON DELETE CASCADE on child tables such as chunk_symbol_links.
-	var fkEnabled int
-	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fkEnabled); err != nil {
-		return fmt.Errorf("read foreign_keys pragma: %w", err)
-	}
-	if fkEnabled != 0 {
-		if _, err := s.db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
-			return fmt.Errorf("disable foreign_keys for migration: %w", err)
-		}
-		defer func() {
-			_, _ = s.db.Exec(`PRAGMA foreign_keys = ON`)
-		}()
+		return s.VerifyForeignKeys()
 	}
 
 	for _, m := range migs {
@@ -239,7 +236,7 @@ func (s *Store) migrateWithHook(beforeCommit func(version int) error) error {
 		}
 		applied[m.version] = true
 	}
-	return nil
+	return s.VerifyForeignKeys()
 }
 
 func (s *Store) loadAppliedMigrations() (map[int]bool, error) {
@@ -278,6 +275,11 @@ func (s *Store) runSingleMigration(m schemaMigration, beforeCommit func(version 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Defer FK enforcement within this transaction so table-rebuild migrations
+	// can recreate parent tables atomically before verifyForeignKeysTx and Commit.
+	if _, err := tx.Exec(`PRAGMA defer_foreign_keys = ON`); err != nil {
+		return fmt.Errorf("defer foreign_keys in v%d (%s): %w", m.version, m.name, err)
+	}
 	if _, err := tx.Exec(createSchemaMigrationsSQL); err != nil {
 		return fmt.Errorf("ensure schema_migrations in v%d (%s): %w", m.version, m.name, err)
 	}
@@ -294,6 +296,9 @@ func (s *Store) runSingleMigration(m schemaMigration, beforeCommit func(version 
 		if err := beforeCommit(m.version); err != nil {
 			return fmt.Errorf("migration v%d (%s) aborted before commit: %w", m.version, m.name, err)
 		}
+	}
+	if err := verifyForeignKeysTx(tx); err != nil {
+		return fmt.Errorf("verify foreign keys in v%d (%s): %w", m.version, m.name, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration v%d (%s): %w", m.version, m.name, err)
@@ -437,6 +442,26 @@ func upgradeVectorCheckConstraintsTx(tx *sql.Tx) error {
 		return nil
 	}
 
+	if needVC && cslOK {
+		stmts := []string{
+			`CREATE TABLE _mig_csl_backup (
+				chunk_id   TEXT NOT NULL,
+				symbol_id  TEXT NOT NULL,
+				role       TEXT NOT NULL,
+				weight     REAL NOT NULL,
+				provenance TEXT NOT NULL
+			)`,
+			`INSERT INTO _mig_csl_backup (chunk_id, symbol_id, role, weight, provenance)
+				SELECT chunk_id, symbol_id, role, weight, provenance FROM chunk_symbol_links`,
+			`DROP TABLE chunk_symbol_links`,
+		}
+		for _, q := range stmts {
+			if _, err := tx.Exec(q); err != nil {
+				return fmt.Errorf("snapshot chunk_symbol_links before vector_chunks rebuild: %w", err)
+			}
+		}
+	}
+
 	if needVC {
 		const vcCols = `chunk_id, source_kind, language, title, body_text, verified, created_at, embed_model, dims, vec_f32,
 			context_prefix, search_tokens, source_path, commit_sha, pr_number, valid_from, valid_until, superseded_by,
@@ -482,7 +507,31 @@ func upgradeVectorCheckConstraintsTx(tx *sql.Tx) error {
 		}
 	}
 
-	if needCSL {
+	if needVC && cslOK {
+		recreateDDL := cslSQL
+		if needCSL {
+			recreateDDL = `CREATE TABLE chunk_symbol_links (
+				chunk_id   TEXT NOT NULL REFERENCES vector_chunks(chunk_id) ON DELETE CASCADE,
+				symbol_id  TEXT NOT NULL,
+				role       TEXT NOT NULL CHECK (role IN ('defines', 'part_of', 'motivates', 'constrains', 'changes', 'describes', 'tests', 'fixes_regression', 'supersedes', 'warns_against')),
+				weight     REAL NOT NULL DEFAULT 1.0,
+				provenance TEXT NOT NULL DEFAULT 'deterministic',
+				PRIMARY KEY (chunk_id, symbol_id, role)
+			) WITHOUT ROWID`
+		}
+		stmts := []string{
+			recreateDDL,
+			`INSERT INTO chunk_symbol_links (chunk_id, symbol_id, role, weight, provenance)
+				SELECT chunk_id, symbol_id, role, weight, provenance FROM _mig_csl_backup`,
+			`DROP TABLE _mig_csl_backup`,
+			`CREATE INDEX IF NOT EXISTS idx_csl_symbol_role ON chunk_symbol_links(symbol_id, role, weight DESC, chunk_id)`,
+		}
+		for _, q := range stmts {
+			if _, err := tx.Exec(q); err != nil {
+				return fmt.Errorf("restore chunk_symbol_links after vector_chunks rebuild: %w", err)
+			}
+		}
+	} else if needCSL {
 		stmts := []string{
 			`CREATE TABLE chunk_symbol_links_migrated_new (
 				chunk_id   TEXT NOT NULL REFERENCES vector_chunks(chunk_id) ON DELETE CASCADE,

@@ -1,6 +1,7 @@
 package httpguard
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -108,20 +109,70 @@ func isAllowedLoopbackOrigin(rawOrigin string) bool {
 
 // ApplySecurityHeaders enforces strict browser-hardening response headers on h.
 func ApplySecurityHeaders(h http.Header) {
+	ApplySecurityHeadersWithCSP(h, contentSecurityPolicy)
+}
+
+// ApplySecurityHeadersWithCSP enforces strict browser-hardening response
+// headers on h using the provided Content-Security-Policy (falling back to the
+// default strict policy when csp is empty or contains header-control bytes).
+func ApplySecurityHeadersWithCSP(h http.Header, csp string) {
 	if h == nil {
 		return
 	}
-	h.Set("Content-Security-Policy", contentSecurityPolicy)
+	if strings.TrimSpace(csp) == "" || strings.ContainsAny(csp, "\r\n") {
+		csp = contentSecurityPolicy
+	}
+	h.Set("Content-Security-Policy", csp)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
 }
 
+// ContentSecurityPolicyWithScriptHashes constructs a strict CSP policy string
+// that permits 'self' plus validated SHA-256 inline script hashes (without
+// 'unsafe-inline' in script-src or 'unsafe-eval').
+func ContentSecurityPolicyWithScriptHashes(hashes []string) string {
+	scriptSrc := make([]string, 0, 1+len(hashes))
+	scriptSrc = append(scriptSrc, "'self'")
+	seen := make(map[string]struct{}, len(hashes))
+	for _, raw := range hashes {
+		h := strings.TrimSpace(raw)
+		if !isValidCSPSha256Source(h) {
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		scriptSrc = append(scriptSrc, h)
+	}
+	return "default-src 'self'; script-src " + strings.Join(scriptSrc, " ") +
+		"; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+}
+
+func isValidCSPSha256Source(s string) bool {
+	if !strings.HasPrefix(s, "'sha256-") || !strings.HasSuffix(s, "'") {
+		return false
+	}
+	b64 := s[len("'sha256-") : len(s)-1]
+	if b64 == "" || strings.ContainsAny(b64, " \t\r\n;,'\"") {
+		return false
+	}
+	digest, err := base64.StdEncoding.DecodeString(b64)
+	return err == nil && len(digest) == 32
+}
+
 // SecurityHeaders attaches strict browser-hardening response headers to every
 // HTTP response.
 func SecurityHeaders(next http.Handler) http.Handler {
+	return SecurityHeadersWithCSP(contentSecurityPolicy, next)
+}
+
+// SecurityHeadersWithCSP attaches strict browser-hardening response headers
+// with a custom Content-Security-Policy to every HTTP response.
+func SecurityHeadersWithCSP(csp string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ApplySecurityHeaders(w.Header())
+		ApplySecurityHeadersWithCSP(w.Header(), csp)
 		if next != nil {
 			next.ServeHTTP(w, r)
 		}
@@ -133,6 +184,13 @@ func SecurityHeaders(next http.Handler) http.Handler {
 // security headers.
 func WrapLocalServer(next http.Handler) http.Handler {
 	return SecurityHeaders(LoopbackHostOnly(LoopbackOriginOnly(next)))
+}
+
+// WrapLocalServerWithCSP composes SecurityHeadersWithCSP, LoopbackHostOnly,
+// and LoopbackOriginOnly so that every response carries the configured CSP and
+// security headers.
+func WrapLocalServerWithCSP(csp string, next http.Handler) http.Handler {
+	return SecurityHeadersWithCSP(csp, LoopbackHostOnly(LoopbackOriginOnly(next)))
 }
 
 // ValidateLoopbackURL parses rawURL and verifies that it uses http or https,

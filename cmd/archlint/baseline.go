@@ -23,11 +23,9 @@ var af02TransitionalEdges = map[edgeKey]bool{}
 // allowed only while EnforceNoTransitional is false.
 var af04TransitionalEdges = map[edgeKey]bool{}
 
-// af07PermanentExemptFiles lists files that intentionally document the pack
-// branding mechanism itself (aligned with scripts/check-boundaries.sh).
-var af07PermanentExemptFiles = map[string]bool{
-	"pkg/mcp/namespace.go": true,
-}
+// af07PermanentExemptFiles lists files permanently exempt from AF-07.
+// Wave 5.5 burned down all AF-07 exemptions; this map must remain empty.
+var af07PermanentExemptFiles = map[string]bool{}
 
 // af07TransitionalExemptFiles lists transitional files carrying pack-level
 // references until extracted into project packs (aligned with scripts/check-boundaries.sh).

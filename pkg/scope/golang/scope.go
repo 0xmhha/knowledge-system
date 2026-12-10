@@ -33,6 +33,7 @@ var goAllowedEnvKeys = append(
 	"GOPATH",
 	"GOMODCACHE",
 	"GOCACHE",
+	"GOTMPDIR",
 	"GOROOT",
 	"GOTOOLCHAIN",
 	"GOPROXY",
@@ -41,6 +42,8 @@ var goAllowedEnvKeys = append(
 	"GONOSUMDB",
 	"GOPRIVATE",
 	"GOENV",
+	"TMP",
+	"TEMP",
 	"CGO_ENABLED",
 	"GOOS",
 	"GOARCH",
@@ -48,7 +51,18 @@ var goAllowedEnvKeys = append(
 	"GOAMD64",
 	"CC",
 	"CXX",
+	"AR",
+	"SDKROOT",
+	"DEVELOPER_DIR",
 )
+
+var allowedGoEnvSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(goAllowedEnvKeys))
+	for _, k := range goAllowedEnvKeys {
+		m[k] = struct{}{}
+	}
+	return m
+}()
 
 var goRunner = &execguard.Runner{
 	DefaultTimeout: execguard.DefaultTimeout,
@@ -155,7 +169,7 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		patterns = []string{"./..."}
 	}
 
-	args := []string{"list", "-json", "-e", "-deps"}
+	args := []string{"list", "-json", "-e", "-deps", "-buildvcs=false"}
 	if len(opts.BuildTags) > 0 {
 		args = append(args, "-tags", strings.Join(opts.BuildTags, ","))
 	}
@@ -326,14 +340,20 @@ func isGeneratedGoSource(src []byte) bool {
 }
 
 func buildSubprocessEnv(overrides map[string]string) map[string]string {
-	extra := execguard.GoIsolatedEnv()
+	extra := make(map[string]string, len(overrides)+16)
 	// Default GOPROXY=off so untrusted repositories cannot trigger network module
 	// fetches during `go list -deps` unless the caller explicitly sets GOPROXY.
 	extra["GOPROXY"] = "off"
 	for k, v := range overrides {
-		if k != "" {
+		if _, ok := allowedGoEnvSet[k]; ok {
 			extra[k] = v
 		}
+	}
+	for k, v := range execguard.GoIsolatedEnv() {
+		extra[k] = v
+	}
+	for k, v := range execguard.GitIsolatedEnv() {
+		extra[k] = v
 	}
 	return extra
 }

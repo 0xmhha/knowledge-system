@@ -20,12 +20,12 @@ package filelistcli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -33,8 +33,41 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/spf13/cobra"
 )
+
+var filelistAllowedGoEnvKeys = append(
+	execguard.DefaultAllowedEnvKeys(),
+	"HOME",
+	"XDG_CACHE_HOME",
+	"GOPATH",
+	"GOMODCACHE",
+	"GOCACHE",
+	"GOROOT",
+	"GOTOOLCHAIN",
+	"GOPROXY",
+	"GONOPROXY",
+	"GOSUMDB",
+	"GONOSUMDB",
+	"GOPRIVATE",
+	"GOENV",
+	"CGO_ENABLED",
+	"GOOS",
+	"GOARCH",
+	"GOARM",
+	"GOAMD64",
+	"CC",
+	"CXX",
+)
+
+var filelistGoRunner = &execguard.Runner{
+	DefaultTimeout: execguard.DefaultTimeout,
+	MaxOutputBytes: 64 * 1024 * 1024,
+	AllowedEnvKeys: filelistAllowedGoEnvKeys,
+}
+
+var filelistGitRunner = execguard.NewRunner()
 
 const toolVersion = "filelist-gen 0.1.0"
 
@@ -284,16 +317,16 @@ func (c Config) tagsArgs() []string {
 
 // buildEnv is the pinned build context for every go list subprocess
 // explicit, never inherited.
-func buildEnv(cfg Config) []string {
+func buildEnv(cfg Config) map[string]string {
 	cgo := "0"
 	if cfg.BuildContext.CGO {
 		cgo = "1"
 	}
-	return append(os.Environ(),
-		"GOOS="+cfg.BuildContext.GOOS,
-		"GOARCH="+cfg.BuildContext.GOARCH,
-		"CGO_ENABLED="+cgo,
-	)
+	env := execguard.GoIsolatedEnv()
+	env["GOOS"] = cfg.BuildContext.GOOS
+	env["GOARCH"] = cfg.BuildContext.GOARCH
+	env["CGO_ENABLED"] = cgo
+	return env
 }
 
 // pkg is the subset of `go list -json` output the derivation reads.
@@ -309,7 +342,7 @@ type pkg struct {
 
 // goList runs `go list [-deps] -json patterns...` under the pinned context
 // and returns the in-module packages.
-func goList(src string, env, tagArgs []string, deps bool, patterns ...string) ([]pkg, error) {
+func goList(src string, env map[string]string, tagArgs []string, deps bool, patterns ...string) ([]pkg, error) {
 	args := []string{"list"}
 	if deps {
 		args = append(args, "-deps")
@@ -317,16 +350,18 @@ func goList(src string, env, tagArgs []string, deps bool, patterns ...string) ([
 	args = append(args, tagArgs...)
 	args = append(args, "-json")
 	args = append(args, patterns...)
-	cmd := exec.Command("go", args...)
-	cmd.Dir = src
-	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("go %s: %v (%s)", strings.Join(args, " "), err, firstLine(stderr.String()))
+	res, err := filelistGoRunner.Run(context.Background(), "go", args, execguard.Options{
+		Dir:      src,
+		ExtraEnv: env,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("go %s: %v (%s)", strings.Join(args, " "), err, firstLine(string(res.Stderr)))
+	}
+	if res.Truncated {
+		return nil, fmt.Errorf("go %s: subprocess output exceeded capture limit", strings.Join(args, " "))
 	}
 	var pkgs []pkg
-	dec := json.NewDecoder(&stdout)
+	dec := json.NewDecoder(bytes.NewReader(res.Stdout))
 	for dec.More() {
 		var p pkg
 		if err := dec.Decode(&p); err != nil {
@@ -426,13 +461,15 @@ func dirtyTracked(src string) (bool, error) {
 }
 
 func gitOut(src string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = src
-	out, err := cmd.Output()
+	res, err := filelistGitRunner.Run(context.Background(), "git", args, execguard.Options{
+		Dir:          src,
+		IsolatedHome: true,
+		ExtraEnv:     execguard.GitIsolatedEnv(),
+	})
 	if err != nil {
 		return "", fmt.Errorf("git %s: %v", strings.Join(args, " "), err)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSpace(string(res.Stdout)), nil
 }
 
 func gitLines(src string, args ...string) ([]string, error) {

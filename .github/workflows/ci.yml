@@ -10,6 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          # Full history is required so `make refactoring-check` can verify retired historical ledger commits via `git show`.
+          fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
           # Pinned golangci-lint requires Go 1.26; retain go.mod compatibility
@@ -26,12 +29,16 @@ jobs:
       # (make test-race); CI runs the same tests without it.
       - name: Test
         run: make test
-      - name: Public SDK build and external consumer suite (TS-01..TS-04)
+      - name: Public SDK build and external consumer suite (TS-01..TS-05)
         run: make sdk-test
       - name: Knowledge manager (actual stdio, mock lifecycle, no Claude/model dependency)
         run: make manager-test
       - name: Domain artifacts match their entries
         run: make check-domain-artifacts
+      - name: Refactoring progress gate
+        run: make refactoring-check
+      - name: Pure-Go CycloneDX SBOM and zero-CGO dependency check
+        run: make sbom
 
   # The knowledge system runs on Linux servers and on macOS developer
   # machines (graph build design decision D10, 2026-11-15), so the Go build
@@ -64,6 +71,100 @@ jobs:
           go-version-file: go.mod
       - name: Run Pure-Go v2 vector golden suite
         run: CGO_ENABLED=0 go test -count=1 -v ./eval/ckvgolden/...
+
+  # Unified Next.js viewer build + real Chromium Playwright E2E against both
+  # `bin/cks viewer` and `bin/cks-viewer` (ADR-06, TS-19..21).
+  viewer-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: tools/viewer/package-lock.json
+      - name: Build Pure-Go viewer binaries (CGO_ENABLED=0)
+        run: |
+          mkdir -p bin
+          CGO_ENABLED=0 go build -o bin/cks ./cmd/cks
+          CGO_ENABLED=0 go build -o bin/cks-viewer ./cmd/cks-viewer
+      - name: Install, typecheck, lint, and build Next.js viewer bundle
+        working-directory: tools/viewer
+        run: |
+          npm ci
+          npm run lint
+          npm run typecheck
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Build temporary v2 fixture DB and run Chromium E2E against both viewers
+        run: |
+          set -euo pipefail
+          TMP_DB="${{ runner.temp }}/viewer-e2e.db"
+          TMP_PACK="${{ runner.temp }}/viewer-e2e-pack.yaml"
+          cat <<'EOF' > "$TMP_PACK"
+          pack_id: smoke-domain
+          version: "1.0.0"
+          description: CI smoke fixture domain ontology
+          concepts:
+            - id: alpha-behavior
+              name: Alpha Behavior
+              kind: entity
+              definition: Returns the canonical alpha marker string.
+              status: verified
+              reviewed_by: ci-reviewer
+              terms:
+                - lang: en
+                  value: alpha marker
+                  preferred: true
+          requirements:
+            - id: req-alpha-01
+              title: Return alpha string
+              statement: Alpha must return the non-empty alpha string.
+              status: verified
+              reviewed_by: ci-reviewer
+              concept_ids:
+                - alpha-behavior
+          evidence_spans:
+            - id: ev-alpha-01
+              kind: code
+              path: main.go
+              start_line: 3
+              end_line: 3
+          assertions:
+            - id: as-alpha-01
+              concept_id: alpha-behavior
+              predicate: IMPLEMENTED_BY
+              confidence: 0.95
+              provenance: human_verified
+              evidence: Alpha function returns alpha.
+              evidence_id: ev-alpha-01
+              status: verified
+              reviewed_by: ci-reviewer
+          EOF
+          ./bin/cks build --src testdata/wbs-smoke --db "$TMP_DB" --embedder=hash --json
+          ./bin/cks ontology load --db "$TMP_DB" --pack "$TMP_PACK" --json
+
+          run_e2e() {
+            local bin_cmd="$1"
+            local port="$2"
+            $bin_cmd --db "$TMP_DB" --port "$port" >"${{ runner.temp }}/viewer-${port}.log" 2>&1 &
+            local pid=$!
+            trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" RETURN
+            for _ in $(seq 1 40); do
+              if curl -sf "http://127.0.0.1:${port}/api/v2/manifest" >/dev/null; then
+                break
+              fi
+              sleep 0.25
+            done
+            (cd tools/viewer && VIEWER_BASE_URL="http://127.0.0.1:${port}" npx playwright test v2-e2e.spec.js smoke.spec.js --reporter=list)
+          }
+
+          run_e2e "./bin/cks viewer" 18787
+          run_e2e "./bin/cks-viewer" 18788
 
   # Pure-Go v2 50-case 4-arm multi-language linker golden evaluation gate.
   eval-gate-graph:

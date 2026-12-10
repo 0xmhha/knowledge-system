@@ -2,9 +2,13 @@ package facade
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	server "github.com/mark3labs/mcp-go/server"
@@ -47,6 +51,7 @@ func RegisterGovernanceTools(srv *server.MCPServer, gov *knowledge.GovernanceEng
 type recordDecisionResponse struct {
 	DecisionID        string                      `json:"decision_id"`
 	Status            string                      `json:"status"`
+	Principal         string                      `json:"principal,omitempty"`
 	Quarantined       bool                        `json:"quarantined"`
 	ActiveInRetrieval bool                        `json:"active_in_retrieval"`
 	ContentSHA256     string                      `json:"content_sha256"`
@@ -61,9 +66,18 @@ type checkIntentConflictResponse struct {
 	Warnings      []knowledge.ConflictWarning `json:"warnings"`
 }
 
+func newMCPSessionPrincipal() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("mcp-session-%d", time.Now().UTC().UnixNano())
+	}
+	return "mcp-session-" + hex.EncodeToString(b[:])
+}
+
 // BuildGovernanceTools constructs the 3 opt-in governance ServerTool entries.
 func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 	var sessionStaged atomic.Int64
+	sessionPrincipal := newMCPSessionPrincipal()
 
 	roOpts := []mcp.ToolOption{
 		mcp.WithReadOnlyHintAnnotation(true),
@@ -134,6 +148,7 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 					SupersedesChunkID:    req.GetString("supersedes_chunk_id", ""),
 					SourcePath:           req.GetString("source_path", ""),
 					CommitSHA:            req.GetString("commit_sha", ""),
+					Principal:            sessionPrincipal,
 					Proposer:             req.GetString("proposer", ""),
 				})
 				if err != nil {
@@ -147,6 +162,7 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 				return marshalJSONResult(recordDecisionResponse{
 					DecisionID:        res.DecisionID,
 					Status:            res.Status,
+					Principal:         res.Principal,
 					Quarantined:       true,
 					ActiveInRetrieval: false,
 					ContentSHA256:     res.ContentSHA256,

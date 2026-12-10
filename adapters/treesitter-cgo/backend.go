@@ -1,5 +1,5 @@
 // Package treesittercgo provides an optional CGO Tree-sitter CSTBackend
-// adapter implementing internal/frontends/treesitter.CSTBackend.
+// adapter implementing pkg/frontend/treesitter.CSTBackend.
 //
 // It lives in an isolated Go submodule (adapters/treesitter-cgo) so the root
 // module builds 100% Pure Go with CGO_ENABLED=0 and zero Tree-sitter C
@@ -14,7 +14,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/treesitter"
 	sitter "github.com/tree-sitter/go-tree-sitter"
 	jsbind "github.com/tree-sitter/tree-sitter-javascript/bindings/go"
 	tsbind "github.com/tree-sitter/tree-sitter-typescript/bindings/go"

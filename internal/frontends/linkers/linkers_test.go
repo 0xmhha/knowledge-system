@@ -56,7 +56,9 @@ func (s *TxServer) SubmitTx(gasTipCap uint64) string {
 }
 `)
 
-	goScope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{})
+	goScope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{
+		Env: map[string]string{"CGO_ENABLED": "1"},
+	})
 	if err != nil {
 		t.Fatalf("go Extract: %v", err)
 	}
@@ -161,7 +163,9 @@ export async function runCheckout(client: NodeGrpcClient): Promise<void> {
 }
 `)
 
-	goScope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{})
+	goScope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{
+		Env: map[string]string{"CGO_ENABLED": "1"},
+	})
 	if err != nil {
 		t.Fatalf("go Extract: %v", err)
 	}
@@ -329,7 +333,9 @@ func (v *VaultTransactor) Deposit(amount uint64) error {
 }
 `)
 
-	goScope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{})
+	goScope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{
+		Env: map[string]string{"CGO_ENABLED": "1"},
+	})
 	if err != nil {
 		t.Fatalf("go Extract: %v", err)
 	}
@@ -412,7 +418,9 @@ func RecoverPubkey(ctx, sig int) int { return int(C.secp256k1_ecdsa_recover(C.in
 	}
 
 	// 2. End-to-end Orchestrator test with real Go + C frontends + CGoFFILinker!
-	goScope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{})
+	goScope, err := goscope.NewExtractor().Extract(ctx, root, spi.ScopeOptions{
+		Env: map[string]string{"CGO_ENABLED": "1"},
+	})
 	if err != nil {
 		t.Fatalf("go Extract: %v", err)
 	}

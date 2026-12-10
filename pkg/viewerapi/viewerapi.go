@@ -44,6 +44,7 @@ type Server struct {
 	mux     *http.ServeMux
 	handler http.Handler
 	root    *os.Root
+	csp     string
 
 	pcaMu    sync.RWMutex
 	pcaCache *cachedPCA
@@ -55,11 +56,13 @@ func New(cfg Config) (*Server, error) {
 		cfg: cfg,
 		mux: http.NewServeMux(),
 	}
-	if err := s.mountStatic(); err != nil {
+	assetFS, err := s.mountStatic()
+	if err != nil {
 		return nil, err
 	}
+	s.csp = computeStaticCSP(assetFS)
 	s.registerRoutes()
-	s.handler = httpguard.WrapLocalServer(pathTraversalGuard(s.mux))
+	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, pathTraversalGuard(s.mux))
 	return s, nil
 }
 
@@ -79,19 +82,21 @@ func NewProxyHandler(apiBase *url.URL, staticDir string) (http.Handler, error) {
 		cfg: Config{StaticDir: staticDir},
 		mux: http.NewServeMux(),
 	}
-	if err := s.mountStatic(); err != nil {
+	assetFS, err := s.mountStatic()
+	if err != nil {
 		return nil, err
 	}
+	s.csp = computeStaticCSP(assetFS)
 	proxy := httputil.NewSingleHostReverseProxy(apiBase)
 	proxy.ModifyResponse = func(resp *http.Response) error {
-		httpguard.ApplySecurityHeaders(resp.Header)
+		httpguard.ApplySecurityHeadersWithCSP(resp.Header, s.csp)
 		return nil
 	}
 	s.mux.Handle("/api/", proxy)
 	s.mux.Handle("/data/", proxy)
 	s.mux.Handle("/config", proxy)
 	s.mux.Handle("/query", proxy)
-	s.handler = httpguard.WrapLocalServer(pathTraversalGuard(s.mux))
+	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, pathTraversalGuard(s.mux))
 	return s, nil
 }
 
@@ -110,33 +115,33 @@ func (s *Server) Close() error {
 	return nil
 }
 
-func (s *Server) mountStatic() error {
+func (s *Server) mountStatic() (fs.FS, error) {
 	if strings.TrimSpace(s.cfg.StaticDir) != "" {
 		root, err := os.OpenRoot(s.cfg.StaticDir)
 		if err != nil {
-			return fmt.Errorf("viewerapi: open static dir: %w", redact.SanitizeError("open_static_dir", err))
+			return nil, fmt.Errorf("viewerapi: open static dir: %w", redact.SanitizeError("open_static_dir", err))
 		}
 		s.root = root
 		s.mux.Handle("/", serveStaticRoot(root))
-		return nil
+		return root.FS(), nil
 	}
 
 	var fsys fs.FS
 	if s.cfg.AssetsFS != nil {
 		sub, err := activeAssets(s.cfg.AssetsFS)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		fsys = sub
 	} else {
 		sub, err := EmbeddedAssets()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		fsys = sub
 	}
 	s.mux.Handle("/", serveStaticFS(fsys))
-	return nil
+	return fsys, nil
 }
 
 func (s *Server) registerRoutes() {

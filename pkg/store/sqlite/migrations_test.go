@@ -450,3 +450,105 @@ func TestMigrations_FaultInjectionAtomicRollback_TS16(t *testing.T) {
 		}
 	})
 }
+
+func TestMigrations_AutoVerifyForeignKeysAndRollback_S07_TS16(t *testing.T) {
+	t.Run("rollback_on_fk_violation_during_migration", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "fk_violation_migration.db")
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		legacyDDL := `
+CREATE TABLE vector_chunks (
+  chunk_id    TEXT PRIMARY KEY,
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('code', 'summary', 'pr', 'commit', 'adr', 'doc', 'invariant', 'policy')),
+  language    TEXT NOT NULL DEFAULT '',
+  title       TEXT NOT NULL DEFAULT '',
+  body_text   TEXT NOT NULL,
+  verified    INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL DEFAULT 0,
+  embed_model TEXT NOT NULL,
+  dims        INTEGER NOT NULL,
+  vec_f32     BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE chunk_symbol_links (
+  chunk_id   TEXT NOT NULL REFERENCES vector_chunks(chunk_id) ON DELETE CASCADE,
+  symbol_id  TEXT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('defines', 'part_of', 'motivates', 'constrains', 'changes', 'describes', 'tests')),
+  weight     REAL NOT NULL DEFAULT 1.0,
+  provenance TEXT NOT NULL DEFAULT 'deterministic',
+  PRIMARY KEY (chunk_id, symbol_id, role)
+) WITHOUT ROWID;`
+		if _, err := st.DB().Exec(legacyDDL); err != nil {
+			t.Fatalf("seed legacy DDL: %v", err)
+		}
+
+		// Inject an orphaned child row with FK enforcement disabled in test setup, then re-enable FKs.
+		if _, err := st.DB().Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+			t.Fatalf("disable FKs for test seed: %v", err)
+		}
+		if _, err := st.DB().Exec(
+			`INSERT INTO chunk_symbol_links (chunk_id, symbol_id, role) VALUES ('missing:chunk', 'go:app:Fn', 'constrains')`,
+		); err != nil {
+			t.Fatalf("seed orphan link: %v", err)
+		}
+		if _, err := st.DB().Exec(`PRAGMA foreign_keys = ON`); err != nil {
+			t.Fatalf("re-enable FKs after test seed: %v", err)
+		}
+
+		err = st.Migrate()
+		if err == nil || !strings.Contains(err.Error(), "foreign key violations") {
+			t.Fatalf("expected Migrate to fail with foreign key violations, got %v", err)
+		}
+
+		// Transaction must have rolled back: SchemaVersion remains 0 and PRAGMA foreign_keys remains 1.
+		ver, err := st.SchemaVersion()
+		if err != nil {
+			t.Fatalf("SchemaVersion after rollback: %v", err)
+		}
+		if ver != 0 {
+			t.Fatalf("SchemaVersion after FK rollback = %d, want 0", ver)
+		}
+		var fkEnabled int
+		if err := st.DB().QueryRow(`PRAGMA foreign_keys`).Scan(&fkEnabled); err != nil {
+			t.Fatalf("read PRAGMA foreign_keys: %v", err)
+		}
+		if fkEnabled != 1 {
+			t.Fatalf("PRAGMA foreign_keys = %d, want 1", fkEnabled)
+		}
+		if exists, err := st.tableExists("ontology_concepts"); err != nil || exists {
+			t.Fatalf("expected v3 ontology_concepts not created after v1 FK rollback (exists=%v, err=%v)", exists, err)
+		}
+	})
+
+	t.Run("detects_fk_violation_when_no_pending_migrations", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "fk_violation_noop.db")
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.Migrate(); err != nil {
+			t.Fatalf("initial Migrate: %v", err)
+		}
+
+		if _, err := st.DB().Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+			t.Fatalf("disable FKs for test seed: %v", err)
+		}
+		if _, err := st.DB().Exec(
+			`INSERT INTO ontology_terms (term_id, concept_id, value, norm_value) VALUES ('t:orphan', 'c:missing', 'Orphan', 'orphan')`,
+		); err != nil {
+			t.Fatalf("seed orphan ontology_term: %v", err)
+		}
+		if _, err := st.DB().Exec(`PRAGMA foreign_keys = ON`); err != nil {
+			t.Fatalf("re-enable FKs: %v", err)
+		}
+
+		err = st.Migrate()
+		if err == nil || !strings.Contains(err.Error(), "foreign key violations") {
+			t.Fatalf("expected no-op Migrate to surface FK violation via VerifyForeignKeys, got %v", err)
+		}
+	})
+}
