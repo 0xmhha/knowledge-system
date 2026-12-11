@@ -558,7 +558,7 @@ func (c CapturedSource) MaterializeBuildTreeContext(ctx context.Context, path st
 				}
 				return nil
 			}
-			checkout := setupGitCommandContext(ctx, path, []string{"reset", "--hard", "--quiet"})
+			checkout := setupGitCopyCommandContext(ctx, c.Root, path, []string{"reset", "--hard", "--quiet"})
 			if out, err := checkout.CombinedOutput(); err != nil {
 				return cleanup, fmt.Errorf("check out temporary Git worktree: %w: %s", err, out)
 			}

@@ -87,7 +87,7 @@ var toolchainEnv = sync.OnceValue(func() toolchainResolution {
 		extra["GOTOOLCHAIN"] = "auto"
 	}
 	return toolchainResolution{
-		env:     toolenv.ChildEnv(os.Getenv("PATH"), res, extra),
+		env:     toolenv.ChildEnv(os.Getenv(envPathKey), res, extra),
 		summary: strings.Join(toolenv.Describe(res), " "),
 		err:     err,
 	}

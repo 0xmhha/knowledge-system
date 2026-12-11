@@ -370,3 +370,43 @@ func TestRustToolchainEnv(t *testing.T) {
 		}
 	})
 }
+
+func TestRepoGuard_MoreRoots(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX absolute paths")
+	}
+	base := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
+	source := filepath.Join(base, "source")
+	workCopy := filepath.Join(base, "copy")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{filepath.Join(source, "bin"), workCopy, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guard := execguard.NewRepoGuard(workCopy, source, "")
+
+	contains := []struct {
+		path string
+		want bool
+	}{
+		{path: workCopy, want: true},
+		{path: filepath.Join(source, "bin"), want: true},
+		{path: outside, want: false},
+		// An empty extra root is skipped; it does not stand for the
+		// current directory the way an empty repoRoot does.
+		{path: ".", want: false},
+	}
+	for _, tc := range contains {
+		if got := guard.Contains(tc.path); got != tc.want {
+			t.Errorf("Contains(%s) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+	in := joinPath(filepath.Join(source, "bin"), workCopy, outside, ".")
+	if got := guard.SanitizePath(in); got != outside {
+		t.Errorf("SanitizePath(%q) = %q, want %q", in, got, outside)
+	}
+}

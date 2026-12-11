@@ -32,31 +32,45 @@ var ErrToolUnavailable = errors.New("execguard: tool unavailable")
 // ErrToolUnavailable.
 var ErrToolInRepository = errors.New("execguard: tool resolves inside the repository")
 
-// RepoGuard decides whether paths lie inside one untrusted repository. It
+// RepoGuard decides whether paths lie inside untrusted repository roots. It
 // compares the lexical and the symlink-resolved form of both the path and
-// the repository root, so neither a symlinked root nor a symlink that
-// points into the repository escapes the check. The zero value guards no
-// directory; its SanitizePath still drops empty and relative entries.
+// each root, so neither a symlinked root nor a symlink that points into a
+// root escapes the check. The zero value guards no directory; its
+// SanitizePath still drops empty and relative entries.
 type RepoGuard struct {
 	roots []string
 }
 
-// NewRepoGuard returns a guard for repoRoot. A relative repoRoot is taken
-// relative to the current directory, and an empty one means the current
-// directory, which is where a child started without a directory runs.
-func NewRepoGuard(repoRoot string) RepoGuard {
-	abs, err := filepath.Abs(repoRoot)
+// NewRepoGuard returns a guard for repoRoot and for every non-empty root in
+// more, such as the source repository a working copy was made from. A
+// relative root is taken relative to the current directory, and an empty
+// repoRoot means the current directory, which is where a child started
+// without a directory runs.
+func NewRepoGuard(repoRoot string, more ...string) RepoGuard {
+	roots := guardRoots(repoRoot)
+	for _, root := range more {
+		if root != "" {
+			roots = append(roots, guardRoots(root)...)
+		}
+	}
+	return RepoGuard{roots: roots}
+}
+
+// guardRoots returns the absolute form of root and, when it differs, its
+// symlink-resolved form.
+func guardRoots(root string) []string {
+	abs, err := filepath.Abs(root)
 	if err != nil {
-		abs = filepath.Clean(repoRoot)
+		abs = filepath.Clean(root)
 	}
 	roots := []string{abs}
 	if real, err := filepath.EvalSymlinks(abs); err == nil && real != abs {
 		roots = append(roots, real)
 	}
-	return RepoGuard{roots: roots}
+	return roots
 }
 
-// Contains reports whether path is the repository root or lies under it.
+// Contains reports whether path is one of the guarded roots or lies under one.
 // A relative path is taken relative to the current directory.
 func (g RepoGuard) Contains(path string) bool {
 	abs, err := filepath.Abs(path)
