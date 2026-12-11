@@ -461,11 +461,7 @@ func dirtyTracked(src string) (bool, error) {
 }
 
 func gitOut(src string, args ...string) (string, error) {
-	res, err := filelistGitRunner.Run(context.Background(), "git", args, execguard.Options{
-		Dir:          src,
-		IsolatedHome: true,
-		ExtraEnv:     execguard.GitIsolatedEnv(),
-	})
+	res, err := filelistGitRunner.RunGit(context.Background(), src, args, execguard.Options{})
 	if err != nil {
 		return "", fmt.Errorf("git %s: %v", strings.Join(args, " "), err)
 	}

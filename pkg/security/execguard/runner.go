@@ -17,6 +17,8 @@ const (
 	DefaultTimeout = 60 * time.Second
 	// DefaultMaxOutputBytes is the default per-stream capture cap (16 MiB).
 	DefaultMaxOutputBytes int64 = 16 * 1024 * 1024
+
+	isolatedHomePattern = "execguard-home-*"
 )
 
 var baselineAllowedEnvKeys = []string{
@@ -88,30 +90,20 @@ func (r *Runner) Run(ctx context.Context, binary string, args []string, opts Opt
 
 	maxBytes := r.effectiveMaxOutputBytes(opts.MaxOutputBytes)
 
-	envMap := r.buildBaseEnv()
-	for k, v := range opts.ExtraEnv {
-		if k == "" {
-			continue
-		}
-		envMap[k] = v
-	}
-
+	homeDir := ""
 	if opts.IsolatedHome {
-		homeDir, err := os.MkdirTemp("", "execguard-home-*")
+		dir, cleanup, err := MakeIsolatedHome()
 		if err != nil {
-			return Result{ExitCode: -1}, fmt.Errorf("execguard: create isolated home: %w", err)
+			return Result{ExitCode: -1}, err
 		}
-		defer func() {
-			_ = os.RemoveAll(homeDir)
-		}()
-		envMap["HOME"] = homeDir
-		envMap["XDG_CONFIG_HOME"] = homeDir
+		defer cleanup()
+		homeDir = dir
 	}
 
 	cmd := exec.CommandContext(runCtx, binary, args...)
 	cmd.Dir = opts.Dir
 	cmd.Stdin = opts.Stdin
-	cmd.Env = flattenEnv(envMap)
+	cmd.Env = r.Environ(opts.ExtraEnv, homeDir)
 	configureProcessGroup(cmd)
 	cmd.Cancel = func() error {
 		return killProcessGroup(cmd)
@@ -167,6 +159,37 @@ func (r *Runner) effectiveMaxOutputBytes(override int64) int64 {
 	return DefaultMaxOutputBytes
 }
 
+// MakeIsolatedHome creates an empty, private directory to use as HOME and
+// XDG_CONFIG_HOME for one subprocess. The caller must call cleanup after the
+// subprocess has exited.
+func MakeIsolatedHome() (dir string, cleanup func(), err error) {
+	dir, err = os.MkdirTemp("", isolatedHomePattern)
+	if err != nil {
+		return "", nil, fmt.Errorf("execguard: create isolated home: %w", err)
+	}
+	return dir, func() { _ = os.RemoveAll(dir) }, nil
+}
+
+// Environ returns the subprocess environment Run would use: the allowlisted
+// keys of the current process, then overrides, then HOME and XDG_CONFIG_HOME
+// set to home when home is not empty. It is for callers that manage their own
+// process lifecycle but must apply the same environment policy. Entries are
+// sorted by key.
+func (r *Runner) Environ(overrides map[string]string, home string) []string {
+	envMap := r.buildBaseEnv()
+	for k, v := range overrides {
+		if k == "" {
+			continue
+		}
+		envMap[k] = v
+	}
+	if home != "" {
+		envMap["HOME"] = home
+		envMap["XDG_CONFIG_HOME"] = home
+	}
+	return flattenEnv(envMap)
+}
+
 func (r *Runner) buildBaseEnv() map[string]string {
 	keys := baselineAllowedEnvKeys
 	if r != nil && r.AllowedEnvKeys != nil {
@@ -196,24 +219,6 @@ func flattenEnv(envMap map[string]string) []string {
 		env = append(env, k+"="+envMap[k])
 	}
 	return env
-}
-
-// GitIsolatedEnv returns environment overrides that disable global/system git
-// configs, terminal prompts, LFS smudge filters, and malicious repo-local hooks
-// or fsmonitor commands.
-func GitIsolatedEnv() map[string]string {
-	return map[string]string{
-		"GIT_CONFIG_NOSYSTEM": "1",
-		"GIT_CONFIG_GLOBAL":   os.DevNull,
-		"GIT_TERMINAL_PROMPT": "0",
-		"GIT_LFS_SKIP_SMUDGE": "1",
-		"GIT_ATTR_NOSYSTEM":   "1",
-		"GIT_CONFIG_COUNT":    "2",
-		"GIT_CONFIG_KEY_0":    "core.fsmonitor",
-		"GIT_CONFIG_VALUE_0":  "false",
-		"GIT_CONFIG_KEY_1":    "core.hooksPath",
-		"GIT_CONFIG_VALUE_1":  os.DevNull,
-	}
 }
 
 // GoIsolatedEnv returns environment overrides that neutralize inherited Go flags

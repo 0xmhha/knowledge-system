@@ -23,11 +23,7 @@ var gitRunner = &execguard.Runner{
 }
 
 func runGit(ctx context.Context, repoRoot string, args ...string) (execguard.Result, error) {
-	fullArgs := append([]string{"-C", repoRoot}, args...)
-	res, err := gitRunner.Run(ctx, "git", fullArgs, execguard.Options{
-		IsolatedHome: true,
-		ExtraEnv:     execguard.GitIsolatedEnv(),
-	})
+	res, err := gitRunner.RunGit(ctx, repoRoot, args, execguard.Options{})
 	if err != nil {
 		return res, err
 	}

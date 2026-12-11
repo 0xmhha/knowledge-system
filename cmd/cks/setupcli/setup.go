@@ -130,11 +130,7 @@ func gitOutput(dir string, args ...string) (string, error) {
 var setupGitRunner = execguard.NewRunner()
 
 func gitOutputContext(ctx context.Context, dir string, args ...string) (string, error) {
-	res, err := setupGitRunner.Run(ctx, "git", args, execguard.Options{
-		Dir:          dir,
-		IsolatedHome: true,
-		ExtraEnv:     execguard.GitIsolatedEnv(),
-	})
+	res, err := setupGitRunner.RunGit(ctx, dir, args, execguard.Options{})
 	if err != nil {
 		return "", fmt.Errorf("git %s: %v", strings.Join(args, " "), err)
 	}

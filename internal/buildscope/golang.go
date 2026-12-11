@@ -161,7 +161,9 @@ func ExtractGo(ctx context.Context, cfg GoConfig) (*Scope, error) {
 	seenFile := map[string]bool{}
 	var stderrLines []string
 	list := func(deps bool, patterns []string, set string) error {
-		args := []string{"list", "-e", "-json"}
+		// -buildvcs=false: VCS stamping makes go run `git status` in the
+		// untrusted root, which executes its repo-local fsmonitor command.
+		args := []string{"list", "-e", "-json", "-buildvcs=false"}
 		if deps {
 			args = append(args, "-deps")
 		}

@@ -352,7 +352,7 @@ func ReadSourceFileNoFollow(rootPath, rel string, maxBytes int64) ([]byte, error
 }
 
 func captureHeadContext(ctx context.Context, root string) (string, error) {
-	cmd := setupCommandContext(ctx, "git", "-C", root, "rev-parse", "HEAD")
+	cmd := setupGitCommandContext(ctx, root, []string{"rev-parse", "HEAD"})
 	buf, err := cmd.Output()
 	return strings.TrimSpace(string(buf)), err
 }
@@ -388,9 +388,10 @@ func captureModeEntriesContext(ctx context.Context, root, mode string, maxFiles 
 		paths, err := capturePathsContext(ctx, root, maxFiles)
 		return paths, nil, err
 	}
-	cmd := setupCommandContext(ctx, "git", "-C", root, "ls-files", "-z", "--cached", "--stage")
+	cmd := setupGitCommandContext(ctx, root, []string{"ls-files", "-z", "--cached", "--stage"})
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
+		cmd.release()
 		return nil, nil, err
 	}
 	if err := cmd.Start(); err != nil {
@@ -541,20 +542,25 @@ func (c CapturedSource) MaterializeBuildTreeContext(ctx context.Context, path st
 			if head, err := captureHeadContext(ctx, c.Root); err != nil || head != c.Identity.SourceCommit {
 				return nil, fmt.Errorf("working-tree base commit changed before materialization: %v", err)
 			}
-			cmd := setupCommandContext(ctx, "git", "-C", c.Root, "worktree", "add", "--detach", path, c.Identity.SourceCommit)
-			if out, err := cmd.CombinedOutput(); err != nil {
+			// Add without a checkout, then check out from inside the new
+			// worktree: its configuration context (includeIf "gitdir:")
+			// can differ from the source root's, and execguard lists the
+			// filter drivers to neutralize in the context that runs them.
+			add := setupGitCommandContext(ctx, c.Root, []string{"worktree", "add", "--no-checkout", "--detach", path, c.Identity.SourceCommit})
+			if out, err := add.CombinedOutput(); err != nil {
 				return nil, fmt.Errorf("create temporary Git worktree: %w: %s", err, out)
 			}
 			cleanup = func() error {
-				res, err := execguard.NewRunner().Run(context.Background(), "git", []string{"-C", c.Root, "worktree", "remove", "--force", path}, execguard.Options{
-					IsolatedHome: true,
-					ExtraEnv:     execguard.GitIsolatedEnv(),
-				})
+				res, err := setupGitRunner.RunGit(context.Background(), c.Root, []string{"worktree", "remove", "--force", path}, execguard.Options{})
 				if err != nil {
 					out := append(append([]byte(nil), res.Stdout...), res.Stderr...)
 					return fmt.Errorf("remove temporary worktree: %w: %s", err, out)
 				}
 				return nil
+			}
+			checkout := setupGitCommandContext(ctx, path, []string{"reset", "--hard", "--quiet"})
+			if out, err := checkout.CombinedOutput(); err != nil {
+				return cleanup, fmt.Errorf("check out temporary Git worktree: %w: %s", err, out)
 			}
 		}
 		if c.Identity.SourceMode == "committed" {
