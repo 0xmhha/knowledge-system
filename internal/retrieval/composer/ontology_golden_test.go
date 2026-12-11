@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
@@ -101,6 +103,22 @@ func goldenOntologyPack(symFee, symHealth string) *ontology.Pack {
 	return pack
 }
 
+// scoreScale sets the precision of match scores in a digest: twelve decimal
+// places. The fused locate score can differ in its last bit between arm64,
+// where the compiler fuses multiply-add, and amd64 (0.91 against
+// 0.9100000000000001). Rounding keeps the ranking signal and drops that bit,
+// so one digest holds on every architecture.
+const scoreScale = 1e12
+
+// stableMatches returns a copy of ms with each score rounded to scoreScale.
+func stableMatches(ms []composer.LocateMatch) []composer.LocateMatch {
+	out := slices.Clone(ms)
+	for i := range out {
+		out[i].Score = math.Round(out[i].Score*scoreScale) / scoreScale
+	}
+	return out
+}
+
 func digestOf(t *testing.T, parts ...any) string {
 	t.Helper()
 	h := sha256.New()
@@ -124,7 +142,10 @@ func digestOf(t *testing.T, parts ...any) string {
 // ontology hits the composer produced before anchor ranking moved into
 // pkg/ontology.RankAnchors. A digest change means the MCP wire output changed;
 // re-record the digests only when that ranking change is intentional, because
-// the cks-vs-grep benchmark compares these bytes.
+// the cks-vs-grep benchmark compares these bytes. Match scores are hashed
+// after stableMatches; three locate digests were re-recorded when that
+// rounding was added, from the same output that matched the earlier
+// unrounded digests.
 func TestComposer_OntologyGoldenBytes(t *testing.T) {
 	ctx := context.Background()
 	st, br, symFee, symHealth := setupOntologyComposerFixture(t)
@@ -147,10 +168,10 @@ func TestComposer_OntologyGoldenBytes(t *testing.T) {
 		{name: "context_en_fee", tool: "context", query: "transaction fee validation", digest: "38cdb54e0fcd1be2747442ff88118a530eeb97854389700648360661bf83588e"},
 		{name: "context_ko_health", tool: "context", query: "헬스 체크 응답 처리", digest: "b95667df12e7b4d06e79c9dbecc903d55fa235da572acda3d508d2007d407da3"},
 		{name: "context_unverified", tool: "context", query: "미검증 헬스체크", digest: "b95667df12e7b4d06e79c9dbecc903d55fa235da572acda3d508d2007d407da3"},
-		{name: "locate_ko_fee", tool: "locate", query: "트랜잭션 수수료 검증", digest: "8dd36c6a58fa6035c31be950ef4de01a1402ed24a54711b33cf4c3bf55b7232e"},
-		{name: "locate_en_fee_floor", tool: "locate", query: "where is the fee floor", digest: "e27bd78f3911ad57e910869d53e53220f5583fb1d44adc3691dbd5ab02df9e82"},
+		{name: "locate_ko_fee", tool: "locate", query: "트랜잭션 수수료 검증", digest: "87747c672f6b900b34f8c743e7bef79446b7573586aad9c1db33c5ecfdb90f8f"},
+		{name: "locate_en_fee_floor", tool: "locate", query: "where is the fee floor", digest: "64af70bd6d8ecfdbf27e564c84a9ecc827836788dc80d6e113bdabf09de5c995"},
 		{name: "locate_health_probe", tool: "locate", query: "health probe", digest: "1645eae2097ae62436db34eb3455f1c305ff02932aa993ef869f61555110af62"},
-		{name: "locate_fts_fee", tool: "locate", query: "transaction fee validation", kind: "fts", digest: "4038649d8375aa6cea35b57569437652b51a87deade47a1333c813c49b3b2aa2"},
+		{name: "locate_fts_fee", tool: "locate", query: "transaction fee validation", kind: "fts", digest: "35bdd3b203ec195d782bbe55e20b99024f41746dfb6c77d76b7532eeaf6bca07"},
 		{name: "locate_exact_identifier", tool: "locate", query: "ValidateTxFee", kind: "exact", digest: "3d794be5a9ab09c2f73a119035c0ad2ace72e403c5b382b315bd54211f2b165b"},
 	}
 	for _, tc := range cases {
@@ -168,7 +189,7 @@ func TestComposer_OntologyGoldenBytes(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Locate: %v", err)
 				}
-				got = digestOf(t, res.CKX1, res.Matches, res.OntologyHits)
+				got = digestOf(t, res.CKX1, stableMatches(res.Matches), res.OntologyHits)
 			}
 			if got != tc.digest {
 				t.Fatalf("digest = %s, want %s", got, tc.digest)

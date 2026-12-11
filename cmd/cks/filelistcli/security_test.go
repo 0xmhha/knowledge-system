@@ -109,6 +109,7 @@ func TestRun_IgnoresRepositoryGo(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := append([]string{".", f.Repo}, tc.tail...)
+			path = append(path, gitOnlyDir(t))
 			path = append(path, pathWithout(t, "go")...)
 			t.Setenv("PATH", strings.Join(path, string(os.PathListSeparator)))
 
@@ -131,8 +132,30 @@ func TestRun_IgnoresRepositoryGo(t *testing.T) {
 	}
 }
 
+// gitOnlyDir returns a directory that holds only a link to the git found on
+// PATH. pathWithout(t, "go") drops every directory that also holds go, such
+// as GOROOT/bin that go test puts first on PATH, or /usr/bin on hosts where go
+// and git share it; this directory keeps git reachable in that case.
+func gitOnlyDir(t *testing.T) string {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not available")
+	}
+	realGit, err = filepath.Abs(realGit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(realGit, filepath.Join(dir, "git")); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // pathWithout returns the PATH entries that hold no executable named name,
-// so a test controls where name is found while git stays reachable.
+// so a test controls where name is found. Pair it with gitOnlyDir when git
+// must stay reachable.
 func pathWithout(t *testing.T, name string) []string {
 	t.Helper()
 	var kept []string
