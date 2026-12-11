@@ -457,7 +457,10 @@ func TestResolver_KnowledgeSystemRepoEmpiric(t *testing.T) {
 		t.Skipf("knowledge-system repo layout not present at %s: %v", repoRoot, err)
 	}
 
-	reg := v2build.NewRegistry(repoRoot)
+	reg, err := v2build.NewRegistry(repoRoot, v2build.RegistryOptions{})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
 	defer func() { _ = reg.Close() }()
 	resolver := pkgscope.NewResolver(reg)
 	sc, err := resolver.Resolve(context.Background(), repoRoot, pkgscope.ResolveOptions{})

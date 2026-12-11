@@ -811,7 +811,10 @@ func TestTS12_SharedToolchainPoolBoundingAndZeroOrphans(t *testing.T) {
 	})
 	defer func() { _ = pool.Close() }()
 
-	reg := v2build.NewRegistryWithPool(root, pool)
+	reg, err := v2build.NewRegistry(root, v2build.RegistryOptions{LSP: lspbridge.ModeOn, Pool: pool})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

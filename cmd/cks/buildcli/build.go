@@ -11,11 +11,28 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/lspbridge"
 )
+
+// LSPFlagName is the flag shared by `build` and `reindex` that opts in to
+// language-server enrichment.
+const LSPFlagName = "lsp"
+
+const lspFlagUsage = "language-server enrichment `mode`: off starts no language server; " +
+	"on starts installed servers (rust-analyzer, jdtls, clangd, tsgo or typescript-language-server, pyright) " +
+	"in an isolated environment with build scripts, project imports and plugins turned off"
+
+// RegisterLSPFlag defines --lsp on flags, storing the parsed mode in target.
+// The default is lspbridge.ModeOff, so no language server runs unless the
+// caller passes --lsp=on.
+func RegisterLSPFlag(flags *pflag.FlagSet, target *lspbridge.Mode) {
+	flags.TextVar(target, LSPFlagName, lspbridge.ModeOff, lspFlagUsage)
+}
 
 type buildOptions struct {
 	mode          string
@@ -34,6 +51,7 @@ type buildOptions struct {
 	force         bool
 	incremental   bool
 	jsonOut       bool
+	lsp           lspbridge.Mode
 }
 
 // NewCmd builds the `cks build` command with default hybrid mode (`cks`).
@@ -67,7 +85,12 @@ func NewCmdWithDefaultMode(defaultMode cks.EngineMode) *cobra.Command {
 
 By default, cks build performs a cold rebuild (--force=true). Pass --incremental
 to preserve existing decisions and update changed files in place. When using
---mode=ckv --from-graph, the existing Graph-DB is never wiped (--force is disabled).`,
+--mode=ckv --from-graph, the existing Graph-DB is never wiped (--force is disabled).
+
+No language server is started by default (--lsp=off): every language is indexed
+from its parser (Tier-A/AST) output. --lsp=on adds language-server enrichment
+from installed servers, launched with a private HOME, no inherited secrets and
+settings that turn off build scripts, project imports and plugins.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runBuild(cmd, normDefault, opts)
@@ -90,6 +113,7 @@ to preserve existing decisions and update changed files in place. When using
 	cmd.Flags().BoolVar(&opts.force, "force", true, "force a cold rebuild from scratch (disabled automatically for --incremental or --mode=ckv --from-graph)")
 	cmd.Flags().BoolVar(&opts.incremental, "incremental", false, "run incremental graph and knowledge sync when target DB already exists (implies --force=false)")
 	cmd.Flags().BoolVar(&opts.jsonOut, "json", false, "emit structured JSON build summary to stdout")
+	RegisterLSPFlag(cmd.Flags(), &opts.lsp)
 	return cmd
 }
 
@@ -135,6 +159,7 @@ func runBuild(cmd *cobra.Command, defaultMode cks.EngineMode, opts buildOptions)
 		EmbedderExplicit: cmd.Flags().Changed("embedder"),
 		EmbedModelSet:    cmd.Flags().Changed("embed-model"),
 		EmbedDimSet:      cmd.Flags().Changed("embed-dim"),
+		LSP:              opts.lsp,
 	})
 	if err != nil {
 		return err

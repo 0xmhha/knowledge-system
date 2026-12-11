@@ -9,9 +9,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/0xmhha/knowledge-system/cmd/cks/buildcli"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/lspbridge"
 )
 
 // NewCmd builds the `cks reindex` command with default hybrid mode (`cks`).
@@ -38,6 +40,7 @@ func NewCmdWithDefaultMode(defaultMode cks.EngineMode) *cobra.Command {
 		maxGitCommits int
 		force         bool
 		jsonOut       bool
+		lspMode       lspbridge.Mode
 	)
 	modeFlag = normDefault.String()
 
@@ -54,7 +57,12 @@ When graph_v2.db already exists (and --force is not set):
      decisions as suspect_drift without deleting pending_decisions,
      decision:* chunks, or decision_audit_log.
   4. When --embedder=auto (default), reuses the existing database's stored
-     embedding model and dimension automatically.`,
+     embedding model and dimension automatically.
+
+No language server is started by default (--lsp=off). --lsp=on adds
+language-server enrichment from installed servers, launched with a private
+HOME, no inherited secrets and settings that turn off build scripts, project
+imports and plugins.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !v2 {
@@ -98,6 +106,7 @@ When graph_v2.db already exists (and --force is not set):
 				EmbedderExplicit: cmd.Flags().Changed("embedder"),
 				EmbedModelSet:    cmd.Flags().Changed("embed-model"),
 				EmbedDimSet:      cmd.Flags().Changed("embed-dim"),
+				LSP:              lspMode,
 			})
 			if err != nil {
 				return err
@@ -150,6 +159,7 @@ When graph_v2.db already exists (and --force is not set):
 	cmd.Flags().IntVar(&maxGitCommits, "max-git-commits", 200, "maximum recent git commits to check for incremental history ingestion")
 	cmd.Flags().BoolVar(&force, "force", false, "force a cold rebuild from scratch (recreates graph_v2.db and clears pending/approved decisions)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit structured JSON reindex summary to stdout")
+	buildcli.RegisterLSPFlag(cmd.Flags(), &lspMode)
 	_ = cmd.MarkFlagRequired("src")
 	return cmd
 }

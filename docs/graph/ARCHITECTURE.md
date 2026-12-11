@@ -10,6 +10,22 @@ Structural, semantic, execution, concurrency, distributed and temporal relations
 
 SQLite is the default store. The PostgreSQL integration is opt-in; supported selection and connection arguments come from `ckg build --help`. Graph builds are deterministic and do not call an LLM. Optional native/parser coverage and unresolved dynamic calls must not be interpreted as complete whole-program semantics.
 
+### Language-server enrichment (`--lsp`)
+
+`cks build` and `cks reindex` (and the `ckg`/`ckv` wrappers of both) start no language server by default (`--lsp=off`). Python, Rust, Java, C/C++ and TypeScript/JavaScript then keep their tree-sitter and scope results, and edges carry the provenance tier those produced. The SDK (`pkg/cks`) uses the same default.
+
+`--lsp=on` starts the installed servers (`rust-analyzer`, `jdtls`, `clangd`, `tsgo` or `typescript-language-server`, `pyright-langserver` or `basedpyright-langserver`) to raise edge precision. A language server can run code from the repository it opens, so the opt-in path launches each server this way:
+
+- The binary must resolve outside the repository; empty, relative and in-repository `PATH` entries are dropped.
+- The environment is rebuilt from an allowlist, so tokens and cloud credentials in the caller's environment are not passed on. `HOME`, the XDG directories and `TMPDIR` point to a private per-session directory, and the working directory is that directory, not the repository. The directory and the server's process group are removed when the session closes.
+- `rust-analyzer` gets `cargo.buildScripts.enable=false`, `procMacro.enable=false` and `checkOnSave=false`, with `RUSTC_WRAPPER`/`RUSTC_WORKSPACE_WRAPPER` cleared, `RUSTC` set to `rustc` so a `build.rustc` in the repository's `.cargo/config.toml` is ignored, and Cargo offline.
+- `jdtls` gets Gradle and Maven import, the Gradle wrapper, annotation processing and autobuild turned off, and a `-data` workspace in the session directory.
+- `clangd` runs with `--enable-config=false`, `--clang-tidy=false` and `--background-index=false`; any `--query-driver` is removed.
+- `typescript-language-server` is pointed at the TypeScript installed next to it (never the repository's `node_modules`), with typings acquisition off and no plugins. `tsgo` gets automatic type acquisition turned off.
+- `pyright` has no setting that stops it from running the interpreter it finds, so the environment sets `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`. `pylsp` is not launched because it loads third-party plugins.
+
+Turn it on only for repositories you trust: the settings above narrow what a server runs, but a server is still a large program reading untrusted input.
+
 ## Public surfaces
 
 - `ckg build`: build or update a deterministic Graph-DB (`cks build --mode=ckg`).

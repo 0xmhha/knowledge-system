@@ -182,6 +182,13 @@ bin/cks reindex --v2 --src "$CKS_CODE_ROOT" --db "$DATASET/graph_v2.db"
 bin/cks mcp --engine v2 --dataset "$DATASET" --embedder auto
 ```
 
+`cks build` and `cks reindex` start no language server by default
+(`--lsp=off`). `--lsp=on` uses installed servers (rust-analyzer, jdtls,
+clangd, tsgo or typescript-language-server, pyright) for more precise
+edges, launched in an isolated environment with build scripts, project
+imports and plugins turned off. Use it only on repositories you trust; see
+[graph architecture](docs/graph/ARCHITECTURE.md#language-server-enrichment---lsp).
+
 ## Development
 
 ```sh

@@ -25,23 +25,9 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
-	ccfe "github.com/0xmhha/knowledge-system/pkg/frontend/cc"
-	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
-	javafe "github.com/0xmhha/knowledge-system/pkg/frontend/java"
-	"github.com/0xmhha/knowledge-system/pkg/frontend/linkers"
-	pyfe "github.com/0xmhha/knowledge-system/pkg/frontend/python"
-	rsfe "github.com/0xmhha/knowledge-system/pkg/frontend/rust"
-	"github.com/0xmhha/knowledge-system/pkg/frontend/toolchain"
-	"github.com/0xmhha/knowledge-system/pkg/frontend/treesitter"
-	tsfe "github.com/0xmhha/knowledge-system/pkg/frontend/typescript"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/lspbridge"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
-	ccscope "github.com/0xmhha/knowledge-system/pkg/scope/cc"
-	goscope "github.com/0xmhha/knowledge-system/pkg/scope/golang"
-	javascope "github.com/0xmhha/knowledge-system/pkg/scope/java"
-	pyscope "github.com/0xmhha/knowledge-system/pkg/scope/python"
-	rsscope "github.com/0xmhha/knowledge-system/pkg/scope/rust"
-	tsscope "github.com/0xmhha/knowledge-system/pkg/scope/typescript"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	v2sqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
@@ -86,6 +72,11 @@ type Options struct {
 	EmbedderExplicit bool
 	EmbedModelSet    bool
 	EmbedDimSet      bool
+
+	// LSP selects whether LSP-capable frontends may launch installed
+	// language servers during the build. The zero value, lspbridge.ModeOff,
+	// launches none; see RegistryOptions.LSP.
+	LSP lspbridge.Mode
 }
 
 // Result summarizes a completed CKS v2 build or incremental reindex.
@@ -167,7 +158,10 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return runVectorOnly(ctx, start, dbPath, absSrc, opts)
 	}
 
-	reg := NewRegistry(absSrc)
+	reg, err := NewRegistry(absSrc, RegistryOptions{LSP: opts.LSP})
+	if err != nil {
+		return nil, err
+	}
 	defer func() { _ = reg.Close() }()
 
 	var scope spi.BuildScope
@@ -545,74 +539,6 @@ func NewEmbedder(backend, modelName string, dim int, ollamaURL string) (vector.E
 	default:
 		return nil, nil, fmt.Errorf("unsupported embedder %q (expected hash or ollama)", backend)
 	}
-}
-
-type closerFunc func() error
-
-func (f closerFunc) Close() error { return f() }
-
-// NewRegistry registers all available v2 language frontends, on-demand
-// analyzers, scope extractors, and cross-language linkers into a fresh SPI Registry
-// backed by a shared process-wide bounded ToolchainPool. Callers must invoke reg.Close().
-func NewRegistry(root string) *spi.Registry {
-	pool := toolchain.NewPool(toolchain.Options{
-		MaxSessions: toolchain.DefaultMaxSessions,
-		IdleTTL:     toolchain.DefaultIdleTTL,
-	})
-	return NewRegistryWithPool(root, pool)
-}
-
-// NewRegistryWithPool registers all available v2 language frontends, on-demand
-// analyzers, scope extractors, and cross-language linkers into a fresh SPI Registry
-// sharing pool across all LSP-capable frontends. Callers must invoke reg.Close().
-func NewRegistryWithPool(root string, pool *toolchain.Pool) *spi.Registry {
-	reg := spi.NewRegistry()
-	if pool == nil {
-		pool = toolchain.NewPool(toolchain.Options{
-			MaxSessions: toolchain.DefaultMaxSessions,
-			IdleTTL:     toolchain.DefaultIdleTTL,
-		})
-	}
-	reg.RegisterCloser(pool)
-
-	tsPool := treesitter.NewPool(treesitter.DefaultPoolOptions())
-	reg.RegisterCloser(closerFunc(func() error {
-		tsPool.Close()
-		return nil
-	}))
-
-	reg.RegisterScopeExtractor(goscope.NewExtractor())
-	reg.RegisterScopeExtractor(tsscope.NewExtractor())
-	reg.RegisterScopeExtractor(pyscope.NewExtractor())
-	reg.RegisterScopeExtractor(rsscope.NewExtractor())
-	reg.RegisterScopeExtractor(javascope.NewExtractor())
-	reg.RegisterScopeExtractor(ccscope.NewExtractor())
-
-	router := pool.Router()
-	frontends := []spi.LanguageFrontend{
-		gofe.NewFrontend(),
-		tsfe.NewFrontend(tsfe.WithLSPRouter(router), tsfe.WithPool(tsPool)),
-		tsfe.NewJSFrontend(tsfe.WithLSPRouter(router), tsfe.WithPool(tsPool)),
-		pyfe.NewFrontend(pyfe.WithLSPRouter(router)),
-		rsfe.NewFrontend(rsfe.WithLSPRouter(router)),
-		javafe.NewFrontend(javafe.WithLSPRouter(router)),
-		ccfe.NewCFrontend(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(true)),
-		ccfe.NewCPPFrontend(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(true)),
-		linkers.NewProtoFrontend(),
-		linkers.NewSolidityFrontend(),
-	}
-	for _, fe := range frontends {
-		reg.RegisterFrontend(fe)
-		if oda, ok := fe.(spi.OnDemandAnalyzer); ok {
-			reg.RegisterAnalyzer(oda)
-		}
-	}
-
-	reg.RegisterLinker(linkers.NewProtoGRPCLinker())
-	reg.RegisterLinker(linkers.NewSolidityABILinker())
-	reg.RegisterLinker(linkers.NewCGoFFILinker(linkers.WithCGoWorkspaceRoot(root)))
-
-	return reg
 }
 
 // WalkBuildScope discovers supported source files under absSrc matching langs.
