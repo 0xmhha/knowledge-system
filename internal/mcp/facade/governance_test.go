@@ -10,15 +10,15 @@ import (
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	server "github.com/mark3labs/mcp-go/server"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	"github.com/0xmhha/knowledge-system/internal/mcp/facade"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
-	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	pkggraph "github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
 
 func buildGovernanceFacadeServer(t *testing.T) (*server.MCPServer, *composer.Engine, *knowledge.GovernanceEngine, *sqlite.Store) {
@@ -93,7 +93,7 @@ func (p *TxPool) ResetAll() {
 	if err := st.InsertEdges(edges); err != nil {
 		t.Fatalf("InsertEdges: %v", err)
 	}
-	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+	if err := st.InsertReachEntries(pkggraph.ComputeReachIndex(vg, syms, edges, pkggraph.DefaultReachOptions())); err != nil {
 		t.Fatalf("InsertReachEntries: %v", err)
 	}
 	if err := st.RebuildSymbolFTS(vg); err != nil {

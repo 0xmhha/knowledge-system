@@ -6,11 +6,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/governance"
-	pkgsqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 var (
@@ -188,7 +187,7 @@ func (g *GovernanceEngine) PrepareCommitRationale(ctx context.Context, symbolIDs
 // insertHashedAuditLog appends one hash-chained audit row inside tx for
 // callers that batch audit rows with their own writes (drift detection).
 func insertHashedAuditLog(tx *sql.Tx, decisionID, action, actor, reason, contentSHA256 string, atUnix int64) error {
-	return pkgsqlite.AppendAuditLogTx(tx, decisionID, action, actor, reason, contentSHA256, atUnix)
+	return sqlite.AppendAuditLogTx(tx, decisionID, action, actor, reason, contentSHA256, atUnix)
 }
 
 func dedupJoinedTokens(tokens []string) string {
