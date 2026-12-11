@@ -114,6 +114,29 @@ func TestRunGit_RedTeamRepositoryCommandVectors(t *testing.T) {
 			run:     resetRestores(r),
 		},
 		{
+			// git accepts [filter ""], and an empty filter= attribute selects it.
+			name: "clean filter with an empty driver name on status",
+			build: historyWithConfig("*.txt filter=\n", func(f *execguardtest.Fixture) string {
+				return "[filter \"\"]\n\tclean = " + f.Passthrough("emptyclean")
+			}),
+			prepare: func(_ *testing.T, f *execguardtest.Fixture, dir string) { f.StatDirty(filepath.Join(dir, "a.txt")) },
+			control: []string{"status", "--porcelain"},
+			fires:   []string{"emptyclean"},
+			run: func(t *testing.T, f *execguardtest.Fixture, dir string) {
+				requireEqual(t, "status", runGit(t, dir, "status", "--porcelain"), "")
+			},
+		},
+		{
+			name: "smudge filter with an empty driver name on checkout",
+			build: historyWithConfig("*.txt filter=\n", func(f *execguardtest.Fixture) string {
+				return "[filter \"\"]\n\tsmudge = " + f.Passthrough("emptysmudge") + "\n\trequired = true"
+			}),
+			prepare: removeFile("a.txt"),
+			control: []string{"reset", "--hard"},
+			fires:   []string{"emptysmudge"},
+			run:     resetRestores(r),
+		},
+		{
 			name: "clean filter on status",
 			build: historyWithConfig("*.txt filter=evil\n", func(f *execguardtest.Fixture) string {
 				return "[filter \"evil\"]\n\tclean = " + f.Passthrough("clean")

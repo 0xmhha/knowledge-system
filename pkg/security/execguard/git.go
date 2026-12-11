@@ -299,7 +299,10 @@ func (r *Runner) repoFilterDrivers(ctx context.Context, repoDir string) ([]strin
 
 // parseFilterDriverNames reads `git config -z --name-only` output. Keys are
 // canonical: the section and variable are lower-case and the subsection,
-// which is the driver name, keeps its bytes and may contain dots.
+// which is the driver name, keeps its bytes and may contain dots. The name
+// may also be empty: git accepts [filter ""] (key filter..clean), and an
+// empty filter= attribute selects it. Only a key without a subsection is
+// not a driver.
 func parseFilterDriverNames(out []byte) ([]string, error) {
 	seen := make(map[string]struct{})
 	for _, record := range bytes.Split(out, []byte{0}) {
@@ -308,7 +311,7 @@ func parseFilterDriverNames(out []byte) ([]string, error) {
 			continue
 		}
 		dot := strings.LastIndexByte(rest, '.')
-		if dot <= 0 {
+		if dot < 0 {
 			continue
 		}
 		seen[rest[:dot]] = struct{}{}

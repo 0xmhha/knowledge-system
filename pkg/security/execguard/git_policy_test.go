@@ -147,6 +147,7 @@ func TestParseFilterDriverNames(t *testing.T) {
 		{name: "dedupe and sort", out: "filter.b.smudge\x00filter.a.clean\x00filter.b.process\x00", want: []string{"a", "b"}},
 		{name: "dotted and spaced names keep their bytes", out: "filter.Evil.V2 x.smudge\x00", want: []string{"Evil.V2 x"}},
 		{name: "no subsection is not a driver", out: "filter.smudge\x00", want: []string{}},
+		{name: "empty driver name is a driver", out: "filter..clean\x00filter..smudge\x00filter.a.clean\x00", want: []string{"", "a"}},
 		{name: "other sections ignored", out: "diff.x.textconv\x00core.fsmonitor\x00", want: []string{}},
 	}
 	for _, tc := range cases {
