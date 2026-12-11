@@ -8,12 +8,12 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/core/verify"
-	pyfe "github.com/0xmhha/knowledge-system/internal/frontends/python"
-	pyscope "github.com/0xmhha/knowledge-system/internal/scope/python"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	pyfe "github.com/0xmhha/knowledge-system/pkg/frontend/python"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	pyscope "github.com/0xmhha/knowledge-system/pkg/scope/python"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func TestComputeC3MRO_DiamondAndClassicOrder(t *testing.T) {

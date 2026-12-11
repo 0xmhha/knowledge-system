@@ -1,6 +1,6 @@
 # Graph architecture
 
-CKG is the graph engine mode in the consolidated knowledge-system module. `cmd/ckg` and `cmd/cks/buildcli` own the CLI, `internal/v2build` / `internal/core` / `internal/frontends` / `internal/storage/sqlite` implement parsing/build/storage, and `pkg/graph` (along with `pkg/spi` and `pkg/store/sqlite`) exposes the contracts consumed by the other layers. Shared lexical ranking is in `pkg/bm25`.
+CKG is the graph engine mode in the consolidated knowledge-system module. `cmd/ckg` and `cmd/cks/buildcli` own the CLI, `internal/v2build` / `internal/core` / `pkg/frontend` / `pkg/store/sqlite` implement parsing/build/storage, and `pkg/graph` (along with `pkg/spi`) exposes the contracts consumed by the other layers. Shared lexical ranking is in `pkg/bm25`.
 
 ## Source to graph
 

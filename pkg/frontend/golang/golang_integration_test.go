@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
-	goscope "github.com/0xmhha/knowledge-system/internal/scope/golang"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	goscope "github.com/0xmhha/knowledge-system/pkg/scope/golang"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func fixtureGoRoot(t *testing.T) string {
@@ -917,7 +917,9 @@ func RunAll(arg ItemID, raw any, ch chan Item, w *Worker) (Item, error) {
 	}
 }
 
-func TestWithPkgAttr(t *testing.T) {
+// TestWithPkgAttr_Unexported exercises the unexported helper directly;
+// TestWithPkgAttr covers the exported WithPkgAttr wrapper.
+func TestWithPkgAttr_Unexported(t *testing.T) {
 	if got := withPkgAttr("", ""); got != "" {
 		t.Fatalf("empty pkgName gave %q, want empty", got)
 	}

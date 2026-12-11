@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )

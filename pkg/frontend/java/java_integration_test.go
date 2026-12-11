@@ -7,12 +7,12 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/core/verify"
-	javafe "github.com/0xmhha/knowledge-system/internal/frontends/java"
-	javascope "github.com/0xmhha/knowledge-system/internal/scope/java"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	javafe "github.com/0xmhha/knowledge-system/pkg/frontend/java"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	javascope "github.com/0xmhha/knowledge-system/pkg/scope/java"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func createJavaFixtureRepo(t *testing.T, root string) {

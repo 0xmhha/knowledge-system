@@ -7,12 +7,12 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/core/verify"
-	rsfe "github.com/0xmhha/knowledge-system/internal/frontends/rust"
-	rsscope "github.com/0xmhha/knowledge-system/internal/scope/rust"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	rsfe "github.com/0xmhha/knowledge-system/pkg/frontend/rust"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	rsscope "github.com/0xmhha/knowledge-system/pkg/scope/rust"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func createRustFixtureRepo(t *testing.T, root string) {

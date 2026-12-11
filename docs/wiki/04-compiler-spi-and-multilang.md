@@ -17,7 +17,7 @@
 
 **Hexagonal Architecture(육각형 아키텍처)** 의 핵심 규칙은 단 하나입니다: **"도메인 코어(그래프 병합·저장·점수·검증)는 절대로 특정 언어 패키지(`golang`, `typescript`, `rust`)를 `import`하지 않는다."**
 
-대신 코어는 `internal/core/spi` ([02 설계서 §3.1](file:///Users/wm-it-25_0220/.gemini/antigravity-cli/brain/3a54f8ed-8668-4fb6-b24b-5b0f108c2330/02-refactoring-architecture-and-schema.md#L120-L183))에 **4개의 순수 Go 인터페이스(SPI: Service Provider Interface)** 만 정의하고, 각 언어 프런트엔드가 이 계약에 맞춰 플러그인처럼 끼워집니다.
+대신 코어는 `pkg/spi` ([02 설계서 §3.1](file:///Users/wm-it-25_0220/.gemini/antigravity-cli/brain/3a54f8ed-8668-4fb6-b24b-5b0f108c2330/02-refactoring-architecture-and-schema.md#L120-L183))에 **4개의 순수 Go 인터페이스(SPI: Service Provider Interface)** 만 정의하고, 각 언어 프런트엔드가 이 계약에 맞춰 플러그인처럼 끼워집니다.
 
 ```mermaid
 flowchart LR

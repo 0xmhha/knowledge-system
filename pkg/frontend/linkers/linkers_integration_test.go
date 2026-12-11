@@ -6,16 +6,16 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
-	ccfe "github.com/0xmhha/knowledge-system/internal/frontends/cc"
-	gofe "github.com/0xmhha/knowledge-system/internal/frontends/golang"
-	"github.com/0xmhha/knowledge-system/internal/frontends/linkers"
-	tsfe "github.com/0xmhha/knowledge-system/internal/frontends/typescript"
-	goscope "github.com/0xmhha/knowledge-system/internal/scope/golang"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	ccfe "github.com/0xmhha/knowledge-system/pkg/frontend/cc"
+	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/linkers"
+	tsfe "github.com/0xmhha/knowledge-system/pkg/frontend/typescript"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	goscope "github.com/0xmhha/knowledge-system/pkg/scope/golang"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func TestProtoGRPCLinker_EndToEndOrchestrator(t *testing.T) {

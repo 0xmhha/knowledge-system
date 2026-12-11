@@ -11,13 +11,13 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/core/verify"
-	ccfe "github.com/0xmhha/knowledge-system/internal/frontends/cc"
-	"github.com/0xmhha/knowledge-system/internal/frontends/lspbridge"
-	ccscope "github.com/0xmhha/knowledge-system/internal/scope/cc"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	ccfe "github.com/0xmhha/knowledge-system/pkg/frontend/cc"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/lspbridge"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	ccscope "github.com/0xmhha/knowledge-system/pkg/scope/cc"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func TestPreparse_OffsetAndLineInvariant(t *testing.T) {

@@ -62,7 +62,7 @@
   - `0deaa8ec` feat(ckg): make Go and Solidity graphs match their source (schema 1.38)
 - 스키마는 커밋된 것이 1.42, 작업 트리가 1.43이다. 1.43은 함수 리터럴 안의 호출을 그 리터럴을 인자로 받는 함수에 잇는 `literal_passed_to` 엣지와 메시지 행의 정렬이고, 검증 중이며 커밋 전이다. 같은 작업 트리에 지역 변수가 든 lock channel을 seed로 받는 수정이 있다(검증됨, 커밋 전).
 - 증분 빌드는 v1에서 없앴다가 v2에서 재도입했다. 과거 v1에서는 모든 빌드가 전체 빌드였고 (v1) ckg watch와 (v1) ckg bench-index는 실행을 거절했다.
-- 동시성 사실은 SSA로 만든다. 그래프에 있는 것: goroutine이 실행하는 코드로 가는 연결, 받기 연산이 실행시키는 코드(`handles`), 송신자가 깨우는 받기 연산(`triggers`), 받은 값의 흐름(`flows_to`), lock으로 쓰는 channel 6개(획득, 해제, 그 아래 접근), 호출을 따라가는 lock 전파(옵션, `propagated` 표시), 언어 공통 계약 (v1 internal/graph/concfacts; v2에서는 `internal/core/model` 및 `internal/analysis/rules`)(사실마다 증명됨 또는 근사와 이유).
+- 동시성 사실은 SSA로 만든다. 그래프에 있는 것: goroutine이 실행하는 코드로 가는 연결, 받기 연산이 실행시키는 코드(`handles`), 송신자가 깨우는 받기 연산(`triggers`), 받은 값의 흐름(`flows_to`), lock으로 쓰는 channel 6개(획득, 해제, 그 아래 접근), 호출을 따라가는 lock 전파(옵션, `propagated` 표시), 언어 공통 계약 (v1 internal/graph/concfacts; v2에서는 `pkg/model` 및 `pkg/analysis/rules`)(사실마다 증명됨 또는 근사와 이유).
 - 새 브랜치 `feat/ckg-execution-flow`에서 실행 순서로 펼쳐 답하는 질의를 만드는 중이다. 별도 worktree에 있고 커밋 전이다.
 - go-stablenet의 실사용 그래프 링크는 옮기지 않았다. 새 그래프(스키마 1.41, 이력 포함)를 옆에 만들어 두었고 벡터 색인은 만들지 않았다. 링크는 사용자가 옮긴다.
 - 검증 기록은 저장소 밖 평가 데이터 폴더의 `runs/20261126-ks-*`, `runs/20261127-ks-*` 아래 `checks/`에 있다. 커밋하지 않는다.

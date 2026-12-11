@@ -6,15 +6,15 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/core/verify"
-	"github.com/0xmhha/knowledge-system/internal/frontends/lspbridge"
-	tsfe "github.com/0xmhha/knowledge-system/internal/frontends/typescript"
-	tsscope "github.com/0xmhha/knowledge-system/internal/scope/typescript"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/lspbridge"
+	tsfe "github.com/0xmhha/knowledge-system/pkg/frontend/typescript"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	tsscope "github.com/0xmhha/knowledge-system/pkg/scope/typescript"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func createTSFixtureRepo(t *testing.T, root string) {
