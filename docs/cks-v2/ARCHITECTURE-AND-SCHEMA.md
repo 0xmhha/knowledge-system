@@ -11,7 +11,7 @@
 | Separate `graph.db` + `vector.db` with 1-way `canonical_id` join | Single pure-Go SQLite v2.5 database (`pkg/store/sqlite/schema_v2.sql`) with bidirectional N:M `chunk_symbol_links` (`defines`, `motivates`, `constrains`, `changes`, `fixes_regression`, `supersedes`, `warns_against`) |
 | Statement-node bloat (~76.8% nodes) & duplicated file blobs | Declaration-only `symbols`, compact integer-packed `stmt_facts`, zstd-compressed `file_blobs` (1 row/file), and 3NF `change_requests` / `symbol_changes` history DAG |
 | Cold-only rebuilds | Dependency-tracked incremental rebuilds (`file_deps` reverse dirty closure + `view_generations` atomic publication) + unified `cks reindex --v2` |
-| High-token `ContentBoth` / verbose JSON MCP payloads | Single-copy `TextContent` with lossless tabular **`CKX1`** wire format (`internal/mcp/wire/ckx1.go`), salience AST elision, and 7-tool compact read-only facade (`<= 3,500 B` tool schema) |
+| High-token `ContentBoth` / verbose JSON MCP payloads | Single-copy `TextContent` with lossless tabular **`CKX1`** wire format (`pkg/wire/ckx1.go`), salience AST elision, and 7-tool compact read-only facade (`<= 3,500 B` tool schema) |
 | ASCII-only BM25 & uncalibrated score fusion | Script-boundary + Korean particle + CJK bi-gram tokenizer (`pkg/bm25`), continuous code-switching `alpha(q)`, reference-anchor calibrated fusion, and Dual-Gate Abstention |
 | Unverified memory/rationale writes | 3-tier approval-gated governance (`pending_decisions` quarantine + 4-gate anti-poisoning + append-only `decision_audit_log` SQLite triggers) |
 
@@ -21,11 +21,11 @@
 
 Engine boundary rules (`scripts/check-boundaries.sh`) enforce strict isolation: `internal/core/*` imports zero language frontends, and `internal/setup` imports zero `internal/{graph,vector,system}` internals.
 
-- **Layer 0 — Build Scope (`internal/scope`)**: Language-native scope extraction (`go list`, `tsc`, `cargo`, `compile_commands.json`, Python, Java).
-- **Tier A — Fast Structural Extraction (`internal/frontends/treesitter`)**: Tree-sitter CST extraction producing declarations, direct calls, imports, `file_blobs`, and 3-byte `file_trigrams` across Go, TypeScript, Python, Rust, C, C++, Java, Solidity, and Proto.
+- **Layer 0 — Build Scope (`pkg/scope`)**: Language-native scope extraction (`go list`, `tsc`, `cargo`, `compile_commands.json`, Python, Java).
+- **Tier A — Fast Structural Extraction (`pkg/frontend/treesitter`)**: Tree-sitter CST extraction producing declarations, direct calls, imports, `file_blobs`, and 3-byte `file_trigrams` across Go, TypeScript, Python, Rust, C, C++, Java, Solidity, and Proto.
 - **Tier B — Compiler/LSP/SCIP Semantic Enrichment**:
-  - In-process Go compiler frontend (`internal/frontends/golang`: `go/packages`, `go/types`, SSA/VTA dynamic dispatch, concurrency facts).
-  - External SCIP and LSP bridges (`internal/frontends/scipbridge`, `internal/frontends/lspbridge`) plus cross-language linkers (`internal/frontends/linkers`).
+  - In-process Go compiler frontend (`pkg/frontend/golang`: `go/packages`, `go/types`, SSA/VTA dynamic dispatch, concurrency facts).
+  - External SCIP and LSP bridges (`pkg/frontend/scipbridge`, `pkg/frontend/lspbridge`) plus cross-language linkers (`pkg/frontend/linkers`).
 - **Incremental Orchestrator & Verifier (`internal/core/merge`, `internal/core/verify`)**: Computes reverse `file_deps` dirty closure, writes into a new `view_gen`, and guarantees `CompareCold` equivalence (`TotalDiff == 0`).
 
 ### Canonical `SymbolID` v2 Grammar
@@ -51,7 +51,7 @@ local_disamb = file_rel ":" decl_ordinal_or_rel_line ;
 | `file_blobs`, `file_deps`, `file_trigrams` | Zstd-framed source storage (1 row/file), line offset tables, dependency graph, and roaring-bitmap 3-byte trigram index |
 | `symbols`, `edges`, `stmt_facts`, `unresolved_refs` | Declaration symbols with covering indexes, typed edges with provenance tiers, compact statement facts, and explicit unknown tracking |
 | `reach_index`, `landmarks` | Precomputed depth-1..3 reverse reachability (sub-ms `code_impact`) and ALT shortest-path landmarks |
-| `safety_findings` | Deterministic static CFG/concurrency/security/logic findings (`internal/analysis`) |
+| `safety_findings` | Deterministic static CFG/concurrency/security/logic findings (`pkg/analysis`) |
 | `change_requests`, `change_request_parents`, `symbol_changes` | 3NF Git commit/PR history DAG with cross-batch parent continuity and anti-leakage `committed_at` cutoffs |
 | `vector_chunks`, `vector_chunks_fts`, `chunk_symbol_links` | Bi-temporal (`valid_from`, `valid_until`, `superseded_by`, `recorded_at`, `drift_status`, `author_type`) hybrid chunks with both `vec_f32` and `vec_int8`+`vec_scale`, SQLite FTS5 lexical index, and N:M symbol links |
 | `pending_decisions`, `decision_audit_log` | Quarantined decision staging and append-only audit log protected by `BEFORE UPDATE` / `BEFORE DELETE` SQLite `RAISE(ABORT)` triggers |

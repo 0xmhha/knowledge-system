@@ -10,6 +10,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	goscope "github.com/0xmhha/knowledge-system/pkg/scope/golang"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -308,11 +309,10 @@ func TestBuildEnvSlice_SanitizationAndIsolation(t *testing.T) {
 	if kv["CGO_ENABLED"] != "1" {
 		t.Fatalf("CGO_ENABLED = %q, want 1", kv["CGO_ENABLED"])
 	}
-	if kv["GIT_CONFIG_NOSYSTEM"] != "1" || kv["GIT_CONFIG_GLOBAL"] != os.DevNull ||
-		kv["GIT_CONFIG_COUNT"] != "2" || kv["GIT_CONFIG_KEY_0"] != "core.fsmonitor" ||
-		kv["GIT_CONFIG_VALUE_0"] != "false" || kv["GIT_CONFIG_KEY_1"] != "core.hooksPath" ||
-		kv["GIT_CONFIG_VALUE_1"] != os.DevNull || kv["GIT_TERMINAL_PROMPT"] != "0" {
-		t.Fatalf("missing expected Git isolation keys in env: %+v", kv)
+	for key, want := range execguard.GitIsolatedEnv() {
+		if got, ok := kv[key]; !ok || got != want {
+			t.Fatalf("Git isolation %s = %q (set=%v), want %q", key, got, ok, want)
+		}
 	}
 
 	overrideEnv := buildEnvSlice(map[string]string{"GOPROXY": "file:///local/cache"})

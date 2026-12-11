@@ -16,11 +16,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/score"
-	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
 
 type viewCache struct {
@@ -42,7 +42,7 @@ type viewCache struct {
 	edgesByDst map[int64][]model.Edge
 	prodOutAdj map[int64][]int64
 
-	hits        score.HITSResult
+	hits        graph.HITSResult
 	reachByPK   map[int64]model.ReachEntry
 	findings    map[int64][]model.SafetyFinding
 	unresolved  map[int64][]model.UnresolvedRef
@@ -231,7 +231,7 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 	}
 
 	// Compute Provenance-Weighted HITS on production graph.
-	vc.hits = score.ComputeHITSWithOptions(vc.allSymbols, vc.edges, score.DefaultHITSOptions())
+	vc.hits = graph.ComputeHITSWithOptions(vc.allSymbols, vc.edges, graph.DefaultHITSOptions())
 
 	// Load precomputed reach_index entries for sub-ms Impact & ALT path search.
 	rRows, err := db.QueryContext(ctx,
@@ -248,11 +248,11 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 			_ = rRows.Close()
 			return nil, fmt.Errorf("scan reach_index: %w", err)
 		}
-		re.D1PKs = score.UnpackPKs(d1)
-		re.D2PKs = score.UnpackPKs(d2)
+		re.D1PKs = graph.UnpackPKs(d1)
+		re.D2PKs = graph.UnpackPKs(d2)
 		re.Truncated = trunc != 0
-		re.LandmarkFwd = score.UnpackLandmarkDists(lmFwd)
-		re.LandmarkRev = score.UnpackLandmarkDists(lmRev)
+		re.LandmarkFwd = graph.UnpackLandmarkDists(lmFwd)
+		re.LandmarkRev = graph.UnpackLandmarkDists(lmRev)
 		vc.reachByPK[re.TargetPK] = re
 	}
 	if err := rRows.Err(); err != nil {

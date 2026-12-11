@@ -8,7 +8,7 @@ section current when the parser changes; add a row instead of rewriting an old o
 Every retrieval result rests on the graph: a wrong call edge sends Stage 3 to the wrong neighbour, and a wrong
 type edge attaches knowledge to the wrong declaration. The published code-graph systems we compared (LocAgent,
 CodexGraph, RepoGraph, GraphCoder) judge their graphs only through a downstream task score; none measures the
-graph itself against a reference. For Go a reference exists: the compiler front end. The Go verifier (`internal/core/verify` / `internal/frontends/golang`) compares the
+graph itself against a reference. For Go a reference exists: the compiler front end. The Go verifier (`internal/core/verify` / `pkg/frontend/golang`) compares the
 graph with it, so graph defects can be counted, fixed and kept fixed without an LLM or human labels.
 
 ## What it compares
@@ -85,7 +85,7 @@ package-level declaration: 123.
 ### Defect classes
 
 1. **Same short package name resolves to the wrong package** (misresolved calls). Calls were recorded by the short
-   name `pkg.Func` and resolved in v1 (v1 resolve.go; replaced in v2 by `internal/frontends/golang`) through one map keyed by that name, so
+   name `pkg.Func` and resolved in v1 (v1 resolve.go; replaced in v2 by `pkg/frontend/golang`) through one map keyed by that name, so
    when two packages share a name the last one indexed wins. Confirmed in the source:
    - `core/vm.runBn256Pairing` calls `crypto/bn256.PairingCheck`; the graph points to
      `crypto/bn256/cloudflare.PairingCheck`.

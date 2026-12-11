@@ -109,6 +109,23 @@ type Client struct {
 	closed    atomic.Bool
 	done      chan struct{}
 	procDone  chan error
+
+	// launch is fixed at construction and only read afterwards, so readLoop
+	// and Initialize may use it without locking.
+	launch launchConfig
+}
+
+// launchConfig carries the server-specific settings a hardened launch sends
+// during the handshake, plus the cleanup that removes its private session
+// directories once the process has exited.
+type launchConfig struct {
+	// initOptions is sent as initialize.initializationOptions when non-nil.
+	initOptions map[string]any
+	// settings answers workspace/configuration requests and is pushed with
+	// workspace/didChangeConfiguration after initialized when non-empty.
+	settings map[string]any
+	// cleanup runs once after the server process has exited.
+	cleanup func()
 }
 
 var lspToolchainEnvKeys = []string{
@@ -234,7 +251,7 @@ func StartProcessClient(ctx context.Context, binary string, args []string, workD
 		return nil, fmt.Errorf("lspbridge: start %s: %w", binary, err)
 	}
 
-	c := newClient(stdin, stdout, cmd)
+	c := newClient(stdin, stdout, cmd, launchConfig{})
 	go func() {
 		c.procDone <- cmd.Wait()
 		close(c.procDone)
@@ -245,12 +262,12 @@ func StartProcessClient(ctx context.Context, binary string, args []string, workD
 // NewPipeClient attaches an LSP Client to an existing stdin/stdout pair (useful
 // for in-process testing over io.Pipe).
 func NewPipeClient(writer io.WriteCloser, reader io.ReadCloser) *Client {
-	c := newClient(writer, reader, nil)
+	c := newClient(writer, reader, nil, launchConfig{})
 	close(c.procDone)
 	return c
 }
 
-func newClient(writer io.WriteCloser, reader io.ReadCloser, cmd *exec.Cmd) *Client {
+func newClient(writer io.WriteCloser, reader io.ReadCloser, cmd *exec.Cmd, launch launchConfig) *Client {
 	c := &Client{
 		writer:   writer,
 		reader:   reader,
@@ -258,6 +275,7 @@ func newClient(writer io.WriteCloser, reader io.ReadCloser, cmd *exec.Cmd) *Clie
 		pending:  make(map[int64]chan rpcResponse),
 		done:     make(chan struct{}),
 		procDone: make(chan error, 1),
+		launch:   launch,
 	}
 	go c.readLoop()
 	return c
@@ -283,13 +301,15 @@ func (c *Client) readLoop() {
 			continue
 		}
 
-		// Server-initiated request (has both method and id): reply with null result
-		// so servers like clangd/jdtls do not stall on capability/config queries.
+		// Server-initiated request (has both method and id). Answer
+		// workspace/configuration from the launch settings and everything else
+		// with a null result so servers like clangd/jdtls do not stall on
+		// capability or config queries.
 		if msg.Method != "" && len(msg.ID) > 0 && string(msg.ID) != "null" {
 			_ = c.writeFrame(mustMarshalJSON(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      json.RawMessage(msg.ID),
-				"result":  nil,
+				"result":  c.serverRequestResult(msg.Method, msg.Params),
 			}))
 			continue
 		}
@@ -331,20 +351,34 @@ func (c *Client) failAllPending(err error) {
 	}
 }
 
-// Initialize performs the LSP `initialize` request followed by `initialized` notification.
+// Initialize performs the LSP `initialize` request followed by `initialized`
+// notification. A Client started by the hardened launch path also sends its
+// server-specific initializationOptions, advertises workspace/configuration
+// support, and pushes its settings with workspace/didChangeConfiguration.
 func (c *Client) Initialize(ctx context.Context, rootURI string) (InitializeResult, error) {
-	params := map[string]any{
-		"processId": os.Getpid(),
-		"rootUri":   rootURI,
-		"capabilities": map[string]any{
-			"textDocument": map[string]any{
-				"definition": map[string]any{"linkSupport": true},
-				"references": map[string]any{},
-				"documentSymbol": map[string]any{
-					"hierarchicalDocumentSymbolSupport": true,
-				},
+	capabilities := map[string]any{
+		"textDocument": map[string]any{
+			"definition": map[string]any{"linkSupport": true},
+			"references": map[string]any{},
+			"documentSymbol": map[string]any{
+				"hierarchicalDocumentSymbolSupport": true,
 			},
 		},
+	}
+	hasSettings := len(c.launch.settings) > 0
+	if hasSettings {
+		capabilities["workspace"] = map[string]any{
+			"configuration":          true,
+			"didChangeConfiguration": map[string]any{"dynamicRegistration": false},
+		}
+	}
+	params := map[string]any{
+		"processId":    os.Getpid(),
+		"rootUri":      rootURI,
+		"capabilities": capabilities,
+	}
+	if c.launch.initOptions != nil {
+		params["initializationOptions"] = c.launch.initOptions
 	}
 	raw, err := c.Call(ctx, "initialize", params)
 	if err != nil {
@@ -359,7 +393,22 @@ func (c *Client) Initialize(ctx context.Context, rootURI string) (InitializeResu
 	if err := c.Notify(ctx, "initialized", map[string]any{}); err != nil {
 		return res, err
 	}
+	if hasSettings {
+		if err := c.Notify(ctx, "workspace/didChangeConfiguration", map[string]any{
+			"settings": c.launch.settings,
+		}); err != nil {
+			return res, err
+		}
+	}
 	return res, nil
+}
+
+// serverRequestResult returns the reply to a server-initiated request.
+func (c *Client) serverRequestResult(method string, params json.RawMessage) any {
+	if method != methodWorkspaceConfiguration || len(c.launch.settings) == 0 {
+		return nil
+	}
+	return configurationResult(c.launch.settings, params)
 }
 
 // DidOpen sends a `textDocument/didOpen` notification.
@@ -567,6 +616,9 @@ func (c *Client) Shutdown(ctx context.Context) error {
 			}
 		}
 		<-c.done
+		if c.launch.cleanup != nil {
+			c.launch.cleanup()
+		}
 	})
 	return shutdownErr
 }

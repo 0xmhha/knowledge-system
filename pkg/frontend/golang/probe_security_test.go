@@ -1,0 +1,83 @@
+package golang
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard/execguardtest"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+)
+
+// TestLoadGoPackages_RefusesRepositoryGo: go/packages starts "go" through
+// os/exec against this process's PATH, so a go binary the repository ships
+// on a PATH entry ahead of the real one would run. loadGoPackages refuses
+// that, and loads normally when the real go comes first.
+func TestLoadGoPackages_RefusesRepositoryGo(t *testing.T) {
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go binary not available")
+	}
+	sep := string(os.PathListSeparator)
+	tests := []struct {
+		name    string
+		path    func(f *execguardtest.Tools) string
+		wantErr error
+	}{
+		{name: "planted go ahead of the real one",
+			path:    func(f *execguardtest.Tools) string { return f.HostilePath(filepath.Dir(realGo)) },
+			wantErr: execguard.ErrToolInRepository},
+		{name: "real go ahead of the planted one",
+			path: func(f *execguardtest.Tools) string { return filepath.Dir(realGo) + sep + f.HostilePath() }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := execguardtest.NewTools(t)
+			f.Plant("go")
+			for name, content := range map[string]string{
+				"go.mod":  "module example.com/demo\n\ngo 1.21\n",
+				"main.go": "package main\n\nfunc main() {}\n",
+			} {
+				if err := os.WriteFile(filepath.Join(f.Repo, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", tc.path(f))
+			if tc.wantErr != nil {
+				f.RequireReachable("go", "version")
+			}
+
+			pkgs, err := loadGoPackages(context.Background(), spi.BuildScope{Root: f.Repo}, []string{"./..."}, false)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("loadGoPackages error = %v, want %v", err, tc.wantErr)
+				}
+			} else if err != nil || len(pkgs) != 1 {
+				t.Fatalf("loadGoPackages = %d packages, %v; want 1", len(pkgs), err)
+			}
+			if fired := f.Fired(); len(fired) != 0 {
+				t.Fatalf("planted go ran: %v", fired)
+			}
+		})
+	}
+}
+
+func TestSanitizeEnvPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX absolute paths")
+	}
+	root := t.TempDir()
+	sep := string(os.PathListSeparator)
+	env := []string{"GOFLAGS=", "PATH=." + sep + root + sep + "/usr/bin", "HOME=/h"}
+	got := sanitizeEnvPath(env, execguard.NewRepoGuard(root))
+	want := []string{"GOFLAGS=", "PATH=/usr/bin", "HOME=/h"}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("sanitizeEnvPath = %q, want %q", got, want)
+	}
+}

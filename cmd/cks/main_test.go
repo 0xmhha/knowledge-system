@@ -19,6 +19,7 @@ func TestPublicCLIErrorUsesStableCodeWithoutLeakingNestedDetails(t *testing.T) {
 		{"config_invalid: load sanitize ruleset: open /tmp/secret.yaml: no such file", "config_invalid"},
 		{"output_exists: config: \"/tmp/stage/secret.yaml\" already exists", "output_exists"},
 		{"skip_vector_unversioned: --skip-vector cannot be combined with --version", "skip_vector_unversioned"},
+		{"/tmp/stage/secret.yaml: engine_removed: setup engine v1 was removed", "engine_removed"},
 		{"open /tmp/stage/secret.yaml: permission denied", "operation_failed"},
 	} {
 		body, err := json.Marshal(publicCLIError(fmt.Errorf("%s", tc.input)))

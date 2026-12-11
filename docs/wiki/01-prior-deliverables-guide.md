@@ -69,7 +69,7 @@ flowchart TB
 ```
 
 - **01 대조 분석**: "무엇이 왜 느리고 부정확한가?"를 `dbstat`과 `gortex` 비교 데이터로 증명하고, 8대 해결 방안을 제시합니다.
-- **02 리팩토링 설계서**: 8대 해결 방안을 실제 Go 패키지 경계(`internal/core/spi`, `internal/frontends/*`, `internal/storage/sqlite`, `internal/retrieval/*`, `internal/mcp/*`), 7개 언어 EBNF `SymbolID`, 13개 테이블의 SQLite v2 DDL, CKX1 응답 예시로 구체화합니다.
+- **02 리팩토링 설계서**: 8대 해결 방안을 실제 Go 패키지 경계(`pkg/spi`, `pkg/frontend/*`, `pkg/store/sqlite`, `internal/retrieval/*`, `internal/mcp/*`), 7개 언어 EBNF `SymbolID`, 13개 테이블의 SQLite v2 DDL, CKX1 응답 예시로 구체화합니다.
 - **03 Golden 평가 규격**: 개선이 진짜인지 허상인지 판정하기 위한 50개 테스트 케이스([golden-dataset-v1.json](file:///Users/wm-it-25_0220/.gemini/antigravity-cli/brain/3a54f8ed-8668-4fb6-b24b-5b0f108c2330/golden-dataset-v1.json))와 `dev`(11) / `tune`(18) / `holdout`(21) 분할 규칙, 5축 게이트를 정의합니다.
 - **04 실행 플랜**: 위 설계를 어떤 순서로 안전하고 빠르게 구현할지 전략 대안(안 A/B/C)을 평가하고 Wave 0~4 실행 로드맵을 확정합니다.
 

@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
 	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
+	v2sqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func writeTestFile(t *testing.T, root, rel, content string) {
@@ -457,7 +457,10 @@ func TestResolver_KnowledgeSystemRepoEmpiric(t *testing.T) {
 		t.Skipf("knowledge-system repo layout not present at %s: %v", repoRoot, err)
 	}
 
-	reg := v2build.NewRegistry(repoRoot)
+	reg, err := v2build.NewRegistry(repoRoot, v2build.RegistryOptions{})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
 	defer func() { _ = reg.Close() }()
 	resolver := pkgscope.NewResolver(reg)
 	sc, err := resolver.Resolve(context.Background(), repoRoot, pkgscope.ResolveOptions{})

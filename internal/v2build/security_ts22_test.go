@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/githistory"
-	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	v2sqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func TestV2Build_AdversarialUntrustedRepoRedTeam_TS22(t *testing.T) {

@@ -8,10 +8,10 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/treesitter"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/wire"
 )
 

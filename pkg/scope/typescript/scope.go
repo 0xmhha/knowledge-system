@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -165,7 +164,8 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		configID = "tsconfig-default"
 	}
 
-	tscPath, lookErr := exec.LookPath("tsc")
+	// A tsc the repository ships (node_modules/.bin on PATH) is skipped.
+	tscPath, lookErr := execguard.ResolveTool("tsc", absRoot)
 	hasTSC := lookErr == nil
 	tcVersion := "fallback-walker"
 	if hasTSC {
@@ -252,6 +252,7 @@ func runTSCListFiles(ctx context.Context, tscPath, absRoot string) ([]string, er
 		MaxOutputBytes: tscMetadataMaxBytes,
 		IsolatedHome:   true,
 		ExtraEnv:       tscIsolatedEnv(),
+		RepoRoot:       absRoot,
 	})
 	if res.Truncated {
 		return nil, errors.New("scope/typescript: tsc output exceeded capture limit")
@@ -539,6 +540,7 @@ func readTSCVersion(ctx context.Context, tscPath, dir string) string {
 		MaxOutputBytes: tscVersionMaxBytes,
 		IsolatedHome:   true,
 		ExtraEnv:       tscIsolatedEnv(),
+		RepoRoot:       dir,
 	})
 	if err != nil || res.Truncated {
 		return ""

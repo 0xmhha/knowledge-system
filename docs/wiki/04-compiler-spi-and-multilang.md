@@ -17,7 +17,7 @@
 
 **Hexagonal Architecture(육각형 아키텍처)** 의 핵심 규칙은 단 하나입니다: **"도메인 코어(그래프 병합·저장·점수·검증)는 절대로 특정 언어 패키지(`golang`, `typescript`, `rust`)를 `import`하지 않는다."**
 
-대신 코어는 `internal/core/spi` ([02 설계서 §3.1](file:///Users/wm-it-25_0220/.gemini/antigravity-cli/brain/3a54f8ed-8668-4fb6-b24b-5b0f108c2330/02-refactoring-architecture-and-schema.md#L120-L183))에 **4개의 순수 Go 인터페이스(SPI: Service Provider Interface)** 만 정의하고, 각 언어 프런트엔드가 이 계약에 맞춰 플러그인처럼 끼워집니다.
+대신 코어는 `pkg/spi` ([02 설계서 §3.1](file:///Users/wm-it-25_0220/.gemini/antigravity-cli/brain/3a54f8ed-8668-4fb6-b24b-5b0f108c2330/02-refactoring-architecture-and-schema.md#L120-L183))에 **4개의 순수 Go 인터페이스(SPI: Service Provider Interface)** 만 정의하고, 각 언어 프런트엔드가 이 계약에 맞춰 플러그인처럼 끼워집니다.
 
 ```mermaid
 flowchart LR
@@ -126,6 +126,8 @@ CHA는 *"타입 정의상 `Engine` 인터페이스를 만족하는 모든 구조
 SCIP 인덱스가 없거나 로컬 편집 중 실시간 타입 해석이 필요할 때는 `clangd`, `pyright`, `tsgo`, `rust-analyzer`, `jdtls` 같은 LSP 서버에 질의합니다.
 - **문제**: LSP 서버는 각각 수백 MB~수 GB의 RAM을 먹기 때문에 6개를 동시에 상시 구동하면 로컬 개발 머신이 OOM(메모리 부족)으로 멈춥니다.
 - **해법**: 실제로 해당 언어 파일이 편집/질의될 때만 프로세스를 **지연 기동(Lazy Spawn)** 하고, **LRU (Least Recently Used) 캐시**로 오래 안 쓴 언어 서버는 자동 종료(Evict)하며 `heavyGate`로 동시 실행 수를 제한합니다.
+- **기본값은 꺼짐**: 언어 서버는 저장소의 코드를 실행할 수 있습니다(rust-analyzer의 `build.rs`·proc-macro, jdtls의 Gradle/Maven import 등). 그래서 `cks build`·`cks reindex`와 SDK는 언어 서버를 띄우지 않고(`--lsp=off`), 이때 각 언어는 Tier A 결과와 그 provenance를 그대로 씁니다.
+- **켤 때(`--lsp=on`)**: 서버 바이너리는 저장소 밖에서만 찾고, 환경 변수는 허용 목록으로 다시 만들며, `HOME`·XDG·`TMPDIR`·작업 디렉터리는 세션마다 만든 임시 디렉터리를 씁니다. 서버마다 코드 실행을 끄는 설정을 보냅니다. 자세한 목록은 [graph architecture](../graph/ARCHITECTURE.md#language-server-enrichment---lsp)에 있습니다.
 
 ### 6.3 C/C++ 오프셋 보존 `#ifdef` PreParser
 C/C++ 코드에는 `#ifdef CONFIG_EVM ... #else ... #endif` 같은 전처리기 분기가 가득합니다.

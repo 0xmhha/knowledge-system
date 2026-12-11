@@ -27,10 +27,12 @@ var (
 	ErrDuplicateDecision = errors.New("governance: duplicate pending decision")
 	// ErrRateLimitExceeded indicates the session principal or global pending cap was exceeded.
 	ErrRateLimitExceeded = errors.New("governance: pending decision rate limit exceeded")
-	// ErrDecisionNotFound indicates no pending_decisions row exists for the given decision_id.
-	ErrDecisionNotFound = errors.New("governance: decision not found")
-	// ErrInvalidTransition indicates an invalid lifecycle state transition for a decision.
-	ErrInvalidTransition = errors.New("governance: invalid decision status transition")
+	// ErrDecisionNotFound indicates no pending_decisions row exists for the given
+	// decision_id. It is spi.ErrDecisionNotFound, so store errors match it.
+	ErrDecisionNotFound = spi.ErrDecisionNotFound
+	// ErrInvalidTransition indicates an invalid lifecycle state transition for a
+	// decision. It is spi.ErrInvalidTransition, so store errors match it.
+	ErrInvalidTransition = spi.ErrInvalidTransition
 	// ErrSoakTimeNotMet indicates MinSoakSeconds has not elapsed since staging.
 	ErrSoakTimeNotMet = errors.New("governance: minimum soak time has not elapsed")
 	// ErrInvalidInput indicates missing required arguments.
@@ -142,8 +144,10 @@ type CommitRationaleBrief struct {
 	SuggestedTemplate string                       `json:"suggested_template"`
 }
 
-// Revoker is an optional extension interface implemented by governance stores
-// that support revoking previously approved decisions.
+// Revoker is the former optional revoke extension of governance stores.
+//
+// Deprecated: Manager.Revoke uses spi.GovernanceStore.RevokeDecision, which
+// every store implements; Manager no longer consults Revoker.
 type Revoker interface {
 	RevokePendingDecision(decisionID, actor, reason string, atUnix int64) error
 }

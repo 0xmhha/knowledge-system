@@ -137,14 +137,15 @@ distribution can stamp its own namespace root at build time with
 
 ## Building a dataset
 
-`cks setup` runs the graph index, the vector index aligned to it, and
-the alignment gate in one command. Output lands in `<out>/graph/graph.db`
-and `<out>/vector/`. Every graph build is cold (it parses every file), so the
+`cks setup` builds the dataset in one command: `cks build` writes the
+unified `<out>/graph_v2.db` (code graph, vector chunks, symbol↔chunk links and
+Git history), then setup verifies the database and stamps
+`<out>/v2-manifest.json`. Every build is cold (it parses every file), so the
 same command serves first-time setup and refresh.
 
 | Flag | Effect |
 |---|---|
-| `--engine v1\|v2` | dataset engine: `v1` (default separate graph + vector) or `v2` (unified single-DB `<out>/graph_v2.db` with bidirectional symbol↔chunk links and Git history DAG) |
+| `--engine v2` | dataset engine; `v2` (unified single-DB `<out>/graph_v2.db`) is the default and the only engine. The separate graph + vector engine `v1` was removed, and `--engine v1` (or `engine: v1` in a config) is rejected |
 | `--skip-vector` | graph only — skips the embed pass when you want a fast check; unversioned only (refused with `--version`) |
 | `--version <name>`, `--version auto` | blue-green: build into `<out>/<version>`, gate it, then swap `<out>/current` atomically |
 | `--max-git-commits <n>` | maximum recent Git commits ingested into the v2 knowledge DAG (default 200) |
@@ -154,22 +155,24 @@ A `current` swap is not visible to an already-running server, which holds
 handles into the dataset it resolved at startup — restart it. The command
 prints this reminder after a swap.
 
-The build verifies itself: graph/vector alignment (same source commit),
-that the declared domain and flow corpora actually reached the index, and
-that the committed policy/glossary renderings still match the domain
-entries they derive from. A build that would silently ship a smaller index
-fails instead of exiting zero.
+The build verifies itself: the database must have an active view generation
+and, unless `--skip-vector`, a nonempty knowledge index; with
+`--domain-knowledge`, the committed policy/glossary renderings must still match
+the domain entries they derive from. A versioned build is also gated before
+the swap: SQLite integrity and foreign-key checks on `graph_v2.db`, manifest
+agreement, and the pinned source and dataset identity. A build that would
+silently ship a smaller or broken index fails instead of exiting zero.
 
 ### Unified CKS v2 single-DB workflow (`graph_v2.db`)
 
-Use `--engine v2` to build graph, vector chunks, bidirectional `chunk_symbol_links`,
+`cks setup` builds graph, vector chunks, bidirectional `chunk_symbol_links`,
 and Git change history into a single SQLite database (`<out>/graph_v2.db`) with
 blue-green promotion (`v2-manifest.json`), in-place incremental refresh, and the
 7-tool compact v2 MCP facade:
 
 ```sh
 # Build unified v2 database directly (offline deterministic hash mode uses --embedder hash)
-bin/cks setup --engine v2 --src "$CKS_CODE_ROOT" --out "$DATASET" --version auto \
+bin/cks setup --src "$CKS_CODE_ROOT" --out "$DATASET" --version auto \
     --embedder ollama --model-name qwen3-embedding:0.6b
 
 # In-place incremental refresh (preserves quarantined pending_decisions and human-approved decisions)
@@ -178,6 +181,13 @@ bin/cks reindex --v2 --src "$CKS_CODE_ROOT" --db "$DATASET/graph_v2.db"
 # Serve over stdio MCP (auto-detects stored embedding model and dimensions)
 bin/cks mcp --engine v2 --dataset "$DATASET" --embedder auto
 ```
+
+`cks build` and `cks reindex` start no language server by default
+(`--lsp=off`). `--lsp=on` uses installed servers (rust-analyzer, jdtls,
+clangd, tsgo or typescript-language-server, pyright) for more precise
+edges, launched in an isolated environment with build scripts, project
+imports and plugins turned off. Use it only on repositories you trust; see
+[graph architecture](docs/graph/ARCHITECTURE.md#language-server-enrichment---lsp).
 
 ## Development
 

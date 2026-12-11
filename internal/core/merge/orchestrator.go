@@ -3,8 +3,8 @@
 // CrossLangLinkers, provenance-weighted HITS, ReachIndex, file_trigrams,
 // FTS5, and dependency-tracked incremental shadow-generation rebuilds.
 //
-// This package depends ONLY on internal/core/*, internal/storage/sqlite,
-// pkg/trigram, and Go stdlib. It MUST NEVER import any
+// This package depends ONLY on pkg/model, pkg/identity, pkg/spi, pkg/graph,
+// pkg/store/sqlite, pkg/trigram, and Go stdlib. It MUST NEVER import any
 // language-specific frontend or scope package.
 package merge
 
@@ -22,11 +22,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/score"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
 
@@ -1338,13 +1338,13 @@ func assembleGenerationGraph(
 		return symbols[i].SymbolID < symbols[j].SymbolID
 	})
 
-	hits := score.ComputeHITS(symbols, edges, 30)
+	hits := graph.ComputeHITS(symbols, edges, 30)
 	for i := range symbols {
 		pk := symbols[i].SymPK
 		symbols[i].Authority = hits.Authority[pk]
 		symbols[i].Hub = hits.Hub[pk]
 	}
-	reachEntries := score.ComputeReachIndex(viewGen, symbols, edges, score.DefaultReachOptions())
+	reachEntries := graph.ComputeReachIndex(viewGen, symbols, edges, graph.DefaultReachOptions())
 
 	// Resolve StmtFacts.
 	var allFactSpecs []spi.StmtFactSpec

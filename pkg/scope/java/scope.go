@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -372,17 +371,16 @@ func readJavaDependencies(absRoot string) []spi.ExternalModule {
 	return out
 }
 
+// detectJavacVersion returns javac's version line. RepoRoot makes execguard
+// skip a javac the repository ships and run the copy outside it, if any.
 func detectJavacVersion(ctx context.Context, absRoot string) string {
-	javacPath, err := exec.LookPath("javac")
-	if err != nil {
-		return "fallback-walker"
-	}
-	res, err := javaRunner.Run(ctx, javacPath, []string{"-version"}, execguard.Options{
+	res, err := javaRunner.Run(ctx, "javac", []string{"-version"}, execguard.Options{
 		Dir:            absRoot,
 		Timeout:        javaVersionTimeout,
 		MaxOutputBytes: javaVersionMaxBytes,
 		IsolatedHome:   true,
 		ExtraEnv:       javaIsolatedEnv(),
+		RepoRoot:       absRoot,
 	})
 	if err != nil || res.Truncated {
 		return "fallback-walker"

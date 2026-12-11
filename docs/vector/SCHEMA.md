@@ -141,7 +141,7 @@ CKG uses the same shape so hybrid responses merge without translation
 
 ## 3. `Manifest` — index identity
 
-Source: [internal/storage/sqlite](../../internal/storage/sqlite) (replacing v1 manifest.go).
+Source: [pkg/store/sqlite](../../pkg/store/sqlite) (replacing v1 manifest.go).
 
 Written to `<out>/manifest.json` (atomic via tmp + rename) and mirrored
 into the `manifest` SQLite table so freshness checks can read either
@@ -186,7 +186,7 @@ decide if the indexes are synchronized.
 
 ## 4. SQLite layout
 
-Source: [internal/storage/sqlite](../../internal/storage/sqlite) and [pkg/store/sqlite](../../pkg/store/sqlite) (replacing v1 sqlitevec/store.go).
+Source: [pkg/store/sqlite](../../pkg/store/sqlite) (replacing v1 sqlitevec/store.go).
 
 Two regular tables plus one sqlite-vec virtual table, all in
 `<out>/vector.db`:
@@ -254,7 +254,7 @@ Two mechanisms coexist:
    additions before the formal framework existed (`is_test`,
    `recent_prs`). Stays as-is for already-applied changes; new
    migrations should use the framework below.
-2. **Schema DDL & migrations** ([internal/storage/sqlite](../../internal/storage/sqlite))
+2. **Schema DDL & migrations** ([pkg/store/sqlite](../../pkg/store/sqlite))
    — Pure-Go SQLite v2 schema (`graph_v2.db`, `WITHOUT ROWID`, INT8 slab storage) replaces the legacy v1 sqlite-vec migration files (`v1 internal/vector/store/sqlitevec/migrate.go`).
 
 Auto-apply policy:
@@ -270,7 +270,7 @@ v1: ckv migrate --out ./ckv-data
 v2: cks build --mode=ckv --src . --db ./graph_v2.db --embedder=hash
 ```
 
-Schema source: [internal/storage/sqlite](../../internal/storage/sqlite).
+Schema source: [pkg/store/sqlite](../../pkg/store/sqlite).
 
 ---
 
@@ -305,7 +305,7 @@ shim). No such bump has happened on CKV's 1.0 line.
 
 - [pkg/vector](../../pkg/vector) — `Chunk`, `Citation`,
   `ChunkID`, `ContentSHA256`
-- [internal/storage/sqlite](../../internal/storage/sqlite) — Pure-Go v2 DDL & schema
+- [pkg/store/sqlite](../../pkg/store/sqlite) — Pure-Go v2 DDL & schema
 - [pkg/store/sqlite](../../pkg/store/sqlite) — read-only SQLite store adapters
 - [internal/storage/vector](../../internal/storage/vector) — hybrid search & constraint bridge
 - [`plan-S1-ckv.md §4`](https://github.com/0xmhha/knowledge-system/blob/9a39718807ed25a0add30405f7cd1f1ebff4a629/docs/vector/archive/plan-S1-ckv.md) — original schema design

@@ -18,7 +18,7 @@ func CountIgnoredIndexable(root string) (int, error) {
 }
 
 func CountIgnoredIndexableContext(ctx context.Context, root string) (int, error) {
-	cmd := setupCommandContext(ctx, "git", "-C", root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+	cmd := setupGitCommandContext(ctx, root, []string{"ls-files", "--others", "--ignored", "--exclude-standard", "-z"})
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, fmt.Errorf("inspect Git-ignored sources: %w", err)

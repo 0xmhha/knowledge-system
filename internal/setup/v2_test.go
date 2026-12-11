@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -109,14 +110,27 @@ CREATE TABLE safety_findings (
 }
 
 func TestV2ConfigAndNormalization(t *testing.T) {
-	if got, err := NormalizeEngine(""); err != nil || got != "v1" {
-		t.Fatalf("empty engine = %q, %v; want v1", got, err)
+	for _, tc := range []struct {
+		in      string
+		want    string
+		wantErr error
+	}{
+		{in: "", want: EngineV2},
+		{in: "V2", want: EngineV2},
+		{in: " v2 ", want: EngineV2},
+		{in: "v1", wantErr: ErrEngineRemoved},
+		{in: "V1", wantErr: ErrEngineRemoved},
+	} {
+		got, err := NormalizeEngine(tc.in)
+		if !errors.Is(err, tc.wantErr) || got != tc.want {
+			t.Fatalf("NormalizeEngine(%q) = %q, %v; want %q, %v", tc.in, got, err, tc.want, tc.wantErr)
+		}
 	}
-	if got, err := NormalizeEngine("V2"); err != nil || got != "v2" {
-		t.Fatalf("V2 engine = %q, %v; want v2", got, err)
+	if _, err := NormalizeEngine("v3"); err == nil || errors.Is(err, ErrEngineRemoved) || !strings.Contains(err.Error(), "invalid engine") {
+		t.Fatalf("invalid engine v3 = %v; want invalid engine", err)
 	}
-	if _, err := NormalizeEngine("v3"); err == nil {
-		t.Fatal("expected invalid engine v3 to fail")
+	if !(Options{}).IsV2() || (Options{Engine: "v1"}).IsV2() {
+		t.Fatal("IsV2 must hold for the default engine and fail for the removed one")
 	}
 	if got, err := NormalizeV2Embedder("mock"); err != nil || got != "hash" {
 		t.Fatalf("mock embedder = %q, %v; want hash", got, err)
@@ -158,6 +172,21 @@ max_git_commits: 150
 	}
 	if _, err := LoadConfig(badPath); err == nil {
 		t.Fatal("expected bad engine in config to fail")
+	}
+	// A config without an engine key builds v2; an explicit v1 fails at load.
+	defaultPath := filepath.Join(dir, "default.yaml")
+	if err := os.WriteFile(defaultPath, []byte("src: ./repo\nout: ./dataset\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if opts, err := LoadConfig(defaultPath); err != nil || opts.Engine != EngineV2 {
+		t.Fatalf("config without engine = %q, %v; want v2", opts.Engine, err)
+	}
+	v1Path := filepath.Join(dir, "v1.yaml")
+	if err := os.WriteFile(v1Path, []byte("engine: v1\nsrc: ./repo\nout: ./dataset\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(v1Path); !errors.Is(err, ErrEngineRemoved) {
+		t.Fatalf("engine v1 in config = %v; want ErrEngineRemoved", err)
 	}
 	badCommits := filepath.Join(dir, "bad-commits.yaml")
 	if err := os.WriteFile(badCommits, []byte("engine: v2\nmax_git_commits: -1\n"), 0o600); err != nil {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/ontology"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/vector"
 	"github.com/0xmhha/knowledge-system/pkg/wire"
@@ -49,6 +50,40 @@ type LocateResult struct {
 	RegexHits  []graph.RegexHit
 	VectorHits []vector.SearchHit
 	CKX1       string
+	// OntologyHits lists the verified ontology anchors (at most
+	// ontology.DefaultMaxAnchorHits) that re-ranked this result; CKX1 then
+	// carries them as an "ontology" section. It is empty when the ontology store
+	// holds no domain data, Config.OntologyExpansion is OntologyExpansionOff, or
+	// the locate mode does not expand: regex never does, and exact or auto
+	// lookups do not when the exact channel already matched the query.
+	OntologyHits []ontology.AnchorHit
+}
+
+// locateTrace records what the locate channels observed that ontology
+// expansion needs. Lexical scores are kept only when expansion may apply, so
+// the fast path allocates nothing extra.
+type locateTrace struct {
+	// expand is set before the channels run when ontology expansion may apply.
+	expand bool
+	// exactResolved reports that the exact channel matched the query, which
+	// suppresses expansion like the composer's exact short-circuit.
+	exactResolved bool
+	// lexByID holds the lexical score of each graph FTS symbol in the result.
+	lexByID map[string]float64
+}
+
+func (t *locateTrace) recordFTS(hits []spi.SymbolSearchHit) {
+	if t == nil || !t.expand {
+		return
+	}
+	if t.lexByID == nil {
+		t.lexByID = make(map[string]float64, len(hits))
+	}
+	for _, h := range hits {
+		if lex := ftsLexicalScore(h.Score); lex > t.lexByID[h.Symbol.SymbolID] {
+			t.lexByID[h.Symbol.SymbolID] = lex
+		}
+	}
 }
 
 // Locate executes mode-aware retrieval over GraphStore and/or VectorStore and
@@ -77,10 +112,11 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (LocateResult, e
 		EngineMode: e.mode,
 		LocateMode: locMode,
 	}
+	trace := locateTrace{expand: locMode != LocateRegex && e.ontologyExpansionEnabled()}
 
 	switch e.mode {
 	case ModeGraphOnly:
-		if err := e.locateGraphOnly(ctx, req, locMode, limit, &res); err != nil {
+		if err := e.locateGraphOnly(ctx, req, locMode, limit, &res, &trace); err != nil {
 			return LocateResult{}, err
 		}
 	case ModeVectorOnly:
@@ -88,7 +124,13 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (LocateResult, e
 			return LocateResult{}, err
 		}
 	default:
-		if err := e.locateHybrid(ctx, req, locMode, limit, &res); err != nil {
+		if err := e.locateHybrid(ctx, req, locMode, limit, &res, &trace); err != nil {
+			return LocateResult{}, err
+		}
+	}
+
+	if trace.expand && !trace.exactResolved {
+		if err := e.applyOntologyAnchors(ctx, req, locMode, limit, &trace, &res); err != nil {
 			return LocateResult{}, err
 		}
 	}
@@ -141,7 +183,7 @@ func (e *Engine) SearchSemantic(ctx context.Context, query string, opts vector.S
 	return e.vectorBuilder.SearchHybrid(ctx, query, opts)
 }
 
-func (e *Engine) locateGraphOnly(ctx context.Context, req LocateRequest, locMode LocateMode, limit int, res *LocateResult) error {
+func (e *Engine) locateGraphOnly(ctx context.Context, req LocateRequest, locMode LocateMode, limit int, res *LocateResult, trace *locateTrace) error {
 	if locMode == LocateSemantic {
 		return fmt.Errorf("%w: semantic locate is unavailable in %s (graph-only) mode; reopen with mode %q (cks) or %q (ckv)",
 			ErrModeUnsupported, e.mode, ModeHybrid, ModeVectorOnly)
@@ -153,6 +195,7 @@ func (e *Engine) locateGraphOnly(ctx context.Context, req LocateRequest, locMode
 			return err
 		}
 		res.Symbols = filterSymbolsByLayer(syms, req.Layer)
+		trace.exactResolved = len(res.Symbols) > 0
 	case LocateRegex:
 		hits, err := e.graphQuerier.LocateRegex(ctx, req.Query, limit)
 		if err != nil {
@@ -160,13 +203,13 @@ func (e *Engine) locateGraphOnly(ctx context.Context, req LocateRequest, locMode
 		}
 		res.RegexHits = hits
 	case LocateFTS:
-		syms, err := e.searchGraphFTS(ctx, req.Query, req.Layer, limit)
+		syms, err := e.searchGraphFTS(ctx, req.Query, req.Layer, limit, trace)
 		if err != nil {
 			return err
 		}
 		res.Symbols = syms
 	case LocateAuto:
-		syms, err := e.locateGraphAuto(ctx, req.Query, req.Layer, limit)
+		syms, err := e.locateGraphAuto(ctx, req.Query, req.Layer, limit, trace)
 		if err != nil {
 			return err
 		}
@@ -200,7 +243,7 @@ func (e *Engine) locateVectorOnly(ctx context.Context, req LocateRequest, locMod
 	return nil
 }
 
-func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode LocateMode, limit int, res *LocateResult) error {
+func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode LocateMode, limit int, res *LocateResult, trace *locateTrace) error {
 	switch locMode {
 	case LocateExact:
 		syms, err := e.graphQuerier.LocateExact(ctx, req.Query, limit)
@@ -208,6 +251,7 @@ func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode Lo
 			return err
 		}
 		res.Symbols = filterSymbolsByLayer(syms, req.Layer)
+		trace.exactResolved = len(res.Symbols) > 0
 	case LocateRegex:
 		hits, err := e.graphQuerier.LocateRegex(ctx, req.Query, limit)
 		if err != nil {
@@ -215,7 +259,7 @@ func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode Lo
 		}
 		res.RegexHits = hits
 	case LocateFTS:
-		syms, err := e.searchGraphFTS(ctx, req.Query, req.Layer, limit)
+		syms, err := e.searchGraphFTS(ctx, req.Query, req.Layer, limit, trace)
 		if err != nil {
 			return err
 		}
@@ -236,7 +280,7 @@ func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode Lo
 		}
 		res.VectorHits = vHits
 	case LocateAuto:
-		syms, err := e.locateGraphAuto(ctx, req.Query, req.Layer, limit)
+		syms, err := e.locateGraphAuto(ctx, req.Query, req.Layer, limit, trace)
 		if err != nil {
 			return err
 		}
@@ -254,17 +298,24 @@ func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode Lo
 	return nil
 }
 
-func (e *Engine) locateGraphAuto(ctx context.Context, query string, layer model.Layer, limit int) ([]model.Symbol, error) {
+func (e *Engine) locateGraphAuto(ctx context.Context, query string, layer model.Layer, limit int, trace *locateTrace) ([]model.Symbol, error) {
 	exact, err := e.graphQuerier.LocateExact(ctx, query, limit)
 	if err != nil {
 		return nil, err
 	}
 	exact = filterSymbolsByLayer(exact, layer)
+	trace.exactResolved = len(exact) > 0
 	if len(exact) >= limit {
 		return exact[:limit], nil
 	}
 
-	ftsSyms, err := e.searchGraphFTS(ctx, query, layer, limit)
+	// Lexical scores matter only when the exact channel missed, because an
+	// exact match suppresses ontology expansion.
+	ftsTrace := trace
+	if trace.exactResolved {
+		ftsTrace = nil
+	}
+	ftsSyms, err := e.searchGraphFTS(ctx, query, layer, limit, ftsTrace)
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +341,9 @@ func (e *Engine) locateGraphAuto(ctx context.Context, query string, layer model.
 	return out, nil
 }
 
-func (e *Engine) searchGraphFTS(ctx context.Context, query string, layer model.Layer, limit int) ([]model.Symbol, error) {
+// searchGraphFTS runs symbol FTS and, when trace is non-nil and expansion may
+// apply, records each hit's lexical score for ontology re-ranking.
+func (e *Engine) searchGraphFTS(ctx context.Context, query string, layer model.Layer, limit int, trace *locateTrace) ([]model.Symbol, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -308,6 +361,7 @@ func (e *Engine) searchGraphFTS(ctx context.Context, query string, layer model.L
 	if err != nil {
 		return nil, fmt.Errorf("cks.Locate: symbol FTS: %w", err)
 	}
+	trace.recordFTS(hits)
 	out := make([]model.Symbol, 0, len(hits))
 	for _, h := range hits {
 		out = append(out, h.Symbol)
@@ -415,7 +469,7 @@ func (e *Engine) renderLocateCKX1(req LocateRequest, res LocateResult) string {
 
 	for _, vh := range res.VectorHits {
 		ch := vh.Chunk
-		if symID, ok := strings.CutPrefix(ch.ChunkID, "code:"); ok {
+		if symID, ok := strings.CutPrefix(ch.ChunkID, codeChunkIDPrefix); ok {
 			if _, dup := seenCoreIDs[symID]; dup {
 				continue
 			}
@@ -440,7 +494,12 @@ func (e *Engine) renderLocateCKX1(req LocateRequest, res LocateResult) string {
 		})
 	}
 
-	return wire.FormatCard(card)
+	if len(res.OntologyHits) == 0 {
+		return wire.FormatCard(card)
+	}
+	doc := wire.BuildCardDocument(card)
+	doc.Sections = append(doc.Sections, ontology.AnchorSection(res.OntologyHits))
+	return wire.Encode(doc)
 }
 
 func parseLocateMode(raw LocateMode) (LocateMode, error) {

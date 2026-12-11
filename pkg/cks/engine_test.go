@@ -608,7 +608,7 @@ func findSymbolByName(t *testing.T, eng *cks.Engine, name string) model.Symbol {
 	return model.Symbol{}
 }
 
-func writeSampleGoProject(t *testing.T) string {
+func writeSampleGoProject(t testing.TB) string {
 	t.Helper()
 	dir := t.TempDir()
 
@@ -658,7 +658,7 @@ func PersistLedger(id string) error {
 	return dir
 }
 
-func writeSampleDocsDir(t *testing.T) string {
+func writeSampleDocsDir(t testing.TB) string {
 	t.Helper()
 	dir := t.TempDir()
 

@@ -13,11 +13,11 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/core/verify"
-	gofrontend "github.com/0xmhha/knowledge-system/internal/frontends/golang"
-	goscope "github.com/0xmhha/knowledge-system/internal/scope/golang"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	gofrontend "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
+	goscope "github.com/0xmhha/knowledge-system/pkg/scope/golang"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func copyDir(t *testing.T, src, dst string) {
@@ -221,7 +221,7 @@ func TestCompareCold_IncrementalEqualsCold(t *testing.T) {
 
 // TestCoreHasZeroFrontendImports enforces the Hexagonal Core architectural
 // boundary: no package under internal/core/... may directly or transitively
-// import internal/frontends/..., internal/scope/..., or internal/graph/parse/...
+// import pkg/frontend/..., pkg/scope/..., or internal/graph/parse/...
 func TestCoreHasZeroFrontendImports(t *testing.T) {
 	modRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
@@ -237,18 +237,18 @@ func TestCoreHasZeroFrontendImports(t *testing.T) {
 	}
 
 	directForbidden := []string{
-		"github.com/0xmhha/knowledge-system/internal/frontends",
-		"github.com/0xmhha/knowledge-system/internal/frontends/",
-		"github.com/0xmhha/knowledge-system/internal/scope",
-		"github.com/0xmhha/knowledge-system/internal/scope/",
+		"github.com/0xmhha/knowledge-system/pkg/frontend",
+		"github.com/0xmhha/knowledge-system/pkg/frontend/",
+		"github.com/0xmhha/knowledge-system/pkg/scope",
+		"github.com/0xmhha/knowledge-system/pkg/scope/",
 		"github.com/0xmhha/knowledge-system/internal/graph/parse",
 		"github.com/0xmhha/knowledge-system/internal/graph/parse/",
 	}
 	transitiveForbidden := []string{
-		"github.com/0xmhha/knowledge-system/internal/frontends",
-		"github.com/0xmhha/knowledge-system/internal/frontends/",
-		"github.com/0xmhha/knowledge-system/internal/scope",
-		"github.com/0xmhha/knowledge-system/internal/scope/",
+		"github.com/0xmhha/knowledge-system/pkg/frontend",
+		"github.com/0xmhha/knowledge-system/pkg/frontend/",
+		"github.com/0xmhha/knowledge-system/pkg/scope",
+		"github.com/0xmhha/knowledge-system/pkg/scope/",
 		"github.com/0xmhha/knowledge-system/internal/graph/parse/",
 	}
 

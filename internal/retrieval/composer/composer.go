@@ -13,17 +13,17 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/0xmhha/knowledge-system/internal/analysis/rules"
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/router"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/analysis/rules"
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/ontology"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/wire"
 )
 
@@ -390,7 +390,7 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 			seedWeights[sym.SymPK] = cand.Score + 0.05
 		}
 	}
-	pprScores := score.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, score.DefaultPPROptions())
+	pprScores := graph.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, graph.DefaultPPROptions())
 
 	coreSyms, decoyPKs := selectCoreSymbolsWithDecoys(vc, cls, recall, pprScores, maxCore)
 	if len(coreSyms) == 0 {
@@ -805,7 +805,7 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 				if !ok || toRecall.suppressedPKs[toSym.SymPK] || decoyPKs[toSym.SymPK] {
 					continue
 				}
-				pks, _, found := score.ALTSearchPath(vc.prodOutAdj, vc.reachByPK, coreSyms[0].SymPK, toSym.SymPK, 0)
+				pks, _, found := graph.ALTSearchPath(vc.prodOutAdj, vc.reachByPK, coreSyms[0].SymPK, toSym.SymPK, 0)
 				if found {
 					for i, pk := range pks {
 						if sym, ok := vc.byPK[pk]; ok {
@@ -1307,7 +1307,7 @@ func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*Veri
 			seedWeights[s.SymPK] = c.Score + 0.05
 		}
 	}
-	ppr := score.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, score.DefaultPPROptions())
+	ppr := graph.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, graph.DefaultPPROptions())
 	coreSyms, decoyPKs := selectCoreSymbolsWithDecoys(vc, cls, recall, ppr, 3)
 	if len(coreSyms) == 0 {
 		return abstainedVerifyLogicResult(vc, budget, "ABSTAINED: verification target not found in indexed workspace"), nil
@@ -2982,7 +2982,7 @@ func collectNeighborhood(
 			seenRel[key] = true
 			neighborMap[dst.SymPK] = dst
 
-			prio := score.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[dst.SymPK]
+			prio := graph.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[dst.SymPK]
 			if safetyOrRootCause && isSafetyConcurrencyEdge(edge.KindID) {
 				prio += 0.45
 			} else if isSalientRelationEdge(edge.KindID) {
@@ -3043,7 +3043,7 @@ func collectNeighborhood(
 					}
 					seenRel[wKey] = true
 					wQ := canonicalDisplayQName(writer)
-					wPrio := score.ProvenanceTierWeight(wEdge.Provenance, wEdge.DispatchKind) + pprScores[writer.SymPK] + 0.40
+					wPrio := graph.ProvenanceTierWeight(wEdge.Provenance, wEdge.DispatchKind) + pprScores[writer.SymPK] + 0.40
 					if len(vc.findings[writer.SymPK]) > 0 {
 						wPrio += 0.25
 					}
@@ -3095,7 +3095,7 @@ func collectNeighborhood(
 			seenRel[key] = true
 			neighborMap[src.SymPK] = src
 
-			prio := score.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[src.SymPK] + 0.15
+			prio := graph.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[src.SymPK] + 0.15
 			if safetyOrRootCause && isSafetyConcurrencyEdge(edge.KindID) {
 				prio += 0.35
 			} else if isSalientRelationEdge(edge.KindID) && safetyOrRootCause {
@@ -4515,7 +4515,7 @@ func flowEdgePriority(e model.Edge) int {
 }
 
 func edgeImpactPriority(e model.Edge) float64 {
-	w := score.ProvenanceTierWeight(e.Provenance, e.DispatchKind)
+	w := graph.ProvenanceTierWeight(e.Provenance, e.DispatchKind)
 	if isSalientRelationEdge(e.KindID) {
 		w += 0.20
 	}

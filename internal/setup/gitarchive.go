@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/0xmhha/knowledge-system/internal/githistory"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 const defaultMaxGitHistoryBytes int64 = 1 << 30
@@ -27,8 +28,13 @@ type CapturedGitHistory struct {
 	RecoveryCommits []string `json:"recovery_commits"`
 }
 
-func runArchiveGitContext(ctx context.Context, args ...string) error {
-	cmd := setupCommandContext(ctx, "git", args...)
+// runArchiveGitContext runs one hardened git command in repoDir. The source
+// repository is untrusted; the seed and restored repositories are created
+// here but hold the source's trees, so they get the same hardening, and git
+// is resolved outside source as well as repoDir. source may be empty when
+// the original checkout is not available.
+func runArchiveGitContext(ctx context.Context, source, repoDir string, args []string, trusted ...execguard.GitConfig) error {
+	cmd := setupGitCopyCommandContext(ctx, source, repoDir, args, trusted...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, out)
@@ -55,14 +61,14 @@ func captureGitHistoryContext(ctx context.Context, source, bundle, base string, 
 	}
 	defer func() { _ = os.RemoveAll(stage) }()
 	seed := filepath.Join(stage, "seed.git")
-	if err := runArchiveGitContext(ctx, "init", "--quiet", "--bare", seed); err != nil {
+	if err := runArchiveGitContext(ctx, source, stage, []string{"init", "--quiet", "--bare", seed}); err != nil {
 		return nil, err
 	}
 	// The temporary bare repo reads source objects through an alternate; it
 	// does not copy a potentially huge source pack before the byte limit can
 	// apply. Only the resulting bounded bundle is retained, and the restored
 	// build repository has no alternate.
-	objectPath, err := setupCommandContext(ctx, "git", "-C", source, "rev-parse", "--git-path", "objects").Output()
+	objectPath, err := setupGitCommandContext(ctx, source, []string{"rev-parse", "--git-path", "objects"}).Output()
 	if err != nil {
 		return nil, fmt.Errorf("locate source Git objects: %w", err)
 	}
@@ -83,11 +89,11 @@ func captureGitHistoryContext(ctx context.Context, source, bundle, base string, 
 	if err := os.WriteFile(filepath.Join(seed, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600); err != nil {
 		return nil, err
 	}
-	if err := runArchiveGitContext(ctx, "-C", seed, "update-ref", "refs/cks/base", base); err != nil {
+	if err := runArchiveGitContext(ctx, source, seed, []string{"update-ref", "refs/cks/base", base}); err != nil {
 		return nil, err
 	}
 	for _, sha := range selected {
-		if err := runArchiveGitContext(ctx, "-C", seed, "update-ref", "refs/cks/recovery/"+sha, sha); err != nil {
+		if err := runArchiveGitContext(ctx, source, seed, []string{"update-ref", "refs/cks/recovery/" + sha, sha}); err != nil {
 			return nil, err
 		}
 	}
@@ -101,11 +107,12 @@ func captureGitHistoryContext(ctx context.Context, source, bundle, base string, 
 			_ = os.Remove(bundle)
 		}
 	}()
-	cmd := setupCommandContext(ctx, "git", "-C", seed, "bundle", "create", "-", "--all")
+	cmd := setupGitCopyCommandContext(ctx, source, seed, []string{"bundle", "create", "-", "--all"})
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		cmd.release()
 		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
@@ -196,18 +203,18 @@ func (c CapturedSource) materializeGitHistoryContext(ctx context.Context, path s
 	if err := c.verifyGitHistoryContext(ctx); err != nil {
 		return err
 	}
-	if err := runArchiveGitContext(ctx, "init", "--quiet", path); err != nil {
+	if err := runArchiveGitContext(ctx, c.Root, filepath.Dir(path), []string{"init", "--quiet", path}); err != nil {
 		return err
 	}
-	if err := runArchiveGitContext(ctx, "-C", path, "config", "core.logAllRefUpdates", "always"); err != nil {
+	if err := runArchiveGitContext(ctx, c.Root, path, []string{"config", "core.logAllRefUpdates", "always"}); err != nil {
 		return err
 	}
-	if err := runArchiveGitContext(ctx, "-c", "protocol.file.allow=always", "-C", path,
-		"fetch", "--no-tags", "--no-write-fetch-head", c.gitBundlePath(),
-		"refs/cks/*:refs/cks/*"); err != nil {
+	if err := runArchiveGitContext(ctx, c.Root, path, []string{"fetch", "--no-tags", "--no-write-fetch-head",
+		c.gitBundlePath(), "refs/cks/*:refs/cks/*"},
+		execguard.GitConfig{Key: "protocol.file.allow", Value: "always"}); err != nil {
 		return fmt.Errorf("restore Git history archive: %w", err)
 	}
-	if err := runArchiveGitContext(ctx, "-C", path, "checkout", "--quiet", "--detach", c.Identity.SourceCommit); err != nil {
+	if err := runArchiveGitContext(ctx, c.Root, path, []string{"checkout", "--quiet", "--detach", c.Identity.SourceCommit}); err != nil {
 		return err
 	}
 	selected, err := githistory.RecoveryCommitIDsContext(ctx, path, 0)

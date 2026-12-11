@@ -16,14 +16,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
-	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
 	"github.com/0xmhha/knowledge-system/pkg/frontend/lspbridge"
 	"github.com/0xmhha/knowledge-system/pkg/frontend/toolchain"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	v2sqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 // TestHelperTS12MockLSPProcess acts as a lightweight real subprocess mock LSP
@@ -811,7 +811,10 @@ func TestTS12_SharedToolchainPoolBoundingAndZeroOrphans(t *testing.T) {
 	})
 	defer func() { _ = pool.Close() }()
 
-	reg := v2build.NewRegistryWithPool(root, pool)
+	reg, err := v2build.NewRegistry(root, v2build.RegistryOptions{LSP: lspbridge.ModeOn, Pool: pool})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

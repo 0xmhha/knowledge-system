@@ -57,7 +57,7 @@ Run these against the ported tree; all of them exist in-repo:
 | Full-DB audit (optional, stronger) | sorted-dump hash per table (`nodes`, `edges` minus rowid, `blobs`, `node_prs`, `pending_refs`, `pkg_tree`, FTS content) | all hashes equal (`topic_tree` requires the deterministic-clustering fix; manifest differs only in additive identity keys) |
 | Retrieval behavior | `go test -count=1 ./eval/golden ./eval/ckvgolden/...` on both trees | deterministic golden assertions pass |
 | Tool names | start each MCP server with the downstream namespace; `tools/list` | names are `<root>.context.*` / `<root>.ops.*` with the intended root |
-| Alignment gate | `cks setup --config projects/<name>/setup.yaml ...` | verify-align step passes |
+| Dataset verification | `cks setup --config projects/<name>/setup.yaml ...` | verify-v2 step passes |
 
 ## Normalized-diff spot check
 

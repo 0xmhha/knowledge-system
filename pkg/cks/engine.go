@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/0xmhha/knowledge-system/pkg/ext"
 	frontendall "github.com/0xmhha/knowledge-system/pkg/frontend/all"
@@ -28,17 +29,20 @@ type Config struct {
 	GovernanceStore spi.GovernanceStore
 	OntologyStore   spi.OntologyStore
 	OntologyPack    string
-	Registry        *spi.Registry
-	ScopePolicies   []spi.ScopePolicy
-	Embedder        spi.Embedder
-	EmbedderBackend string // "auto" | "hash" | "ollama"
-	OllamaEndpoint  string
-	OllamaModel     string
-	EmbedDim        int
-	Chunker         spi.Chunker
-	Sanitizer       *sanitizer.Sanitizer
-	Reranker        spi.Reranker
-	Extensions      []ext.Extension
+	// OntologyExpansion selects whether Locate re-ranks results with verified
+	// ontology anchors. The zero value (OntologyExpansionAuto) enables it.
+	OntologyExpansion OntologyExpansion
+	Registry          *spi.Registry
+	ScopePolicies     []spi.ScopePolicy
+	Embedder          spi.Embedder
+	EmbedderBackend   string // "auto" | "hash" | "ollama"
+	OllamaEndpoint    string
+	OllamaModel       string
+	EmbedDim          int
+	Chunker           spi.Chunker
+	Sanitizer         *sanitizer.Sanitizer
+	Reranker          spi.Reranker
+	Extensions        []ext.Extension
 }
 
 // Engine is the Pure-Go L3 unified knowledge engine facade coordinating
@@ -52,18 +56,22 @@ type Engine struct {
 	vectorStore   spi.VectorStore
 	govStore      spi.GovernanceStore
 	ontologyStore spi.OntologyStore
-	ontologyMu    sync.Mutex
-	ontologyRes   *ontology.Resolver
-	registry      *spi.Registry
-	policies      []spi.ScopePolicy
-	embedder      spi.Embedder
-	sanitizer     *sanitizer.Sanitizer
-	chunker       spi.Chunker
-	reranker      spi.Reranker
-	extensions    []ext.Extension
-	graphBuilder  *graph.Builder
-	graphQuerier  *graph.Querier
-	vectorBuilder *vector.Builder
+	// ontologyMu serializes resolver creation, domain-data probes, and
+	// invalidation. ontologyRes and ontologyGate are read lock-free by Locate.
+	ontologyMu        sync.Mutex
+	ontologyRes       atomic.Pointer[ontology.Resolver]
+	ontologyGate      atomic.Uint32
+	ontologyExpansion OntologyExpansion
+	registry          *spi.Registry
+	policies          []spi.ScopePolicy
+	embedder          spi.Embedder
+	sanitizer         *sanitizer.Sanitizer
+	chunker           spi.Chunker
+	reranker          spi.Reranker
+	extensions        []ext.Extension
+	graphBuilder      *graph.Builder
+	graphQuerier      *graph.Querier
+	vectorBuilder     *vector.Builder
 
 	closeOnce sync.Once
 	closeErr  error
@@ -83,19 +91,24 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, err
 	}
 	caps := mode.Capabilities()
+	ontExpansion, err := parseOntologyExpansion(cfg.OntologyExpansion)
+	if err != nil {
+		return nil, err
+	}
 
 	e := &Engine{
-		mode:          mode,
-		caps:          caps,
-		readOnly:      cfg.ReadOnly,
-		graphStore:    cfg.GraphStore,
-		vectorStore:   cfg.VectorStore,
-		govStore:      cfg.GovernanceStore,
-		ontologyStore: cfg.OntologyStore,
-		policies:      append([]spi.ScopePolicy(nil), cfg.ScopePolicies...),
-		sanitizer:     cfg.Sanitizer,
-		chunker:       cfg.Chunker,
-		reranker:      cfg.Reranker,
+		mode:              mode,
+		caps:              caps,
+		readOnly:          cfg.ReadOnly,
+		graphStore:        cfg.GraphStore,
+		vectorStore:       cfg.VectorStore,
+		govStore:          cfg.GovernanceStore,
+		ontologyStore:     cfg.OntologyStore,
+		ontologyExpansion: ontExpansion,
+		policies:          append([]spi.ScopePolicy(nil), cfg.ScopePolicies...),
+		sanitizer:         cfg.Sanitizer,
+		chunker:           cfg.Chunker,
+		reranker:          cfg.Reranker,
 	}
 	if len(cfg.Extensions) > 0 {
 		exts := make([]ext.Extension, 0, len(cfg.Extensions))
