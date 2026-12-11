@@ -70,6 +70,8 @@ type Options struct {
 	// RepoRoot is never started, and gives the child a PATH without empty,
 	// relative or in-repository entries (see RepoGuard.SanitizePath), so
 	// the tool cannot re-resolve a program into the repository either.
+	// Roots attached with WithUntrustedRoots are guarded the same way, also
+	// when RepoRoot is empty.
 	RepoRoot string
 }
 
@@ -97,8 +99,7 @@ func (r *Runner) Run(ctx context.Context, binary string, args []string, opts Opt
 	maxBytes := r.effectiveMaxOutputBytes(opts.MaxOutputBytes)
 
 	var guard *RepoGuard
-	if opts.RepoRoot != "" {
-		g := NewRepoGuard(opts.RepoRoot)
+	if g, ok := contextGuard(ctx, opts.RepoRoot); ok {
 		resolved, err := g.ResolveTool(binary)
 		if err != nil {
 			return Result{ExitCode: -1}, err

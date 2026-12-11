@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 // Blue-green reindex orchestration (reindex-migration-design §4/§5).
@@ -548,6 +550,10 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 	ctx = bounded
 	defer cancel()
 	defer func() { result = BuildContextError(ctx, result) }()
+	// Every command below may work on a copy of the source (staged tree,
+	// seed or restored repository), whose own guard would trust the
+	// original. Name the original and the external origins once here.
+	ctx = execguard.WithUntrustedRoots(ctx, append([]string{o.Src}, originRoots(o.ExternalOrigins)...)...)
 	gopt.CaptureLimits = o.CaptureLimits()
 	if err := o.CheckSupported(); err != nil {
 		return err
@@ -800,4 +806,13 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 		emit(Event{Time: time.Now().UTC(), Step: "reindex-promote", Type: "done", Message: msg})
 	}
 	return nil
+}
+
+// originRoots returns the root of every external origin, in order.
+func originRoots(origins []CaptureOrigin) []string {
+	roots := make([]string, 0, len(origins))
+	for _, origin := range origins {
+		roots = append(roots, origin.Root)
+	}
+	return roots
 }

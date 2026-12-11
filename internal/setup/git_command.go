@@ -33,9 +33,9 @@ func setupGitCommandContext(ctx context.Context, repoDir string, args []string, 
 // hardening, an isolated HOME and the setup process-group lifecycle. source,
 // when not empty, is the untrusted repository whose trees repoDir holds: a
 // worktree, seed or restored repository setup made from it. git is resolved
-// outside repoDir and source, and the child's PATH keeps no empty, relative
-// or in-repository entry, so neither directory chooses the git binary or a
-// program git starts by name. A preparation error is reported by Start.
+// outside repoDir, source and the roots execguard.WithUntrustedRoots put on
+// ctx, and the child's PATH keeps no empty, relative or in-repository entry,
+// so none of them chooses the git binary or a program git starts by name. A preparation error is reported by Start.
 // Call release when the command is abandoned before Start; Wait and a failed
 // Start release it already.
 func setupGitCopyCommandContext(ctx context.Context, source, repoDir string, args []string, trusted ...execguard.GitConfig) *managedCommand {
@@ -43,7 +43,7 @@ func setupGitCopyCommandContext(ctx context.Context, source, repoDir string, arg
 	if err != nil {
 		return failedCommand(ctx, err)
 	}
-	guard := execguard.NewRepoGuard(repoDir, source)
+	guard := execguard.NewRepoGuard(repoDir, append([]string{source}, execguard.UntrustedRoots(ctx)...)...)
 	gitBin, err := guard.ResolveTool(gitToolName)
 	if err != nil {
 		return failedCommand(ctx, err)

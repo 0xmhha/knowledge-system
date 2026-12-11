@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/toolenv"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 // Event is one machine-readable progress record. The setup CLI serializes
@@ -142,6 +143,7 @@ func (runner SubprocessRunner) Run(ctx context.Context, s Step, emit func(Event)
 	// outranks the machine-wide resolution (exec keeps the last duplicate).
 	cmd.Env = append(cmd.Environ(), toolchainEnv().env...)
 	cmd.Env = append(cmd.Env, s.Env...)
+	cmd.Env = withUntrustedPathDropped(ctx, cmd.Env)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("step %s: %w", s.ID, err)
@@ -217,4 +219,33 @@ func buildCommandContext(ctx context.Context, name string, args ...string) *exec
 	}
 	cmd.WaitDelay = time.Second
 	return cmd
+}
+
+// withUntrustedPathDropped appends to env a PATH without the entries that
+// lie in the untrusted roots on ctx (execguard.WithUntrustedRoots), or in
+// none when it carries none. The child keeps the last PATH, so a build step
+// working on a copy of the source cannot reach a program in the original
+// through PATH, which the copy's own guard would not reject.
+func withUntrustedPathDropped(ctx context.Context, env []string) []string {
+	roots := execguard.UntrustedRoots(ctx)
+	if len(roots) == 0 {
+		return env
+	}
+	pathList, ok := lastEnvValue(env, envPathKey)
+	if !ok {
+		return env
+	}
+	guard := execguard.NewRepoGuard(roots[0], roots[1:]...)
+	return append(env, envPathKey+"="+guard.SanitizePath(pathList))
+}
+
+// lastEnvValue returns the value exec uses for key in env, a list of
+// KEY=VALUE entries in which the last duplicate wins.
+func lastEnvValue(env []string, key string) (string, bool) {
+	for i := len(env) - 1; i >= 0; i-- {
+		if k, v, ok := strings.Cut(env[i], "="); ok && k == key {
+			return v, true
+		}
+	}
+	return "", false
 }
