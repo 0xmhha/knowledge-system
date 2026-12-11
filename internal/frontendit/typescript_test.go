@@ -1,4 +1,4 @@
-package typescript_test
+package frontendit_test
 
 import (
 	"context"

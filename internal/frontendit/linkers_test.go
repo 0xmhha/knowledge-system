@@ -1,4 +1,4 @@
-package linkers_test
+package frontendit_test
 
 import (
 	"context"

@@ -1,4 +1,4 @@
-package java_test
+package frontendit_test
 
 import (
 	"context"

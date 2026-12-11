@@ -42,6 +42,17 @@ check cmd/cks-viewer         "graph|vector|system"
 check cmd/cks/filelistcli    "graph|vector|system"
 check cmd/cks/evalgatecli    "graph|vector|system"
 
+# pkg/ is the public SDK surface and must not import internal/. archlint
+# (AF-01) loads packages without their tests, so it cannot see a test file
+# that crosses the line; this grep covers test files too. Integration tests
+# that need an internal engine belong under internal/ (see internal/frontendit).
+pkg_internal_hits=$(grep -rn --include='*.go' -F "\"$MOD/internal/" pkg || true)
+if [ -n "$pkg_internal_hits" ]; then
+  echo "boundary violation — pkg/ (including tests) must not import internal/:"
+  echo "$pkg_internal_hits"
+  fail=1
+fi
+
 # Engines and shared code must not hardcode a specific project pack in
 # string literals — pack data reaches the engines through flags/config only.
 # (The generic "projects/" marker string is allowed; "projects/<name>" is not.)

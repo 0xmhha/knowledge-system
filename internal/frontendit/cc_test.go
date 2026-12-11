@@ -1,4 +1,4 @@
-package cc_test
+package frontendit_test
 
 import (
 	"bytes"
