@@ -65,6 +65,12 @@ type Options struct {
 	ExtraEnv       map[string]string
 	IsolatedHome   bool
 	Stdin          io.Reader
+	// RepoRoot is the untrusted repository the command works on. When it
+	// is set, Run resolves the binary with ResolveTool, so a binary inside
+	// RepoRoot is never started, and gives the child a PATH without empty,
+	// relative or in-repository entries (see RepoGuard.SanitizePath), so
+	// the tool cannot re-resolve a program into the repository either.
+	RepoRoot string
 }
 
 // Result holds the captured output and exit status of a command execution.
@@ -90,6 +96,17 @@ func (r *Runner) Run(ctx context.Context, binary string, args []string, opts Opt
 
 	maxBytes := r.effectiveMaxOutputBytes(opts.MaxOutputBytes)
 
+	var guard *RepoGuard
+	if opts.RepoRoot != "" {
+		g := NewRepoGuard(opts.RepoRoot)
+		resolved, err := g.ResolveTool(binary)
+		if err != nil {
+			return Result{ExitCode: -1}, err
+		}
+		binary = resolved
+		guard = &g
+	}
+
 	homeDir := ""
 	if opts.IsolatedHome {
 		dir, cleanup, err := MakeIsolatedHome()
@@ -103,7 +120,7 @@ func (r *Runner) Run(ctx context.Context, binary string, args []string, opts Opt
 	cmd := exec.CommandContext(runCtx, binary, args...)
 	cmd.Dir = opts.Dir
 	cmd.Stdin = opts.Stdin
-	cmd.Env = r.Environ(opts.ExtraEnv, homeDir)
+	cmd.Env = r.environ(opts.ExtraEnv, homeDir, guard)
 	configureProcessGroup(cmd)
 	cmd.Cancel = func() error {
 		return killProcessGroup(cmd)
@@ -176,6 +193,12 @@ func MakeIsolatedHome() (dir string, cleanup func(), err error) {
 // process lifecycle but must apply the same environment policy. Entries are
 // sorted by key.
 func (r *Runner) Environ(overrides map[string]string, home string) []string {
+	return r.environ(overrides, home, nil)
+}
+
+// environ is Environ that, with a non-nil guard, also drops the PATH
+// entries guard.SanitizePath rejects from the final PATH value.
+func (r *Runner) environ(overrides map[string]string, home string, guard *RepoGuard) []string {
 	envMap := r.buildBaseEnv()
 	for k, v := range overrides {
 		if k == "" {
@@ -186,6 +209,9 @@ func (r *Runner) Environ(overrides map[string]string, home string) []string {
 	if home != "" {
 		envMap["HOME"] = home
 		envMap["XDG_CONFIG_HOME"] = home
+	}
+	if pathVal, ok := envMap[envPath]; ok && guard != nil {
+		envMap[envPath] = guard.SanitizePath(pathVal)
 	}
 	return flattenEnv(envMap)
 }

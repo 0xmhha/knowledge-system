@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 func TestParseMode(t *testing.T) {
@@ -174,7 +176,7 @@ func TestHardenedEnv_StripsSecretsAndIsolatesHome(t *testing.T) {
 	}
 	defer dirs.remove()
 
-	env := envMap(t, hardenedEnv(newRootGuard(root), dirs))
+	env := envMap(t, hardenedEnv(execguard.NewRepoGuard(root), dirs))
 	for k := range secrets {
 		if v, ok := env[k]; ok {
 			t.Errorf("hardened env forwards %s=%q", k, v)
@@ -212,33 +214,6 @@ func TestHardenedEnv_StripsSecretsAndIsolatesHome(t *testing.T) {
 	}
 }
 
-func TestRustupDefaultToolchain(t *testing.T) {
-	tests := []struct {
-		name    string
-		content string
-		want    string
-	}{
-		{name: "default", content: "default_toolchain = \"stable-x86_64-unknown-linux-gnu\"\n", want: "stable-x86_64-unknown-linux-gnu"},
-		{name: "path traversal", content: "default_toolchain = \"../../evil\"\n", want: ""},
-		{name: "absolute path", content: "default_toolchain = \"/tmp/evil\"\n", want: ""},
-		{name: "missing key", content: "version = \"12\"\n", want: ""},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "settings.toml"), []byte(tc.content), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if got := rustupDefaultToolchain(dir); got != tc.want {
-				t.Fatalf("rustupDefaultToolchain = %q, want %q", got, tc.want)
-			}
-		})
-	}
-	if got := rustupDefaultToolchain(""); got != "" {
-		t.Fatalf(`rustupDefaultToolchain("") = %q, want ""`, got)
-	}
-}
-
 func TestResolveServerBinary_RefusesRepositoryBinary(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell script as the server binary")
@@ -250,10 +225,13 @@ func TestResolveServerBinary_RefusesRepositoryBinary(t *testing.T) {
 	}
 	marker := filepath.Join(t.TempDir(), "started")
 	writeMarkerServer(t, repoBin, "tsgo", marker)
-	t.Setenv("PATH", repoBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// No other tsgo on PATH, so the result does not depend on the machine.
+	sep := string(os.PathListSeparator)
+	t.Setenv("PATH", "."+sep+repoBin+sep+t.TempDir())
 
-	if _, err := resolveServerBinary("tsgo", newRootGuard(root)); !errors.Is(err, ErrServerUnavailable) {
-		t.Fatalf("resolveServerBinary(repo-local tsgo) error = %v, want ErrServerUnavailable", err)
+	_, err := resolveServerBinary("tsgo", execguard.NewRepoGuard(root))
+	if !errors.Is(err, ErrServerUnavailable) || !errors.Is(err, execguard.ErrToolInRepository) {
+		t.Fatalf("resolveServerBinary(repo-local tsgo) error = %v, want ErrServerUnavailable wrapping ErrToolInRepository", err)
 	}
 	r := NewRouter(RouterOptions{})
 	defer func() { _ = r.Close() }()
@@ -267,7 +245,7 @@ func TestResolveServerBinary_RefusesRepositoryBinary(t *testing.T) {
 
 func TestHardenedProfileFor(t *testing.T) {
 	root := t.TempDir()
-	guard := newRootGuard(root)
+	guard := execguard.NewRepoGuard(root)
 	dirs := sessionDirs{jdtlsData: "/session/jdtls-data"}
 
 	t.Run("rust-analyzer", func(t *testing.T) {
@@ -275,16 +253,26 @@ func TestHardenedProfileFor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		extraEnv := map[string]any{}
+		for k, v := range execguard.RustToolchainEnv() {
+			extraEnv[k] = v
+		}
+		for k, v := range map[string]string{
+			"RUSTC_WRAPPER":           "",
+			"RUSTC_WORKSPACE_WRAPPER": "",
+			"RUSTC":                   "rustc",
+			"RUSTUP_AUTO_INSTALL":     "0",
+			"CARGO_NET_OFFLINE":       "true",
+		} {
+			if extraEnv[k] != v {
+				t.Fatalf("RustToolchainEnv %s = %#v, want %q", k, extraEnv[k], v)
+			}
+		}
 		want := map[string]any{
 			"cargo": map[string]any{
 				"buildScripts": map[string]any{"enable": false},
 				"autoreload":   false,
-				"extraEnv": map[string]any{
-					"RUSTC_WRAPPER":           "",
-					"RUSTC_WORKSPACE_WRAPPER": "",
-					"RUSTC":                   "rustc",
-					"CARGO_NET_OFFLINE":       "true",
-				},
+				"extraEnv":     extraEnv,
 			},
 			"procMacro":   map[string]any{"enable": false},
 			"checkOnSave": false,
@@ -385,7 +373,7 @@ func TestResolveBundledTSServer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guard := newRootGuard(root)
+	guard := execguard.NewRepoGuard(root)
 	got, err := resolveBundledTSServer(link, guard)
 	if err != nil || got != tsserver {
 		t.Fatalf("resolveBundledTSServer = %q, %v; want %q", got, err, tsserver)

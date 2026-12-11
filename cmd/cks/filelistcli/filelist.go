@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -69,7 +70,20 @@ var filelistGoRunner = &execguard.Runner{
 
 var filelistGitRunner = execguard.NewRunner()
 
-const toolVersion = "filelist-gen 0.1.0"
+const (
+	toolVersion = "filelist-gen 0.1.0"
+
+	goCommand = "go"
+
+	// neutralDirPattern names the empty directory the operator's go
+	// settings are read in, away from any go.mod.
+	neutralDirPattern = "cks-filelist-goenv-*"
+)
+
+// goCacheEnvKeys are the go settings a go child with an isolated HOME must
+// receive explicitly: their defaults live under the real HOME (the module
+// and build caches, and the go env file holding `go env -w` settings).
+var goCacheEnvKeys = []string{"GOPATH", "GOMODCACHE", "GOCACHE", "GOENV"}
 
 // Config mirrors projects/<pack>/filelist.yaml (design §4.2).
 type Config struct {
@@ -196,7 +210,15 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 		return err
 	}
 
-	env := buildEnv(cfg)
+	goPath, err := execguard.ResolveTool(goCommand, srcAbs)
+	if err != nil {
+		return err
+	}
+	cacheEnv, err := goCacheEnv(goPath, srcAbs)
+	if err != nil {
+		return err
+	}
+	lister := goLister{goPath: goPath, src: srcAbs, env: buildEnv(cfg, cacheEnv), tagArgs: cfg.tagsArgs()}
 
 	include := map[string]struct{}{}
 	counts := Counts{}
@@ -205,7 +227,7 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 	// Build roots: one `go list -deps` per root, union with ordered
 	// per-root contribution deltas (design §4.3).
 	for _, root := range cfg.BuildRoots {
-		pkgs, err := goList(srcAbs, env, cfg.tagsArgs(), true, root)
+		pkgs, err := lister.list(listDeps, root)
 		if err != nil {
 			return fmt.Errorf("build root %s: %w", root, err)
 		}
@@ -222,7 +244,7 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 	// Extra packages (outside the dep graph): resolved via go list so they
 	// fail closed and stay glob-free.
 	for _, pat := range cfg.ExtraPackages {
-		pkgs, err := goList(srcAbs, env, cfg.tagsArgs(), false, pat)
+		pkgs, err := lister.list(listPackages, pat)
 		if err != nil {
 			return fmt.Errorf("extra package %s: %w", pat, err)
 		}
@@ -315,18 +337,53 @@ func (c Config) tagsArgs() []string {
 	return []string{"-tags", strings.Join(c.BuildContext.Tags, ",")}
 }
 
-// buildEnv is the pinned build context for every go list subprocess
-// explicit, never inherited.
-func buildEnv(cfg Config) map[string]string {
+// buildEnv is the go list environment: the pinned build context (never
+// inherited), no inherited GOFLAGS or workspace, git overrides for any git
+// the go command runs, and cacheEnv so the isolated HOME still reaches the
+// operator's module and build caches.
+func buildEnv(cfg Config, cacheEnv map[string]string) map[string]string {
 	cgo := "0"
 	if cfg.BuildContext.CGO {
 		cgo = "1"
 	}
 	env := execguard.GoIsolatedEnv()
+	maps.Copy(env, execguard.GitIsolatedEnv())
+	maps.Copy(env, cacheEnv)
 	env["GOOS"] = cfg.BuildContext.GOOS
 	env["GOARCH"] = cfg.BuildContext.GOARCH
 	env["CGO_ENABLED"] = cgo
 	return env
+}
+
+// goCacheEnv reads goCacheEnvKeys as the operator's go command sees them,
+// in an empty directory so no go.mod of the repository applies. srcAbs is
+// only the repository the PATH is sanitized against.
+func goCacheEnv(goPath, srcAbs string) (map[string]string, error) {
+	dir, err := os.MkdirTemp("", neutralDirPattern)
+	if err != nil {
+		return nil, fmt.Errorf("go env: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	args := append([]string{"env", "-json"}, goCacheEnvKeys...)
+	res, err := filelistGoRunner.Run(context.Background(), goPath, args, execguard.Options{
+		Dir:      dir,
+		ExtraEnv: execguard.GoIsolatedEnv(),
+		RepoRoot: srcAbs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("go env: %w (%s)", err, firstLine(string(res.Stderr)))
+	}
+	var values map[string]string
+	if err := json.Unmarshal(res.Stdout, &values); err != nil {
+		return nil, fmt.Errorf("parse go env output: %w", err)
+	}
+	env := make(map[string]string, len(goCacheEnvKeys))
+	for _, k := range goCacheEnvKeys {
+		if v := values[k]; v != "" {
+			env[k] = v
+		}
+	}
+	return env, nil
 }
 
 // pkg is the subset of `go list -json` output the derivation reads.
@@ -340,19 +397,43 @@ type pkg struct {
 	EmbedFiles   []string
 }
 
-// goList runs `go list [-deps] -json patterns...` under the pinned context
-// and returns the in-module packages.
-func goList(src string, env map[string]string, tagArgs []string, deps bool, patterns ...string) ([]pkg, error) {
+// listMode selects what go list reports for the given patterns.
+type listMode int
+
+const (
+	// listPackages reports the matched packages only.
+	listPackages listMode = iota
+	// listDeps reports the matched packages and their dependency closure.
+	listDeps
+)
+
+// goLister runs go list against the untrusted repository at src.
+type goLister struct {
+	goPath  string
+	src     string
+	env     map[string]string
+	tagArgs []string
+}
+
+// list runs `go list [-deps] -json patterns...` under the pinned context
+// and returns the in-module packages. -buildvcs=false keeps go from running
+// git in the repository for VCS stamping, where its fsmonitor or filter
+// commands could run; the isolated HOME and RepoRoot keep the operator's
+// home and any repository program on PATH out of reach.
+func (l goLister) list(mode listMode, patterns ...string) ([]pkg, error) {
+	src := l.src
 	args := []string{"list"}
-	if deps {
+	if mode == listDeps {
 		args = append(args, "-deps")
 	}
-	args = append(args, tagArgs...)
-	args = append(args, "-json")
+	args = append(args, l.tagArgs...)
+	args = append(args, "-json", "-buildvcs=false")
 	args = append(args, patterns...)
-	res, err := filelistGoRunner.Run(context.Background(), "go", args, execguard.Options{
-		Dir:      src,
-		ExtraEnv: env,
+	res, err := filelistGoRunner.Run(context.Background(), l.goPath, args, execguard.Options{
+		Dir:          src,
+		ExtraEnv:     l.env,
+		IsolatedHome: true,
+		RepoRoot:     src,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("go %s: %v (%s)", strings.Join(args, " "), err, firstLine(string(res.Stderr)))

@@ -1,7 +1,6 @@
 package lspbridge
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -24,7 +23,9 @@ import (
 // launch therefore gets:
 //
 //   - an allowlisted environment with no inherited secrets and a PATH without
-//     relative or in-repository entries,
+//     relative or in-repository entries (execguard.RepoGuard.SanitizePath),
+//   - a server binary resolved outside the repository
+//     (execguard.RepoGuard.ResolveTool),
 //   - a private HOME, XDG and TMPDIR tree that is removed on Close,
 //   - a working directory inside that tree instead of the repository root,
 //   - its own process group, killed on Close or cancellation,
@@ -34,8 +35,9 @@ import (
 //     loading and type acquisition (hardenedProfileFor).
 //
 // execguard.Runner covers run-to-completion commands only; a language server
-// is a long-lived stdio process, so this file reuses execguard's environment
-// primitives and applies the same isolation to a streaming process.
+// is a long-lived stdio process, so this file reuses execguard's environment,
+// PATH and tool-resolution primitives and applies the same isolation to a
+// streaming process.
 
 const (
 	// DefaultInitializeTimeout bounds the initialize handshake of a launched
@@ -48,15 +50,7 @@ const (
 	privateDirPerm    = 0o700
 	processWaitDelay  = 2 * time.Second
 
-	// maxRustupSettingsBytes caps the rustup settings file read when pinning
-	// the toolchain; the real file is a few hundred bytes.
-	maxRustupSettingsBytes = 64 << 10
-
 	nodeModulesDir = "node_modules"
-
-	// envRustc and rustcProgram pin the compiler cargo runs; see hardeningEnv.
-	envRustc     = "RUSTC"
-	rustcProgram = "rustc"
 )
 
 // Server binary names that have a hardened launch profile.
@@ -85,11 +79,10 @@ var hardenedPassthroughEnvKeys = []string{
 
 // homeRelativeToolchainDirs are toolchain homes whose default location is
 // under the real HOME. The server gets a private HOME, so when the parent
-// leaves one unset it is pinned to its real default location.
+// leaves one unset it is pinned to its real default location. CARGO_HOME
+// and RUSTUP_HOME are pinned by execguard.RustToolchainEnv.
 var homeRelativeToolchainDirs = map[string]string{
-	"CARGO_HOME":  ".cargo",
-	"RUSTUP_HOME": ".rustup",
-	"PYENV_ROOT":  ".pyenv",
+	"PYENV_ROOT": ".pyenv",
 }
 
 // clangdHardeningArgs turn off .clangd project/user config and clang-tidy.
@@ -103,20 +96,12 @@ var clangdHardeningArgs = []string{
 }
 
 // hardeningEnv switches off code-execution hooks a repository can reach
-// through files it ships: .cargo/config.toml rustc wrappers, toolchain
-// installs named by rust-toolchain.toml, cwd-relative Python imports, npm
-// lifecycle scripts, and git hooks or fsmonitor commands in .git/config.
+// through files it ships: .cargo/config.toml rustc wrappers and toolchains
+// named by rust-toolchain.toml (execguard.RustToolchainEnv), cwd-relative
+// Python imports, npm lifecycle scripts, and git hooks or fsmonitor commands
+// in .git/config.
 func hardeningEnv() map[string]string {
 	env := map[string]string{
-		// An empty value overrides build.rustc-wrapper and
-		// build.rustc-workspace-wrapper from any .cargo/config.toml.
-		"RUSTC_WRAPPER":           "",
-		"RUSTC_WORKSPACE_WRAPPER": "",
-		// A bare name overrides build.rustc, which a repository could point
-		// at its own program; cargo metadata runs rustc for target info.
-		// Cargo resolves a bare name through the sanitized PATH.
-		envRustc:              rustcProgram,
-		"RUSTUP_AUTO_INSTALL": "0",
 		// Python 3.11+: keep the working directory off sys.path, so a
 		// server's interpreter probe (python -c) cannot import repo files.
 		"PYTHONSAFEPATH":            "1",
@@ -124,50 +109,9 @@ func hardeningEnv() map[string]string {
 		"PYTHONDONTWRITEBYTECODE":   "1",
 		"NPM_CONFIG_IGNORE_SCRIPTS": "true",
 	}
-	maps.Copy(env, execguard.CargoIsolatedEnv())
+	maps.Copy(env, execguard.RustToolchainEnv())
 	maps.Copy(env, execguard.GitIsolatedEnv())
 	return env
-}
-
-// rootGuard reports whether a path lies inside the indexed repository,
-// comparing both the lexical and the symlink-resolved form of each side.
-type rootGuard struct {
-	roots []string
-}
-
-func newRootGuard(root string) rootGuard {
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		abs = filepath.Clean(root)
-	}
-	roots := []string{abs}
-	if real, err := filepath.EvalSymlinks(abs); err == nil && real != abs {
-		roots = append(roots, real)
-	}
-	return rootGuard{roots: roots}
-}
-
-func (g rootGuard) contains(path string) bool {
-	candidates := []string{filepath.Clean(path)}
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		candidates = append(candidates, real)
-	}
-	for _, root := range g.roots {
-		for _, cand := range candidates {
-			if isWithin(cand, root) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isWithin(path, root string) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 // sessionDirs is the private directory tree of one launched server.
@@ -217,7 +161,7 @@ func (d sessionDirs) remove() {
 // hardenedEnv builds the environment of a launched server from the execguard
 // baseline, the toolchain passthrough keys, the private session tree and
 // hardeningEnv. Nothing else from the parent environment is inherited.
-func hardenedEnv(guard rootGuard, dirs sessionDirs) []string {
+func hardenedEnv(guard execguard.RepoGuard, dirs sessionDirs) []string {
 	env := make(map[string]string)
 	for _, k := range execguard.DefaultAllowedEnvKeys() {
 		if v, ok := os.LookupEnv(k); ok && k != "" {
@@ -239,16 +183,8 @@ func hardenedEnv(guard rootGuard, dirs sessionDirs) []string {
 			}
 		}
 	}
-	if _, set := env["RUSTUP_TOOLCHAIN"]; !set {
-		// Pinning the user's default toolchain makes rustup ignore a
-		// rust-toolchain.toml in the repository, which may name a toolchain
-		// to install or point at an arbitrary local toolchain path.
-		if tc := rustupDefaultToolchain(env["RUSTUP_HOME"]); tc != "" {
-			env["RUSTUP_TOOLCHAIN"] = tc
-		}
-	}
 	if pathVal, ok := env["PATH"]; ok {
-		env["PATH"] = sanitizePathList(pathVal, guard)
+		env["PATH"] = guard.SanitizePath(pathVal)
 	}
 
 	env["HOME"] = dirs.home
@@ -284,65 +220,6 @@ func hardenedEnv(guard rootGuard, dirs sessionDirs) []string {
 	return out
 }
 
-// sanitizePathList drops empty, relative, and in-repository entries from a
-// PATH value so neither the server nor a #! interpreter lookup (for example
-// "/usr/bin/env node") can resolve a program shipped by the repository.
-func sanitizePathList(pathVal string, guard rootGuard) string {
-	var kept []string
-	for _, entry := range filepath.SplitList(pathVal) {
-		if entry == "" || !filepath.IsAbs(entry) || guard.contains(entry) {
-			continue
-		}
-		kept = append(kept, entry)
-	}
-	return strings.Join(kept, string(os.PathListSeparator))
-}
-
-// rustupDefaultToolchain returns default_toolchain from rustup's settings
-// file, or "" when it cannot be read or does not look like a toolchain name.
-func rustupDefaultToolchain(rustupHome string) string {
-	if rustupHome == "" {
-		return ""
-	}
-	path := filepath.Join(rustupHome, "settings.toml")
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxRustupSettingsBytes {
-		return ""
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = f.Close() }()
-	sc := bufio.NewScanner(io.LimitReader(f, maxRustupSettingsBytes))
-	for sc.Scan() {
-		key, val, ok := strings.Cut(sc.Text(), "=")
-		if !ok || strings.TrimSpace(key) != "default_toolchain" {
-			continue
-		}
-		name := strings.Trim(strings.TrimSpace(val), `"'`)
-		if isToolchainName(name) {
-			return name
-		}
-		return ""
-	}
-	return ""
-}
-
-func isToolchainName(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '.', r == '_':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 func isDir(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()
@@ -353,21 +230,15 @@ func isRegularFile(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-// resolveServerBinary finds binary on PATH and refuses one that lives inside
-// the indexed repository.
-func resolveServerBinary(binary string, guard rootGuard) (string, error) {
-	resolved, err := exec.LookPath(binary)
+// resolveServerBinary finds binary outside the indexed repository with
+// execguard's tool resolver; a server that exists only inside the
+// repository is unavailable.
+func resolveServerBinary(binary string, guard execguard.RepoGuard) (string, error) {
+	resolved, err := guard.ResolveTool(binary)
 	if err != nil {
-		return "", fmt.Errorf("%w: %s", ErrServerUnavailable, binary)
+		return "", fmt.Errorf("%w: %s: %w", ErrServerUnavailable, binary, err)
 	}
-	abs, err := filepath.Abs(resolved)
-	if err != nil {
-		return "", fmt.Errorf("%w: %s: %v", ErrServerUnavailable, binary, err)
-	}
-	if guard.contains(abs) {
-		return "", fmt.Errorf("%w: %s resolves inside the indexed repository", ErrServerUnavailable, binary)
-	}
-	return abs, nil
+	return resolved, nil
 }
 
 // hardenedProfile is the per-server part of a hardened launch.
@@ -387,7 +258,7 @@ func serverName(binary string) string {
 // execution for the server named by spec. Servers without a dedicated
 // profile (pyright, basedpyright, custom specs) run with the shared hardened
 // environment only.
-func hardenedProfileFor(spec BinaryCommand, binaryPath string, guard rootGuard, dirs sessionDirs) (hardenedProfile, error) {
+func hardenedProfileFor(spec BinaryCommand, binaryPath string, guard execguard.RepoGuard, dirs sessionDirs) (hardenedProfile, error) {
 	args := append([]string(nil), spec.Args...)
 	switch serverName(spec.Binary) {
 	case binRustAnalyzer:
@@ -422,19 +293,19 @@ func hardenedProfileFor(spec BinaryCommand, binaryPath string, guard rootGuard, 
 }
 
 // rustAnalyzerSettings turns off build.rs execution, proc-macro expansion,
-// cargo check on save and manifest-triggered reloads, and clears rustc
-// wrappers for every cargo invocation rust-analyzer makes.
+// cargo check on save and manifest-triggered reloads, and applies
+// execguard.RustToolchainEnv to every cargo invocation rust-analyzer makes.
 func rustAnalyzerSettings() map[string]any {
+	toolchainEnv := execguard.RustToolchainEnv()
+	extraEnv := make(map[string]any, len(toolchainEnv))
+	for k, v := range toolchainEnv {
+		extraEnv[k] = v
+	}
 	return map[string]any{
 		"cargo": map[string]any{
 			"buildScripts": map[string]any{"enable": false},
 			"autoreload":   false,
-			"extraEnv": map[string]any{
-				"RUSTC_WRAPPER":           "",
-				"RUSTC_WORKSPACE_WRAPPER": "",
-				envRustc:                  rustcProgram,
-				"CARGO_NET_OFFLINE":       "true",
-			},
+			"extraEnv":     extraEnv,
 		},
 		"procMacro":   map[string]any{"enable": false},
 		"checkOnSave": false,
@@ -490,7 +361,7 @@ func tsLanguageServerInitOptions(tsserverPath string) map[string]any {
 // resolveBundledTSServer finds the tsserver.js that Node would resolve for
 // require("typescript") from the server's own install, skipping any copy
 // inside the repository.
-func resolveBundledTSServer(binaryPath string, guard rootGuard) (string, error) {
+func resolveBundledTSServer(binaryPath string, guard execguard.RepoGuard) (string, error) {
 	real := binaryPath
 	if r, err := filepath.EvalSymlinks(binaryPath); err == nil {
 		real = r
@@ -499,7 +370,7 @@ func resolveBundledTSServer(binaryPath string, guard rootGuard) (string, error) 
 	for {
 		if filepath.Base(dir) != nodeModulesDir {
 			cand := filepath.Join(dir, nodeModulesDir, "typescript", "lib", "tsserver.js")
-			if isRegularFile(cand) && !guard.contains(cand) {
+			if isRegularFile(cand) && !guard.Contains(cand) {
 				return cand, nil
 			}
 		}
@@ -612,7 +483,7 @@ func startHardenedSession(ctx context.Context, root string, spec BinaryCommand) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	guard := newRootGuard(root)
+	guard := execguard.NewRepoGuard(root)
 	binaryPath, err := resolveServerBinary(spec.Binary, guard)
 	if err != nil {
 		return nil, err
@@ -643,7 +514,7 @@ func startHardenedSession(ctx context.Context, root string, spec BinaryCommand) 
 // startHardenedProcess starts binaryPath in its own process group with the
 // hardened environment and the session work directory, and attaches a Client
 // whose Close kills the group and removes the session tree.
-func startHardenedProcess(binaryPath string, profile hardenedProfile, guard rootGuard, dirs sessionDirs) (*Client, error) {
+func startHardenedProcess(binaryPath string, profile hardenedProfile, guard execguard.RepoGuard, dirs sessionDirs) (*Client, error) {
 	// The process outlives the request that launched it; Router.Close, LRU
 	// eviction and Client.Close own its lifetime through cancelProc.
 	procCtx, cancelProc := context.WithCancel(context.Background())

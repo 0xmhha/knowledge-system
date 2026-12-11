@@ -709,11 +709,9 @@ func currentGitHeadSHA(ctx context.Context, root string) string {
 	if root == "" {
 		return ""
 	}
-	res, err := execguard.NewRunner().Run(ctx, "git", []string{"-C", root, "rev-parse", "HEAD"}, execguard.Options{
+	res, err := execguard.NewRunner().RunGit(ctx, root, []string{"rev-parse", "HEAD"}, execguard.Options{
 		Timeout:        10 * time.Second,
 		MaxOutputBytes: 4096,
-		ExtraEnv:       execguard.GitIsolatedEnv(),
-		IsolatedHome:   true,
 	})
 	if err != nil {
 		return ""

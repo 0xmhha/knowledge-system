@@ -13,4 +13,13 @@
 // flags, override command-valued configuration keys and neutralize the
 // filter drivers the repository defines. GitIsolatedEnv covers the processes
 // that run git indirectly, such as the go command.
+//
+// A repository can also ship a program under a tool's name. ResolveTool
+// looks a tool up only in PATH entries that are absolute and outside the
+// repository and refuses a binary that lives inside it; Options.RepoRoot
+// applies the same rule to Run and hands the child that sanitized PATH, so
+// the tool cannot re-resolve a program into the repository.
+// RustToolchainEnv pins the rustc, wrappers and rustup toolchain that cargo
+// would otherwise take from the repository's .cargo/config.toml and
+// rust-toolchain.toml.
 package execguard

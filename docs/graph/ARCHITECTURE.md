@@ -26,6 +26,8 @@ SQLite is the default store. The PostgreSQL integration is opt-in; supported sel
 
 Turn it on only for repositories you trust: the settings above narrow what a server runs, but a server is still a large program reading untrusted input.
 
+The toolchain probes that run on every build, with or without `--lsp` (`go`, `cargo` and `rustc`, `tsc`, `javac`, `python3`, `clangd`/`clang`/`gcc`), and `cks filelist` resolve their tools the same way: only absolute `PATH` entries outside the repository are searched, a binary inside it is never run, and the child gets that reduced `PATH`. Cargo and rustc also run with `RUSTC=rustc`, empty rustc wrappers, `RUSTUP_AUTO_INSTALL=0` and `RUSTUP_TOOLCHAIN` set to the operator's toolchain, so neither `.cargo/config.toml` nor `rust-toolchain.toml` can name a program. `cks filelist` runs `go list` with `-buildvcs=false`, git overrides and a private `HOME`, so go never runs git in the repository, where its fsmonitor or filter commands would run.
+
 ## Public surfaces
 
 - `ckg build`: build or update a deterministic Graph-DB (`cks build --mode=ckg`).

@@ -204,7 +204,8 @@ func (r *Runner) PrepareGit(ctx context.Context, repoDir string, args []string, 
 
 // RunGit runs git against repoDir with PrepareGit's hardening and an
 // isolated HOME. opts.ExtraEnv is applied before the git overrides, which
-// win on conflict.
+// win on conflict. opts.RepoRoot defaults to repoDir, so git itself is
+// resolved outside the repository and runs with a sanitized PATH.
 func (r *Runner) RunGit(ctx context.Context, repoDir string, args []string, opts Options, trusted ...GitConfig) (Result, error) {
 	inv, err := r.PrepareGit(ctx, repoDir, args, trusted...)
 	if err != nil {
@@ -215,6 +216,9 @@ func (r *Runner) RunGit(ctx context.Context, repoDir string, args []string, opts
 	maps.Copy(extra, inv.Env)
 	opts.ExtraEnv = extra
 	opts.IsolatedHome = true
+	if opts.RepoRoot == "" {
+		opts.RepoRoot = repoDir
+	}
 	return r.Run(ctx, gitBinary, inv.Args, opts)
 }
 
@@ -278,6 +282,7 @@ func (r *Runner) repoFilterDrivers(ctx context.Context, repoDir string) ([]strin
 		IsolatedHome:   true,
 		ExtraEnv:       GitIsolatedEnv(),
 		MaxOutputBytes: maxGitConfigListBytes,
+		RepoRoot:       repoDir,
 	})
 	if err != nil {
 		if res.ExitCode == gitConfigNoMatch && len(res.Stdout) == 0 && ctx.Err() == nil {

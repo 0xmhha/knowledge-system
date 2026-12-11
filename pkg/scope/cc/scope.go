@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -614,20 +613,22 @@ func hasMainFunc(content []byte) bool {
 	return bytes.Contains(content, []byte("main(")) || bytes.Contains(content, []byte("main ("))
 }
 
+// detectCCToolchain returns the first version line of the first compiler
+// tool that runs. RepoRoot makes execguard skip a tool the repository ships
+// and run the copy outside it, if any.
 func detectCCToolchain(ctx context.Context, root string) string {
 	for _, bin := range []string{"clangd", "clang", "gcc"} {
-		if path, err := exec.LookPath(bin); err == nil {
-			res, runErr := ccRunner.Run(ctx, path, []string{"--version"}, execguard.Options{
-				Dir:            root,
-				Timeout:        ccVersionTimeout,
-				MaxOutputBytes: ccVersionMaxBytes,
-				IsolatedHome:   true,
-			})
-			if runErr == nil && !res.Truncated {
-				line := strings.SplitN(strings.TrimSpace(string(res.Stdout)), "\n", 2)[0]
-				if line != "" {
-					return line
-				}
+		res, runErr := ccRunner.Run(ctx, bin, []string{"--version"}, execguard.Options{
+			Dir:            root,
+			Timeout:        ccVersionTimeout,
+			MaxOutputBytes: ccVersionMaxBytes,
+			IsolatedHome:   true,
+			RepoRoot:       root,
+		})
+		if runErr == nil && !res.Truncated {
+			line := strings.SplitN(strings.TrimSpace(string(res.Stdout)), "\n", 2)[0]
+			if line != "" {
+				return line
 			}
 		}
 	}

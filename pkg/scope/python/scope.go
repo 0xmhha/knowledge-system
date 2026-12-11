@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -341,18 +340,18 @@ func parseInlineTomlDeps(line string, seen map[string]spi.ExternalModule) {
 	}
 }
 
+// detectPythonVersion returns the version line of the first interpreter
+// that runs. RepoRoot makes execguard skip an interpreter the repository
+// ships and run the copy outside it, if any.
 func detectPythonVersion(ctx context.Context, dir string) string {
 	for _, bin := range []string{"python3", "python"} {
-		p, err := exec.LookPath(bin)
-		if err != nil {
-			continue
-		}
-		res, runErr := pythonRunner.Run(ctx, p, []string{"--version"}, execguard.Options{
+		res, runErr := pythonRunner.Run(ctx, bin, []string{"--version"}, execguard.Options{
 			Dir:            dir,
 			Timeout:        pythonVersionTimeout,
 			MaxOutputBytes: pythonVersionMaxBytes,
 			IsolatedHome:   true,
 			ExtraEnv:       pythonIsolatedEnv(),
+			RepoRoot:       dir,
 		})
 		if runErr == nil && !res.Truncated {
 			if v := strings.TrimSpace(string(res.Stdout)); v != "" {

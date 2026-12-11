@@ -708,10 +708,7 @@ func srcCommitHash(ctx context.Context, srcRoot string) (string, error) {
 	if strings.TrimSpace(srcRoot) == "" {
 		return "", nil
 	}
-	res, err := gitCommitRunner.Run(ctx, "git", []string{"-C", srcRoot, "rev-parse", "HEAD"}, execguard.Options{
-		ExtraEnv:     execguard.GitIsolatedEnv(),
-		IsolatedHome: true,
-	})
+	res, err := gitCommitRunner.RunGit(ctx, srcRoot, []string{"rev-parse", "HEAD"}, execguard.Options{})
 	if err != nil {
 		return "", err
 	}

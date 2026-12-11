@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -136,7 +135,8 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	if goBin == "" {
 		goBin = "go"
 	}
-	goPath, err := exec.LookPath(goBin)
+	// A go binary the repository ships is never run.
+	goPath, err := execguard.ResolveTool(goBin, absRoot)
 	if err != nil {
 		return spi.BuildScope{}, fmt.Errorf("scope/golang: go binary %q not found: %w", goBin, err)
 	}
@@ -396,10 +396,14 @@ func readGoVersion(ctx context.Context, goBin, dir string, extraEnv map[string]s
 	return strings.TrimSpace(string(out)), nil
 }
 
+// runCmd runs the go command in the repository at dir. RepoRoot keeps the
+// tools go starts itself, such as the cgo compiler, on a PATH without
+// repository entries.
 func runCmd(ctx context.Context, bin, dir string, extraEnv map[string]string, args ...string) ([]byte, string, error) {
 	res, err := goRunner.Run(ctx, bin, args, execguard.Options{
 		Dir:      dir,
 		ExtraEnv: extraEnv,
+		RepoRoot: dir,
 	})
 	if err != nil {
 		return res.Stdout, string(res.Stderr), err
