@@ -130,27 +130,12 @@ func TestPinnedIdentityIncludesRecoveryHistoryWithSameHEADAndFiles(t *testing.T)
 		t.Fatalf("initial retained source differs from pre-build identity: %v", err)
 	}
 	buildInputs := "inputs"
-	embedding := json.RawMessage(`{"model":"mock","dim":8,"checksum":"fixture-space"}`)
-	prebuild, err := NewDatasetIdentity(before, embedding, buildInputs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	graph := map[string]any{"src_commit": base, "graph_digest": "g", "schema_version": "1.23"}
-	vector := map[string]any{"src_commit": base, "chunk_count": 1, "embedding_model": "mock",
-		"embedding_dim": 8, "embedding_checksum": "fixture-space",
-		"sources": map[string]any{"ckg": map[string]any{"src_commit": base, "graph_digest": "g"}}}
-	for _, manifest := range []map[string]any{graph, vector} {
-		addNativePins(manifest, before, prebuild.DatasetID)
-	}
-	writeManifest(t, filepath.Join(version, "graph"), graph)
-	writeManifest(t, filepath.Join(version, "vector"), vector)
-	if _, err := PublishCandidateIdentity(version, before, buildInputs); err != nil {
-		t.Fatal(err)
-	}
-	gate := GateOptions{GraphBin: "ckg", Src: root, ExpectedSourceCommit: base,
+	prebuild := writePinnedV2Candidate(t, version, before, buildInputs,
+		map[string][]byte{"main.go": []byte("package sample\n")})
+	gate := GateOptions{Src: root, ExpectedSourceCommit: base,
 		ExpectedSourceSnapshot: before, ExpectedInputDigest: buildInputs,
 		ExpectedDatasetID: prebuild.DatasetID}
-	if err := Gate(context.Background(), dataset, "v1", gate, gateRunner{}, nil); err != nil {
+	if err := Gate(context.Background(), dataset, "v1", gate, nil); err != nil {
 		t.Fatalf("unchanged recovery input failed gate: %v", err)
 	}
 	if err := os.WriteFile(file, []byte("package sample\nvar Lost = 1\n"), 0o644); err != nil {
@@ -168,7 +153,7 @@ func TestPinnedIdentityIncludesRecoveryHistoryWithSameHEADAndFiles(t *testing.T)
 		after.GitRecoveryDigest == before.GitRecoveryDigest || after.SnapshotID == before.SnapshotID {
 		t.Fatalf("same files and HEAD reused recovery identity: before=%+v after=%+v", before, after)
 	}
-	if err := Gate(context.Background(), dataset, "v1", gate, gateRunner{}, nil); err == nil ||
+	if err := Gate(context.Background(), dataset, "v1", gate, nil); err == nil ||
 		!strings.Contains(err.Error(), "source snapshot changed") {
 		t.Fatalf("changed recovery input passed promotion gate: %v", err)
 	}
@@ -487,40 +472,66 @@ func TestPromoteRejectsCrossProjectAndTamperedRollback(t *testing.T) {
 }
 
 func TestGateRejectsEmbeddingSpaceChangedAfterPrebuildIdentity(t *testing.T) {
+	src := t.TempDir()
+	content := []byte("package sample\n")
+	if err := os.WriteFile(filepath.Join(src, "main.go"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	dataset := t.TempDir()
 	version := filepath.Join(dataset, "v1")
-	source := SourceIdentity{ProjectID: "p", SourceMode: "committed", SourceCommit: "abc",
-		FileManifestDigest: strings.Repeat("a", 64), CapturePolicyDigest: capturePolicyDigest("committed")}
-	source.SnapshotID = sourceSnapshotID(source)
-	actual, err := NewDatasetIdentity(source, json.RawMessage(`{"model":"mock","dim":8,"checksum":"space-after"}`), "inputs")
+	captured, err := CaptureSource(CaptureOptions{Root: src, Out: version, ProjectID: "p", SourceMode: "snapshot-only"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	graph := map[string]any{
-		"src_commit": "abc", "graph_digest": "g", "schema_version": "1.23",
-	}
-	vector := map[string]any{
-		"src_commit": "abc", "chunk_count": 1, "embedding_model": "mock",
-		"embedding_dim": 8, "embedding_checksum": "space-after",
-		"sources": map[string]any{"ckg": map[string]any{"src_commit": "abc", "graph_digest": "g"}},
-	}
-	for _, manifest := range []map[string]any{graph, vector} {
-		addNativePins(manifest, source, actual.DatasetID)
-	}
-	writeManifest(t, filepath.Join(version, "graph"), graph)
-	writeManifest(t, filepath.Join(version, "vector"), vector)
-	if _, err := PublishCandidateIdentity(version, source, "inputs"); err != nil {
-		t.Fatal(err)
-	}
-	prebuild, err := NewDatasetIdentity(source, json.RawMessage(`{"model":"mock","dim":8,"checksum":"space-before"}`), "inputs")
+	source := captured.Identity
+	// The build ran with a 256-dimension hash space; the pre-build identity
+	// pinned a 128-dimension one.
+	built := writePinnedV2Candidate(t, version, source, "inputs", map[string][]byte{"main.go": content})
+	before, err := ResolveV2EmbeddingIdentity(context.Background(), Options{Embedder: "hash", EmbedDim: 128})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = Gate(context.Background(), dataset, "v1", GateOptions{ExpectedSourceSnapshot: source,
-		ExpectedInputDigest: "inputs", ExpectedDatasetID: prebuild.DatasetID}, gateRunner{}, nil)
+	prebuild, err := NewDatasetIdentity(source, before, "inputs")
+	if err != nil || prebuild.DatasetID == built.DatasetID {
+		t.Fatalf("embedding space did not change the dataset ID: %v", err)
+	}
+	err = Gate(context.Background(), dataset, "v1", GateOptions{Src: src, ExpectedSourceSnapshot: source,
+		ExpectedInputDigest: "inputs", ExpectedDatasetID: prebuild.DatasetID}, nil)
 	if err == nil || !strings.Contains(err.Error(), "pre-build identity") {
 		t.Fatalf("changed embedding space passed candidate gate: %v", err)
 	}
+	if err := Gate(context.Background(), dataset, "v1", GateOptions{Src: src, ExpectedSourceSnapshot: source,
+		ExpectedInputDigest: "inputs", ExpectedDatasetID: built.DatasetID}, nil); err != nil {
+		t.Fatalf("unchanged embedding space failed the candidate gate: %v", err)
+	}
+}
+
+// writePinnedV2Candidate builds a pinned v2 candidate in version the way the
+// plan leaves it: graph_v2.db holding files at the source commit, the stamped
+// v2 manifest, and the published dataset identity. It returns the identity
+// the build pinned before it ran.
+func writePinnedV2Candidate(t *testing.T, version string, source SourceIdentity, inputDigest string, files map[string][]byte) DatasetIdentity {
+	t.Helper()
+	writeTestV2DB(t, filepath.Join(version, V2DBFilename), source.SourceCommit, files, 3, 2, 4, 2, "local-hash-256", 256)
+	o := Options{Src: "/src", Out: version, Embedder: "hash", ProjectID: source.ProjectID,
+		SnapshotID: source.SnapshotID, FileManifestDigest: source.FileManifestDigest,
+		CapturePolicyDigest: source.CapturePolicyDigest, SourceMode: source.SourceMode}
+	embedding, err := ResolveV2EmbeddingIdentity(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prebuild, err := NewDatasetIdentity(source, embedding, inputDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.DatasetID = prebuild.DatasetID
+	if _, err := VerifyAndWriteV2Manifest(context.Background(), o, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublishCandidateIdentity(version, source, inputDigest); err != nil {
+		t.Fatal(err)
+	}
+	return prebuild
 }
 
 func addNativePins(manifest map[string]any, source SourceIdentity, datasetID string) {

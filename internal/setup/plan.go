@@ -1,14 +1,15 @@
-// Package setup turns the knowledge-setup sequence — build the graph index,
-// build the vector index aligned to it, verify the two agree — into a typed,
-// machine-runnable plan. It replaces the per-project shell scripts that used
-// to encode this sequence with hardcoded paths.
+// Package setup turns the knowledge-setup sequence — build the unified
+// graph_v2.db with `cks build`, then verify it and stamp its manifest — into a
+// typed, machine-runnable plan. It replaces the per-project shell scripts that
+// used to encode this sequence with hardcoded paths.
 //
-// The engines are driven through their CLIs as subprocesses (the same
-// execution model the fused server's index tool has always used): build
-// failures stay isolated from the calling process, and cancellation is a
-// process kill. The package deliberately imports no engine internals — the
-// CLI flags used here are the compatibility contract, and the boundary check
-// enforces the isolation.
+// The engine is driven through its CLI as a subprocess (the same execution
+// model the fused server's index tool has always used): build failures stay
+// isolated from the calling process, and cancellation is a process kill. The
+// package deliberately imports no engine internals — the CLI flags used here
+// are the compatibility contract, and the boundary check enforces the
+// isolation. The cmd/cks plan contract test checks every planned argv against
+// the command tree the cks binary registers.
 package setup
 
 import (
@@ -22,9 +23,10 @@ import (
 
 // Options parameterizes one knowledge-setup plan.
 type Options struct {
-	// Engine selects the dataset storage/retrieval architecture: "" or "v1"
-	// (default: separate graph/ + vector/ directories) or "v2" (unified
-	// single-DB graph_v2.db with embedded knowledge + Git DAG).
+	// Engine selects the dataset architecture. "" and "v2" select the unified
+	// single-DB graph_v2.db with embedded knowledge and Git DAG, the only
+	// engine; "v1" (separate graph/ + vector/ directories) was removed and is
+	// rejected with ErrEngineRemoved.
 	Engine string
 	// MaxGitCommits bounds Git history DAG ingestion in v2 mode (0 = engine default, 200).
 	MaxGitCommits int
@@ -54,63 +56,63 @@ type Options struct {
 	LogicalSrcRoot       string
 	// Src is the source tree to index. Required.
 	Src string
-	// Out is the dataset root; the graph index lands in Out/graph and the
-	// vector index in Out/vector. Required.
+	// Out is the dataset root; the build writes Out/graph_v2.db and
+	// Out/v2-manifest.json. Required.
 	Out string
 
-	// GraphBin / VectorBin are the engine CLI binaries. Empty values fall
-	// back to "ckg" and "ckv" resolved on PATH (the binary names the engine
-	// makefiles produce).
-	GraphBin  string
-	VectorBin string
+	// GraphBin is the ckg companion binary. The plan does not run it, but v2
+	// dataset recipes have always pinned its bytes, so it stays in the input
+	// digest (ConfiguredInputDigest) and keeps existing dataset IDs stable.
+	GraphBin string
 
-	// Graph enrichment inputs (optional): governance policy and
-	// security-pattern YAML passed through to the graph build.
+	// PolicyFile and SecurityPatternFile were enrichment inputs of the removed
+	// v1 graph build. The v2 build does not read them; their bytes are still
+	// pinned in the input digest, and with DomainKnowledge set the plan checks
+	// PolicyFile against the entries (policy-fresh).
 	PolicyFile          string
 	SecurityPatternFile string
 
-	// Vector build knobs (optional). Embedder "" lets the vector CLI pick
-	// its default; OllamaURL is exported as CKV_OLLAMA_ENDPOINT.
-	Embedder           string
-	ModelName          string
-	EmbedDim           int
-	OllamaURL          string
+	// Embedding knobs (optional). Embedder "" selects ollama (see
+	// NormalizeV2Embedder); ModelName and OllamaURL apply to ollama only.
+	Embedder  string
+	ModelName string
+	EmbedDim  int
+	OllamaURL string
+	// QueryPrefixPolicy, VectorBuildSources and VectorPolicy were inputs of
+	// the removed v1 vector build. The v2 build does not read them; their
+	// bytes (where they name files) are still pinned in the input digest.
 	QueryPrefixPolicy  string
-	VectorBuildSources string // JSON exact Go paths permitted through CKV's build/ default
-	// VectorPolicy is the vector chunk-categorization policy YAML.
-	VectorPolicy string
+	VectorBuildSources string
+	VectorPolicy       string
 	// SemanticCorpus is a separately rendered, reviewed Markdown corpus.
-	// Its manifest is checked against the graph build before CKV consumes it.
+	// Pinned builds retain it as a document origin beside the source.
 	SemanticCorpus string
 	// DocumentCorpora are explicitly selected ordinary Markdown roots. Unlike
 	// SemanticCorpus, they do not claim reviewed semantic projection status.
+	// Pinned builds retain them as document origins beside the source.
 	DocumentCorpora []string
 
-	// SkipVector builds only the graph index (and skips alignment
-	// verification, which needs both).
+	// SkipVector builds only the structural graph (`cks build --mode=ckg`),
+	// with no embedder calls.
 	SkipVector bool
 
 	// FilelistConfig is an optional build profile (a pack's filelist.yaml).
-	// When set, the plan first extracts the build scope into
-	// Out/build-scope.json with `ckg scope`, using the profile and
-	// BuildOptions, and both engine builds read exactly the files it lists
-	// (ckg --scope, ckv --files-from). Unset, both builds read every file.
+	// When set, the plan first writes Out/build-scope.json with
+	// `cks filelist`. The file is recorded with the dataset; `cks build`
+	// resolves its own scope and has no files-from input, so only
+	// BuildOptions.Tags reach it (as --build-tags).
 	FilelistConfig string
-	// BuildOptions are the options of the build this dataset follows; set
-	// fields override the profile's, so a build with other tags or another
-	// target gets the scope of that build.
+	// BuildOptions are the options of the build this dataset follows. Only
+	// Tags is supported by the v2 build; the target and binary options were
+	// consumed by the removed v1 scope extraction and are rejected by
+	// CheckSupported.
 	BuildOptions BuildOptions
 
 	// DomainKnowledge is a project's domain-knowledge directory (project.yaml,
-	// subsystems.yaml, entries/). When set, the plan re-derives the three
-	// artifacts that are a pure function of those entries — the embedding
-	// corpus, the graph governance policy, and the alias glossary — into
-	// DerivedDir before the engine builds consume them.
-	//
-	// Deriving them per run is the point: these used to be generated by hand
-	// and committed, so an entry added months later left the policy and the
-	// glossary describing a codebase that no longer existed, with nothing
-	// failing to say so.
+	// subsystems.yaml, entries/). Pinned builds render its embedding corpus
+	// into DerivedDir with `cks domain export` (PrepareRetainedCorpora) and
+	// retain it as a document origin; the entries are pinned in the input
+	// digest.
 	DomainKnowledge string
 	// DerivedDir is where the domain artifacts land. Empty defaults to
 	// "generated" beside the domain-knowledge directory.
@@ -120,20 +122,22 @@ type Options struct {
 	// export step fails rather than shipping a corpus without them.
 	CodeRoot string
 	// GlossaryFile is the committed alias glossary rendered from the same
-	// entries. The fused server reads it at query time to bridge a user's
-	// wording to the identifiers in the code, so the build does not consume
-	// it — it only checks that it still matches the entries.
+	// entries. The fused server reads it at query time, so the build does not
+	// consume it; its bytes are pinned in the input digest, and with
+	// DomainKnowledge set the plan checks it against the entries
+	// (glossary-fresh).
 	GlossaryFile string
-	// FlowCorpus is a curated flow-corpus JSONL embedded alongside the code
-	// chunks. Unlike the three derived artifacts this one is hand-authored,
-	// so it is consumed straight from the pack.
+	// FlowCorpus is a curated flow-corpus JSONL. Pinned builds retain its
+	// directory as a document origin.
 	FlowCorpus string
-	// CksBin is the cks binary hosting the domain toolchain subcommands
-	// (`cks domain <tool>`). Empty falls back to "cks" on PATH.
+	// CksBin is the cks binary that runs every planned step (`cks build`,
+	// `cks filelist`, `cks domain export`). Empty falls back to "cks" on PATH.
 	CksBin string
 }
 
-// BuildOptions are per-run build options for the scope extraction.
+// BuildOptions are per-run build options. The v2 build applies Tags (as
+// --build-tags). GOOS, GOARCH, CGO and Binaries remain so that CheckSupported
+// can reject them by name and the input digest keeps its format.
 type BuildOptions struct {
 	GOOS, GOARCH string
 	CGO          string // "0", "1" or "" (the profile's)
@@ -148,45 +152,40 @@ func (b BuildOptions) set() bool {
 	return b.GOOS != "" || b.GOARCH != "" || b.CGO != "" || b.TagsSet
 }
 
-// scopeArgs are the `ckg scope` flags of the options.
-func (b BuildOptions) scopeArgs() []string {
-	var a []string
-	if b.GOOS != "" {
-		a = append(a, "--goos", b.GOOS)
-	}
-	if b.GOARCH != "" {
-		a = append(a, "--goarch", b.GOARCH)
-	}
-	if b.CGO != "" {
-		a = append(a, "--cgo", b.CGO)
-	}
-	if b.TagsSet {
-		a = append(a, "--tags="+strings.Join(b.Tags, ","))
-	}
-	for _, bin := range b.Binaries {
-		a = append(a, "--binary", bin)
-	}
-	return a
-}
-
 type KnowledgeInput struct {
 	Role string
 	Path string
 }
 
-// IsV2 reports whether the setup plan targets the unified CKS v2 single-DB engine.
-func (o Options) IsV2() bool { return strings.EqualFold(strings.TrimSpace(o.Engine), "v2") }
+// IsV2 reports whether the options select the unified CKS v2 single-DB
+// engine. Every valid selector does, including the empty default; only an
+// invalid or removed engine reports false.
+func (o Options) IsV2() bool {
+	engine, err := NormalizeEngine(o.Engine)
+	return err == nil && engine == EngineV2
+}
+
+// CheckSupported rejects options the v2 build cannot honor: an invalid or
+// removed engine, and the build-target options that only the removed v1
+// scope extraction (`ckg scope`) consumed. Callers run it before any source
+// capture so an unsupported request fails before work starts.
+func (o Options) CheckSupported() error {
+	if _, err := NormalizeEngine(o.Engine); err != nil {
+		return err
+	}
+	b := o.BuildOptions
+	if b.GOOS != "" || b.GOARCH != "" || b.CGO != "" || len(b.Binaries) > 0 {
+		return fmt.Errorf("setup: build target options (goos, goarch, cgo, binary) were consumed only by the removed v1 scope extraction; the v2 build applies build tags only")
+	}
+	return nil
+}
 
 // V2DBPath returns the unified CKS v2 SQLite database path (<Out>/graph_v2.db).
 func (o Options) V2DBPath() string { return filepath.Join(o.Out, V2DBFilename) }
 
-// GraphDir / VectorDir are the per-engine data directories under Out.
-func (o Options) GraphDir() string  { return filepath.Join(o.Out, "graph") }
-func (o Options) VectorDir() string { return filepath.Join(o.Out, "vector") }
-
-// ScopePath is where the extracted build scope lands (and is read from) when
-// FilelistConfig is set — inside the dataset, next to the indexes, so the
-// scope and the options it was extracted with travel with the data.
+// ScopePath is where the extracted build scope lands when FilelistConfig is
+// set — inside the dataset, next to graph_v2.db, so the scope and the profile
+// it was extracted with travel with the data.
 func (o Options) ScopePath() string { return filepath.Join(o.Out, "build-scope.json") }
 
 // derivedRoot is where the domain artifacts land. They are project-level, not
@@ -201,9 +200,8 @@ func (o Options) derivedRoot() string {
 	return filepath.Join(filepath.Dir(o.DomainKnowledge), "generated")
 }
 
-// DomainCorpusDir is the rendered embedding corpus. It is the only domain
-// artifact written here; the policy and the glossary are committed and merely
-// checked against their entries (VerifyDerivedFresh).
+// DomainCorpusDir is the rendered embedding corpus that pinned builds retain
+// (PrepareRetainedCorpora). It is the only domain artifact written here.
 func (o Options) DomainCorpusDir() string { return filepath.Join(o.derivedRoot(), "domain-corpus") }
 
 // Step is one unit of the plan: either a subprocess (Cmd non-empty) or an
@@ -218,6 +216,10 @@ type Step struct {
 	// only when the step must fail the plan.
 	Verify        func(emit func(Event)) error
 	VerifyContext func(context.Context, func(Event)) error
+	// CheckCmd is the argv prefix an internal step runs as a subprocess, if
+	// any; the step appends its scratch output path. It is recorded so the
+	// plan can be checked against the commands the CLI registers.
+	CheckCmd []string
 }
 
 // Plan is the ordered step list for one setup run.
@@ -228,22 +230,15 @@ type Plan struct {
 	checkTarget func() error
 }
 
-// BuildPlan assembles the canonical knowledge-setup sequence:
-//
-//  1. graph-build   — <graph-bin> build --src SRC --out OUT/graph [enrichment]
-//  2. vector-build  — <vector-bin> build --src SRC --out OUT/vector --ckg OUT/graph [...]
-//  3. verify-align  — read both manifests, assert same src commit and that
-//     the vector index recorded the graph's coordinate pin
-//
-// The graph build is incremental by definition (the engine reuses its cache
-// when OUT/graph already holds a usable manifest), so the same plan serves
-// first-time setup and update runs.
+// BuildPlan assembles the canonical knowledge-setup sequence on the unified
+// v2 engine (see buildPlanV2 for the steps). Every run is a cold build, so the
+// same plan serves first-time setup and update runs.
 func BuildPlan(o Options) (Plan, error) {
 	return buildPlan(o, nil)
 }
 
 func buildPlan(o Options, captured *CapturedSource) (Plan, error) {
-	if _, err := NormalizeEngine(o.Engine); err != nil {
+	if err := o.CheckSupported(); err != nil {
 		return Plan{}, err
 	}
 	if o.Src == "" {
@@ -259,233 +254,24 @@ func buildPlan(o Options, captured *CapturedSource) (Plan, error) {
 	if err := checkTarget(); err != nil {
 		return Plan{}, err
 	}
-	if o.IsV2() {
-		return buildPlanV2(o, checkTarget)
-	}
-	if o.SemanticCorpus != "" && o.SkipVector {
-		return Plan{}, fmt.Errorf("setup: semantic corpus requires vector build")
-	}
-	documentRoots, err := ExtraDocumentRoots(o)
-	if err != nil {
-		return Plan{}, err
-	}
-	if len(documentRoots) > 0 && o.SkipVector {
-		return Plan{}, fmt.Errorf("setup: document corpora require vector build")
-	}
-	graphBin := o.GraphBin
-	if graphBin == "" {
-		graphBin = "ckg"
-	}
-	vectorBin := o.VectorBin
-	if vectorBin == "" {
-		vectorBin = "ckv"
-	}
-
-	var steps []Step
-	if o.DomainKnowledge != "" {
-		// The domain toolchain lives in the cks binary (`cks domain <tool>`);
-		// one --cks-bin flag replaces the former per-tool binary flags.
-		cksBin := o.CksBin
-		if cksBin == "" {
-			cksBin = "cks"
-		}
-		exportCmd := []string{cksBin, "domain", "export", "--project", o.DomainKnowledge, "--out", o.DomainCorpusDir()}
-		if o.CodeRoot != "" {
-			exportCmd = append(exportCmd, "--code-root", o.CodeRoot)
-		}
-		// The corpus is the one artifact that is genuinely derived here: it
-		// is large, nobody reads it by hand, and the vector build consumes it
-		// directly. The policy and the glossary stay committed and are only
-		// checked — see VerifyDerivedFresh for why.
-		if !o.RetainedCorporaPrepared {
-			steps = append(steps, Step{
-				ID:    "domain-export",
-				Title: "Render the domain-knowledge embedding corpus",
-				Cmd:   exportCmd,
-			})
-		}
-		if o.PolicyFile != "" {
-			argv := []string{cksBin, "domain", "sync", "--project", o.DomainKnowledge, "--ckv-out", os.DevNull, "--ckg-out"}
-			steps = append(steps, Step{
-				ID:    "policy-fresh",
-				Title: "Check the governance policy against the domain entries",
-				Verify: func(emit func(Event)) error {
-					return VerifyDerivedFresh("policy-fresh", "the governance policy", argv, o.PolicyFile, emit)
-				},
-				VerifyContext: func(ctx context.Context, emit func(Event)) error {
-					return VerifyDerivedFreshContext(ctx, "policy-fresh", "the governance policy", argv, o.PolicyFile, emit)
-				},
-			})
-		}
-		if o.GlossaryFile != "" {
-			argv := []string{cksBin, "domain", "glossary-gen", "--project", o.DomainKnowledge, "--out"}
-			steps = append(steps, Step{
-				ID:    "glossary-fresh",
-				Title: "Check the alias glossary against the domain entries",
-				Verify: func(emit func(Event)) error {
-					return VerifyDerivedFresh("glossary-fresh", "the alias glossary", argv, o.GlossaryFile, emit)
-				},
-				VerifyContext: func(ctx context.Context, emit func(Event)) error {
-					return VerifyDerivedFreshContext(ctx, "glossary-fresh", "the alias glossary", argv, o.GlossaryFile, emit)
-				},
-			})
-		}
-	}
-	if o.FilelistConfig != "" {
-		// The scope comes first: the graph and vector builds read only the
-		// files it lists. The graph engine extracts it, so the go command
-		// it type-checks with is the one that listed the files.
-		steps = append(steps, Step{
-			ID:    "build-scope",
-			Title: "Extract the build scope",
-			Cmd: append([]string{graphBin, "scope",
-				"--src", o.Src,
-				"--profile", o.FilelistConfig,
-				"--out", o.ScopePath()}, o.BuildOptions.scopeArgs()...),
-		})
-	} else if o.BuildOptions.set() || len(o.BuildOptions.Binaries) > 0 {
-		return Plan{}, fmt.Errorf("setup: build options need a build profile (filelist)")
-	}
-
-	graphCmd := []string{graphBin, "build", "--src", o.Src, "--out", o.GraphDir()}
-	if o.LogicalSrcRoot != "" {
-		graphCmd = append(graphCmd, "--logical-src-root", o.LogicalSrcRoot)
-	}
-	if o.DatasetID != "" {
-		if o.ProjectID == "" || o.SnapshotID == "" || o.FileManifestDigest == "" || o.CapturePolicyDigest == "" || o.SourceMode == "" {
-			return Plan{}, fmt.Errorf("setup: incomplete pinned dataset coordinates")
-		}
-		graphCmd = append(graphCmd, "--project-id", o.ProjectID, "--snapshot-id", o.SnapshotID,
-			"--dataset-id", o.DatasetID, "--file-manifest-digest", o.FileManifestDigest,
-			"--capture-policy-digest", o.CapturePolicyDigest,
-			"--source-mode", o.SourceMode)
-	}
-	if o.FilelistConfig != "" {
-		graphCmd = append(graphCmd, "--scope", o.ScopePath())
-	}
-	if o.PolicyFile != "" {
-		graphCmd = append(graphCmd, "--policy-file", o.PolicyFile)
-	}
-	if o.SecurityPatternFile != "" {
-		graphCmd = append(graphCmd, "--security-pattern-file", o.SecurityPatternFile)
-	}
-	steps = append(steps, Step{
-		ID:    "graph-build",
-		Title: "Build the graph index",
-		Cmd:   graphCmd,
-	})
-	if o.SemanticCorpus != "" {
-		steps = append(steps, Step{ID: "semantic-corpus-verify", Title: "Verify reviewed text corpus against the graph snapshot",
-			Verify: func(emit func(Event)) error { return VerifyTextCorpus(o.SemanticCorpus, o.GraphDir()) }})
-	}
-
-	if !o.SkipVector {
-		if len(documentRoots) > 0 {
-			steps = append(steps, Step{ID: "document-corpora-verify", Title: "Verify selected document inputs before embedding",
-				VerifyContext: func(ctx context.Context, _ func(Event)) error {
-					return VerifyDocumentCorpora(ctx, documentRoots, o.CaptureLimits())
-				}})
-		}
-		vectorCmd := []string{vectorBin, "build", "--src", o.Src, "--out", o.VectorDir(), "--ckg", o.GraphDir()}
-		if o.LogicalSrcRoot != "" {
-			vectorCmd = append(vectorCmd, "--logical-src-root", o.LogicalSrcRoot)
-		}
-		if o.DatasetID != "" {
-			vectorCmd = append(vectorCmd, "--project-id", o.ProjectID, "--snapshot-id", o.SnapshotID,
-				"--dataset-id", o.DatasetID, "--file-manifest-digest", o.FileManifestDigest,
-				"--capture-policy-digest", o.CapturePolicyDigest,
-				"--source-mode", o.SourceMode)
-		}
-		if o.FilelistConfig != "" {
-			vectorCmd = append(vectorCmd, "--files-from", o.ScopePath())
-		}
-		if o.VectorBuildSources != "" {
-			vectorCmd = append(vectorCmd, "--build-sources", o.VectorBuildSources)
-		}
-		if o.Embedder != "" {
-			vectorCmd = append(vectorCmd, "--embedder="+o.Embedder)
-		}
-		if o.ModelName != "" {
-			vectorCmd = append(vectorCmd, "--model-name="+o.ModelName)
-		}
-		if o.EmbedDim > 0 {
-			vectorCmd = append(vectorCmd, fmt.Sprintf("--embed-dim=%d", o.EmbedDim))
-		}
-		if o.QueryPrefixPolicy != "" {
-			vectorCmd = append(vectorCmd, "--query-prefix-policy="+o.QueryPrefixPolicy)
-		}
-		if o.VectorPolicy != "" {
-			vectorCmd = append(vectorCmd, "--policy", o.VectorPolicy)
-		}
-		if o.DomainKnowledge != "" {
-			vectorCmd = append(vectorCmd, "--docs", o.DomainCorpusDir())
-		}
-		if o.SemanticCorpus != "" {
-			vectorCmd = append(vectorCmd, "--docs", o.SemanticCorpus)
-		}
-		for _, root := range documentRoots {
-			vectorCmd = append(vectorCmd, "--docs", root)
-		}
-		if o.FlowCorpus != "" {
-			vectorCmd = append(vectorCmd, "--flow-corpus", o.FlowCorpus)
-		}
-		var env []string
-		if o.OllamaURL != "" {
-			env = append(env, "CKV_OLLAMA_ENDPOINT="+o.OllamaURL)
-		}
-		// Fail fast on an unusable Ollama backend before the long build.
-		if o.Embedder == "ollama" {
-			url, model := o.OllamaURL, o.ModelName
-			steps = append(steps, Step{
-				ID:    "vector-preflight",
-				Title: "Preflight the Ollama embedder",
-				Verify: func(emit func(Event)) error {
-					return PreflightOllama(url, model, emit)
-				},
-			})
-		}
-		steps = append(steps,
-			Step{
-				ID:    "vector-build",
-				Title: "Build the vector index aligned to the graph",
-				Cmd:   vectorCmd,
-				Env:   env,
-			},
-			Step{
-				ID:    "verify-align",
-				Title: "Verify graph/vector alignment",
-				Verify: func(emit func(Event)) error {
-					return VerifyAlignment(o.GraphDir(), o.VectorDir(), emit)
-				},
-			},
-		)
-		if o.DomainKnowledge != "" || o.FlowCorpus != "" || len(documentRoots) > 0 {
-			opts := o
-			steps = append(steps, Step{
-				ID:    "verify-content",
-				Title: "Verify the declared inputs reached the index",
-				Verify: func(emit func(Event)) error {
-					return VerifyContent(opts, emit)
-				},
-			})
-		}
-	}
-	return Plan{Steps: steps, checkTarget: checkTarget}, nil
+	return buildPlanV2(o, checkTarget)
 }
 
 // buildPlanV2 assembles the unified CKS v2 single-DB setup sequence:
 //
-//  1. build-scope      (optional, when FilelistConfig is set)
-//  2. vector-preflight (optional, when !SkipVector and embedder is ollama)
-//  3. v2-build         — <cks-bin> build --mode=cks|ckg --src SRC --out OUT [...]
-//  4. verify-v2        — checkpoint & verify OUT/graph_v2.db and write OUT/v2-manifest.json
+//  1. policy-fresh     (optional, DomainKnowledge + PolicyFile)   — cks domain sync
+//  2. glossary-fresh   (optional, DomainKnowledge + GlossaryFile) — cks domain glossary-gen
+//  3. build-scope      (optional, when FilelistConfig is set)     — cks filelist
+//  4. vector-preflight (optional, when !SkipVector and embedder is ollama)
+//  5. v2-build         — <cks-bin> build --mode=cks|ckg --src SRC --out OUT [...]
+//  6. verify-v2        — checkpoint & verify OUT/graph_v2.db and write OUT/v2-manifest.json
 func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
 	cksBin := o.CksBin
 	if cksBin == "" {
 		cksBin = "cks"
 	}
 
-	var steps []Step
+	steps := derivedFreshSteps(o, cksBin)
 	if o.FilelistConfig != "" {
 		steps = append(steps, Step{
 			ID:    "build-scope",
@@ -561,4 +347,36 @@ func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
 		},
 	})
 	return Plan{Steps: steps, checkTarget: checkTarget}, nil
+}
+
+// derivedFreshSteps check the committed renderings of the domain entries
+// (governance policy, alias glossary) against the entries before the build,
+// so a pack whose entries moved on cannot ship a stale copy unnoticed.
+func derivedFreshSteps(o Options, cksBin string) []Step {
+	if o.DomainKnowledge == "" {
+		return nil
+	}
+	var steps []Step
+	add := func(id, title, label string, argv []string, committed string) {
+		steps = append(steps, Step{
+			ID:       id,
+			Title:    title,
+			CheckCmd: argv,
+			Verify: func(emit func(Event)) error {
+				return VerifyDerivedFresh(id, label, argv, committed, emit)
+			},
+			VerifyContext: func(ctx context.Context, emit func(Event)) error {
+				return VerifyDerivedFreshContext(ctx, id, label, argv, committed, emit)
+			},
+		})
+	}
+	if o.PolicyFile != "" {
+		add("policy-fresh", "Check the governance policy against the domain entries", "the governance policy",
+			[]string{cksBin, "domain", "sync", "--project", o.DomainKnowledge, "--ckv-out", os.DevNull, "--ckg-out"}, o.PolicyFile)
+	}
+	if o.GlossaryFile != "" {
+		add("glossary-fresh", "Check the alias glossary against the domain entries", "the alias glossary",
+			[]string{cksBin, "domain", "glossary-gen", "--project", o.DomainKnowledge, "--out"}, o.GlossaryFile)
+	}
+	return steps
 }

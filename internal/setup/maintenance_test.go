@@ -51,17 +51,17 @@ func TestMaintenanceTargetAllowsExistingFlatLegacyDB(t *testing.T) {
 
 func TestPlanRechecksImmutableTargetBeforeFirstWrite(t *testing.T) {
 	root := t.TempDir()
-	plan, err := BuildPlan(Options{Src: t.TempDir(), Out: root})
+	plan, err := BuildPlan(Options{Src: t.TempDir(), Out: root, Embedder: "hash"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "dataset-identity.json"), []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := Execute(context.Background(), plan, buildRunner{t: t}, nil); !errors.Is(err, ErrVersionedSetupRequired) {
+	if err := Execute(context.Background(), plan, v2BuildRunner{t: t, commitSHA: "abc"}, nil); !errors.Is(err, ErrVersionedSetupRequired) {
 		t.Fatalf("plan executed after pin appeared: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "graph")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, V2DBFilename)); !os.IsNotExist(err) {
 		t.Fatal("guard wrote graph output")
 	}
 }
@@ -76,7 +76,7 @@ func TestReindexRefusesExistingLegacyRollbackVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Reindex(context.Background(), Options{Src: t.TempDir(), Out: root}, "v1", GateOptions{}, buildRunner{t: t, badChunk: true}, nil); err == nil {
+	if err := Reindex(context.Background(), Options{Src: t.TempDir(), Out: root}, "v1", GateOptions{}, v2BuildRunner{t: t, commitSHA: "abc", zeroChunks: true}, nil); err == nil {
 		t.Fatal("existing rollback version overwritten")
 	}
 	after, err := os.ReadFile(filepath.Join(root, "v1", "graph", "manifest.json"))

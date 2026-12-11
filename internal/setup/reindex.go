@@ -20,8 +20,11 @@ import (
 // Layout: a dataset root holds immutable version directories and a `current`
 // symlink that points at the active one:
 //
-//	<dataset>/<version>/{graph,vector}   # a completed, aligned build
+//	<dataset>/<version>/graph_v2.db      # a completed, verified build
 //	<dataset>/current -> <version>       # what serving resolves
+//
+// Versions built by the removed v1 engine ({graph,vector} directories) stay
+// readable for promotion and rollback; new versions are always v2.
 //
 // Reindex builds a NEW version, runs the pre-promote gate suite, and only then
 // flips `current` atomically. A crash mid-build leaves `current` on the old
@@ -500,16 +503,11 @@ type GateOptions struct {
 	// HoldForReview keeps a fully gated immutable candidate off current until
 	// an explicit patch decision workflow promotes it.
 	HoldForReview bool
-	// GraphBin is the graph CLI for the validate/audit gates (default "ckg").
-	GraphBin string
-	// Src is the source tree; when set the (soft) ckg audit gate runs.
+	// Src is the source tree the test and committed-source gates run against.
 	Src string
-	// OriginalSrc is the mutable source captured before staging. Tests and
-	// audits use Src (the staged copy); the snapshot drift gate uses this path.
+	// OriginalSrc is the mutable source captured before staging. The test
+	// gate uses Src (the staged copy); the snapshot drift gate uses this path.
 	OriginalSrc string
-	// MinCanonicalRatio is the floor for canonical_id coverage
-	// (CanonicalCount/SymbolCount). Zero disables the check.
-	MinCanonicalRatio float64
 	// TestCommand is an optional argv run against the pinned, clean source
 	// after the candidate indexes pass structural gates and before promotion.
 	TestCommand []string
@@ -523,139 +521,24 @@ type GateOptions struct {
 	ExpectedDatasetID      string
 }
 
-// gateVecManifest is the read-only projection of the vector manifest the gate
-// needs (counts for the chunk/canonical gates).
-type gateVecManifest struct {
-	ChunkCount     int `json:"chunk_count"`
-	SymbolCount    int `json:"symbol_count"`
-	CanonicalCount int `json:"canonical_count"`
-}
-
 // Gate runs the pre-promote checks against a built version directory
-// (<dataset>/<version>). It returns an error the moment a HARD gate fails, so
-// the caller leaves `current` unchanged. The ckg-audit gate is soft (a warning,
-// not a failure). Gates: ckg validate (structural), verify-align
-// (commit+digest+schema≥1.19), vector chunk_count>0, canonical_id coverage,
-// ckg audit (soft).
-func Gate(ctx context.Context, dataset, version string, o GateOptions, r Runner, emit func(Event)) error {
-	if IsV2VersionDir(filepath.Join(dataset, version)) {
-		return gateV2(ctx, dataset, version, o, emit)
-	}
-	warn := func(msg string) {
-		if emit != nil {
-			emit(Event{Time: time.Now().UTC(), Step: "reindex-gate", Type: "warning", Message: msg})
-		}
-	}
-	graphBin := o.GraphBin
-	if graphBin == "" {
-		graphBin = "ckg"
-	}
+// (<dataset>/<version>). It returns an error the moment a gate fails, so the
+// caller leaves `current` unchanged. Only v2 candidates are gated (see
+// gateV2): structural integrity of graph_v2.db, manifest/view_gen agreement,
+// a nonempty knowledge index, pinned identity, the optional test command and
+// source drift. A directory without a v2 dataset fails; the v1 gates ran
+// `ckg validate` and `ckg audit`, which no longer exist.
+func Gate(ctx context.Context, dataset, version string, o GateOptions, emit func(Event)) error {
 	vdir := filepath.Join(dataset, version)
-	graphDir := filepath.Join(vdir, "graph")
-	vectorDir := filepath.Join(vdir, "vector")
-
-	// 1. Structural graph validation (hard).
-	if err := r.Run(ctx, Step{
-		ID: "reindex-gate", Title: "gate: ckg validate",
-		Cmd: []string{graphBin, "validate", "--graph", graphDir},
-	}, emit); err != nil {
-		return fmt.Errorf("gate: ckg validate failed: %w", err)
+	if !IsV2VersionDir(vdir) {
+		return fmt.Errorf("gate: version %s holds no v2 dataset (graph_v2.db); v1 candidates can no longer be gated", version)
 	}
-
-	// 2. Coordinate alignment (hard): same commit, matching digest pin, schema>=1.19.
-	if err := VerifyAlignment(graphDir, vectorDir, emit); err != nil {
-		return fmt.Errorf("gate: %w", err)
-	}
-	if o.ExpectedSourceSnapshot.SnapshotID != "" {
-		if err := VerifyCandidateIdentity(vdir, o.ExpectedSourceSnapshot, o.ExpectedInputDigest); err != nil {
-			return fmt.Errorf("gate: %w", err)
-		}
-		var candidate DatasetIdentity
-		if err := readJSON(filepath.Join(vdir, "dataset-identity.json"), &candidate); err != nil || candidate.DatasetID != o.ExpectedDatasetID {
-			return fmt.Errorf("gate: candidate dataset ID differs from pre-build identity: %v", err)
-		}
-	}
-
-	// 3 & 4. Vector chunk count + canonical_id coverage (hard).
-	var vm gateVecManifest
-	if err := readJSON(filepath.Join(vectorDir, "manifest.json"), &vm); err != nil {
-		return fmt.Errorf("gate: read vector manifest: %w", err)
-	}
-	if vm.ChunkCount <= 0 {
-		return fmt.Errorf("gate: vector index has %d chunks — refusing to promote an empty index", vm.ChunkCount)
-	}
-	if o.MinCanonicalRatio > 0 {
-		if vm.SymbolCount == 0 {
-			return fmt.Errorf("gate: canonical coverage unverifiable — vector manifest reports 0 symbol chunks")
-		}
-		ratio := float64(vm.CanonicalCount) / float64(vm.SymbolCount)
-		if ratio < o.MinCanonicalRatio {
-			return fmt.Errorf("gate: canonical_id coverage %.1f%% (%d/%d) < %.1f%% — vector<->graph join too sparse",
-				ratio*100, vm.CanonicalCount, vm.SymbolCount, o.MinCanonicalRatio*100)
-		}
-	} else if emit != nil {
-		// The gate is advertised but disabled at ratio 0; surface that so an
-		// operator does not assume canonical coverage was checked.
-		emit(Event{Step: "reindex-gate", Type: "warning",
-			Message: "canonical_id coverage gate disabled (min_canonical_ratio=0) — join density not verified"})
-	}
-
-	// 5. File-set audit (soft): a mismatch is surfaced, not fatal.
-	if o.Src != "" {
-		if err := r.Run(ctx, Step{
-			ID: "reindex-gate", Title: "gate: ckg audit",
-			Cmd: []string{graphBin, "audit", "--src", o.Src, "--graph", graphDir},
-		}, emit); err != nil {
-			warn(fmt.Sprintf("ckg audit reported issues (soft gate, not blocking promote): %v", err))
-		}
-	}
-	if len(o.TestCommand) > 0 {
-		var testErr error
-		if o.ExpectedSourceSnapshot.SnapshotID != "" {
-			testErr = runTestGateWithLimits(ctx, vdir, o.Src, o.TestCommand, o.ExternalOrigins, o.CaptureLimits, o.ExpectedSourceSnapshot)
-		} else {
-			testErr = runTestGate(ctx, vdir, o.Src, o.TestCommand)
-		}
-		if err := testErr; err != nil {
-			return fmt.Errorf("gate: test command failed: %w", err)
-		}
-	}
-	if o.ExpectedSourceCommit != "" {
-		var graph graphManifest
-		if err := readJSON(filepath.Join(graphDir, "manifest.json"), &graph); err != nil {
-			return fmt.Errorf("gate: read committed source coordinate: %w", err)
-		}
-		if graph.SrcCommit != o.ExpectedSourceCommit {
-			return fmt.Errorf("gate: candidate source commit differs from the pre-build commit")
-		}
-		clean, err := testGateSourceCleanContext(ctx, o.Src, o.ExpectedSourceCommit)
-		if err != nil {
-			return fmt.Errorf("gate: verify committed source: %w", err)
-		}
-		if !clean {
-			return fmt.Errorf("gate: source changed during build; current left unchanged")
-		}
-	}
-	if o.ExpectedSourceSnapshot.SnapshotID != "" {
-		sourceRoot := o.OriginalSrc
-		if sourceRoot == "" {
-			sourceRoot = o.Src
-		}
-		current, err := SnapshotSourceIdentityWithLimits(ctx, sourceRoot, o.ExpectedSourceSnapshot.ProjectID,
-			o.ExpectedSourceSnapshot.SourceMode, o.ExpectedSourceSnapshot.SourceCommit, o.CaptureLimits, o.ExternalOrigins...)
-		if err != nil {
-			return fmt.Errorf("gate: verify source snapshot: %w", err)
-		}
-		if current != o.ExpectedSourceSnapshot {
-			return fmt.Errorf("gate: source snapshot changed during build; current left unchanged")
-		}
-	}
-	return nil
+	return gateV2(ctx, dataset, version, o, emit)
 }
 
 // Reindex runs one coordinated blue-green cycle: acquire the dataset lock,
-// build a new version directory, gate it, and — only on success — promote it.
-// o.Out is the dataset root; the new build lands in o.Out/<version>. On gate
+// build a new v2 version directory, gate it, and — only on success — promote
+// it. o.Out is the dataset root; the new build lands in o.Out/<version>. On gate
 // failure the version dir is kept for diagnosis and `current` is left untouched.
 func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r Runner, emit func(Event)) (result error) {
 	bounded, cancel, err := o.WithBuildDeadline(ctx)
@@ -666,6 +549,9 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 	defer cancel()
 	defer func() { result = BuildContextError(ctx, result) }()
 	gopt.CaptureLimits = o.CaptureLimits()
+	if err := o.CheckSupported(); err != nil {
+		return err
+	}
 	if err := checkOutputSpace(ctx, o.Out, 0, o.MinFreeBytes); err != nil {
 		return err
 	}
@@ -691,7 +577,7 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 		}
 	}
 
-	// Build into the version directory (o.Out/<version>/{graph,vector}).
+	// Build into the version directory (o.Out/<version>/graph_v2.db).
 	vo := o
 	vo.Out = filepath.Join(dataset, version)
 	if err := checkGCReservedVersion(dataset, version); err != nil {
@@ -814,9 +700,6 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 		}
 	}
 
-	if gopt.GraphBin == "" {
-		gopt.GraphBin = o.GraphBin
-	}
 	if captured.Identity.SnapshotID != "" {
 		gopt.Src = vo.Src
 	} else if gopt.Src == "" {
@@ -825,7 +708,7 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 	if gopt.OriginalSrc == "" {
 		gopt.OriginalSrc = o.Src
 	}
-	if err := Gate(ctx, dataset, version, gopt, r, emit); err != nil {
+	if err := Gate(ctx, dataset, version, gopt, emit); err != nil {
 		return fmt.Errorf("reindex: %w (current left unchanged; version %s kept for diagnosis)", err, version)
 	}
 	if captured.Identity.SnapshotID != "" {
@@ -912,7 +795,7 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 	if emit != nil {
 		msg := fmt.Sprintf("promoted %s → current", version)
 		if prev != "" {
-			msg += fmt.Sprintf(" (was %s; rollback: knowledge-setup --rollback %s)", prev, prev)
+			msg += fmt.Sprintf(" (was %s; rollback: cks rollback %s --out <dataset>)", prev, prev)
 		}
 		emit(Event{Time: time.Now().UTC(), Step: "reindex-promote", Type: "done", Message: msg})
 	}

@@ -489,7 +489,7 @@ func TestPromotionRejectsBusyCheckpointAndFlushesSemanticStore(t *testing.T) {
 
 func TestReindexHoldDoesNotReportDoneAfterPersistenceFailure(t *testing.T) {
 	dataset := t.TempDir()
-	o := Options{Src: "/src", Out: dataset, GraphBin: "ckg", VectorBin: "ckv"}
+	o := Options{Src: "/src", Out: dataset, Embedder: "hash"}
 	done := false
 	durabilityFault = func(stage, _ string) error {
 		if stage == "candidate-file" {
@@ -498,7 +498,7 @@ func TestReindexHoldDoesNotReportDoneAfterPersistenceFailure(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { durabilityFault = nil })
-	err := Reindex(context.Background(), o, "held", GateOptions{HoldForReview: true}, buildRunner{t: t}, func(event Event) {
+	err := Reindex(context.Background(), o, "held", GateOptions{HoldForReview: true}, v2BuildRunner{t: t, commitSHA: "abc"}, func(event Event) {
 		if event.Step == "reindex-review" && event.Type == "done" {
 			done = true
 		}
