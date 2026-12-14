@@ -127,6 +127,56 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 				if gov == nil {
 					return mcp.NewToolResultError(GovToolRecordDecision + ": governance engine is not initialized"), nil
 				}
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(GovToolRecordDecision, err), nil
+				}
+				title, errRes := validateTextArg(GovToolRecordDecision, "title", req.GetString("title", ""), false, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				bodyText, errRes := validateTextArg(GovToolRecordDecision, "body_text", req.GetString("body_text", ""), false, maxGovernanceBodyBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				rationaleSlot, errRes := validateTextArg(GovToolRecordDecision, "rationale_slot", req.GetString("rationale_slot", ""), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				goal, errRes := validateTextArg(GovToolRecordDecision, "goal", req.GetString("goal", ""), false, maxGovernanceBodyBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				constraints, errRes := validateTextArg(GovToolRecordDecision, "constraints", req.GetString("constraints", ""), false, maxGovernanceBodyBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				altRejected, errRes := validateTextArg(GovToolRecordDecision, "alternatives_rejected", req.GetString("alternatives_rejected", ""), false, maxGovernanceBodyBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				supersedes, errRes := validateTextArg(GovToolRecordDecision, "supersedes_chunk_id", req.GetString("supersedes_chunk_id", ""), false, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				sourcePath, errRes := validateTextArg(GovToolRecordDecision, "source_path", req.GetString("source_path", ""), false, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				commitSHA, errRes := validateTextArg(GovToolRecordDecision, "commit_sha", req.GetString("commit_sha", ""), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				proposer, errRes := validateTextArg(GovToolRecordDecision, "proposer", req.GetString("proposer", ""), false, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				symbolIDs, errRes := validateStringSliceArg(GovToolRecordDecision, req, "symbol_ids")
+				if errRes != nil {
+					return errRes, nil
+				}
+
 				for {
 					cur := sessionStaged.Load()
 					if cur >= defaultMaxSessionPending {
@@ -136,20 +186,19 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 						break
 					}
 				}
-				symbolIDs := extractStringSliceArg(req, "symbol_ids")
 				res, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
-					Title:                req.GetString("title", ""),
-					BodyText:             req.GetString("body_text", ""),
-					RationaleSlot:        req.GetString("rationale_slot", ""),
-					Goal:                 req.GetString("goal", ""),
-					Constraints:          req.GetString("constraints", ""),
-					AlternativesRejected: req.GetString("alternatives_rejected", ""),
+					Title:                title,
+					BodyText:             bodyText,
+					RationaleSlot:        rationaleSlot,
+					Goal:                 goal,
+					Constraints:          constraints,
+					AlternativesRejected: altRejected,
 					SymbolIDs:            symbolIDs,
-					SupersedesChunkID:    req.GetString("supersedes_chunk_id", ""),
-					SourcePath:           req.GetString("source_path", ""),
-					CommitSHA:            req.GetString("commit_sha", ""),
+					SupersedesChunkID:    supersedes,
+					SourcePath:           sourcePath,
+					CommitSHA:            commitSHA,
 					Principal:            sessionPrincipal,
-					Proposer:             req.GetString("proposer", ""),
+					Proposer:             proposer,
 				})
 				if err != nil {
 					sessionStaged.Add(-1)
@@ -178,11 +227,22 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 				if gov == nil {
 					return mcp.NewToolResultError(GovToolCheckIntentConflict + ": governance engine is not initialized"), nil
 				}
-				symbolIDs := extractStringSliceArg(req, "symbol_ids")
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(GovToolCheckIntentConflict, err), nil
+				}
+				symbolIDs, errRes := validateStringSliceArg(GovToolCheckIntentConflict, req, "symbol_ids")
+				if errRes != nil {
+					return errRes, nil
+				}
 				if len(symbolIDs) == 0 {
 					return mcp.NewToolResultError(GovToolCheckIntentConflict + ": symbol_ids is required"), nil
 				}
-				proposed := strings.TrimSpace(req.GetString("proposed_summary", ""))
+				proposed, errRes := validateTextArg(GovToolCheckIntentConflict, "proposed_summary", req.GetString("proposed_summary", ""), false, maxGovernanceBodyBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
 				warnings, err := gov.CheckIntentConflict(ctx, symbolIDs, proposed)
 				if err != nil {
 					return toolErrorResult(GovToolCheckIntentConflict, err), nil
@@ -203,8 +263,19 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 				if gov == nil {
 					return mcp.NewToolResultError(GovToolPrepareCommitRationale + ": governance engine is not initialized"), nil
 				}
-				symbolIDs := extractStringSliceArg(req, "symbol_ids")
-				changedFiles := extractStringSliceArg(req, "changed_files")
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(GovToolPrepareCommitRationale, err), nil
+				}
+				symbolIDs, errRes := validateStringSliceArg(GovToolPrepareCommitRationale, req, "symbol_ids")
+				if errRes != nil {
+					return errRes, nil
+				}
+				changedFiles, errRes := validateStringSliceArg(GovToolPrepareCommitRationale, req, "changed_files")
+				if errRes != nil {
+					return errRes, nil
+				}
 				if len(symbolIDs) == 0 && len(changedFiles) == 0 {
 					return mcp.NewToolResultError(GovToolPrepareCommitRationale + ": symbol_ids or changed_files is required"), nil
 				}
@@ -216,6 +287,24 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 			},
 		},
 	}
+}
+
+func validateStringSliceArg(toolName string, req mcp.CallToolRequest, key string) ([]string, *mcp.CallToolResult) {
+	if raw, ok := req.GetArguments()[key]; ok {
+		if s, isStr := raw.(string); isStr && len(s) > maxGovernanceBodyBytes {
+			return nil, mcp.NewToolResultError(fmt.Sprintf("%s: %s exceeds maximum length (%d bytes)", toolName, key, maxGovernanceBodyBytes))
+		}
+	}
+	vals := extractStringSliceArg(req, key)
+	if len(vals) > maxSliceArgItems {
+		return nil, mcp.NewToolResultError(fmt.Sprintf("%s: %s exceeds maximum item count (%d > %d)", toolName, key, len(vals), maxSliceArgItems))
+	}
+	for _, v := range vals {
+		if len(v) > maxQueryBytes {
+			return nil, mcp.NewToolResultError(fmt.Sprintf("%s: %s item exceeds maximum length (%d > %d bytes)", toolName, key, len(v), maxQueryBytes))
+		}
+	}
+	return vals, nil
 }
 
 func extractStringSliceArg(req mcp.CallToolRequest, key string) []string {

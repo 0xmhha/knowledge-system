@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
@@ -101,6 +102,9 @@ func BuildCompatV1Tools(engine *composer.Engine, opts Options) []server.ServerTo
 	if defBudget <= 0 {
 		defBudget = 2800
 	}
+	if defBudget > maxBudgetTokens {
+		defBudget = maxBudgetTokens
+	}
 
 	roOpts := []mcp.ToolOption{
 		mcp.WithReadOnlyHintAnnotation(true),
@@ -140,22 +144,32 @@ func BuildCompatV1Tools(engine *composer.Engine, opts Options) []server.ServerTo
 		{
 			Tool: getForTaskTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				q := firstNonEmptyTrimmed(
-					req.GetString("task", ""),
-					req.GetString("prompt", ""),
-					req.GetString("query", ""),
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(CompatToolGetForTaskV2, err), nil
+				}
+				q, errRes := validateFirstNonEmptyTextArg(
+					CompatToolGetForTaskV2,
+					CompatToolGetForTaskV2+": task (or prompt/query) is required",
+					maxQueryBytes,
+					namedTextArg{"task", req.GetString("task", "")},
+					namedTextArg{"prompt", req.GetString("prompt", "")},
+					namedTextArg{"query", req.GetString("query", "")},
 				)
-				if q == "" {
-					return mcp.NewToolResultError(CompatToolGetForTaskV2 + ": task (or prompt/query) is required"), nil
+				if errRes != nil {
+					return errRes, nil
 				}
-				budget := int(req.GetFloat("max_tokens", 0))
-				if budget <= 0 {
-					budget = int(req.GetFloat("budget", 0))
+				if errRes := validateRegexArg(CompatToolGetForTaskV2, q, ""); errRes != nil {
+					return errRes, nil
 				}
-				if budget <= 0 {
-					budget = defBudget
+				budget := defBudget
+				if raw := req.GetFloat("max_tokens", 0); !math.IsNaN(raw) && !math.IsInf(raw, 0) && raw > 0 {
+					budget = clampBudgetArg(raw, defBudget)
+				} else if raw := req.GetFloat("budget", 0); !math.IsNaN(raw) && !math.IsInf(raw, 0) && raw > 0 {
+					budget = clampBudgetArg(raw, defBudget)
 				}
-				beforeUnix := int64(req.GetFloat("before_unix", 0))
+				beforeUnix := clampNonNegInt64Arg(req.GetFloat("before_unix", 0))
 
 				res, err := engine.ComposeContext(ctx, composer.ContextRequest{
 					Query:        q,
@@ -163,7 +177,7 @@ func BuildCompatV1Tools(engine *composer.Engine, opts Options) []server.ServerTo
 					BeforeUnix:   beforeUnix,
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("%s: %v", CompatToolGetForTaskV2, err)), nil
+					return toolErrorResult(CompatToolGetForTaskV2, err), nil
 				}
 
 				ckx1 := res.CKX1
@@ -197,21 +211,28 @@ func BuildCompatV1Tools(engine *composer.Engine, opts Options) []server.ServerTo
 		{
 			Tool: semanticSearchTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				intent := firstNonEmptyTrimmed(
-					req.GetString("intent", ""),
-					req.GetString("query", ""),
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(CompatToolSemanticSearch, err), nil
+				}
+				intent, errRes := validateFirstNonEmptyTextArg(
+					CompatToolSemanticSearch,
+					CompatToolSemanticSearch+": intent (or query) is required",
+					maxQueryBytes,
+					namedTextArg{"intent", req.GetString("intent", "")},
+					namedTextArg{"query", req.GetString("query", "")},
 				)
-				if intent == "" {
-					return mcp.NewToolResultError(CompatToolSemanticSearch + ": intent (or query) is required"), nil
+				if errRes != nil {
+					return errRes, nil
 				}
-				k := int(req.GetFloat("k", 0))
-				if k <= 0 {
-					k = int(req.GetFloat("limit", 0))
+				k := 10
+				if raw := req.GetFloat("k", 0); !math.IsNaN(raw) && !math.IsInf(raw, 0) && raw > 0 {
+					k = clampPositiveLimitArg(raw, 10, maxResultLimit)
+				} else if raw := req.GetFloat("limit", 0); !math.IsNaN(raw) && !math.IsInf(raw, 0) && raw > 0 {
+					k = clampPositiveLimitArg(raw, 10, maxResultLimit)
 				}
-				if k <= 0 {
-					k = 10
-				}
-				beforeUnix := int64(req.GetFloat("before_unix", 0))
+				beforeUnix := clampNonNegInt64Arg(req.GetFloat("before_unix", 0))
 
 				br := engine.Bridge()
 				if br == nil {
@@ -222,7 +243,7 @@ func BuildCompatV1Tools(engine *composer.Engine, opts Options) []server.ServerTo
 					AsOfUnix: beforeUnix,
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("%s: %v", CompatToolSemanticSearch, err)), nil
+					return toolErrorResult(CompatToolSemanticSearch, err), nil
 				}
 
 				hits := make([]compatSemanticHit, 0, len(res.Hits))
@@ -253,16 +274,27 @@ func BuildCompatV1Tools(engine *composer.Engine, opts Options) []server.ServerTo
 		{
 			Tool: changeHistoryTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				target := firstNonEmptyTrimmed(
-					req.GetString("target", ""),
-					req.GetString("symbol", ""),
-					req.GetString("query", ""),
-					req.GetString("intent", ""),
-				)
-				if target == "" {
-					return mcp.NewToolResultError(CompatToolChangeHistory + ": target (or symbol/query) is required"), nil
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(CompatToolChangeHistory, err), nil
 				}
-				beforeUnix := int64(req.GetFloat("before_unix", 0))
+				target, errRes := validateFirstNonEmptyTextArg(
+					CompatToolChangeHistory,
+					CompatToolChangeHistory+": target (or symbol/query) is required",
+					maxQueryBytes,
+					namedTextArg{"target", req.GetString("target", "")},
+					namedTextArg{"symbol", req.GetString("symbol", "")},
+					namedTextArg{"query", req.GetString("query", "")},
+					namedTextArg{"intent", req.GetString("intent", "")},
+				)
+				if errRes != nil {
+					return errRes, nil
+				}
+				if errRes := validateRegexArg(CompatToolChangeHistory, target, ""); errRes != nil {
+					return errRes, nil
+				}
+				beforeUnix := clampNonNegInt64Arg(req.GetFloat("before_unix", 0))
 
 				res, err := engine.GetRationale(ctx, composer.RationaleRequest{
 					Target:         target,
@@ -271,7 +303,7 @@ func BuildCompatV1Tools(engine *composer.Engine, opts Options) []server.ServerTo
 					BudgetTokens:   defBudget,
 				})
 				if err != nil {
-					return mcp.NewToolResultError(fmt.Sprintf("%s: %v", CompatToolChangeHistory, err)), nil
+					return toolErrorResult(CompatToolChangeHistory, err), nil
 				}
 
 				ckx1 := res.CKX1
@@ -307,21 +339,34 @@ func BuildCompatV1Tools(engine *composer.Engine, opts Options) []server.ServerTo
 	}
 }
 
+type namedTextArg struct {
+	name string
+	val  string
+}
+
+func validateFirstNonEmptyTextArg(toolName, missingErr string, maxBytes int, fields ...namedTextArg) (string, *mcp.CallToolResult) {
+	chosen := ""
+	for _, f := range fields {
+		trimmed, errRes := validateTextArg(toolName, f.name, f.val, false, maxBytes)
+		if errRes != nil {
+			return "", errRes
+		}
+		if chosen == "" && trimmed != "" {
+			chosen = trimmed
+		}
+	}
+	if chosen == "" {
+		return "", mcp.NewToolResultError(missingErr)
+	}
+	return chosen, nil
+}
+
 func marshalJSONResult(payload any) (*mcp.CallToolResult, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("encode json: %v", err)), nil
 	}
 	return mcp.NewToolResultText(string(raw)), nil
-}
-
-func firstNonEmptyTrimmed(vals ...string) string {
-	for _, v := range vals {
-		if t := strings.TrimSpace(v); t != "" {
-			return t
-		}
-	}
-	return ""
 }
 
 // reconcileItemsBeforeUnix enforces bi-temporal anti-leakage for vector_chunks

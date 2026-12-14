@@ -105,11 +105,24 @@ func BuildOntologyTools(store spi.OntologyStore, opts Options) []server.ServerTo
 				if resolver == nil {
 					return mcp.NewToolResultError(ToolOntologyLookup + ": ontology store is not initialized"), nil
 				}
-				q := strings.TrimSpace(req.GetString("query", ""))
-				if q == "" {
-					return mcp.NewToolResultError(ToolOntologyLookup + ": query is required"), nil
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(ToolOntologyLookup, err), nil
 				}
-				kind := strings.ToLower(strings.TrimSpace(req.GetString("kind", "")))
+				q, errRes := validateTextArg(ToolOntologyLookup, "query", req.GetString("query", ""), true, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				kindRaw, errRes := validateTextArg(ToolOntologyLookup, "kind", req.GetString("kind", ""), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				format, errRes := validateTextArg(ToolOntologyLookup, "format", req.GetString("format", defFormat), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				kind := strings.ToLower(kindRaw)
 
 				exp, err := resolver.Expand(ctx, q)
 				if err != nil {
@@ -118,7 +131,7 @@ func BuildOntologyTools(store spi.OntologyStore, opts Options) []server.ServerTo
 
 				resp := filterLookupResponse(exp, kind)
 				ckx1 := encodeOntologyLookupCKX1(mode.String(), resp)
-				return formatResult(req.GetString("format", defFormat), ckx1, resp), nil
+				return formatResult(format, ckx1, resp), nil
 			},
 		},
 		{
@@ -127,8 +140,23 @@ func BuildOntologyTools(store spi.OntologyStore, opts Options) []server.ServerTo
 				if store == nil {
 					return mcp.NewToolResultError(ToolOntologyAssertions + ": ontology store is not initialized"), nil
 				}
-				symbolID := strings.TrimSpace(req.GetString("symbol_id", ""))
-				conceptID := strings.TrimSpace(req.GetString("concept_id", ""))
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(ToolOntologyAssertions, err), nil
+				}
+				symbolID, errRes := validateTextArg(ToolOntologyAssertions, "symbol_id", req.GetString("symbol_id", ""), false, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				conceptID, errRes := validateTextArg(ToolOntologyAssertions, "concept_id", req.GetString("concept_id", ""), false, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				format, errRes := validateTextArg(ToolOntologyAssertions, "format", req.GetString("format", defFormat), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
 				if symbolID == "" && conceptID == "" {
 					return mcp.NewToolResultError(ToolOntologyAssertions + ": symbol_id or concept_id is required"), nil
 				}
@@ -156,7 +184,7 @@ func BuildOntologyTools(store spi.OntologyStore, opts Options) []server.ServerTo
 					Assertions:      filtered,
 				}
 				ckx1 := encodeOntologyAssertionsCKX1(mode.String(), resp)
-				return formatResult(req.GetString("format", defFormat), ckx1, resp), nil
+				return formatResult(format, ckx1, resp), nil
 			},
 		},
 	}

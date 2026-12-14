@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
+	"time"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	server "github.com/mark3labs/mcp-go/server"
@@ -21,6 +23,135 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/mcpserver"
 	"github.com/0xmhha/knowledge-system/pkg/security/redact"
 )
+
+const (
+	maxTraversalDepth      = 8
+	maxBudgetTokens        = 64000
+	maxResultLimit         = 500
+	maxPaginationOffset    = 100000
+	maxQueryBytes          = 8192
+	maxRegexPatternBytes   = 1024
+	maxShortArgBytes       = 256
+	maxGovernanceBodyBytes = 65536
+	maxSliceArgItems       = 500
+	defaultToolTimeout     = 30 * time.Second
+)
+
+// clampIntArg safely bounds a float64 numeric MCP argument to [minVal, maxVal]
+// before converting to int, falling back to defVal on NaN or +/-Inf.
+func clampIntArg(val float64, defVal, minVal, maxVal int) int {
+	if minVal > maxVal {
+		return defVal
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		if defVal < minVal {
+			return minVal
+		}
+		if defVal > maxVal {
+			return maxVal
+		}
+		return defVal
+	}
+	if val <= float64(minVal) {
+		return minVal
+	}
+	if val >= float64(maxVal) {
+		return maxVal
+	}
+	n := int(val)
+	if n < minVal {
+		return minVal
+	}
+	if n > maxVal {
+		return maxVal
+	}
+	return n
+}
+
+func clampNonNegInt64Arg(val float64) int64 {
+	if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return 0
+	}
+	if val >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	n := int64(val)
+	if n < 0 {
+		return math.MaxInt64
+	}
+	return n
+}
+
+func clampBudgetArg(val float64, defBudget int) int {
+	if defBudget <= 0 {
+		defBudget = 2800
+	}
+	if defBudget > maxBudgetTokens {
+		defBudget = maxBudgetTokens
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return defBudget
+	}
+	return clampIntArg(val, defBudget, 1, maxBudgetTokens)
+}
+
+func clampPositiveLimitArg(val float64, defLimit, maxLimit int) int {
+	if defLimit <= 0 {
+		defLimit = 20
+	}
+	if defLimit > maxLimit {
+		defLimit = maxLimit
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return defLimit
+	}
+	return clampIntArg(val, defLimit, 1, maxLimit)
+}
+
+func withToolContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultToolTimeout)
+}
+
+func validateTextArg(toolName, field, raw string, required bool, maxBytes int) (string, *mcp.CallToolResult) {
+	if len(raw) > maxBytes*2 {
+		return "", mcp.NewToolResultError(fmt.Sprintf("%s: %s exceeds maximum length (%d bytes)", toolName, field, maxBytes))
+	}
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) > maxBytes {
+		return "", mcp.NewToolResultError(fmt.Sprintf("%s: %s exceeds maximum length (%d > %d bytes)", toolName, field, len(trimmed), maxBytes))
+	}
+	if required && trimmed == "" {
+		return "", mcp.NewToolResultError(fmt.Sprintf("%s: %s is required", toolName, field))
+	}
+	return trimmed, nil
+}
+
+func validateRegexArg(toolName, query, modeOrKind string) *mcp.CallToolResult {
+	modeLow := strings.ToLower(strings.TrimSpace(modeOrKind))
+	if modeLow == "regex" {
+		pat := query
+		if strings.HasPrefix(pat, "regex:") {
+			pat = strings.TrimSpace(strings.TrimPrefix(pat, "regex:"))
+		}
+		if len(pat) > maxRegexPatternBytes {
+			return mcp.NewToolResultError(fmt.Sprintf("%s: regex pattern exceeds maximum length (%d > %d bytes)", toolName, len(pat), maxRegexPatternBytes))
+		}
+		return nil
+	}
+	if (modeLow == "" || modeLow == "auto") && strings.HasPrefix(query, "regex:") {
+		pat := strings.TrimSpace(strings.TrimPrefix(query, "regex:"))
+		if len(pat) > maxRegexPatternBytes {
+			return mcp.NewToolResultError(fmt.Sprintf("%s: regex pattern exceeds maximum length (%d > %d bytes)", toolName, len(pat), maxRegexPatternBytes))
+		}
+	}
+	return nil
+}
 
 // Canonical tool names exposed by the 7-tool compact read-only facade.
 const (
@@ -73,6 +204,9 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 	defBudget := opts.DefaultBudgetTokens
 	if defBudget <= 0 {
 		defBudget = 2800
+	}
+	if defBudget > maxBudgetTokens {
+		defBudget = maxBudgetTokens
 	}
 
 	roOpts := []mcp.ToolOption{
@@ -144,11 +278,30 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 		{
 			Tool: locateTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				q := strings.TrimSpace(req.GetString("query", ""))
-				if q == "" {
-					return mcp.NewToolResultError("code_locate: query is required"), nil
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(ToolLocate, err), nil
 				}
-				kind := strings.TrimSpace(req.GetString("kind", ""))
+				q, errRes := validateTextArg(ToolLocate, "query", req.GetString("query", ""), true, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				kind, errRes := validateTextArg(ToolLocate, "kind", req.GetString("kind", ""), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				layer, errRes := validateTextArg(ToolLocate, "layer", req.GetString("layer", ""), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				format, errRes := validateTextArg(ToolLocate, "format", req.GetString("format", defFormat), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				if errRes := validateRegexArg(ToolLocate, q, kind); errRes != nil {
+					return errRes, nil
+				}
 				if mode == cks.ModeGraphOnly && strings.EqualFold(kind, "semantic") {
 					return mcp.NewToolResultError("code_locate: semantic search is disabled in ckg (graph-only) mode"), nil
 				}
@@ -158,29 +311,41 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 				res, err := engine.Locate(ctx, composer.LocateRequest{
 					Query:        q,
 					Kind:         kind,
-					Layer:        req.GetString("layer", ""),
-					Limit:        int(req.GetFloat("limit", 20)),
+					Layer:        layer,
+					Limit:        clampPositiveLimitArg(req.GetFloat("limit", 20), 20, maxResultLimit),
 					IncludeBody:  req.GetBool("include_body", false),
 					BudgetTokens: defBudget,
 				})
 				if err != nil {
 					return toolErrorResult(ToolLocate, err), nil
 				}
-				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+				return formatResult(format, res.CKX1, res), nil
 			},
 		},
 		{
 			Tool: contextTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				q := strings.TrimSpace(req.GetString("query", ""))
-				if q == "" {
-					return mcp.NewToolResultError("code_context: query is required"), nil
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(ToolContext, err), nil
 				}
-				budget := int(req.GetFloat("budget", float64(defBudget)))
-				if budget <= 0 {
-					budget = defBudget
+				q, errRes := validateTextArg(ToolContext, "query", req.GetString("query", ""), true, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
 				}
-				modeArg := strings.TrimSpace(req.GetString("mode", "auto"))
+				modeArg, errRes := validateTextArg(ToolContext, "mode", req.GetString("mode", "auto"), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				format, errRes := validateTextArg(ToolContext, "format", req.GetString("format", defFormat), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				if errRes := validateRegexArg(ToolContext, q, modeArg); errRes != nil {
+					return errRes, nil
+				}
+				budget := clampBudgetArg(req.GetFloat("budget", float64(defBudget)), defBudget)
 				if mode == cks.ModeVectorOnly && (modeArg == "" || strings.EqualFold(modeArg, "auto")) {
 					modeArg = "nl"
 				}
@@ -192,99 +357,165 @@ func BuildTools(engine *composer.Engine, opts Options) []server.ServerTool {
 				if err != nil {
 					return toolErrorResult(ToolContext, err), nil
 				}
-				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+				return formatResult(format, res.CKX1, res), nil
 			},
 		},
 		{
 			Tool: flowTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				from := strings.TrimSpace(req.GetString("from", ""))
-				if from == "" {
-					return mcp.NewToolResultError("code_flow: from is required"), nil
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(ToolFlow, err), nil
+				}
+				from, errRes := validateTextArg(ToolFlow, "from", req.GetString("from", ""), true, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				to, errRes := validateTextArg(ToolFlow, "to", req.GetString("to", ""), false, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				dir, errRes := validateTextArg(ToolFlow, "direction", req.GetString("direction", "both"), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				format, errRes := validateTextArg(ToolFlow, "format", req.GetString("format", defFormat), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				if errRes := validateRegexArg(ToolFlow, from, ""); errRes != nil {
+					return errRes, nil
+				}
+				if errRes := validateRegexArg(ToolFlow, to, ""); errRes != nil {
+					return errRes, nil
 				}
 				res, err := engine.TraceFlow(ctx, composer.FlowRequest{
 					From:         from,
-					To:           req.GetString("to", ""),
-					Direction:    req.GetString("direction", "both"),
-					Depth:        int(req.GetFloat("depth", 3)),
+					To:           to,
+					Direction:    dir,
+					Depth:        clampIntArg(req.GetFloat("depth", 3), 3, 1, maxTraversalDepth),
 					BudgetTokens: defBudget,
 				})
 				if err != nil {
 					return toolErrorResult(ToolFlow, err), nil
 				}
-				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+				return formatResult(format, res.CKX1, res), nil
 			},
 		},
 		{
 			Tool: impactTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				target := strings.TrimSpace(req.GetString("target", ""))
-				if target == "" {
-					return mcp.NewToolResultError("code_impact: target is required"), nil
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(ToolImpact, err), nil
 				}
-				budget := int(req.GetFloat("budget", float64(defBudget)))
-				if budget <= 0 {
-					budget = defBudget
+				target, errRes := validateTextArg(ToolImpact, "target", req.GetString("target", ""), true, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
 				}
+				format, errRes := validateTextArg(ToolImpact, "format", req.GetString("format", defFormat), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				budget := clampBudgetArg(req.GetFloat("budget", float64(defBudget)), defBudget)
 				res, err := engine.ComputeImpact(ctx, composer.ImpactRequest{
 					Target:       target,
-					Depth:        int(req.GetFloat("depth", 3)),
+					Depth:        clampIntArg(req.GetFloat("depth", 3), 3, 1, maxTraversalDepth),
 					IncludeTests: req.GetBool("include_tests", true),
-					Offset:       int(req.GetFloat("offset", 0)),
-					Limit:        int(req.GetFloat("limit", 0)),
+					Offset:       clampIntArg(req.GetFloat("offset", 0), 0, 0, maxPaginationOffset),
+					Limit:        clampIntArg(req.GetFloat("limit", 0), 0, 0, maxResultLimit),
 					BudgetTokens: budget,
 				})
 				if err != nil {
 					return toolErrorResult(ToolImpact, err), nil
 				}
-				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+				return formatResult(format, res.CKX1, res), nil
 			},
 		},
 		{
 			Tool: verifyTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				q := strings.TrimSpace(req.GetString("query", ""))
-				if q == "" {
-					return mcp.NewToolResultError("code_verify_logic: query is required"), nil
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(ToolVerifyLogic, err), nil
+				}
+				q, errRes := validateTextArg(ToolVerifyLogic, "query", req.GetString("query", ""), true, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				cat, errRes := validateTextArg(ToolVerifyLogic, "category", req.GetString("category", ""), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				format, errRes := validateTextArg(ToolVerifyLogic, "format", req.GetString("format", defFormat), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				if errRes := validateRegexArg(ToolVerifyLogic, q, ""); errRes != nil {
+					return errRes, nil
 				}
 				res, err := engine.VerifyLogic(ctx, composer.VerifyLogicRequest{
 					Query:        q,
-					Category:     req.GetString("category", ""),
+					Category:     cat,
 					BudgetTokens: defBudget,
 				})
 				if err != nil {
 					return toolErrorResult(ToolVerifyLogic, err), nil
 				}
-				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+				return formatResult(format, res.CKX1, res), nil
 			},
 		},
 		{
 			Tool: rationaleTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				target := strings.TrimSpace(req.GetString("target", ""))
-				if target == "" {
-					return mcp.NewToolResultError("code_rationale: target is required"), nil
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(ToolRationale, err), nil
+				}
+				target, errRes := validateTextArg(ToolRationale, "target", req.GetString("target", ""), true, maxQueryBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				format, errRes := validateTextArg(ToolRationale, "format", req.GetString("format", defFormat), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
+				if errRes := validateRegexArg(ToolRationale, target, ""); errRes != nil {
+					return errRes, nil
 				}
 				res, err := engine.GetRationale(ctx, composer.RationaleRequest{
 					Target:         target,
-					BeforeUnix:     int64(req.GetFloat("before_unix", 0)),
+					BeforeUnix:     clampNonNegInt64Arg(req.GetFloat("before_unix", 0)),
 					IncludeHistory: req.GetBool("include_history", true),
 					BudgetTokens:   defBudget,
 				})
 				if err != nil {
 					return toolErrorResult(ToolRationale, err), nil
 				}
-				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+				return formatResult(format, res.CKX1, res), nil
 			},
 		},
 		{
 			Tool: workspaceTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				ctx, cancel := withToolContext(ctx)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return toolErrorResult(ToolWorkspace, err), nil
+				}
+				format, errRes := validateTextArg(ToolWorkspace, "format", req.GetString("format", defFormat), false, maxShortArgBytes)
+				if errRes != nil {
+					return errRes, nil
+				}
 				res, err := engine.WorkspaceInfo(ctx)
 				if err != nil {
 					return toolErrorResult(ToolWorkspace, err), nil
 				}
-				return formatResult(req.GetString("format", defFormat), res.CKX1, res), nil
+				return formatResult(format, res.CKX1, res), nil
 			},
 		},
 	}
