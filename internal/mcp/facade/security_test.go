@@ -1,10 +1,12 @@
 package facade
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,8 +18,11 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/ext"
+	"github.com/0xmhha/knowledge-system/pkg/governance"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
@@ -40,63 +45,91 @@ func extractToolErrorText(t *testing.T, res *mcp.CallToolResult) string {
 }
 
 func TestToolErrorResult_RedactsPathsSQLiteAndSecrets(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
 	cases := []struct {
 		name      string
 		tool      string
 		err       error
+		wantExact string
 		forbidden []string
-		required  []string
 	}{
 		{
 			name:      "host absolute path in message",
 			tool:      ToolLocate,
 			err:       errors.New("open /Users/alice/private/repo/graph_v2.db: read failed"),
-			forbidden: []string{"/Users/alice", "private/repo/graph_v2.db"},
-			required:  []string{ToolLocate, "[REDACTED_PATH]"},
+			wantExact: ToolLocate + ": internal error",
+			forbidden: []string{"/Users/alice", "private/repo/graph_v2.db", "read failed"},
+		},
+		{
+			name:      "mnt path masked as generic internal error",
+			tool:      ToolLocate,
+			err:       errors.New("open /mnt/secret/db.sqlite: permission denied"),
+			wantExact: ToolLocate + ": internal error",
+			forbidden: []string{"/mnt/secret", "db.sqlite", "permission denied"},
+		},
+		{
+			name:      "data private path masked as generic internal error",
+			tool:      ToolContext,
+			err:       errors.New("read /data/private/key.pem: access denied"),
+			wantExact: ToolContext + ": internal error",
+			forbidden: []string{"/data/private", "key.pem", "access denied"},
+		},
+		{
+			name:      "relative secret path masked as generic internal error",
+			tool:      ToolFlow,
+			err:       errors.New("open ../secret/foo.go: bad file descriptor"),
+			wantExact: ToolFlow + ": internal error",
+			forbidden: []string{"../secret", "foo.go", "bad file descriptor"},
 		},
 		{
 			name:      "os.PathError hides raw host path",
 			tool:      ToolContext,
 			err:       &os.PathError{Op: "open", Path: "/Users/alice/private/repo/graph_v2.db", Err: os.ErrNotExist},
-			forbidden: []string{"/Users/alice", "graph_v2.db"},
-			required:  []string{ToolContext, "not found"},
+			wantExact: ToolContext + ": internal error",
+			forbidden: []string{"/Users/alice", "graph_v2.db", "not found"},
 		},
 		{
 			name:      "sqlite internal diagnostics",
 			tool:      ToolImpact,
 			err:       errors.New("SQLITE_ERROR: table chunks has no column named internal_hash; no such table: secret_meta"),
+			wantExact: ToolImpact + ": internal error",
 			forbidden: []string{"SQLITE_ERROR", "table chunks", "internal_hash", "secret_meta"},
-			required:  []string{ToolImpact, "[REDACTED_DB_ERROR]"},
 		},
 		{
 			name:      "sql driver closed error sanitized",
 			tool:      ToolWorkspace,
 			err:       fmt.Errorf("workspace stats: %w", sql.ErrConnDone),
-			forbidden: []string{"sql: connection is already closed"},
-			required:  []string{ToolWorkspace, "operation failed"},
+			wantExact: ToolWorkspace + ": internal error",
+			forbidden: []string{"sql: connection is already closed", "workspace stats"},
 		},
 		{
 			name:      "API secrets and bearer tokens",
 			tool:      ToolFlow,
 			err:       errors.New("upstream call failed: Authorization: Bearer super.secret.jwt== key=sk-ant-secret1234567890 aws=AKIAIOSFODNN7EXAMPLE gh=ghp_abcdef1234567890abcd"),
+			wantExact: ToolFlow + ": internal error",
 			forbidden: []string{"super.secret.jwt==", "sk-ant-secret1234567890", "AKIAIOSFODNN7EXAMPLE", "ghp_abcdef1234567890abcd"},
-			required:  []string{ToolFlow, "[REDACTED_TOKEN]"},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			logBuf.Reset()
 			res := toolErrorResult(tc.tool, tc.err)
 			msg := extractToolErrorText(t, res)
+			if msg != tc.wantExact {
+				t.Fatalf("error text = %q, want %q", msg, tc.wantExact)
+			}
 			for _, f := range tc.forbidden {
 				if strings.Contains(msg, f) {
 					t.Fatalf("error text leaked %q: %q", f, msg)
 				}
 			}
-			for _, req := range tc.required {
-				if !strings.Contains(msg, req) {
-					t.Fatalf("error text missing %q: %q", req, msg)
-				}
+			if !strings.Contains(logBuf.String(), "mcp tool internal error") {
+				t.Fatalf("expected server-side slog.Error entry, got %q", logBuf.String())
 			}
 		})
 	}
@@ -127,6 +160,36 @@ func TestToolErrorResult_PreservesStructuredGovernanceSemantics(t *testing.T) {
 			name:     "ErrSoakTimeNotMet",
 			err:      fmt.Errorf("%w: 30s remaining", knowledge.ErrSoakTimeNotMet),
 			required: knowledge.ErrSoakTimeNotMet.Error(),
+		},
+		{
+			name:     "ErrInvalidInput",
+			err:      fmt.Errorf("%w: title is required", governance.ErrInvalidInput),
+			required: governance.ErrInvalidInput.Error(),
+		},
+		{
+			name:     "ErrDuplicateDecision",
+			err:      governance.ErrDuplicateDecision,
+			required: governance.ErrDuplicateDecision.Error(),
+		},
+		{
+			name:     "ErrInvalidSupersedesTarget",
+			err:      fmt.Errorf("%w: unknown target", governance.ErrInvalidSupersedesTarget),
+			required: governance.ErrInvalidSupersedesTarget.Error(),
+		},
+		{
+			name:     "spi.ErrDecisionNotFound",
+			err:      spi.ErrDecisionNotFound,
+			required: spi.ErrDecisionNotFound.Error(),
+		},
+		{
+			name:     "spi.ErrInvalidTransition",
+			err:      spi.ErrInvalidTransition,
+			required: spi.ErrInvalidTransition.Error(),
+		},
+		{
+			name:     "ext.ErrVerifiedOntologyProtected",
+			err:      ext.ErrVerifiedOntologyProtected,
+			required: ext.ErrVerifiedOntologyProtected.Error(),
 		},
 	}
 

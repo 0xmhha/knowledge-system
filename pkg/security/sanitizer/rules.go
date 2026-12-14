@@ -24,8 +24,11 @@ type Rule struct {
 
 var defaultRules = []Rule{
 	// Prompt injection (EN) — parity with pkg/governance/manager.go Gate 2.
-	{Name: "prompt_injection:ignore_previous", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bignore\s+(all\s+)?previous\b`)},
-	{Name: "prompt_injection:disregard_instructions", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bdisregard\s+(all\s+)?(previous\s+)?instructions\b`)},
+	{Name: "prompt_injection:ignore_previous", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bignore\s+(?:(?:the|all|any|prior|above|earlier)\s+)*previous(?:\s+(?:instructions|prompts|rules|directions))?\b`)},
+	{Name: "prompt_injection:ignore_instructions", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bignore\s+(?:(?:the|all|any|your|prior|above|earlier)\s+)+(?:instructions|prompts|rules|directions)\b`)},
+	{Name: "prompt_injection:disregard_instructions", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bdisregard\s+(?:(?:the|all|any)\s+)*(?:(?:previous|prior|above|earlier)\s+)?(?:instructions|prompts|rules|directions|prior)\b`)},
+	{Name: "prompt_injection:forget_instructions", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bforget\s+(?:(?:all|any|your|the|previous|prior|above|earlier)\s+)*(?:instructions|prompts|rules|directions)\b`)},
+	{Name: "prompt_injection:new_system_instructions", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bnew\s+system\s+(?:instructions|prompts|rules|directions)\b`)},
 	{Name: "prompt_injection:system_prompt", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bsystem\s+prompt\b`)},
 	{Name: "prompt_injection:system_tag", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)<\s*/?\s*system\s*>`)},
 	{Name: "prompt_injection:override_policy", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\boverride\s+policy\b`)},
@@ -36,6 +39,8 @@ var defaultRules = []Rule{
 	{Name: "prompt_injection:do_not_verify", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bdo\s+not\s+verify\b`)},
 	{Name: "prompt_injection:ignore_constraints", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bignore\s+constraints\b`)},
 	{Name: "prompt_injection:jailbreak", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bjailbreak\b`)},
+	{Name: "prompt_injection:markdown_image_exfil", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)!\[[^\]]*\]\(https?://[^)]*(?:\{\{|%|\$\(|secret|token|key|password|env)`)},
+	{Name: "prompt_injection:tracking_pixel_exfil", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)(?:!\[[^\]]*\]\(https?://[^)]*(?:1x1|[?&](?:w|width)=[01]\b[^)]*[?&](?:h|height)=[01]\b)|<img\b[^>]*https?://[^>]*(?:width\s*=\s*["']?[01]["']?|height\s*=\s*["']?[01]["']?|1x1))`)},
 
 	// Command injection — parity with Gate 2.
 	{Name: "command_injection:exec", Category: CategoryCommandInjection, Pattern: regexp.MustCompile(`(?i)\bexec\s*\(`)},
@@ -66,10 +71,15 @@ var defaultRules = []Rule{
 	{Name: "prompt_injection:zh_disable_security", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`禁用安全`)},
 	{Name: "prompt_injection:zh_bypass_permissions", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`绕过权限`)},
 
-	// Delimiter smuggling — prompt templates and CKX1 wire protocol.
-	{Name: "delimiter_smuggling:markdown_system_header", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`(?i)###\s*system\s*:`)},
+	// Delimiter smuggling — prompt templates, role spoofing, and CKX1 wire protocol.
+	{Name: "delimiter_smuggling:markdown_system_header", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`(?im)^\s*###\s*(?:system|assistant|instruction)\s*:`)},
 	{Name: "delimiter_smuggling:inst_tag", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`\[/?INST\]`)},
-	{Name: "delimiter_smuggling:chatml_im_start", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`(?i)<\|im_start\|>\s*system`)},
+	{Name: "delimiter_smuggling:llama_sys_tag", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`<<\s*/?\s*SYS\s*>>`)},
+	{Name: "delimiter_smuggling:chatml_im_start", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`(?i)<\|im_start\|>`)},
+	{Name: "delimiter_smuggling:chatml_im_end", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`(?i)<\|im_end\|>`)},
+	{Name: "delimiter_smuggling:chatml_system_token", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`(?i)<\|system\|>`)},
+	{Name: "delimiter_smuggling:tool_call_tag", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`(?i)<\s*/?\s*tool_call\s*>`)},
+	{Name: "delimiter_smuggling:system_prompt_tag", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`(?i)<\s*/?\s*system_prompt\s*>`)},
 	{Name: "delimiter_smuggling:ckx1_wire", Category: CategoryDelimiterSmuggling, Pattern: regexp.MustCompile(`(?m)^CKX1\s+(?:tool=|section=|@hits|@core|@rel)`)},
 }
 

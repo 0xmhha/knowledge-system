@@ -9,19 +9,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
+	"regexp"
+	"regexp/syntax"
 	"strings"
 	"time"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	server "github.com/mark3labs/mcp-go/server"
 
-	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
+	"github.com/0xmhha/knowledge-system/pkg/ext"
+	"github.com/0xmhha/knowledge-system/pkg/governance"
 	"github.com/0xmhha/knowledge-system/pkg/mcpserver"
+	"github.com/0xmhha/knowledge-system/pkg/ontology"
 	"github.com/0xmhha/knowledge-system/pkg/security/redact"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
 const (
@@ -545,33 +551,32 @@ func toolErrorResult(toolName string, err error) *mcp.CallToolResult {
 }
 
 func formatSafeToolError(toolName string, err error) string {
+	safeTool := strings.TrimSpace(redact.RedactText(toolName))
 	if err == nil {
-		return redact.RedactText(toolName)
+		return safeTool
 	}
-	if isGovernanceError(err) {
-		return redact.RedactText(fmt.Sprintf("%s: %v", toolName, err))
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return redact.SanitizeError(safeTool, err).Error()
 	}
-	if isUnexpectedInternalOrIOError(err) {
-		return redact.SanitizeError(toolName, err).Error()
+	if !hasWrappedOSOrSQLError(err) && isAllowlistedUserError(err) {
+		msg := redact.RedactText(err.Error())
+		if safeTool == "" {
+			return msg
+		}
+		return safeTool + ": " + msg
 	}
-	return redact.RedactText(fmt.Sprintf("%s: %v", toolName, err))
+	slog.Error("mcp tool internal error",
+		"tool", safeTool,
+		"err", redact.RedactText(err.Error()),
+	)
+	if safeTool == "" {
+		return "internal error"
+	}
+	return safeTool + ": internal error"
 }
 
-func isGovernanceError(err error) bool {
-	return errors.Is(err, knowledge.ErrInvalidSymbolAnchor) ||
-		errors.Is(err, knowledge.ErrPoisoningDetected) ||
-		errors.Is(err, knowledge.ErrDuplicateDecision) ||
-		errors.Is(err, knowledge.ErrRateLimitExceeded) ||
-		errors.Is(err, knowledge.ErrDecisionNotFound) ||
-		errors.Is(err, knowledge.ErrInvalidTransition) ||
-		errors.Is(err, knowledge.ErrSoakTimeNotMet) ||
-		errors.Is(err, knowledge.ErrInvalidInput)
-}
-
-func isUnexpectedInternalOrIOError(err error) bool {
-	if errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, os.ErrNotExist) ||
+func hasWrappedOSOrSQLError(err error) bool {
+	if errors.Is(err, os.ErrNotExist) ||
 		errors.Is(err, os.ErrPermission) ||
 		errors.Is(err, os.ErrInvalid) ||
 		errors.Is(err, sql.ErrNoRows) ||
@@ -580,21 +585,40 @@ func isUnexpectedInternalOrIOError(err error) bool {
 		return true
 	}
 	var pathErr *os.PathError
-	if errors.As(err, &pathErr) {
+	return errors.As(err, &pathErr)
+}
+
+func isAllowlistedUserError(err error) bool {
+	if errors.Is(err, governance.ErrInvalidInput) ||
+		errors.Is(err, governance.ErrInvalidSupersedesTarget) ||
+		errors.Is(err, governance.ErrInvalidSymbolAnchor) ||
+		errors.Is(err, governance.ErrPoisoningDetected) ||
+		errors.Is(err, governance.ErrDuplicateDecision) ||
+		errors.Is(err, governance.ErrRateLimitExceeded) ||
+		errors.Is(err, governance.ErrSoakTimeNotMet) ||
+		errors.Is(err, spi.ErrDecisionNotFound) ||
+		errors.Is(err, spi.ErrInvalidTransition) ||
+		errors.Is(err, ext.ErrProposalRejected) ||
+		errors.Is(err, ext.ErrVerifiedOntologyProtected) ||
+		errors.Is(err, ext.ErrProposalQuarantined) ||
+		errors.Is(err, ontology.ErrPackValidation) ||
+		errors.Is(err, ontology.ErrPackPoisoned) ||
+		errors.Is(err, ontology.ErrCoreRedefinition) {
 		return true
 	}
-	lower := strings.ToLower(err.Error())
-	for _, needle := range []string{
-		"sql: database is closed",
-		"database disk image",
-		"unable to open database",
-		"database is locked",
-		"readonly database",
-		"file is not a database",
-	} {
-		if strings.Contains(lower, needle) {
-			return true
-		}
+	var pub interface{ PublicCode() string }
+	if errors.As(err, &pub) && strings.TrimSpace(pub.PublicCode()) != "" {
+		return true
 	}
-	return false
+	var synErr *syntax.Error
+	if errors.As(err, &synErr) {
+		return true
+	}
+	msg := err.Error()
+	if msg == "governance: session pending decision rate limit exceeded" {
+		return true
+	}
+	return composerValidationErrRe.MatchString(msg)
 }
+
+var composerValidationErrRe = regexp.MustCompile(`^(?:regex pattern|query|from|to|target) exceeds maximum length \(\d+(?: > \d+)? bytes\)$`)

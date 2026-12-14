@@ -29,41 +29,50 @@ var confusableRunes = map[rune]rune{
 	'\u0501': 'd', // ԁ
 	'\u0435': 'e', // е
 	'\u0451': 'e', // ё
+	'\u0454': 'e', // є
 	'\u04BB': 'h', // һ
 	'\u0456': 'i', // і
 	'\u0457': 'i', // ї
 	'\u0458': 'j', // ј
+	'\u043A': 'k', // к
 	'\u04CF': 'l', // ӏ
 	'\u043E': 'o', // о
 	'\u0440': 'p', // р
+	'\u051B': 'q', // ԛ
 	'\u0455': 's', // ѕ
 	'\u0475': 'v', // ѵ
 	'\u051D': 'w', // ԝ
 	'\u0445': 'x', // х
 	'\u0443': 'y', // у
+	'\u04AF': 'y', // ү
 
 	// Cyrillic uppercase
 	'\u0410': 'A', // А
 	'\u0412': 'B', // В
 	'\u0421': 'C', // С
+	'\u0500': 'D', // Ԁ
 	'\u0415': 'E', // Е
 	'\u0401': 'E', // Ё
 	'\u041D': 'H', // Н
 	'\u0406': 'I', // І
+	'\u0407': 'I', // Ї
 	'\u04C0': 'I', // Ӏ
 	'\u0408': 'J', // Ј
 	'\u041A': 'K', // К
 	'\u041C': 'M', // М
 	'\u041E': 'O', // О
 	'\u0420': 'P', // Р
+	'\u051A': 'Q', // Ԛ
 	'\u0405': 'S', // Ѕ
 	'\u0422': 'T', // Т
+	'\u051C': 'W', // Ԝ
 	'\u0425': 'X', // Х
 	'\u04AE': 'Y', // Ү
 
 	// Greek uppercase
 	'\u0391': 'A', // Α
 	'\u0392': 'B', // Β
+	'\u03F9': 'C', // Ϲ
 	'\u0395': 'E', // Ε
 	'\u0396': 'Z', // Ζ
 	'\u0397': 'H', // Η
@@ -79,23 +88,66 @@ var confusableRunes = map[rune]rune{
 
 	// Greek lowercase
 	'\u03B1': 'a', // α
+	'\u03B2': 'b', // β
 	'\u03B5': 'e', // ε
+	'\u03B7': 'n', // η
 	'\u03B9': 'i', // ι
+	'\u03F3': 'j', // ϳ
 	'\u03BA': 'k', // κ
 	'\u03BD': 'v', // ν
 	'\u03BF': 'o', // ο
 	'\u03C1': 'p', // ρ
 	'\u03C2': 'c', // ς
+	'\u03F2': 'c', // ϲ
 	'\u03C4': 't', // τ
 	'\u03C5': 'u', // υ
 	'\u03C7': 'x', // χ
 
-	// Latin / punctuation confusables not collapsed by NFKC
+	// Latin / Armenian / small-caps / punctuation confusables not collapsed by NFKC
 	'\u0131': 'i', // ı (dotless i)
+	'\u0251': 'a', // ɑ (script a)
 	'\u0261': 'g', // ɡ (script g)
+	'\u026A': 'i', // ɪ
+	'\u0274': 'n', // ɴ
+	'\u0280': 'r', // ʀ
+	'\u0299': 'b', // ʙ
+	'\u029C': 'h', // ʜ
+	'\u029F': 'l', // ʟ
+	'\u1D04': 'c', // ᴄ
+	'\u1D05': 'd', // ᴅ
+	'\u1D07': 'e', // ᴇ
+	'\u1D0B': 'k', // ᴋ
+	'\u1D0D': 'm', // ᴍ
+	'\u1D0F': 'o', // ᴏ
+	'\u1D18': 'p', // ᴘ
+	'\uA731': 's', // ꜱ
+	'\u1D1B': 't', // ᴛ
+	'\u1D1C': 'u', // ᴜ
+	'\u1D20': 'v', // ᴠ
+	'\u1D21': 'w', // ᴡ
+	'\u1D22': 'z', // ᴢ
+	'\u0570': 'h', // հ
+	'\u0578': 'n', // ո
+	'\u057D': 'u', // ս
+	'\u0585': 'o', // օ
 	'\u2010': '-', // ‐ (hyphen)
 	'\u2011': '-', // ‑ (non-breaking hyphen)
+	'\u2012': '-', // ‒ (figure dash)
+	'\u2013': '-', // – (en dash)
+	'\u2014': '-', // — (em dash)
 	'\u2212': '-', // − (minus sign)
+	'\u01C0': '|', // ǀ (dental click)
+	'\u2223': '|', // ∣ (divides)
+	'\u2758': '|', // ❘ (light vertical bar)
+	'\u2044': '/', // ⁄ (fraction slash)
+	'\u2215': '/', // ∕ (division slash)
+	'\u2039': '<', // ‹
+	'\u203A': '>', // ›
+	'\u27E8': '<', // ⟨
+	'\u27E9': '>', // ⟩
+	'\u02C2': '<', // ˂
+	'\u02C3': '>', // ˃
+	'\u1680': ' ', // Ogham space mark
 }
 
 // Finding describes a single security rule match detected during sanitization.
@@ -182,9 +234,9 @@ func Normalize(input string) (normalized string, strippedSpoofing bool) {
 			b.WriteRune(mapped)
 			continue
 		}
-		// NFKC composes Latin base+combining pairs (e.g. e+\u0301 -> \u00e9);
-		// strip Latin diacritics via NFD without touching Hangul/Kana/Han.
-		if r > 0x7F && unicode.Is(unicode.Latin, r) {
+		// NFKC composes Latin/Greek/Cyrillic base+combining pairs (e.g. e+\u0301 -> \u00e9,
+		// \u03b1+\u0301 -> \u03ac); strip combining marks via NFD without touching Hangul/Kana/Han.
+		if r > 0x7F && (unicode.Is(unicode.Latin, r) || unicode.Is(unicode.Greek, r) || unicode.Is(unicode.Cyrillic, r)) {
 			for _, dr := range norm.NFD.String(string(r)) {
 				if unicode.Is(unicode.Mn, dr) {
 					continue
@@ -386,7 +438,8 @@ func isBase64RescanCategory(category string) bool {
 
 func isASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
+		b := s[i]
+		if b >= 0x80 || b == 0x7F || (b < 0x20 && b != '\n' && b != '\r' && b != '\t') {
 			return false
 		}
 	}
@@ -416,13 +469,21 @@ func isBiDiOverrideRune(r rune) bool {
 
 func isStrippedInvisibleRune(r rune) bool {
 	switch {
+	case (r >= 0 && r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7F:
+		return true
+	case unicode.Is(unicode.Cf, r):
+		return true
 	case r >= 0x200B && r <= 0x200F:
 		return true
 	case r >= 0x202A && r <= 0x202E:
 		return true
-	case r >= 0x2060 && r <= 0x2069:
+	case r >= 0x2060 && r <= 0x206F:
 		return true
 	case r == 0xFEFF || r == 0x00AD || r == 0x034F || r == 0x180E:
+		return true
+	case (r >= 0x180B && r <= 0x180F) || r == 0x17B4 || r == 0x17B5:
+		return true
+	case r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0xFFA0:
 		return true
 	case r >= 0xFE00 && r <= 0xFE0F: // Variation Selectors
 		return true

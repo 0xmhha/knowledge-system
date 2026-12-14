@@ -1,8 +1,11 @@
 package facade
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"math"
 	"path/filepath"
 	"strconv"
@@ -16,10 +19,13 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/ext"
+	"github.com/0xmhha/knowledge-system/pkg/governance"
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/ontology"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/trigram"
 	"github.com/0xmhha/knowledge-system/pkg/wire"
@@ -570,5 +576,96 @@ func TestFacade_ContextCancellationAndTimeoutPropagation(t *testing.T) {
 	}
 	if payload.Card.Header.BudgetTokens != maxBudgetTokens {
 		t.Fatalf("json impact BudgetTokens = %d, want %d", payload.Card.Header.BudgetTokens, maxBudgetTokens)
+	}
+}
+
+func TestToolErrorResult_AllowlistErrorMasking_RRB26(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	maskedCases := []struct {
+		name      string
+		tool      string
+		err       error
+		forbidden []string
+	}{
+		{
+			name:      "mnt secret db path",
+			tool:      ToolLocate,
+			err:       errors.New("open /mnt/secret/db.sqlite: no such file or directory"),
+			forbidden: []string{"/mnt/secret/db.sqlite", "no such file"},
+		},
+		{
+			name:      "data private key path",
+			tool:      ToolContext,
+			err:       errors.New("open /data/private/key.pem: permission denied"),
+			forbidden: []string{"/data/private/key.pem", "permission denied"},
+		},
+		{
+			name:      "relative secret path",
+			tool:      ToolImpact,
+			err:       errors.New("read ../secret/foo.go: unexpected EOF"),
+			forbidden: []string{"../secret/foo.go", "unexpected EOF"},
+		},
+		{
+			name:      "wrapped internal token in unclassified error",
+			tool:      ToolRationale,
+			err:       errors.New("store failure: token=sk-proj-secret1234567890 path=/mnt/secret/db.sqlite"),
+			forbidden: []string{"sk-proj-secret1234567890", "/mnt/secret/db.sqlite", "store failure"},
+		},
+	}
+
+	for _, tc := range maskedCases {
+		t.Run("masked_"+tc.name, func(t *testing.T) {
+			logBuf.Reset()
+			res := toolErrorResult(tc.tool, tc.err)
+			msg := extractToolErrorText(t, res)
+			want := tc.tool + ": internal error"
+			if msg != want {
+				t.Fatalf("got %q, want %q", msg, want)
+			}
+			for _, f := range tc.forbidden {
+				if strings.Contains(msg, f) {
+					t.Fatalf("masked error leaked %q: %q", f, msg)
+				}
+			}
+			logged := logBuf.String()
+			if !strings.Contains(logged, "mcp tool internal error") {
+				t.Fatalf("expected server-side slog.Error log, got %q", logged)
+			}
+			if strings.Contains(logged, "sk-proj-secret1234567890") {
+				t.Fatalf("server-side log leaked unredacted secret: %q", logged)
+			}
+		})
+	}
+
+	allowCases := []struct {
+		name    string
+		tool    string
+		err     error
+		wantSub string
+	}{
+		{"canceled", ToolLocate, context.Canceled, "request canceled"},
+		{"deadline", ToolLocate, context.DeadlineExceeded, "request timed out"},
+		{"invalid_input", GovToolRecordDecision, governance.ErrInvalidInput, governance.ErrInvalidInput.Error()},
+		{"poisoning", GovToolRecordDecision, governance.ErrPoisoningDetected, governance.ErrPoisoningDetected.Error()},
+		{"rate_limit", GovToolRecordDecision, governance.ErrRateLimitExceeded, governance.ErrRateLimitExceeded.Error()},
+		{"duplicate", GovToolRecordDecision, governance.ErrDuplicateDecision, governance.ErrDuplicateDecision.Error()},
+		{"supersedes", GovToolRecordDecision, governance.ErrInvalidSupersedesTarget, governance.ErrInvalidSupersedesTarget.Error()},
+		{"decision_not_found", GovToolRecordDecision, spi.ErrDecisionNotFound, spi.ErrDecisionNotFound.Error()},
+		{"invalid_transition", GovToolRecordDecision, spi.ErrInvalidTransition, spi.ErrInvalidTransition.Error()},
+		{"verified_ontology_protected", ToolOntologyAssertions, ext.ErrVerifiedOntologyProtected, ext.ErrVerifiedOntologyProtected.Error()},
+	}
+
+	for _, tc := range allowCases {
+		t.Run("allowed_"+tc.name, func(t *testing.T) {
+			res := toolErrorResult(tc.tool, tc.err)
+			msg := extractToolErrorText(t, res)
+			if !strings.Contains(msg, tc.wantSub) {
+				t.Fatalf("allowlisted error = %q, want substring %q", msg, tc.wantSub)
+			}
+		})
 	}
 }
