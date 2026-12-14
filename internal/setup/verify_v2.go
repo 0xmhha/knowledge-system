@@ -73,7 +73,7 @@ const removedEngineV1 = "v1"
 
 // ErrEngineRemoved reports an explicit request for the removed v1 engine.
 var ErrEngineRemoved = errors.New("engine_removed: setup engine v1 (separate graph/ and vector/ indexes) was removed; " +
-	"use engine v2, the default, by dropping the engine setting or setting it to v2")
+	"use engine v2 (the default, by dropping engine or setting it to v2) and rebuild legacy v1 datasets with `cks setup` into a fresh --out directory since v1 dataset digests are retired")
 
 // NormalizeEngine validates and normalizes the setup engine selector. Empty
 // selects v2. An explicit v1 returns ErrEngineRemoved rather than being mapped

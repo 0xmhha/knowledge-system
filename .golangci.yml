@@ -1,10 +1,18 @@
 # golangci-lint v2 configuration, run by `make golangci` (part of `make lint`).
-# The default linter set (errcheck, govet, ineffassign, staticcheck, unused)
-# applies to every package; nothing is disabled per rule.
+# The standard linter set (errcheck, govet, ineffassign, staticcheck, unused)
+# plus non-exempt security/correctness checks apply to every package; nothing
+# is disabled per rule.
 version: "2"
 
 linters:
   default: standard
+  enable:
+    - asciicheck
+    - bidichk
+    - durationcheck
+    - nilnesserr
+    - reassign
+    - usetesting
   exclusions:
     paths:
       # Recorded evaluation evidence: inputs are hashed by their manifests and

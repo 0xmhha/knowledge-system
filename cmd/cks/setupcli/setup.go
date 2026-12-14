@@ -43,7 +43,7 @@ import (
 // tribal-knowledge trap into an explicit instruction at the moment it matters.
 const restartNote = "note: running MCP servers still serve the previously opened dataset; restart them to pick up the new current"
 
-// resolveAutoVersion names a blue-green version from pre-build identity:
+// resolveAutoVersionContext names a blue-green version from pre-build identity:
 // <src-HEAD commit8>, plus -<sha256(filelist config)8> when a filelist config
 // is in play. Both halves are known before the build, so the version
 // directory needs no post-build rename; the graph digest stays in the
@@ -55,10 +55,6 @@ const restartNote = "note: running MCP servers still serve the previously opened
 // indexed), and the resolved version directory must not already exist —
 // intentional replacement means deleting it first or naming the version
 // explicitly.
-func resolveAutoVersion(out, src, filelistConfig, semanticCorpus string) (string, error) {
-	return resolveAutoVersionContext(context.Background(), out, src, filelistConfig, semanticCorpus)
-}
-
 func resolveAutoVersionContext(ctx context.Context, out, src, filelistConfig, semanticCorpus string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -121,10 +117,6 @@ func committedSourceCommitContext(ctx context.Context, src string) (string, erro
 		return "", fmt.Errorf("%d Git-ignored source files may still be indexed by CKV; configure .ckvignore before a commit-identified build", ignored)
 	}
 	return head, nil
-}
-
-func gitOutput(dir string, args ...string) (string, error) {
-	return gitOutputContext(context.Background(), dir, args...)
 }
 
 var setupGitRunner = execguard.NewRunner()
@@ -212,44 +204,53 @@ type setupCLIOptions struct {
 	holdForReview bool
 }
 
-func parseSetupCLIOptions(args []string) (setupCLIOptions, error) {
-	var o setup.Options
+type setupFlagBindings struct {
+	cli       setupCLIOptions
+	config    string
+	buildTags string
+}
+
+func newSetupFlagSet() (*flag.FlagSet, *setupFlagBindings) {
+	var b setupFlagBindings
+	b.cli.sourceMode = "committed"
+	b.cli.progress = "text"
+
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
-	config := fs.String("config", "", "setup config file (e.g. projects/<name>/setup.yaml); explicit flags override its values")
-	fs.StringVar(&o.Engine, "engine", "", "dataset engine: v2 (default; unified graph_v2.db). v1 was removed and is rejected")
-	fs.StringVar(&o.ProjectID, "project-id", "", "stable project identity from cks init")
-	sourceMode := fs.String("source-mode", "committed", "source capture: committed | working-tree | snapshot-only (latter two require --version and --project-id)")
-	fs.StringVar(&o.Src, "src", "", "source tree to index (required)")
-	fs.IntVar(&o.MaxCaptureFiles, "max-capture-files", 0, "maximum retained source files across all origins (default: 100000)")
-	fs.Int64Var(&o.MaxCaptureFileBytes, "max-capture-file-bytes", 0, "maximum bytes per source file (default: 32 MiB)")
-	fs.Int64Var(&o.MaxCaptureTotalBytes, "max-capture-total-bytes", 0, "maximum source bytes across all origins (default: 4 GiB)")
-	fs.DurationVar(&o.BuildTimeout, "build-timeout", 0, "total build deadline, including capture and gates (default: 2h)")
-	fs.Int64Var(&o.MinFreeBytes, "min-free-bytes", 0, "minimum output filesystem free-space reserve")
-	fs.Int64Var(&o.MaxGitHistoryBytes, "max-git-history-bytes", 0, "maximum retained Git history bundle bytes for pinned builds (default: 1 GiB)")
-	fs.StringVar(&o.Out, "out", "", "dataset root; the build writes <out>/graph_v2.db, or <out>/<version>/graph_v2.db with --version (required)")
-	fs.StringVar(&o.GraphBin, "graph-bin", "", "ckg companion binary pinned in the dataset input digest; the build runs only cks (default: ckg beside this binary, else PATH)")
-	vectorBin := fs.String("vector-bin", "", "removed with the v1 engine")
+	fs.StringVar(&b.config, "config", "", "setup config file (e.g. projects/<name>/setup.yaml); explicit flags override its values")
+	fs.StringVar(&b.cli.opts.Engine, "engine", "", "dataset engine: v2 (default; unified graph_v2.db). v1 was removed and is rejected")
+	fs.StringVar(&b.cli.opts.ProjectID, "project-id", "", "stable project identity from cks init")
+	fs.StringVar(&b.cli.sourceMode, "source-mode", "committed", "source capture: committed | working-tree | snapshot-only (latter two require --version and --project-id)")
+	fs.StringVar(&b.cli.opts.Src, "src", "", "source tree to index (required)")
+	fs.IntVar(&b.cli.opts.MaxCaptureFiles, "max-capture-files", 0, "maximum retained source files across all origins (default: 100000)")
+	fs.Int64Var(&b.cli.opts.MaxCaptureFileBytes, "max-capture-file-bytes", 0, "maximum bytes per source file (default: 32 MiB)")
+	fs.Int64Var(&b.cli.opts.MaxCaptureTotalBytes, "max-capture-total-bytes", 0, "maximum source bytes across all origins (default: 4 GiB)")
+	fs.DurationVar(&b.cli.opts.BuildTimeout, "build-timeout", 0, "total build deadline, including capture and gates (default: 2h)")
+	fs.Int64Var(&b.cli.opts.MinFreeBytes, "min-free-bytes", 0, "minimum output filesystem free-space reserve")
+	fs.Int64Var(&b.cli.opts.MaxGitHistoryBytes, "max-git-history-bytes", 0, "maximum retained Git history bundle bytes for pinned builds (default: 1 GiB)")
+	fs.StringVar(&b.cli.opts.Out, "out", "", "dataset root; the build writes <out>/graph_v2.db, or <out>/<version>/graph_v2.db with --version (required)")
+	fs.StringVar(&b.cli.opts.GraphBin, "graph-bin", "", "ckg companion binary path hashed for backward-compatible dataset identity (engine-ckg digest role, preserving existing dataset IDs); not executed as a build step in v2 builds, which run only cks (default: ckg beside this binary, else PATH)")
+	fs.StringVar(&b.cli.vectorBin, "vector-bin", "", "removed with the v1 engine")
 	_ = fs.MarkDeprecated("vector-bin", "the v2 build runs only cks; the value is ignored")
-	fs.StringVar(&o.PolicyFile, "policy-file", "", "governance policy YAML; pinned in the input digest and, with --domain-knowledge, checked against the entries")
-	fs.StringVar(&o.SecurityPatternFile, "security-pattern-file", "", "security-pattern YAML; pinned in the input digest (not read by the v2 build)")
-	fs.StringVar(&o.Embedder, "embedder", "", "embedding backend: ollama (default), hash, or mock (alias of hash)")
-	fs.StringVar(&o.ModelName, "model-name", "", "vector embedding model name")
-	fs.IntVar(&o.EmbedDim, "embed-dim", 0, "vector embedding dimension")
-	fs.StringVar(&o.OllamaURL, "ollama-url", "", "ollama endpoint passed to cks build")
-	fs.IntVar(&o.MaxGitCommits, "max-git-commits", 0, "maximum recent git commits to ingest into v2 knowledge DAG (0 = engine default 200)")
-	fs.StringVar(&o.QueryPrefixPolicy, "query-prefix-policy", "", "removed with the v1 engine")
+	fs.StringVar(&b.cli.opts.PolicyFile, "policy-file", "", "governance policy YAML; pinned in the input digest and, with --domain-knowledge, checked against the entries")
+	fs.StringVar(&b.cli.opts.SecurityPatternFile, "security-pattern-file", "", "security-pattern YAML; pinned in the input digest (not read by the v2 build)")
+	fs.StringVar(&b.cli.opts.Embedder, "embedder", "", "embedding backend: ollama (default), hash, or mock (alias of hash)")
+	fs.StringVar(&b.cli.opts.ModelName, "model-name", "", "vector embedding model name")
+	fs.IntVar(&b.cli.opts.EmbedDim, "embed-dim", 0, "vector embedding dimension")
+	fs.StringVar(&b.cli.opts.OllamaURL, "ollama-url", "", "ollama endpoint passed to cks build")
+	fs.IntVar(&b.cli.opts.MaxGitCommits, "max-git-commits", 0, "maximum recent git commits to ingest into v2 knowledge DAG (0 = engine default 200)")
+	fs.StringVar(&b.cli.opts.QueryPrefixPolicy, "query-prefix-policy", "", "removed with the v1 engine")
 	_ = fs.MarkDeprecated("query-prefix-policy", "it was a v1 vector build option; the v2 build ignores it")
-	fs.StringVar(&o.VectorBuildSources, "vector-build-sources", "", "JSON source-path list; pinned in the input digest (not read by the v2 build)")
-	fs.StringVar(&o.VectorPolicy, "vector-policy", "", "vector chunk-categorization policy YAML; pinned in the input digest (not read by the v2 build)")
-	fs.StringVar(&o.SemanticCorpus, "semantic-corpus", "", "reviewed semantic Markdown corpus directory; pinned builds retain it with the dataset")
-	fs.StringArrayVar(&o.DocumentCorpora, "document-corpus", nil, "ordinary Markdown corpus directory to retain and index (repeatable; no semantic approval implied)")
-	fs.StringVar(&o.FilelistConfig, "filelist", "", "build profile (filelist.yaml); cks filelist records <out>/build-scope.json with the dataset first")
-	fs.StringVar(&o.BuildOptions.GOOS, "build-goos", "", "removed with the v1 scope extraction")
-	fs.StringVar(&o.BuildOptions.GOARCH, "build-goarch", "", "removed with the v1 scope extraction")
-	fs.StringVar(&o.BuildOptions.CGO, "build-cgo", "", "removed with the v1 scope extraction")
-	buildTags := fs.String("build-tags", "", "comma-separated Go build tags passed to cks build (requires --filelist)")
+	fs.StringVar(&b.cli.opts.VectorBuildSources, "vector-build-sources", "", "JSON source-path list; pinned in the input digest (not read by the v2 build)")
+	fs.StringVar(&b.cli.opts.VectorPolicy, "vector-policy", "", "vector chunk-categorization policy YAML; pinned in the input digest (not read by the v2 build)")
+	fs.StringVar(&b.cli.opts.SemanticCorpus, "semantic-corpus", "", "reviewed semantic Markdown corpus directory; pinned builds retain it with the dataset")
+	fs.StringArrayVar(&b.cli.opts.DocumentCorpora, "document-corpus", nil, "ordinary Markdown corpus directory to retain and index (repeatable; no semantic approval implied)")
+	fs.StringVar(&b.cli.opts.FilelistConfig, "filelist", "", "build profile (filelist.yaml); cks filelist records <out>/build-scope.json with the dataset first")
+	fs.StringVar(&b.cli.opts.BuildOptions.GOOS, "build-goos", "", "removed with the v1 scope extraction")
+	fs.StringVar(&b.cli.opts.BuildOptions.GOARCH, "build-goarch", "", "removed with the v1 scope extraction")
+	fs.StringVar(&b.cli.opts.BuildOptions.CGO, "build-cgo", "", "removed with the v1 scope extraction")
+	fs.StringVar(&b.buildTags, "build-tags", "", "comma-separated Go build tags passed to cks build (requires --filelist)")
 	fs.Func("build-binary", "removed with the v1 scope extraction", func(v string) error {
-		o.BuildOptions.Binaries = append(o.BuildOptions.Binaries, v)
+		b.cli.opts.BuildOptions.Binaries = append(b.cli.opts.BuildOptions.Binaries, v)
 		return nil
 	})
 	// The build-target flags still parse so that CheckSupported can reject
@@ -257,28 +258,34 @@ func parseSetupCLIOptions(args []string) (setupCLIOptions, error) {
 	for _, name := range []string{"build-goos", "build-goarch", "build-cgo", "build-binary"} {
 		_ = fs.MarkDeprecated(name, "the v2 build applies --build-tags only; setup rejects this flag")
 	}
-	fs.StringVar(&o.DomainKnowledge, "domain-knowledge", "", "project domain-knowledge dir; checks the committed policy and glossary against its entries, and pinned builds retain its rendered corpus")
-	fs.StringVar(&o.DerivedDir, "derived-dir", "", "where the derived domain artifacts land (default: generated/ beside domain-knowledge)")
-	fs.StringVar(&o.CodeRoot, "code-root", "", "working tree the project's authoritative_docs resolve against")
-	fs.StringVar(&o.GlossaryFile, "glossary-file", "", "committed alias glossary; checked against the domain entries")
-	fs.StringVar(&o.FlowCorpus, "flow-corpus", "", "curated flow-corpus JSONL; pinned builds retain its directory with the dataset")
-	fs.StringVar(&o.CksBin, "cks-bin", "", "cks CLI that runs every planned step (default: this executable)")
-	fs.BoolVar(&o.SkipVector, "skip-vector", false, "build only the structural graph (cks build --mode=ckg), no embedder")
-	progress := fs.String("progress", "text", "progress output: text (stderr) or json (one event per line on stdout)")
+	fs.StringVar(&b.cli.opts.DomainKnowledge, "domain-knowledge", "", "project domain-knowledge dir; checks the committed policy and glossary against its entries, and pinned builds retain its rendered corpus")
+	fs.StringVar(&b.cli.opts.DerivedDir, "derived-dir", "", "where the derived domain artifacts land (default: generated/ beside domain-knowledge)")
+	fs.StringVar(&b.cli.opts.CodeRoot, "code-root", "", "working tree the project's authoritative_docs resolve against")
+	fs.StringVar(&b.cli.opts.GlossaryFile, "glossary-file", "", "committed alias glossary; checked against the domain entries")
+	fs.StringVar(&b.cli.opts.FlowCorpus, "flow-corpus", "", "curated flow-corpus JSONL; pinned builds retain its directory with the dataset")
+	fs.StringVar(&b.cli.opts.CksBin, "cks-bin", "", "cks CLI that runs every planned step (default: this executable)")
+	fs.BoolVar(&b.cli.opts.SkipVector, "skip-vector", false, "build only the structural graph (cks build --mode=ckg), no embedder")
+	fs.StringVar(&b.cli.progress, "progress", "text", "progress output: text (stderr) or json (one event per line on stdout)")
 	// Blue-green reindex (reindex-migration-design §4/§5). --out is the dataset
 	// root holding version dirs + a `current` symlink.
-	version := fs.String("version", "", "blue-green: build into <out>/<version>, gate it, then atomically promote <out>/current; \"auto\" (reserved) names the version <src-commit8>[-<filelist-config-sha8>]")
-	rollback := fs.String("rollback", "", "blue-green: repoint <out>/current at an existing version and exit (no build)")
-	gateTestBin := fs.String("gate-test-bin", "", "optional operator-specified test executable run directly in the repository root (no shell); candidate promotes only if it exits 0 on the pinned clean source")
-	gateTestArgs := fs.StringArray("gate-test-arg", nil, "one argument for --gate-test-bin (repeatable, no shell expansion)")
-	holdForReview := fs.Bool("hold-for-review", false, "gate and retain the version without changing current; use for external patch review")
+	fs.StringVar(&b.cli.version, "version", "", "blue-green: build into <out>/<version>, gate it, then atomically promote <out>/current; \"auto\" (reserved) names the version <src-commit8>[-<filelist-config-sha8>]")
+	fs.StringVar(&b.cli.rollback, "rollback", "", "blue-green: repoint <out>/current at an existing version and exit (no build)")
+	fs.StringVar(&b.cli.gateTestBin, "gate-test-bin", "", "optional operator-specified test executable run directly in the repository root (no shell); candidate promotes only if it exits 0 on the pinned clean source")
+	fs.StringArrayVar(&b.cli.gateTestArgs, "gate-test-arg", nil, "one argument for --gate-test-bin (repeatable, no shell expansion)")
+	fs.BoolVar(&b.cli.holdForReview, "hold-for-review", false, "gate and retain the version without changing current; use for external patch review")
+	return fs, &b
+}
+
+func parseSetupCLIOptions(args []string) (setupCLIOptions, error) {
+	fs, b := newSetupFlagSet()
 	if err := fs.Parse(args); err != nil {
 		return setupCLIOptions{}, err
 	}
+	o := &b.cli.opts
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "build-tags" {
 			o.BuildOptions.TagsSet = true
-			for _, t := range strings.Split(*buildTags, ",") {
+			for _, t := range strings.Split(b.buildTags, ",") {
 				if t = strings.TrimSpace(t); t != "" {
 					o.BuildOptions.Tags = append(o.BuildOptions.Tags, t)
 				}
@@ -288,11 +295,11 @@ func parseSetupCLIOptions(args []string) (setupCLIOptions, error) {
 	if c := o.BuildOptions.CGO; c != "" && c != "0" && c != "1" {
 		return setupCLIOptions{}, fmt.Errorf("--build-cgo must be 0 or 1")
 	}
-	if *holdForReview && (*version == "" || *rollback != "") {
+	if b.cli.holdForReview && (b.cli.version == "" || b.cli.rollback != "") {
 		return setupCLIOptions{}, fmt.Errorf("--hold-for-review requires a new --version build")
 	}
-	if *config != "" {
-		if err := mergeSetupConfig(fs, *config, &o, sourceMode); err != nil {
+	if b.config != "" {
+		if err := mergeSetupConfig(fs, b.config, o, &b.cli.sourceMode); err != nil {
 			return setupCLIOptions{}, err
 		}
 	}
@@ -305,17 +312,7 @@ func parseSetupCLIOptions(args []string) (setupCLIOptions, error) {
 		return setupCLIOptions{}, err
 	}
 	o.Engine = setup.EngineV2
-	return setupCLIOptions{
-		opts:          o,
-		sourceMode:    *sourceMode,
-		vectorBin:     *vectorBin,
-		progress:      *progress,
-		version:       *version,
-		rollback:      *rollback,
-		gateTestBin:   *gateTestBin,
-		gateTestArgs:  *gateTestArgs,
-		holdForReview: *holdForReview,
-	}, nil
+	return b.cli, nil
 }
 
 func mergeSetupConfig(fs *flag.FlagSet, configPath string, o *setup.Options, sourceMode *string) error {
@@ -439,6 +436,9 @@ func runSetup(args []string) (result error) {
 	defer func() { result = setup.BuildContextError(ctx, result) }()
 	if *rollback == "" && *version == "" && (o.MaxCaptureFiles != 0 || o.MaxCaptureFileBytes != 0 || o.MaxCaptureTotalBytes != 0 || o.MinFreeBytes != 0) {
 		return fmt.Errorf("resource capture limits require a versioned setup")
+	}
+	if err := checkLegacyV1DatasetTarget(o.Out, *version, *rollback); err != nil {
+		return err
 	}
 
 	// Self-exec + sibling defaults: every planned step runs this very binary;
@@ -654,4 +654,34 @@ func progressSink(mode string) (func(setup.Event), error) {
 	default:
 		return nil, fmt.Errorf("unknown --progress %q (text|json)", mode)
 	}
+}
+
+func isLegacyV1VersionDir(dir string) bool {
+	if dir == "" || setup.IsV2VersionDir(dir) {
+		return false
+	}
+	for _, rel := range []string{filepath.Join("graph", "manifest.json"), filepath.Join("vector", "manifest.json")} {
+		if _, err := os.Stat(filepath.Join(dir, rel)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func checkLegacyV1DatasetTarget(out, version, rollback string) error {
+	if rollback != "" || out == "" {
+		return nil
+	}
+	if isLegacyV1VersionDir(out) {
+		return fmt.Errorf("requires_v2: legacy v1 dataset directory %s has no v2 %s or %s (v1 dataset digests are retired); rebuild with v2 `cks setup` into a fresh --out directory",
+			out, setup.V2DBFilename, setup.V2ManifestFilename)
+	}
+	if version == "" {
+		currentTarget, err := filepath.EvalSymlinks(filepath.Join(out, "current"))
+		if err == nil && isLegacyV1VersionDir(currentTarget) {
+			return fmt.Errorf("requires_v2: active dataset %s points to legacy v1 version %s without v2 %s or %s (v1 dataset digests are retired); rebuild with v2 `cks setup` into a fresh --out directory (or pass --version for a new v2 version)",
+				out, filepath.Base(currentTarget), setup.V2DBFilename, setup.V2ManifestFilename)
+		}
+	}
+	return nil
 }
