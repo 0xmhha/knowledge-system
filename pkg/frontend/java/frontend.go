@@ -18,6 +18,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/pkg/analysis/cfg"
 	"github.com/0xmhha/knowledge-system/pkg/frontend/lspbridge"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/lspenrich"
 	"github.com/0xmhha/knowledge-system/pkg/frontend/scipbridge"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
@@ -289,7 +290,7 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 		return unit.Symbols[i].SymbolID < unit.Symbols[j].SymbolID
 	})
 
-	unit.Edges = dedupSortJavaEdges(allEdges)
+	unit.Edges = lspenrich.DedupSortEdges(allEdges)
 	for p := range pkgSet {
 		unit.Packages = append(unit.Packages, p)
 	}
@@ -459,56 +460,10 @@ func upgradeJavaSymbolsFromLSP(symSet map[string]model.Symbol, relPath string, d
 // ComputeTruth independently parses scope and yields TruthFacts for all
 // declarations and resolved static/DI calls.
 func (v *Verifier) ComputeTruth(ctx context.Context, scope spi.BuildScope) (iter.Seq[spi.TruthFact], error) {
-	unit, err := v.fe.EnrichSemantic(ctx, scope, nil)
-	if err != nil {
-		return nil, err
+	if v == nil || v.fe == nil {
+		return lspenrich.ComputeTruth(ctx, nil, scope)
 	}
-	var facts []spi.TruthFact
-	for _, s := range unit.Symbols {
-		if s.Layer == model.LayerOutside || s.Kind == "module" {
-			continue
-		}
-		facts = append(facts, spi.TruthFact{
-			Kind:     spi.TruthFactDecl,
-			SymbolID: s.SymbolID,
-			DeclKind: s.Kind,
-			FilePath: s.FilePath,
-			Line:     s.StartLine,
-			EndLine:  s.EndLine,
-			Layer:    s.Layer,
-		})
-	}
-	symByID := make(map[string]model.Symbol, len(unit.Symbols))
-	for _, s := range unit.Symbols {
-		symByID[s.SymbolID] = s
-	}
-	for _, e := range unit.Edges {
-		if e.KindID != model.EdgeCalls {
-			continue
-		}
-		srcSym := symByID[e.SrcSymbolID]
-		dstSym := symByID[e.DstSymbolID]
-		kind := spi.TruthFactStaticCall
-		if dstSym.Layer == model.LayerOutside {
-			kind = spi.TruthFactOutsideCall
-		}
-		facts = append(facts, spi.TruthFact{
-			Kind:     kind,
-			SymbolID: e.SrcSymbolID,
-			TargetID: e.DstSymbolID,
-			FilePath: srcSym.FilePath,
-			Line:     e.Line,
-			Layer:    srcSym.Layer,
-			EdgeKind: e.KindID,
-		})
-	}
-	return func(yield func(spi.TruthFact) bool) {
-		for _, f := range facts {
-			if !yield(f) {
-				return
-			}
-		}
-	}, nil
+	return lspenrich.ComputeTruth(ctx, v.fe, scope)
 }
 
 // --- Java Lexer ---
@@ -2051,7 +2006,7 @@ func resolveJavaFileEdges(pf *parsedJavaFile, idx *javaProjectIndex, outsideSyms
 		}
 	}
 
-	return dedupSortJavaEdges(edges)
+	return lspenrich.DedupSortEdges(edges)
 }
 
 func resolveJavaTypeRef(name string, pf *parsedJavaFile, idx *javaProjectIndex) *jvType {
@@ -2385,47 +2340,4 @@ func countJavaLines(content []byte) int {
 		n--
 	}
 	return n
-}
-
-func dedupSortJavaEdges(in []spi.EdgeSpec) []spi.EdgeSpec {
-	seen := make(map[string]spi.EdgeSpec, len(in))
-	for _, e := range in {
-		if e.SrcSymbolID == "" || e.DstSymbolID == "" || e.SrcSymbolID == e.DstSymbolID {
-			continue
-		}
-		if e.Count <= 0 {
-			e.Count = 1
-		}
-		if e.Provenance == 0 {
-			e.Provenance = spi.TierASTStructural
-		}
-		k := fmt.Sprintf("%s|%d|%s|%d|%s", e.SrcSymbolID, e.KindID, e.DstSymbolID, e.Line, e.DispatchKind)
-		if prev, ok := seen[k]; ok {
-			if e.Provenance > prev.Provenance {
-				seen[k] = e
-			}
-			continue
-		}
-		seen[k] = e
-	}
-	out := make([]spi.EdgeSpec, 0, len(seen))
-	for _, e := range seen {
-		out = append(out, e)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].SrcSymbolID != out[j].SrcSymbolID {
-			return out[i].SrcSymbolID < out[j].SrcSymbolID
-		}
-		if out[i].KindID != out[j].KindID {
-			return out[i].KindID < out[j].KindID
-		}
-		if out[i].DstSymbolID != out[j].DstSymbolID {
-			return out[i].DstSymbolID < out[j].DstSymbolID
-		}
-		if out[i].Line != out[j].Line {
-			return out[i].Line < out[j].Line
-		}
-		return out[i].DispatchKind < out[j].DispatchKind
-	})
-	return out
 }

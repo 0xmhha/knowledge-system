@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
@@ -148,7 +149,7 @@ func (r *Resolver) Resolve(ctx context.Context, root string, opts ResolveOptions
 	if langFilter != nil && len(merged.Files) > 0 {
 		filtered := make([]spi.ScopedFile, 0, len(merged.Files))
 		for _, f := range merged.Files {
-			if f.Language == "" || langFilter[strings.ToLower(f.Language)] {
+			if f.Language == "" || langFilter[string(identity.NormalizeLang(f.Language))] {
 				filtered = append(filtered, f)
 			}
 		}
@@ -293,10 +294,10 @@ func (r *Resolver) walkFallbackFiles(
 func (r *Resolver) detectFileLanguage(rel, ext string) string {
 	if r != nil && r.reg != nil {
 		if fe, ok := r.reg.FrontendForPath(rel); ok && fe != nil {
-			return strings.ToLower(fe.Language())
+			return string(identity.NormalizeLang(fe.Language()))
 		}
 	}
-	return extToLanguage(ext)
+	return string(identity.LangFromExt(ext))
 }
 
 func mergeExtractedScopes(absRoot string, scopes []spi.BuildScope, opts ResolveOptions) spi.BuildScope {
@@ -384,7 +385,7 @@ func buildLanguageFilter(langs []string) map[string]bool {
 	filter := make(map[string]bool, len(langs))
 	for _, raw := range langs {
 		for _, part := range strings.Split(raw, ",") {
-			p := normalizeLangName(part)
+			p := string(identity.NormalizeLang(part))
 			if p == "" {
 				continue
 			}
@@ -398,28 +399,6 @@ func buildLanguageFilter(langs []string) map[string]bool {
 		return nil
 	}
 	return filter
-}
-
-func normalizeLangName(raw string) string {
-	p := strings.ToLower(strings.TrimSpace(raw))
-	switch p {
-	case "golang":
-		return "go"
-	case "python":
-		return "py"
-	case "typescript":
-		return "ts"
-	case "javascript":
-		return "js"
-	case "rust":
-		return "rs"
-	case "solidity":
-		return "sol"
-	case "c++":
-		return "cpp"
-	default:
-		return p
-	}
 }
 
 func buildExtensionFilter(exts []string) map[string]bool {
@@ -446,19 +425,19 @@ func buildExtensionFilter(exts []string) map[string]bool {
 func langsForBuildSystem(bs string) []string {
 	switch strings.ToLower(strings.TrimSpace(bs)) {
 	case "go", "golang":
-		return []string{"go"}
+		return []string{identity.LangGo}
 	case "tsc", "typescript", "ts", "npm":
-		return []string{"ts", "js"}
+		return []string{identity.LangTS, identity.LangJS}
 	case "python", "py":
-		return []string{"py"}
+		return []string{identity.LangPython}
 	case "gradle", "maven", "java":
-		return []string{"java"}
+		return []string{identity.LangJava}
 	case "cmake", "cc":
-		return []string{"c", "cpp"}
+		return []string{identity.LangC, identity.LangCPP}
 	case "cargo", "rust":
-		return []string{"rs"}
+		return []string{identity.LangRust}
 	default:
-		norm := normalizeLangName(bs)
+		norm := string(identity.NormalizeLang(bs))
 		if norm == "" {
 			return nil
 		}
@@ -485,33 +464,6 @@ func hasUncoveredRequestedLang(langFilter, coveredLangs map[string]bool) bool {
 		}
 	}
 	return false
-}
-
-func extToLanguage(ext string) string {
-	switch strings.ToLower(ext) {
-	case ".go":
-		return "go"
-	case ".ts", ".tsx", ".mts", ".cts":
-		return "ts"
-	case ".js", ".jsx", ".mjs", ".cjs":
-		return "js"
-	case ".py", ".pyi":
-		return "py"
-	case ".rs":
-		return "rs"
-	case ".java":
-		return "java"
-	case ".c", ".h":
-		return "c"
-	case ".cpp", ".cc", ".cxx", ".c++", ".hpp", ".hh", ".hxx":
-		return "cpp"
-	case ".proto":
-		return "proto"
-	case ".sol":
-		return "sol"
-	default:
-		return ""
-	}
 }
 
 func copyEnvMap(m map[string]string) map[string]string {

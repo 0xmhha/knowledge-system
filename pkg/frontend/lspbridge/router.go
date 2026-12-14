@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
@@ -141,7 +141,7 @@ func NewRouter(opts RouterOptions) *Router {
 	}
 	specs := DefaultServerSpecs()
 	for k, v := range opts.Specs {
-		specs[normalizeRouterLang(k)] = v
+		specs[string(identity.NormalizeLang(k))] = v
 	}
 	factory := opts.ClientFactory
 	if factory == nil {
@@ -178,7 +178,7 @@ func (r *Router) Available(lang string) (BinaryCommand, bool) {
 	if r == nil || r.disabled {
 		return BinaryCommand{}, false
 	}
-	norm := normalizeRouterLang(lang)
+	norm := string(identity.NormalizeLang(lang))
 	r.mu.Lock()
 	spec, ok := r.specs[norm]
 	r.mu.Unlock()
@@ -205,7 +205,7 @@ func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	normLang := normalizeRouterLang(lang)
+	normLang := string(identity.NormalizeLang(lang))
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		absRoot = root
@@ -402,27 +402,6 @@ func (r *Router) removeLocked(ent *sessionEntry) {
 		ent.elem = nil
 	}
 	delete(r.sessions, ent.key)
-}
-
-func normalizeRouterLang(lang string) string {
-	switch strings.ToLower(strings.TrimSpace(lang)) {
-	case "ts", "tsx", "typescript":
-		return "ts"
-	case "js", "jsx", "javascript", "mjs", "cjs":
-		return "js"
-	case "py", "python":
-		return "py"
-	case "rs", "rust":
-		return "rs"
-	case "c":
-		return "c"
-	case "cpp", "c++", "cc", "cxx", "hpp":
-		return "cpp"
-	case "java":
-		return "java"
-	default:
-		return strings.ToLower(strings.TrimSpace(lang))
-	}
 }
 
 func (r *Router) selectCandidate(ctx context.Context, normLang, absRoot string, candidates []BinaryCommand) (BinaryCommand, error) {

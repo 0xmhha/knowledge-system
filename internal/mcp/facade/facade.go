@@ -24,6 +24,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/cks"
 	"github.com/0xmhha/knowledge-system/pkg/ext"
 	"github.com/0xmhha/knowledge-system/pkg/governance"
+	pkgmcp "github.com/0xmhha/knowledge-system/pkg/mcp"
 	"github.com/0xmhha/knowledge-system/pkg/mcpserver"
 	"github.com/0xmhha/knowledge-system/pkg/ontology"
 	"github.com/0xmhha/knowledge-system/pkg/security/redact"
@@ -161,13 +162,13 @@ func validateRegexArg(toolName, query, modeOrKind string) *mcp.CallToolResult {
 
 // Canonical tool names exposed by the 7-tool compact read-only facade.
 const (
-	ToolLocate      = "code_locate"
-	ToolContext     = "code_context"
-	ToolFlow        = "code_flow"
-	ToolImpact      = "code_impact"
-	ToolVerifyLogic = "code_verify_logic"
-	ToolRationale   = "code_rationale"
-	ToolWorkspace   = "code_workspace"
+	ToolLocate      = pkgmcp.ToolLocate
+	ToolContext     = pkgmcp.ToolContext
+	ToolFlow        = pkgmcp.ToolFlow
+	ToolImpact      = pkgmcp.ToolImpact
+	ToolVerifyLogic = pkgmcp.ToolVerifyLogic
+	ToolRationale   = pkgmcp.ToolRationale
+	ToolWorkspace   = pkgmcp.ToolWorkspace
 )
 
 // Options configures the compact read-only MCP Facade.
@@ -179,15 +180,7 @@ type Options struct {
 
 // ToolNames returns the exact 7 read-only tool names registered by Register.
 func ToolNames() []string {
-	return []string{
-		ToolLocate,
-		ToolContext,
-		ToolFlow,
-		ToolImpact,
-		ToolVerifyLogic,
-		ToolRationale,
-		ToolWorkspace,
-	}
+	return pkgmcp.CoreToolNames()
 }
 
 // Register attaches the 7 read-only compact tools to srv backed by engine.
