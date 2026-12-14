@@ -112,7 +112,7 @@ build-bins:
 
 # vuln: scan for known vulnerabilities reachable from this module's code.
 vuln:
-	$(GO) run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 # sbom: generate a Pure-Go CycloneDX 1.5 JSON SBOM and assert 0 banned CGO deps (TS-26).
 SBOM_OUT ?= /tmp/cks-sbom.cdx.json

@@ -8,19 +8,29 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
 	"github.com/0xmhha/knowledge-system/pkg/security/redact"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
-const maxRequestBodyBytes = 4 << 20 // 4 MiB
+const (
+	maxRequestBodyBytes             = 4 << 20 // 4 MiB
+	defaultProxyDialTimeout         = 5 * time.Second
+	defaultProxyTLSHandshakeTimeout = 5 * time.Second
+	defaultProxyRespHeaderTimeout   = 30 * time.Second
+	defaultProxyIdleConnTimeout     = 60 * time.Second
+	defaultProxyMaxIdleConns        = 32
+	defaultProxyMaxIdleConnsPerHost = 16
+)
 
 // Config configures a read-only viewerapi Server.
 type Config struct {
@@ -75,6 +85,27 @@ func NewHandler(cfg Config) (http.Handler, error) {
 // /api/*, /data/*, /config, and /query to apiBase (validated as loopback unless
 // explicitly allowed by the caller prior to calling NewProxyHandler).
 func NewProxyHandler(apiBase *url.URL, staticDir string) (http.Handler, error) {
+	return newProxyHandlerWithTransport(apiBase, staticDir, newProxyTransport(defaultProxyRespHeaderTimeout))
+}
+
+func newProxyTransport(responseHeaderTimeout time.Duration) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   defaultProxyDialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   defaultProxyTLSHandshakeTimeout,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		IdleConnTimeout:       defaultProxyIdleConnTimeout,
+		MaxIdleConns:          defaultProxyMaxIdleConns,
+		MaxIdleConnsPerHost:   defaultProxyMaxIdleConnsPerHost,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func newProxyHandlerWithTransport(apiBase *url.URL, staticDir string, transport http.RoundTripper) (http.Handler, error) {
 	if apiBase == nil {
 		return nil, errors.New("viewerapi: apiBase is required")
 	}
@@ -88,9 +119,15 @@ func NewProxyHandler(apiBase *url.URL, staticDir string) (http.Handler, error) {
 	}
 	s.csp = computeStaticCSP(assetFS)
 	proxy := httputil.NewSingleHostReverseProxy(apiBase)
+	if transport != nil {
+		proxy.Transport = transport
+	}
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		httpguard.ApplySecurityHeadersWithCSP(resp.Header, s.csp)
 		return nil
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+		writeError(w, http.StatusBadGateway, "proxy_upstream", err)
 	}
 	s.mux.Handle("/api/", proxy)
 	s.mux.Handle("/data/", proxy)

@@ -147,6 +147,106 @@ test.describe('Unified v2 viewer E2E', () => {
     assertCleanRun(trackers);
   });
 
+  test('/atlas/ XSS payloads in symbols, files, and cluster labels render safely as text', async ({ page }) => {
+    const trackers = attachTrackers(page);
+    const xssPayload = '<img src=x onerror="window.__atlasXss=1">';
+
+    await page.route('**/api/v2/vector/atlas-projection*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          n: 1,
+          xyz: [0, 0, 0],
+          meta: [[
+            'chunk-xss-1',
+            xssPayload,
+            'pkg/' + xssPayload + '.go',
+            xssPayload,
+            'go',
+            'callable',
+            42,
+            0,
+            0,
+          ]],
+          cluster_labels: [xssPayload],
+          dim: 64,
+          evr: [0.5, 0.3, 0.2],
+          db: 'xss-mock.db',
+          model: 'hash',
+          projection: true,
+        }),
+      });
+    });
+
+    await page.route('**/api/v2/vector/search*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          hits: [{
+            chunk_id: 'chunk-xss-1',
+            symbol: xssPayload,
+            score: { normalized: 0.85 },
+            citation: { file: 'pkg/' + xssPayload + '.go', start_line: 1, end_line: 10 },
+            snippet: xssPayload,
+            category: 'code',
+          }],
+          query_xyz: [0.1, 0.1, 0.1],
+          sim: [[1.0]],
+          metadata: { tokens_used: 10 },
+        }),
+      });
+    });
+
+    const projPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/v2/vector/atlas-projection') && res.status() === 200,
+    );
+    await page.goto('/atlas/');
+    await projPromise;
+    await expect(page.getByText('1 chunks loaded')).toBeVisible();
+
+    const canvas = page.locator('canvas');
+    await expect(canvas).toBeVisible();
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+
+    const tip = page.locator('canvas + div');
+
+    // 1. Space mode hover (point at [0,0,0] projects to exact canvas center).
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(xssPayload);
+    expect(await tip.locator('img').count()).toBe(0);
+
+    // Trigger search so score and matrix modes also render the XSS payload.
+    const searchPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/v2/vector/search') && res.status() === 200,
+    );
+    await page.getByRole('textbox').fill('xss');
+    await searchPromise;
+    await expect(page.getByText(xssPayload).first()).toBeVisible();
+
+    // 2. Score axis mode hover.
+    await page.getByRole('button', { name: '점수 축' }).click();
+    const scoreX = box.x + 80 + ((0.85 - 0.3) / 0.7) * (box.width - 130);
+    const scoreY = box.y + box.height - 124;
+    await page.mouse.move(scoreX, scoreY);
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(xssPayload);
+    expect(await tip.locator('img').count()).toBe(0);
+
+    // 3. Similarity matrix mode hover (cell (0,0) at ox=120, oy=70).
+    await page.getByRole('button', { name: '유사도 행렬' }).click();
+    await page.mouse.move(box.x + 125, box.y + 75);
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(xssPayload);
+    expect(await tip.locator('img').count()).toBe(0);
+
+    expect(await page.evaluate(() => window.__atlasXss)).toBeUndefined();
+    assertCleanRun(trackers);
+  });
+
   test('/ontology/ Ontology Explorer loads concepts, requirements, assertions, and drift', async ({ page }) => {
     const trackers = attachTrackers(page);
 
@@ -209,6 +309,16 @@ test.describe('Unified v2 viewer E2E', () => {
     const evilHostResp = await rawHTTPGet(baseURL, '/api/v2/manifest', { Host: 'evil.attacker.com' });
     expect(evilHostResp.status).toBe(403);
     assertStrictSecurityHeaders(evilHostResp.headers, 'evil Host 403');
+
+    for (const fwdHeaders of [
+      { 'X-Forwarded-Host': 'evil.example' },
+      { 'X-Forwarded-Host': '127.0.0.1:3001' },
+      { Forwarded: 'for=127.0.0.1; host=127.0.0.1:3001' },
+    ]) {
+      const fwdResp = await rawHTTPGet(baseURL, '/api/v2/manifest', fwdHeaders);
+      expect(fwdResp.status, JSON.stringify(fwdHeaders)).toBe(403);
+      assertStrictSecurityHeaders(fwdResp.headers, `forwarded host 403 ${JSON.stringify(fwdHeaders)}`);
+    }
 
     const traversalResp = await rawHTTPGet(baseURL, '/%2e%2e/etc/passwd');
     expect([403, 404]).toContain(traversalResp.status);
