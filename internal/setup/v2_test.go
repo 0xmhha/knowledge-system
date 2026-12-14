@@ -195,6 +195,37 @@ max_git_commits: 150
 	if _, err := LoadConfig(badCommits); err == nil {
 		t.Fatal("expected negative max_git_commits to fail")
 	}
+
+	// Relative config path + relative src in LoadConfigStrict resolves to absolute, leaving empty src empty.
+	subDir := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "rel.yaml"), []byte("engine: v2\nsrc: ../repo\nout: ../out\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "empty.yaml"), []byte("engine: v2\nout: ../out\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relOpts, err := LoadConfigStrict(filepath.Join("sub", "rel.yaml"))
+	if err != nil {
+		t.Fatalf("LoadConfigStrict rel: %v", err)
+	}
+	if !filepath.IsAbs(relOpts.Src) || relOpts.Src != filepath.Join(cwd, "repo") {
+		t.Fatalf("LoadConfigStrict rel Src = %q, want %q", relOpts.Src, filepath.Join(cwd, "repo"))
+	}
+	emptyOpts, err := LoadConfigStrict(filepath.Join("sub", "empty.yaml"))
+	if err != nil {
+		t.Fatalf("LoadConfigStrict empty: %v", err)
+	}
+	if emptyOpts.Src != "" {
+		t.Fatalf("LoadConfigStrict empty Src = %q, want empty", emptyOpts.Src)
+	}
 }
 
 func TestBuildPlanV2(t *testing.T) {

@@ -1,6 +1,7 @@
 package toolenv
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io/fs"
@@ -44,6 +45,12 @@ const fallbackPath = "/usr/bin:/bin:/usr/sbin:/sbin"
 // loginShellTimeout bounds the login-shell query. Dotfiles run arbitrary code
 // and some of them are slow or interactive; a build must not hang behind one.
 const loginShellTimeout = 5 * time.Second
+
+// maxLoginShellOutputBytes caps captured stdout/stderr from the login shell so
+// noisy dotfiles cannot exhaust memory.
+const maxLoginShellOutputBytes = 256 * 1024
+
+var loginShellAllowedEnvKeys = []string{"HOME", "USER", "PATH", "TERM", "SHELL"}
 
 // toolNamePattern constrains what may be interpolated into the login shell's
 // command string. The names are compiled in, not caller data, but the value
@@ -210,20 +217,68 @@ func (r Resolver) Var(ctx context.Context, name string) string {
 }
 
 // execLoginShell runs command through the operator's login shell. `-lc` is
-// what loads their profile; the timeout is what keeps a slow profile from
-// becoming a stuck build.
+// what loads their profile; the timeout, bounded capture, scrubbed env, and
+// process-group isolation keep slow or noisy profiles from hanging or leaking.
 func execLoginShell(ctx context.Context, command string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	shell := os.Getenv("SHELL")
 	if shell == "" {
 		shell = "/bin/sh"
 	}
 	ctx, cancel := context.WithTimeout(ctx, loginShellTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, shell, "-lc", command).Output()
+	cmd := exec.CommandContext(ctx, shell, "-lc", command)
+	cmd.Env = loginShellEnv(shell)
+	configureProcessGroup(cmd)
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	cmd.WaitDelay = time.Second
+	stdout := &boundedWriter{limit: maxLoginShellOutputBytes}
+	stderr := &boundedWriter{limit: maxLoginShellOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	_ = killProcessGroup(cmd)
 	if err != nil {
 		return "", fmt.Errorf("toolenv: login shell %q: %w", shell, err)
 	}
-	return string(out), nil
+	return stdout.buf.String(), nil
+}
+
+func loginShellEnv(shell string) []string {
+	env := make([]string, 0, len(loginShellAllowedEnvKeys))
+	for _, k := range loginShellAllowedEnvKeys {
+		if k == "SHELL" {
+			env = append(env, "SHELL="+shell)
+			continue
+		}
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+type boundedWriter struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (w *boundedWriter) Write(p []byte) (int, error) {
+	if w.limit <= 0 {
+		return len(p), nil
+	}
+	rem := w.limit - w.buf.Len()
+	if rem <= 0 {
+		return len(p), nil
+	}
+	if len(p) > rem {
+		w.buf.Write(p[:rem])
+		return len(p), nil
+	}
+	w.buf.Write(p)
+	return len(p), nil
 }
 
 func firstLine(s string) string {

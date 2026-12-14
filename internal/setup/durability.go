@@ -227,11 +227,10 @@ func syncCurrentParent(dataset string) error {
 	if err := durabilityStep("current-parent", dataset); err != nil {
 		return fmt.Errorf("%w: %v", ErrDurabilityUncertain, err)
 	}
-	if err := syncDirectory(dataset); err != nil {
-		return fmt.Errorf("%w: %v", ErrDurabilityUncertain, err)
-	}
-	if err := syncDirectory(filepath.Dir(dataset)); err != nil {
-		return fmt.Errorf("%w: %v", ErrDurabilityUncertain, err)
+	for _, dir := range []string{dataset, filepath.Dir(dataset)} {
+		if err := syncDirectory(dir); err != nil {
+			return fmt.Errorf("%w: %v", ErrDurabilityUncertain, err)
+		}
 	}
 	return nil
 }

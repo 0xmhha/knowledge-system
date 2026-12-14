@@ -489,7 +489,7 @@ func LoadRetainedProjectKnowledgeInstances(versionDir string) (KnowledgeInstance
 	if identity == nil {
 		return KnowledgeInstances{}, KnowledgeLock{}, fmt.Errorf("reindex_required: retained knowledge needs a pinned dataset")
 	}
-	root, cleanup, err := MaterializeRetainedReadTreeContext(ctx, versionDir)
+	root, ctx, cleanup, err := MaterializeRetainedReadTreeGuardedContext(ctx, versionDir)
 	if err != nil {
 		return KnowledgeInstances{}, KnowledgeLock{}, err
 	}

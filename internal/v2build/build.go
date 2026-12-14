@@ -154,7 +154,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		dbExists = false
 	}
 
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create output dir %s: %w", filepath.Dir(dbPath), err)
 	}
 

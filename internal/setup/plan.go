@@ -164,6 +164,19 @@ func (o Options) IsV2() bool {
 	return err == nil && engine == EngineV2
 }
 
+// NormalizeSrc canonicalizes o.Src to an absolute path when non-empty.
+func (o *Options) NormalizeSrc() error {
+	if o.Src == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(o.Src)
+	if err != nil {
+		return fmt.Errorf("resolve source path %q: %w", o.Src, err)
+	}
+	o.Src = abs
+	return nil
+}
+
 // CheckSupported rejects options the v2 build cannot honor: an invalid or
 // removed engine, and the build-target options that only the removed v1
 // scope extraction (`ckg scope`) consumed. Callers run it before any source
@@ -237,6 +250,9 @@ func BuildPlan(o Options) (Plan, error) {
 }
 
 func buildPlan(o Options, captured *CapturedSource) (Plan, error) {
+	if err := o.NormalizeSrc(); err != nil {
+		return Plan{}, err
+	}
 	if err := o.CheckSupported(); err != nil {
 		return Plan{}, err
 	}
@@ -272,14 +288,8 @@ func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
 
 	steps := derivedFreshSteps(o, cksBin)
 	if o.FilelistConfig != "" {
-		steps = append(steps, Step{
-			ID:    "build-scope",
-			Title: "Extract the build scope",
-			Cmd: []string{cksBin, "filelist",
-				"--src", o.Src,
-				"--config", o.FilelistConfig,
-				"--out", o.ScopePath()},
-		})
+		steps = append(steps, Step{ID: "build-scope", Title: "Extract the build scope",
+			Cmd: []string{cksBin, "filelist", "--src", o.Src, "--config", o.FilelistConfig, "--out", o.ScopePath()}})
 	} else if o.BuildOptions.set() || len(o.BuildOptions.Binaries) > 0 {
 		return Plan{}, fmt.Errorf("setup: build options need a build profile (filelist)")
 	}
@@ -300,29 +310,24 @@ func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
 		if err != nil {
 			return Plan{}, err
 		}
+		model, ollamaURL := strings.TrimSpace(o.ModelName), strings.TrimSpace(o.OllamaURL)
 		if backend == "ollama" {
-			url := o.OllamaURL
-			model := strings.TrimSpace(o.ModelName)
-			if model == "" {
-				model = DefaultV2OllamaModel
+			m := model
+			if m == "" {
+				m = DefaultV2OllamaModel
 			}
-			steps = append(steps, Step{
-				ID:    "vector-preflight",
-				Title: "Preflight the Ollama embedder",
-				Verify: func(emit func(Event)) error {
-					return PreflightOllama(url, model, emit)
-				},
-			})
+			steps = append(steps, Step{ID: "vector-preflight", Title: "Preflight the Ollama embedder",
+				Verify: func(emit func(Event)) error { return PreflightOllama(ollamaURL, m, emit) }})
 		}
 		v2Cmd = append(v2Cmd, "--embedder="+backend)
-		if strings.TrimSpace(o.ModelName) != "" && backend == "ollama" {
-			v2Cmd = append(v2Cmd, "--embed-model="+strings.TrimSpace(o.ModelName))
+		if model != "" && backend == "ollama" {
+			v2Cmd = append(v2Cmd, "--embed-model="+model)
 		}
 		if o.EmbedDim > 0 {
 			v2Cmd = append(v2Cmd, fmt.Sprintf("--embed-dim=%d", o.EmbedDim))
 		}
-		if strings.TrimSpace(o.OllamaURL) != "" && backend == "ollama" {
-			v2Cmd = append(v2Cmd, "--ollama-url="+strings.TrimSpace(o.OllamaURL))
+		if ollamaURL != "" && backend == "ollama" {
+			v2Cmd = append(v2Cmd, "--ollama-url="+ollamaURL)
 		}
 		if o.MaxGitCommits > 0 {
 			v2Cmd = append(v2Cmd, fmt.Sprintf("--max-git-commits=%d", o.MaxGitCommits))
@@ -336,16 +341,11 @@ func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
 		}
 	}
 
-	steps = append(steps, Step{
-		ID:    "v2-build",
-		Title: "Build unified CKS v2 database (graph_v2.db)",
-		Cmd:   v2Cmd,
-	})
+	steps = append(steps, Step{ID: "v2-build", Title: "Build unified CKS v2 database (graph_v2.db)", Cmd: v2Cmd})
 
 	opts := o
 	steps = append(steps, Step{
-		ID:    "verify-v2",
-		Title: "Verify unified CKS v2 database and write manifest",
+		ID: "verify-v2", Title: "Verify unified CKS v2 database and write manifest",
 		Verify: func(emit func(Event)) error {
 			_, err := VerifyAndWriteV2Manifest(context.Background(), opts, emit)
 			return err
@@ -368,12 +368,8 @@ func derivedFreshSteps(o Options, cksBin string) []Step {
 	var steps []Step
 	add := func(id, title, label string, argv []string, committed string) {
 		steps = append(steps, Step{
-			ID:       id,
-			Title:    title,
-			CheckCmd: argv,
-			Verify: func(emit func(Event)) error {
-				return VerifyDerivedFresh(id, label, argv, committed, emit)
-			},
+			ID: id, Title: title, CheckCmd: argv,
+			Verify: func(emit func(Event)) error { return VerifyDerivedFresh(id, label, argv, committed, emit) },
 			VerifyContext: func(ctx context.Context, emit func(Event)) error {
 				return VerifyDerivedFreshContext(ctx, id, label, argv, committed, emit)
 			},

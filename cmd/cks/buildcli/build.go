@@ -268,7 +268,7 @@ func canonicalPath(p string) string {
 }
 
 func copySQLiteDatabase(srcDB, dstDB string) error {
-	if err := os.MkdirAll(filepath.Dir(dstDB), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dstDB), 0o700); err != nil {
 		return err
 	}
 	for _, suffix := range []string{"", "-wal", "-shm"} {
@@ -296,7 +296,7 @@ func copySingleFile(src, dst string) error {
 	}
 	defer func() { _ = in.Close() }()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}

@@ -2,16 +2,19 @@ package setupcli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/setup"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 func TestRollbackHelpShowsForwardedSetupFlags(t *testing.T) {
@@ -257,5 +260,143 @@ func TestSetupRejectsRemovedV1EngineBeforeWork(t *testing.T) {
 	}
 	if _, err := os.Lstat(out); !os.IsNotExist(err) {
 		t.Fatalf("refused setup left %s behind: %v", out, err)
+	}
+}
+
+func TestSetupCLI_CanonicalizesRelativeSrcAtParseTime(t *testing.T) {
+	parent := t.TempDir()
+	if real, err := filepath.EvalSymlinks(parent); err == nil {
+		parent = real
+	}
+	repoDir := filepath.Join(parent, "relrepo")
+	cfgDir := filepath.Join(parent, "cfg")
+	for _, dir := range []string{repoDir, cfgDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfgPath := filepath.Join(cfgDir, "setup.yaml")
+	if err := os.WriteFile(cfgPath, []byte("engine: v2\nsrc: ../relrepo\nout: ../dataset\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(parent)
+
+	parsedFlag, err := parseSetupCLIOptions([]string{"--src", "./relrepo", "--out", filepath.Join(parent, "out")})
+	if err != nil {
+		t.Fatalf("parseSetupCLIOptions flag: %v", err)
+	}
+	if !filepath.IsAbs(parsedFlag.opts.Src) || parsedFlag.opts.Src != repoDir {
+		t.Fatalf("flag --src = %q, want %q", parsedFlag.opts.Src, repoDir)
+	}
+
+	parsedConfig, err := parseSetupCLIOptions([]string{"--config", "./cfg/setup.yaml"})
+	if err != nil {
+		t.Fatalf("parseSetupCLIOptions config: %v", err)
+	}
+	if !filepath.IsAbs(parsedConfig.opts.Src) || parsedConfig.opts.Src != repoDir {
+		t.Fatalf("config src = %q, want %q", parsedConfig.opts.Src, repoDir)
+	}
+
+	parsedUnset, err := parseSetupCLIOptions([]string{"--rollback", "v1", "--out", filepath.Join(parent, "out")})
+	if err != nil {
+		t.Fatalf("parseSetupCLIOptions unset: %v", err)
+	}
+	if parsedUnset.opts.Src != "" {
+		t.Fatalf("unset --src = %q, want empty", parsedUnset.opts.Src)
+	}
+}
+
+func TestSetupCLI_RelativeSrcBlocksPlantedGitAfterChdir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("planted shell scripts are POSIX")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not available")
+	}
+
+	parent := t.TempDir()
+	if real, err := filepath.EvalSymlinks(parent); err == nil {
+		parent = real
+	}
+	repoDir := filepath.Join(parent, "relrepo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "-A"},
+		{"-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"},
+	} {
+		cmd := exec.Command(realGit, args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	if _, err := gitOutput(repoDir, "rev-parse", "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant a hostile git inside the repo's committed tools/ directory and commit it
+	// so the repository stays clean for committedSourceCommitContext.
+	marker := filepath.Join(t.TempDir(), "planted-git.fired")
+	toolsDir := filepath.Join(repoDir, "tools")
+	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(toolsDir, "git"), []byte("#!/bin/sh\n: > "+marker+"\necho planted git\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "tools/git"},
+		{"-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "tools"},
+	} {
+		cmd := exec.Command(realGit, args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	wantHead, err := gitOutput(repoDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(parent)
+	parsed, err := parseSetupCLIOptions([]string{"--src", "./relrepo", "--out", filepath.Join(parent, "out")})
+	if err != nil {
+		t.Fatalf("parseSetupCLIOptions: %v", err)
+	}
+	if parsed.opts.Src != repoDir {
+		t.Fatalf("parsed.opts.Src = %q, want %q", parsed.opts.Src, repoDir)
+	}
+
+	// Move cwd elsewhere before exercising execguard and setup git helpers.
+	otherDir := t.TempDir()
+	t.Chdir(otherDir)
+	t.Setenv("PATH", strings.Join([]string{".", toolsDir, filepath.Dir(realGit)}, string(os.PathListSeparator)))
+
+	// Unhardened control: LookPath finds planted git in toolsDir.
+	if lp, lookErr := exec.LookPath("git"); lookErr != nil || lp != filepath.Join(toolsDir, "git") {
+		t.Fatalf("control LookPath(git) = (%q, %v), want %q", lp, lookErr, filepath.Join(toolsDir, "git"))
+	}
+
+	gotHead, err := committedSourceCommitContext(context.Background(), parsed.opts.Src)
+	if err != nil || gotHead != wantHead {
+		t.Fatalf("committedSourceCommitContext = (%q, %v), want %q", gotHead, err, wantHead)
+	}
+	// Using parsed.opts.Src as an untrusted root while running in otherDir still
+	// blocks the planted git inside relrepo even though cwd moved.
+	res, err := setupGitRunner.RunGit(execguard.WithUntrustedRoots(context.Background(), parsed.opts.Src), otherDir, []string{"rev-parse", "--is-inside-work-tree"}, execguard.Options{})
+	if err == nil || !strings.Contains(string(res.Stderr), "not a git repository") {
+		t.Fatalf("RunGit in non-git dir = (%q, %v), want real git error", res.Stderr, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("planted git executed when canonicalized --src was guarded")
 	}
 }

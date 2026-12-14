@@ -118,35 +118,22 @@ func loadConfig(path string, strict bool) (Options, error) {
 		}
 		documents = append(documents, rel(root))
 	}
-	return Options{
-		Engine:              engine,
-		ProjectID:           fc.ProjectID,
-		SourceMode:          fc.SourceMode,
-		Src:                 rel(fc.Src),
-		Out:                 rel(fc.Out),
-		GraphBin:            fc.GraphBin,
-		PolicyFile:          rel(fc.PolicyFile),
-		SecurityPatternFile: rel(fc.SecurityPatternFile),
-		Embedder:            fc.Embedder,
-		ModelName:           fc.ModelName,
-		EmbedDim:            fc.EmbedDim,
-		OllamaURL:           fc.OllamaURL,
-		QueryPrefixPolicy:   fc.QueryPrefixPolicy,
-		VectorBuildSources:  rel(fc.VectorBuildSources),
-		VectorPolicy:        rel(fc.VectorPolicy),
-		SemanticCorpus:      rel(fc.SemanticCorpus),
-		DocumentCorpora:     documents,
-		SkipVector:          fc.SkipVector,
-		MaxGitCommits:       fc.MaxGitCommits,
-		FilelistConfig:      rel(fc.Filelist),
-		DomainKnowledge:     rel(fc.DomainKnowledge),
-		DerivedDir:          rel(fc.DerivedDir),
+	opts := Options{
+		Engine: engine, ProjectID: fc.ProjectID, SourceMode: fc.SourceMode, Src: rel(fc.Src), Out: rel(fc.Out),
+		GraphBin: fc.GraphBin, PolicyFile: rel(fc.PolicyFile), SecurityPatternFile: rel(fc.SecurityPatternFile),
+		Embedder: fc.Embedder, ModelName: fc.ModelName, EmbedDim: fc.EmbedDim, OllamaURL: fc.OllamaURL,
+		QueryPrefixPolicy: fc.QueryPrefixPolicy, VectorBuildSources: rel(fc.VectorBuildSources),
+		VectorPolicy: rel(fc.VectorPolicy), SemanticCorpus: rel(fc.SemanticCorpus), DocumentCorpora: documents,
+		SkipVector: fc.SkipVector, MaxGitCommits: fc.MaxGitCommits, FilelistConfig: rel(fc.Filelist),
+		DomainKnowledge: rel(fc.DomainKnowledge), DerivedDir: rel(fc.DerivedDir),
 		// CodeRoot points at a checkout outside the pack, so ${VAR} forms
 		// are expanded rather than resolved against the config directory.
-		CodeRoot:        os.ExpandEnv(fc.CodeRoot),
-		GlossaryFile:    rel(fc.GlossaryFile),
-		FlowCorpus:      rel(fc.FlowCorpus),
-		CksBin:          fc.CksBin,
-		MaxCaptureFiles: fc.MaxCaptureFiles, MaxCaptureFileBytes: fc.MaxCaptureFileBytes, MaxCaptureTotalBytes: fc.MaxCaptureTotalBytes, BuildTimeout: timeout, MinFreeBytes: fc.MinFreeBytes,
-	}, nil
+		CodeRoot: os.ExpandEnv(fc.CodeRoot), GlossaryFile: rel(fc.GlossaryFile), FlowCorpus: rel(fc.FlowCorpus),
+		CksBin: fc.CksBin, MaxCaptureFiles: fc.MaxCaptureFiles, MaxCaptureFileBytes: fc.MaxCaptureFileBytes,
+		MaxCaptureTotalBytes: fc.MaxCaptureTotalBytes, BuildTimeout: timeout, MinFreeBytes: fc.MinFreeBytes,
+	}
+	if err := opts.NormalizeSrc(); err != nil {
+		return Options{}, err
+	}
+	return opts, nil
 }
