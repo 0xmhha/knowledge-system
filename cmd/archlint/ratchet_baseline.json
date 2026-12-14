@@ -1,0 +1,698 @@
+{
+  "internal_packages": {
+    "internal/retrieval/composer": {
+      "max_loc": 6687
+    },
+    "internal/setup": {
+      "max_loc": 10087
+    }
+  },
+  "functions": [
+    {
+      "package": "cmd/cks/filelistcli",
+      "file": "cmd/cks/filelistcli/filelist.go",
+      "name": "run",
+      "max_lines": 200,
+      "max_cyclo": 42
+    },
+    {
+      "package": "cmd/cks/knowledgecli",
+      "file": "cmd/cks/knowledgecli/knowledge.go",
+      "name": "NewCmd",
+      "max_lines": 302,
+      "max_cyclo": 83
+    },
+    {
+      "package": "cmd/cks/mcpcli",
+      "file": "cmd/cks/mcpcli/serve.go",
+      "name": "NewCmdWithDefaultMode",
+      "max_lines": 155,
+      "max_cyclo": 22
+    },
+    {
+      "package": "cmd/cks/packagecli",
+      "file": "cmd/cks/packagecli/verify.go",
+      "name": "verifyRelease",
+      "max_lines": 199,
+      "max_cyclo": 97
+    },
+    {
+      "package": "cmd/cks/setupcli",
+      "file": "cmd/cks/setupcli/setup.go",
+      "name": "runSetup",
+      "max_lines": 377,
+      "max_cyclo": 101
+    },
+    {
+      "package": "internal/core/merge",
+      "file": "internal/core/merge/orchestrator.go",
+      "name": "(*Orchestrator).BuildIncremental",
+      "max_lines": 279,
+      "max_cyclo": 51
+    },
+    {
+      "package": "internal/core/merge",
+      "file": "internal/core/merge/orchestrator.go",
+      "name": "(*Orchestrator).loadCleanPrevSlice",
+      "max_lines": 315,
+      "max_cyclo": 43
+    },
+    {
+      "package": "internal/core/merge",
+      "file": "internal/core/merge/orchestrator.go",
+      "name": "assembleGenerationGraph",
+      "max_lines": 358,
+      "max_cyclo": 67
+    },
+    {
+      "package": "internal/knowledge",
+      "file": "internal/knowledge/doc_ingestor.go",
+      "name": "buildMarkdownKnowledgeFromParsed",
+      "max_lines": 158,
+      "max_cyclo": 26
+    },
+    {
+      "package": "internal/knowledge",
+      "file": "internal/knowledge/git_ingestor.go",
+      "name": "buildGitIngestResult",
+      "max_lines": 197,
+      "max_cyclo": 40
+    },
+    {
+      "package": "internal/knowledge",
+      "file": "internal/knowledge/incremental.go",
+      "name": "SyncWorkspaceIncremental",
+      "max_lines": 466,
+      "max_cyclo": 130
+    },
+    {
+      "package": "internal/knowledge",
+      "file": "internal/knowledge/pipeline.go",
+      "name": "IngestWorkspace",
+      "max_lines": 232,
+      "max_cyclo": 62
+    },
+    {
+      "package": "internal/mcp/facade",
+      "file": "internal/mcp/facade/compat_v1.go",
+      "name": "BuildCompatV1Tools",
+      "max_lines": 241,
+      "max_cyclo": 34
+    },
+    {
+      "package": "internal/mcp/facade",
+      "file": "internal/mcp/facade/facade.go",
+      "name": "BuildTools",
+      "max_lines": 333,
+      "max_cyclo": 53
+    },
+    {
+      "package": "internal/mcp/facade",
+      "file": "internal/mcp/facade/governance.go",
+      "name": "BuildGovernanceTools",
+      "max_lines": 214,
+      "max_cyclo": 33
+    },
+    {
+      "package": "internal/retrieval/composer",
+      "file": "internal/retrieval/composer/cache.go",
+      "name": "loadViewCache",
+      "max_lines": 251,
+      "max_cyclo": 53
+    },
+    {
+      "package": "internal/retrieval/composer",
+      "file": "internal/retrieval/composer/composer.go",
+      "name": "(*Engine).ComputeImpact",
+      "max_lines": 309,
+      "max_cyclo": 73
+    },
+    {
+      "package": "internal/retrieval/composer",
+      "file": "internal/retrieval/composer/composer.go",
+      "name": "(*Engine).Locate",
+      "max_lines": 230,
+      "max_cyclo": 40
+    },
+    {
+      "package": "internal/retrieval/composer",
+      "file": "internal/retrieval/composer/composer.go",
+      "name": "(*Engine).TraceFlow",
+      "max_lines": 172,
+      "max_cyclo": 34
+    },
+    {
+      "package": "internal/retrieval/composer",
+      "file": "internal/retrieval/composer/composer.go",
+      "name": "(*Engine).recallSeeds",
+      "max_lines": 199,
+      "max_cyclo": 63
+    },
+    {
+      "package": "internal/retrieval/composer",
+      "file": "internal/retrieval/composer/composer.go",
+      "name": "collectNeighborhood",
+      "max_lines": 250,
+      "max_cyclo": 59
+    },
+    {
+      "package": "internal/retrieval/composer",
+      "file": "internal/retrieval/composer/composer.go",
+      "name": "lookupSymbolCandidates",
+      "max_lines": 184,
+      "max_cyclo": 57
+    },
+    {
+      "package": "internal/setup",
+      "file": "internal/setup/capture.go",
+      "name": "CaptureSourceContext",
+      "max_lines": 188,
+      "max_cyclo": 63
+    },
+    {
+      "package": "internal/setup",
+      "file": "internal/setup/gc.go",
+      "name": "planGCLocked",
+      "max_lines": 176,
+      "max_cyclo": 63
+    },
+    {
+      "package": "internal/setup",
+      "file": "internal/setup/identity.go",
+      "name": "SnapshotSourceIdentityWithLimits",
+      "max_lines": 112,
+      "max_cyclo": 43
+    },
+    {
+      "package": "internal/setup",
+      "file": "internal/setup/knowledge_pack.go",
+      "name": "loadKnowledgeInstancesWithQuorum",
+      "max_lines": 241,
+      "max_cyclo": 83
+    },
+    {
+      "package": "internal/setup",
+      "file": "internal/setup/reindex.go",
+      "name": "Reindex",
+      "max_lines": 265,
+      "max_cyclo": 76
+    },
+    {
+      "package": "internal/setup",
+      "file": "internal/setup/reindex.go",
+      "name": "promoteLockedContext",
+      "max_lines": 111,
+      "max_cyclo": 45
+    },
+    {
+      "package": "internal/setup",
+      "file": "internal/setup/verify.go",
+      "name": "VerifyAlignment",
+      "max_lines": 96,
+      "max_cyclo": 52
+    },
+    {
+      "package": "internal/storage/vector",
+      "file": "internal/storage/vector/bridge.go",
+      "name": "(*Bridge).SearchHybrid",
+      "max_lines": 297,
+      "max_cyclo": 60
+    },
+    {
+      "package": "internal/storage/vector",
+      "file": "internal/storage/vector/bridge.go",
+      "name": "(*Bridge).searchVectorKNNWithVec",
+      "max_lines": 141,
+      "max_cyclo": 45
+    },
+    {
+      "package": "pkg/analysis/cfg",
+      "file": "pkg/analysis/cfg/reaching.go",
+      "name": "ReachingDefs",
+      "max_lines": 195,
+      "max_cyclo": 44
+    },
+    {
+      "package": "pkg/analysis/rules",
+      "file": "pkg/analysis/rules/rules_concur.go",
+      "name": "analyzeFuncConcurrency",
+      "max_lines": 189,
+      "max_cyclo": 55
+    },
+    {
+      "package": "pkg/analysis/rules",
+      "file": "pkg/analysis/rules/rules_logic.go",
+      "name": "analyzeGuardedStateWrites",
+      "max_lines": 149,
+      "max_cyclo": 43
+    },
+    {
+      "package": "pkg/analysis/rules",
+      "file": "pkg/analysis/rules/rules_logic.go",
+      "name": "detectShadowedErr",
+      "max_lines": 176,
+      "max_cyclo": 51
+    },
+    {
+      "package": "pkg/analysis/rules",
+      "file": "pkg/analysis/rules/rules_sec.go",
+      "name": "detectIntegerOverflowUncheckedCast",
+      "max_lines": 146,
+      "max_cyclo": 53
+    },
+    {
+      "package": "pkg/frontend/cc",
+      "file": "pkg/frontend/cc/frontend.go",
+      "name": "(*parsedCCFile).parseTopLevel",
+      "max_lines": 151,
+      "max_cyclo": 35
+    },
+    {
+      "package": "pkg/frontend/cc",
+      "file": "pkg/frontend/cc/frontend.go",
+      "name": "(*parsedCCFile).scanFunctionBody",
+      "max_lines": 134,
+      "max_cyclo": 45
+    },
+    {
+      "package": "pkg/frontend/cc",
+      "file": "pkg/frontend/cc/frontend.go",
+      "name": "resolveCCEdges",
+      "max_lines": 189,
+      "max_cyclo": 46
+    },
+    {
+      "package": "pkg/frontend/cc",
+      "file": "pkg/frontend/cc/preparser.go",
+      "name": "Preparse",
+      "max_lines": 164,
+      "max_cyclo": 39
+    },
+    {
+      "package": "pkg/frontend/cc",
+      "file": "pkg/frontend/cc/rules.go",
+      "name": "checkBufferOverflowOrUAF",
+      "max_lines": 151,
+      "max_cyclo": 29
+    },
+    {
+      "package": "pkg/frontend/golang",
+      "file": "pkg/frontend/golang/frontend.go",
+      "name": "(*Frontend).EnrichSemantic",
+      "max_lines": 1117,
+      "max_cyclo": 238
+    },
+    {
+      "package": "pkg/frontend/golang",
+      "file": "pkg/frontend/golang/frontend.go",
+      "name": "analyzeBodySemantic",
+      "max_lines": 581,
+      "max_cyclo": 148
+    },
+    {
+      "package": "pkg/frontend/golang",
+      "file": "pkg/frontend/golang/frontend.go",
+      "name": "collectSemanticUseEdges",
+      "max_lines": 160,
+      "max_cyclo": 46
+    },
+    {
+      "package": "pkg/frontend/golang",
+      "file": "pkg/frontend/golang/frontend.go",
+      "name": "extractFastGenDecl",
+      "max_lines": 166,
+      "max_cyclo": 24
+    },
+    {
+      "package": "pkg/frontend/golang",
+      "file": "pkg/frontend/golang/frontend.go",
+      "name": "extractStmtFactsAST",
+      "max_lines": 242,
+      "max_cyclo": 61
+    },
+    {
+      "package": "pkg/frontend/golang",
+      "file": "pkg/frontend/golang/verifier.go",
+      "name": "(*Verifier).ComputeTruth",
+      "max_lines": 276,
+      "max_cyclo": 58
+    },
+    {
+      "package": "pkg/frontend/java",
+      "file": "pkg/frontend/java/frontend.go",
+      "name": "(*javaParser).parseTypeBody",
+      "max_lines": 287,
+      "max_cyclo": 69
+    },
+    {
+      "package": "pkg/frontend/java",
+      "file": "pkg/frontend/java/frontend.go",
+      "name": "lexJava",
+      "max_lines": 205,
+      "max_cyclo": 57
+    },
+    {
+      "package": "pkg/frontend/java",
+      "file": "pkg/frontend/java/frontend.go",
+      "name": "resolveJavaFileEdges",
+      "max_lines": 217,
+      "max_cyclo": 48
+    },
+    {
+      "package": "pkg/frontend/java",
+      "file": "pkg/frontend/java/rules.go",
+      "name": "detectBlockingIOCall",
+      "max_lines": 52,
+      "max_cyclo": 42
+    },
+    {
+      "package": "pkg/frontend/linkers",
+      "file": "pkg/frontend/linkers/cgo_ffi.go",
+      "name": "(*CGoFFILinker).Link",
+      "max_lines": 132,
+      "max_cyclo": 44
+    },
+    {
+      "package": "pkg/frontend/linkers",
+      "file": "pkg/frontend/linkers/proto_grpc.go",
+      "name": "(*ProtoGRPCLinker).Link",
+      "max_lines": 147,
+      "max_cyclo": 50
+    },
+    {
+      "package": "pkg/frontend/linkers",
+      "file": "pkg/frontend/linkers/proto_grpc.go",
+      "name": "parseProtoDetailed",
+      "max_lines": 231,
+      "max_cyclo": 30
+    },
+    {
+      "package": "pkg/frontend/linkers",
+      "file": "pkg/frontend/linkers/solidity_abi.go",
+      "name": "(*SolidityABILinker).Link",
+      "max_lines": 170,
+      "max_cyclo": 64
+    },
+    {
+      "package": "pkg/frontend/linkers",
+      "file": "pkg/frontend/linkers/solidity_abi.go",
+      "name": "ParseSolidity",
+      "max_lines": 208,
+      "max_cyclo": 25
+    },
+    {
+      "package": "pkg/frontend/python",
+      "file": "pkg/frontend/python/frontend.go",
+      "name": "(*Frontend).EnrichSemantic",
+      "max_lines": 153,
+      "max_cyclo": 40
+    },
+    {
+      "package": "pkg/frontend/python",
+      "file": "pkg/frontend/python/frontend.go",
+      "name": "parsePythonFile",
+      "max_lines": 301,
+      "max_cyclo": 39
+    },
+    {
+      "package": "pkg/frontend/rust",
+      "file": "pkg/frontend/rust/frontend.go",
+      "name": "(*rustParser).parseBlockItems",
+      "max_lines": 497,
+      "max_cyclo": 91
+    },
+    {
+      "package": "pkg/frontend/rust",
+      "file": "pkg/frontend/rust/frontend.go",
+      "name": "lexRust",
+      "max_lines": 253,
+      "max_cyclo": 62
+    },
+    {
+      "package": "pkg/frontend/rust",
+      "file": "pkg/frontend/rust/frontend.go",
+      "name": "resolveRustFileEdges",
+      "max_lines": 243,
+      "max_cyclo": 41
+    },
+    {
+      "package": "pkg/frontend/rust",
+      "file": "pkg/frontend/rust/frontend.go",
+      "name": "scanTokenSliceCalls",
+      "max_lines": 97,
+      "max_cyclo": 42
+    },
+    {
+      "package": "pkg/frontend/rust",
+      "file": "pkg/frontend/rust/rules.go",
+      "name": "checkMutexAcrossAwait",
+      "max_lines": 181,
+      "max_cyclo": 51
+    },
+    {
+      "package": "pkg/frontend/rust",
+      "file": "pkg/frontend/rust/rules.go",
+      "name": "checkUnsafeRawPtrAndBounds",
+      "max_lines": 184,
+      "max_cyclo": 71
+    },
+    {
+      "package": "pkg/frontend/scipbridge",
+      "file": "pkg/frontend/scipbridge/importer.go",
+      "name": "ImportSCIP",
+      "max_lines": 385,
+      "max_cyclo": 78
+    },
+    {
+      "package": "pkg/frontend/scipbridge",
+      "file": "pkg/frontend/scipbridge/importer.go",
+      "name": "buildModuleID",
+      "max_lines": 95,
+      "max_cyclo": 41
+    },
+    {
+      "package": "pkg/frontend/treesitter",
+      "file": "pkg/frontend/treesitter/elide.go",
+      "name": "markGoSalient",
+      "max_lines": 233,
+      "max_cyclo": 83
+    },
+    {
+      "package": "pkg/frontend/treesitter",
+      "file": "pkg/frontend/treesitter/elide.go",
+      "name": "markTreeSitterTSSalient",
+      "max_lines": 233,
+      "max_cyclo": 80
+    },
+    {
+      "package": "pkg/frontend/treesitter/tsparser",
+      "file": "pkg/frontend/treesitter/tsparser/ts_parser.go",
+      "name": "(*tsParser).parseExpr",
+      "max_lines": 221,
+      "max_cyclo": 58
+    },
+    {
+      "package": "pkg/frontend/treesitter/tsparser",
+      "file": "pkg/frontend/treesitter/tsparser/ts_parser.go",
+      "name": "(*tsParser).parseForStatement",
+      "max_lines": 121,
+      "max_cyclo": 42
+    },
+    {
+      "package": "pkg/frontend/treesitter/tsparser",
+      "file": "pkg/frontend/treesitter/tsparser/ts_parser.go",
+      "name": "(*tsParser).parseInterfaceBody",
+      "max_lines": 91,
+      "max_cyclo": 42
+    },
+    {
+      "package": "pkg/frontend/treesitter/tsparser",
+      "file": "pkg/frontend/treesitter/tsparser/ts_parser.go",
+      "name": "(*tsParser).parsePrefix",
+      "max_lines": 200,
+      "max_cyclo": 60
+    },
+    {
+      "package": "pkg/frontend/treesitter/tsparser",
+      "file": "pkg/frontend/treesitter/tsparser/ts_parser.go",
+      "name": "(*tsParser).parseStatement",
+      "max_lines": 138,
+      "max_cyclo": 55
+    },
+    {
+      "package": "pkg/frontend/typescript",
+      "file": "pkg/frontend/typescript/frontend.go",
+      "name": "(*parsedFile).extractTopLevelNode",
+      "max_lines": 244,
+      "max_cyclo": 41
+    },
+    {
+      "package": "pkg/frontend/typescript",
+      "file": "pkg/frontend/typescript/frontend.go",
+      "name": "resolveFileEdges",
+      "max_lines": 206,
+      "max_cyclo": 38
+    },
+    {
+      "package": "pkg/frontend/typescript",
+      "file": "pkg/frontend/typescript/rules.go",
+      "name": "checkTaintAndProtoPollution",
+      "max_lines": 161,
+      "max_cyclo": 51
+    },
+    {
+      "package": "pkg/graph",
+      "file": "pkg/graph/builder.go",
+      "name": "(*Builder).SyncIncremental",
+      "max_lines": 245,
+      "max_cyclo": 46
+    },
+    {
+      "package": "pkg/graph",
+      "file": "pkg/graph/builder.go",
+      "name": "(*Builder).extractCleanSlice",
+      "max_lines": 168,
+      "max_cyclo": 33
+    },
+    {
+      "package": "pkg/graph",
+      "file": "pkg/graph/builder.go",
+      "name": "assembleGenerationGraph",
+      "max_lines": 353,
+      "max_cyclo": 71
+    },
+    {
+      "package": "pkg/graph",
+      "file": "pkg/graph/hits_ppr.go",
+      "name": "ComputePPR",
+      "max_lines": 145,
+      "max_cyclo": 41
+    },
+    {
+      "package": "pkg/graph",
+      "file": "pkg/graph/query.go",
+      "name": "(*Querier).Impact",
+      "max_lines": 140,
+      "max_cyclo": 45
+    },
+    {
+      "package": "pkg/graph",
+      "file": "pkg/graph/reach.go",
+      "name": "ComputeReachIndex",
+      "max_lines": 160,
+      "max_cyclo": 36
+    },
+    {
+      "package": "pkg/ontology",
+      "file": "pkg/ontology/pack.go",
+      "name": "MergePackWithOptions",
+      "max_lines": 227,
+      "max_cyclo": 44
+    },
+    {
+      "package": "pkg/ontology",
+      "file": "pkg/ontology/pack.go",
+      "name": "ValidatePack",
+      "max_lines": 130,
+      "max_cyclo": 41
+    },
+    {
+      "package": "pkg/scope/cc",
+      "file": "pkg/scope/cc/scope.go",
+      "name": "(*Extractor).Extract",
+      "max_lines": 260,
+      "max_cyclo": 62
+    },
+    {
+      "package": "pkg/scope/golang",
+      "file": "pkg/scope/golang/scope.go",
+      "name": "(*Extractor).Extract",
+      "max_lines": 212,
+      "max_cyclo": 50
+    },
+    {
+      "package": "pkg/store/sqlite",
+      "file": "pkg/store/sqlite/writer.go",
+      "name": "(*Store).InsertVectorChunks",
+      "max_lines": 170,
+      "max_cyclo": 34
+    },
+    {
+      "package": "pkg/store/sqlite",
+      "file": "pkg/store/sqlite/writer.go",
+      "name": "(*Store).SupersedeVectorChunk",
+      "max_lines": 127,
+      "max_cyclo": 41
+    },
+    {
+      "package": "pkg/store/storetest",
+      "file": "pkg/store/storetest/contract.go",
+      "name": "runGovernanceContract",
+      "max_lines": 98,
+      "max_cyclo": 41
+    },
+    {
+      "package": "pkg/store/storetest",
+      "file": "pkg/store/storetest/contract.go",
+      "name": "runGraphContract",
+      "max_lines": 281,
+      "max_cyclo": 126
+    },
+    {
+      "package": "pkg/store/storetest",
+      "file": "pkg/store/storetest/contract.go",
+      "name": "runOntologyContract",
+      "max_lines": 215,
+      "max_cyclo": 75
+    },
+    {
+      "package": "pkg/store/storetest",
+      "file": "pkg/store/storetest/contract.go",
+      "name": "runVectorContract",
+      "max_lines": 253,
+      "max_cyclo": 82
+    },
+    {
+      "package": "pkg/store/storetest",
+      "file": "pkg/store/storetest/governance.go",
+      "name": "runGovernanceAtomicContract",
+      "max_lines": 174,
+      "max_cyclo": 55
+    },
+    {
+      "package": "pkg/vector",
+      "file": "pkg/vector/builder.go",
+      "name": "(*Builder).SearchHybrid",
+      "max_lines": 169,
+      "max_cyclo": 40
+    },
+    {
+      "package": "pkg/viewerapi",
+      "file": "pkg/viewerapi/pca.go",
+      "name": "(*Server).computeAtlasPCA",
+      "max_lines": 298,
+      "max_cyclo": 67
+    },
+    {
+      "package": "pkg/viewerapi",
+      "file": "pkg/viewerapi/vector_handlers.go",
+      "name": "(*Server).searchVectorChunks",
+      "max_lines": 242,
+      "max_cyclo": 58
+    },
+    {
+      "package": "pkg/wire",
+      "file": "pkg/wire/ckx1.go",
+      "name": "BuildCardDocument",
+      "max_lines": 152,
+      "max_cyclo": 33
+    },
+    {
+      "package": "pkg/wire",
+      "file": "pkg/wire/ckx1.go",
+      "name": "decompressSections",
+      "max_lines": 156,
+      "max_cyclo": 65
+    }
+  ]
+}
