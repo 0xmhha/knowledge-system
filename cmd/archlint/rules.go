@@ -19,6 +19,8 @@ import (
 const (
 	defaultMaxPkgFanOut = 15
 	defaultMaxPkgLOC    = 4500
+	defaultMaxFuncLines = 150
+	defaultMaxFuncCyclo = 40
 )
 
 // Violation describes a single architectural fitness-function violation.
@@ -54,6 +56,8 @@ type Config struct {
 	CheckMetrics          bool
 	MaxPkgFanOut          int
 	MaxPkgLOC             int
+	MaxFuncLines          int
+	MaxFuncCyclo          int
 	EnforceNoTransitional bool
 	JSONOutput            bool
 	PacksDir              string
@@ -164,12 +168,16 @@ func Run(cfg Config) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	af06Violations, err := checkAF06(normCfg.RootDir, modPath, fset, loaded, normCfg)
+	if err != nil {
+		return nil, err
+	}
 	report.Violations = append(report.Violations, checkAF01(modPath, loaded, normCfg)...)
 	report.Violations = append(report.Violations, checkAF02(modPath, loaded, normCfg)...)
 	report.Violations = append(report.Violations, af03Violations...)
 	report.Violations = append(report.Violations, checkAF04(modPath, loaded, normCfg)...)
 	report.Violations = append(report.Violations, checkAF05(modPath, loaded)...)
-	report.Violations = append(report.Violations, checkAF06(loaded, normCfg)...)
+	report.Violations = append(report.Violations, af06Violations...)
 	report.Violations = append(report.Violations, checkAF07(normCfg.RootDir, fset, loaded, packNames, normCfg)...)
 	report.Violations = append(report.Violations, checkAF08(normCfg.RootDir, loaded)...)
 	report.Violations = append(report.Violations, checkEngineBoundaries(modPath, loaded)...)
@@ -213,6 +221,12 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	if cfg.MaxPkgLOC <= 0 {
 		cfg.MaxPkgLOC = defaultMaxPkgLOC
+	}
+	if cfg.MaxFuncLines <= 0 {
+		cfg.MaxFuncLines = defaultMaxFuncLines
+	}
+	if cfg.MaxFuncCyclo <= 0 {
+		cfg.MaxFuncCyclo = defaultMaxFuncCyclo
 	}
 	if cfg.PacksDir == "" {
 		cfg.PacksDir = filepath.Join(absRoot, "projects")
@@ -804,33 +818,163 @@ func isForbiddenLLMSDK(importPath string) bool {
 	return false
 }
 
-// checkAF06 gates NonTestLOC and InternalFanOut on pkg/* packages when CheckMetrics is enabled.
-func checkAF06(pkgs []loadedPkg, cfg Config) []Violation {
+// checkAF06 gates NonTestLOC and InternalFanOut on pkg/* and internal/* packages,
+// and function length/cyclomatic complexity across pkg/*, internal/*, and cmd/*,
+// when CheckMetrics is enabled.
+func checkAF06(
+	rootDir, modPath string,
+	fset *token.FileSet,
+	pkgs []loadedPkg,
+	cfg Config,
+) ([]Violation, error) {
 	if !cfg.CheckMetrics {
-		return nil
+		return nil, nil
 	}
+	baseline, funcCeilings, err := loadRatchetBaseline(rootDir, modPath)
+	if err != nil {
+		return nil, err
+	}
+	out := checkAF06Packages(pkgs, cfg, baseline.InternalPackages)
+	out = append(out, checkAF06Functions(rootDir, fset, pkgs, cfg, funcCeilings)...)
+	return out, nil
+}
+
+func checkAF06Packages(
+	pkgs []loadedPkg,
+	cfg Config,
+	internalPkgRatchetCeiling map[string]pkgRatchetCeiling,
+) []Violation {
 	var out []Violation
 	for _, lp := range pkgs {
-		if !matchPattern(lp.relPath, "pkg/*") {
+		isPkg := matchPattern(lp.relPath, "pkg/*")
+		isInternal := matchPattern(lp.relPath, "internal/*")
+		if !isPkg && !isInternal {
 			continue
 		}
-		if !cfg.EnforceNoTransitional && isAF06Transitional(lp.relPath) {
+		if isPkg && !cfg.EnforceNoTransitional && isAF06Transitional(lp.relPath) {
 			continue
 		}
-		if lp.fanOut > cfg.MaxPkgFanOut {
+
+		maxFanOut := cfg.MaxPkgFanOut
+		maxLOC := cfg.MaxPkgLOC
+		fanOutLabel := "limit"
+		locLabel := "limit"
+		if isInternal {
+			if ceiling, ok := internalPkgRatchetCeiling[lp.relPath]; ok {
+				if ceiling.MaxFanOut > 0 {
+					maxFanOut = ceiling.MaxFanOut
+					fanOutLabel = "ratchet ceiling"
+				}
+				if ceiling.MaxLOC > 0 {
+					maxLOC = ceiling.MaxLOC
+					locLabel = "ratchet ceiling"
+				}
+			}
+		}
+
+		if lp.fanOut > maxFanOut {
 			out = append(out, Violation{
 				RuleID:   "AF-06",
 				Severity: "error",
 				Package:  lp.relPath,
-				Detail:   fmt.Sprintf("package %s internal fan-out %d exceeds limit %d", lp.relPath, lp.fanOut, cfg.MaxPkgFanOut),
+				Detail:   fmt.Sprintf("package %s internal fan-out %d exceeds %s %d", lp.relPath, lp.fanOut, fanOutLabel, maxFanOut),
 			})
 		}
-		if lp.loc > cfg.MaxPkgLOC {
+		if lp.loc > maxLOC {
 			out = append(out, Violation{
 				RuleID:   "AF-06",
 				Severity: "error",
 				Package:  lp.relPath,
-				Detail:   fmt.Sprintf("package %s non-test LOC %d exceeds limit %d", lp.relPath, lp.loc, cfg.MaxPkgLOC),
+				Detail:   fmt.Sprintf("package %s non-test LOC %d exceeds %s %d", lp.relPath, lp.loc, locLabel, maxLOC),
+			})
+		}
+	}
+	return out
+}
+
+func checkAF06Functions(
+	rootDir string,
+	fset *token.FileSet,
+	pkgs []loadedPkg,
+	cfg Config,
+	funcCeilings map[string]funcRatchetCeiling,
+) []Violation {
+	var out []Violation
+	for _, lp := range pkgs {
+		if !matchAny(lp.relPath, []string{"pkg/*", "internal/*", "cmd/*"}) {
+			continue
+		}
+		if lp.raw == nil {
+			continue
+		}
+		for _, f := range lp.raw.Syntax {
+			if f == nil {
+				continue
+			}
+			relFile := toRelFile(rootDir, fset.Position(f.Pos()).Filename)
+			if strings.HasSuffix(relFile, "_test.go") {
+				continue
+			}
+			out = append(out, checkFileFunctions(lp.relPath, relFile, fset, f, cfg, funcCeilings)...)
+		}
+	}
+	return out
+}
+
+func checkFileFunctions(
+	relPkg, relFile string,
+	fset *token.FileSet,
+	f *ast.File,
+	cfg Config,
+	funcCeilings map[string]funcRatchetCeiling,
+) []Violation {
+	var out []Violation
+	counts := make(map[string]int)
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		name := formatFuncName(fn)
+		key := funcBaselineKey(relFile, name, counts)
+		startLine := fset.Position(fn.Pos()).Line
+		endLine := fset.Position(fn.End()).Line
+		lines := endLine - startLine + 1
+		cyclo := calcFuncCyclo(fn)
+
+		maxLines := cfg.MaxFuncLines
+		maxCyclo := cfg.MaxFuncCyclo
+		linesLabel := "limit"
+		cycloLabel := "limit"
+		if ceiling, baselined := funcCeilings[key]; baselined {
+			if ceiling.MaxLines > 0 {
+				maxLines = ceiling.MaxLines
+				linesLabel = "ratchet ceiling"
+			}
+			if ceiling.MaxCyclo > 0 {
+				maxCyclo = ceiling.MaxCyclo
+				cycloLabel = "ratchet ceiling"
+			}
+		}
+
+		if lines > maxLines {
+			out = append(out, Violation{
+				RuleID:   "AF-06",
+				Severity: "error",
+				Package:  relPkg,
+				File:     relFile,
+				Line:     startLine,
+				Detail:   fmt.Sprintf("function %s length %d lines exceeds %s %d", name, lines, linesLabel, maxLines),
+			})
+		}
+		if cyclo > maxCyclo {
+			out = append(out, Violation{
+				RuleID:   "AF-06",
+				Severity: "error",
+				Package:  relPkg,
+				File:     relFile,
+				Line:     startLine,
+				Detail:   fmt.Sprintf("function %s cyclomatic complexity %d exceeds %s %d", name, cyclo, cycloLabel, maxCyclo),
 			})
 		}
 	}

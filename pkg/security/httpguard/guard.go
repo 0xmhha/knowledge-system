@@ -59,17 +59,94 @@ func isValidPort(port string) bool {
 }
 
 // LoopbackHostOnly rejects requests whose Host header is not a loopback host
-// with HTTP 403 Forbidden (preventing DNS rebinding attacks).
+// or that carry forwarded-host headers (X-Forwarded-Host or Forwarded host=)
+// with HTTP 403 Forbidden (preventing DNS rebinding and proxy-host smuggling).
 func LoopbackHostOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !IsLoopbackHost(r.Host) {
 			http.Error(w, "forbidden: non-loopback Host", http.StatusForbidden)
 			return
 		}
+		if hasForwardedHostHeader(r.Header) {
+			http.Error(w, "forbidden: forwarded host header not allowed", http.StatusForbidden)
+			return
+		}
 		if next != nil {
 			next.ServeHTTP(w, r)
 		}
 	})
+}
+
+func hasForwardedHostHeader(h http.Header) bool {
+	for _, v := range h.Values("X-Forwarded-Host") {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	for _, v := range h.Values("Forwarded") {
+		if forwardedHasHostParam(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func forwardedHasHostParam(raw string) bool {
+	for _, param := range splitForwardedParams(raw) {
+		eq := strings.IndexByte(param, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(param[:eq])
+		if strings.EqualFold(key, "host") {
+			return true
+		}
+	}
+	return false
+}
+
+func splitForwardedParams(raw string) []string {
+	var params []string
+	var cur strings.Builder
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if inQuote {
+			if c == '\\' {
+				cur.WriteByte(c)
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuote = false
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+			cur.WriteByte(c)
+			continue
+		}
+		if c == ',' || c == ';' {
+			if s := strings.TrimSpace(cur.String()); s != "" {
+				params = append(params, s)
+			}
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		params = append(params, s)
+	}
+	return params
 }
 
 // LoopbackOriginOnly rejects requests that include a non-loopback or malformed

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func assertSecurityHeaders(t *testing.T, resp *http.Response, label string) {
@@ -370,4 +371,105 @@ func TestNewProxyHandler_EnforcesSecurityHeadersOverUpstream(t *testing.T) {
 	if upstreamHits.Load() != hitsBeforeReject {
 		t.Fatalf("rejected Host/Origin requests reached upstream (%d -> %d)", hitsBeforeReject, upstreamHits.Load())
 	}
+
+	// 4. X-Forwarded-Host and Forwarded host= smuggling are rejected before upstream.
+	for _, tc := range []struct {
+		header string
+		value  string
+	}{
+		{"X-Forwarded-Host", "evil.example"},
+		{"X-Forwarded-Host", "127.0.0.1:3001"},
+		{"Forwarded", "for=127.0.0.1; host=127.0.0.1:3001"},
+	} {
+		reqFwd, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v2/manifest", nil)
+		reqFwd.Host = "127.0.0.1:8080"
+		reqFwd.Header.Set(tc.header, tc.value)
+		respFwd, err := http.DefaultClient.Do(reqFwd)
+		if err != nil {
+			t.Fatalf("%s=%q request: %v", tc.header, tc.value, err)
+		}
+		_ = respFwd.Body.Close()
+		if respFwd.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s=%q status = %d, want 403", tc.header, tc.value, respFwd.StatusCode)
+		}
+		assertSecurityHeaders(t, respFwd, "proxy "+tc.header+" 403")
+	}
+	if upstreamHits.Load() != hitsBeforeReject {
+		t.Fatalf("forwarded-host requests reached upstream (%d -> %d)", hitsBeforeReject, upstreamHits.Load())
+	}
+}
+
+func TestNewProxyHandler_TransportTimeoutsAndStalledUpstream(t *testing.T) {
+	tr := newProxyTransport(defaultProxyRespHeaderTimeout)
+	if tr.DialContext == nil {
+		t.Fatal("expected non-nil DialContext on proxy transport")
+	}
+	if tr.TLSHandshakeTimeout != 5*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want 5s", tr.TLSHandshakeTimeout)
+	}
+	if tr.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 30s", tr.ResponseHeaderTimeout)
+	}
+	if tr.IdleConnTimeout != 60*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want 60s", tr.IdleConnTimeout)
+	}
+	if tr.MaxIdleConns != 32 || tr.MaxIdleConnsPerHost != 16 {
+		t.Fatalf("idle conn limits = (%d, %d), want (32, 16)", tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	}
+
+	release := make(chan struct{})
+	defer close(release)
+
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer stalled.Close()
+
+	apiBase, err := url.Parse(stalled.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	staticDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(staticDir, "index.html"), []byte("<html>ok</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := newProxyHandlerWithTransport(apiBase, staticDir, newProxyTransport(50*time.Millisecond))
+	if err != nil {
+		t.Fatalf("newProxyHandlerWithTransport: %v", err)
+	}
+	if c, ok := handler.(io.Closer); ok {
+		defer func() { _ = c.Close() }()
+	}
+
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	start := time.Now()
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v2/manifest", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "127.0.0.1:8080"
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request failed instead of returning 502: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("stalled upstream took %v, expected prompt ResponseHeaderTimeout", elapsed)
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("stalled upstream status = %d, want 502 (body=%q)", resp.StatusCode, string(body))
+	}
+	assertSecurityHeaders(t, resp, "stalled upstream 502")
 }

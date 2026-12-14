@@ -330,8 +330,8 @@ func TestLocateOntology_DomainPackAnchorsHit1(t *testing.T) {
 		ctx := context.Background()
 		buildSampleWorkspace(t, bk)
 		loader := openEngine(t, bk.config(cks.ModeHybrid))
-		if _, err := loader.LoadOntologyPack(writeLedgerPack(t)); err != nil {
-			t.Fatalf("LoadOntologyPack: %v", err)
+		if _, err := loader.LoadOntologyPackWithOptions(ctx, writeLedgerPack(t), ontology.PackLoadOptions{TrustPack: true}); err != nil {
+			t.Fatalf("LoadOntologyPackWithOptions: %v", err)
 		}
 
 		pairs := make(map[cks.EngineMode][2]*cks.Engine)
@@ -460,9 +460,21 @@ func TestLocateOntology_CacheInvalidation(t *testing.T) {
 		t.Fatal("cached empty state still queried the ontology store")
 	}
 
-	// LoadOntologyPack invalidates the cache, so the next Locate expands.
-	if _, err := eng.LoadOntologyPack(writeLedgerPack(t)); err != nil {
-		t.Fatalf("LoadOntologyPack: %v", err)
+	// LoadOntologyPack (untrusted default) downgrades verified claims so it does not anchor yet.
+	if rep, err := eng.LoadOntologyPack(writeLedgerPack(t)); err != nil || rep.DowngradedVerified == 0 {
+		t.Fatalf("LoadOntologyPack(untrusted): rep=%+v err=%v", rep, err)
+	}
+	res, err = eng.Locate(ctx, cks.LocateRequest{Query: ledgerQueryKO})
+	if err != nil {
+		t.Fatalf("Locate after untrusted pack: %v", err)
+	}
+	if len(res.OntologyHits) != 0 {
+		t.Fatalf("untrusted LoadOntologyPack surfaced verified hits: %+v", res.OntologyHits)
+	}
+
+	// LoadOntologyPackWithOptions(TrustPack: true) invalidates the cache, so the next Locate expands.
+	if _, err := eng.LoadOntologyPackWithOptions(ctx, writeLedgerPack(t), ontology.PackLoadOptions{TrustPack: true}); err != nil {
+		t.Fatalf("LoadOntologyPackWithOptions: %v", err)
 	}
 	res, err = eng.Locate(ctx, cks.LocateRequest{Query: ledgerQueryKO})
 	if err != nil {
@@ -484,8 +496,8 @@ func TestLocateOntology_CacheInvalidation(t *testing.T) {
 			Predicate: ontology.PredicateImplementedBy, Confidence: 1, Status: ontology.StatusVerified,
 		}},
 	}
-	if _, err := ontology.MergePack(eng.OntologyStore(), extra); err != nil {
-		t.Fatalf("MergePack: %v", err)
+	if _, err := ontology.MergePackWithOptions(ctx, eng.OntologyStore(), extra, ontology.PackLoadOptions{TrustPack: true}); err != nil {
+		t.Fatalf("MergePackWithOptions: %v", err)
 	}
 	const intakeQuery = "주문 접수 진입점"
 	res, err = eng.Locate(ctx, cks.LocateRequest{Query: intakeQuery})
@@ -552,8 +564,8 @@ func TestLocateOntology_WarmOverheadSLA(t *testing.T) {
 		ctx := context.Background()
 		buildSampleWorkspace(t, bk)
 		loader := openEngine(t, bk.config(cks.ModeHybrid))
-		if _, err := loader.LoadOntologyPack(writeLedgerPack(t)); err != nil {
-			t.Fatalf("LoadOntologyPack: %v", err)
+		if _, err := loader.LoadOntologyPackWithOptions(ctx, writeLedgerPack(t), ontology.PackLoadOptions{TrustPack: true}); err != nil {
+			t.Fatalf("LoadOntologyPackWithOptions: %v", err)
 		}
 		auto, off := enginePair(t, bk, cks.ModeHybrid)
 
@@ -609,8 +621,8 @@ func benchmarkEngines(b *testing.B, withPack bool) (auto, off *cks.Engine) {
 	config, _ := memoryWorkspace(b)
 	if withPack {
 		loader := openEngine(b, config(cks.ModeHybrid))
-		if _, err := loader.LoadOntologyPack(writeLedgerPack(b)); err != nil {
-			b.Fatalf("LoadOntologyPack: %v", err)
+		if _, err := loader.LoadOntologyPackWithOptions(context.Background(), writeLedgerPack(b), ontology.PackLoadOptions{TrustPack: true}); err != nil {
+			b.Fatalf("LoadOntologyPackWithOptions: %v", err)
 		}
 	}
 	offCfg := config(cks.ModeHybrid)

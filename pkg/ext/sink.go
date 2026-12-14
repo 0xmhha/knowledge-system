@@ -19,6 +19,7 @@ const (
 	DefaultMaxPendingPerProposer = 50
 	// DefaultMaxTotalPending caps total pending governance decisions across all proposers.
 	DefaultMaxTotalPending = 200
+	maxAssertionScanLimit  = 100000
 )
 
 type publicCodeError struct {
@@ -44,6 +45,9 @@ var (
 	// ErrCoreConceptProtected is returned when a proposal attempts to overwrite
 	// one of the immutable Core 20 Ontology Concept IDs.
 	ErrCoreConceptProtected = fmt.Errorf("%w: core concept ID cannot be overwritten", ErrProposalRejected)
+	// ErrVerifiedOntologyProtected is returned when a proposal attempts to overwrite
+	// or downgrade an existing verified or approved ontology concept or assertion.
+	ErrVerifiedOntologyProtected = fmt.Errorf("%w: verified ontology entry cannot be overwritten", ErrProposalRejected)
 	// ErrPendingRateLimit is returned when pending governance proposals exceed
 	// the configured per-proposer or global rate-limit cap.
 	ErrPendingRateLimit = fmt.Errorf("%w: pending decision rate limit exceeded", ErrProposalRejected)
@@ -113,6 +117,7 @@ type QuarantineProposalSink struct {
 	san                   *sanitizer.Sanitizer
 	now                   func() time.Time
 	decisionMu            sync.Mutex
+	ontoMu                sync.Mutex
 	MaxPendingPerProposer int
 	MaxTotalPending       int
 }
@@ -212,7 +217,7 @@ func (s *QuarantineProposalSink) submitDecision(proposer string, d *ProposedDeci
 	fields = append(fields, d.SymbolIDs...)
 
 	scanRes := s.effectiveSanitizer().ScanFields(fields...)
-	if scanRes.Blocked {
+	if scanRes.Blocked || scanRes.HasControlSpoofing {
 		return quarantinedReceipt(decisionID, scanRes)
 	}
 
@@ -286,7 +291,7 @@ func (s *QuarantineProposalSink) submitConcept(proposer string, c *ProposedConce
 	fields = append(fields, c.Terms...)
 
 	scanRes := s.effectiveSanitizer().ScanFields(fields...)
-	if scanRes.Blocked {
+	if scanRes.Blocked || scanRes.HasControlSpoofing {
 		return quarantinedReceipt(conceptID, scanRes)
 	}
 
@@ -316,6 +321,19 @@ func (s *QuarantineProposalSink) submitConcept(proposer string, c *ProposedConce
 	if err != nil {
 		return rejectedReceipt(conceptID, "marshal concept attrs failed"),
 			fmt.Errorf("%w: marshal concept attrs: %v", ErrProposalRejected, err)
+	}
+
+	s.ontoMu.Lock()
+	defer s.ontoMu.Unlock()
+
+	existing, exists, err := s.onto.GetConcept(conceptID)
+	if err != nil {
+		return rejectedReceipt(conceptID, "lookup existing concept failed"),
+			fmt.Errorf("%w: get concept %q: %v", ErrProposalRejected, conceptID, err)
+	}
+	if exists && isProtectedOntologyStatus(existing.Status) {
+		return rejectedReceipt(conceptID, "verified_ontology_protected"),
+			fmt.Errorf("%w: concept %q has status %q", ErrVerifiedOntologyProtected, conceptID, strings.ToLower(strings.TrimSpace(existing.Status)))
 	}
 
 	nowUnix := s.nowUnix()
@@ -368,7 +386,7 @@ func (s *QuarantineProposalSink) submitAssertion(proposer string, a *ProposedAss
 		predicate,
 		a.Evidence,
 	)
-	if scanRes.Blocked {
+	if scanRes.Blocked || scanRes.HasControlSpoofing {
 		return quarantinedReceipt(assertionID, scanRes)
 	}
 
@@ -377,7 +395,20 @@ func (s *QuarantineProposalSink) submitAssertion(proposer string, a *ProposedAss
 			fmt.Errorf("%w: ontology store unavailable", ErrProposalRejected)
 	}
 
-	err := s.onto.UpsertAssertion(spi.OntologyAssertion{
+	s.ontoMu.Lock()
+	defer s.ontoMu.Unlock()
+
+	existing, exists, err := findAssertionByID(s.onto, assertionID, symbolID)
+	if err != nil {
+		return rejectedReceipt(assertionID, "lookup existing assertion failed"),
+			fmt.Errorf("%w: lookup assertion %q: %v", ErrProposalRejected, assertionID, err)
+	}
+	if exists && isProtectedOntologyStatus(existing.Status) {
+		return rejectedReceipt(assertionID, "verified_ontology_protected"),
+			fmt.Errorf("%w: assertion %q has status %q", ErrVerifiedOntologyProtected, assertionID, strings.ToLower(strings.TrimSpace(existing.Status)))
+	}
+
+	err = s.onto.UpsertAssertion(spi.OntologyAssertion{
 		AssertionID: assertionID,
 		ConceptID:   conceptID,
 		SymbolID:    symbolID,
@@ -451,9 +482,49 @@ func (s *QuarantineProposalSink) nowUnix() int64 {
 	return time.Now().UTC().Unix()
 }
 
+type assertionGetter interface {
+	GetAssertion(assertionID string) (spi.OntologyAssertion, bool, error)
+}
+
+func findAssertionByID(onto spi.OntologyStore, assertionID, symbolID string) (spi.OntologyAssertion, bool, error) {
+	if g, ok := onto.(assertionGetter); ok {
+		return g.GetAssertion(assertionID)
+	}
+	all, err := onto.ListAssertions("all", maxAssertionScanLimit)
+	if err != nil {
+		return spi.OntologyAssertion{}, false, err
+	}
+	for _, a := range all {
+		if strings.TrimSpace(a.AssertionID) == assertionID {
+			return a, true, nil
+		}
+	}
+	if symbolID != "" {
+		bySym, err := onto.ListAssertionsForSymbol(symbolID)
+		if err != nil {
+			return spi.OntologyAssertion{}, false, err
+		}
+		for _, a := range bySym {
+			if strings.TrimSpace(a.AssertionID) == assertionID {
+				return a, true, nil
+			}
+		}
+	}
+	return spi.OntologyAssertion{}, false, nil
+}
+
+func isProtectedOntologyStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "verified", "approved":
+		return true
+	default:
+		return false
+	}
+}
+
 func quarantinedReceipt(proposalID string, res sanitizer.Result) (ProposalReceipt, error) {
-	warnings := make([]string, 0, len(res.Findings))
-	seen := make(map[string]struct{}, len(res.Findings))
+	warnings := make([]string, 0, len(res.Findings)+1)
+	seen := make(map[string]struct{}, len(res.Findings)+1)
 	for _, f := range res.Findings {
 		tag := f.Rule
 		if tag == "" {
@@ -467,6 +538,11 @@ func quarantinedReceipt(proposalID string, res sanitizer.Result) (ProposalReceip
 		}
 		seen[tag] = struct{}{}
 		warnings = append(warnings, tag)
+	}
+	if res.HasControlSpoofing {
+		if _, ok := seen["bidi_spoofing:override"]; !ok {
+			warnings = append(warnings, "bidi_spoofing:override")
+		}
 	}
 	return ProposalReceipt{
 		ProposalID:        proposalID,

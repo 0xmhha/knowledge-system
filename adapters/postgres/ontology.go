@@ -253,6 +253,24 @@ func (s *Store) UpsertAssertion(a spi.OntologyAssertion) error {
 	return err
 }
 
+// GetAssertion fetches a single ontology assertion by ID.
+func (s *Store) GetAssertion(assertionID string) (spi.OntologyAssertion, bool, error) {
+	id := strings.TrimSpace(assertionID)
+	if id == "" {
+		return spi.OntologyAssertion{}, false, nil
+	}
+	row := s.pool.QueryRow(s.ctx, `SELECT `+pgOntAssertCols+` FROM ontology_assertions WHERE assertion_id = $1 LIMIT 1`, id)
+	var a spi.OntologyAssertion
+	err := row.Scan(&a.AssertionID, &a.ConceptID, &a.SymbolID, &a.ObjectID, &a.Predicate, &a.Confidence, &a.Provenance, &a.Evidence, &a.EvidenceID, &a.Status, &a.DriftStatus, &a.ReviewedBy, &a.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return spi.OntologyAssertion{}, false, nil
+	}
+	if err != nil {
+		return spi.OntologyAssertion{}, false, err
+	}
+	return a, true, nil
+}
+
 func (s *Store) ListAssertionsForSymbol(symbolID string) ([]spi.OntologyAssertion, error) {
 	sid := strings.TrimSpace(symbolID)
 	if sid == "" {

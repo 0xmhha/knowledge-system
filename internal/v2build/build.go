@@ -58,6 +58,8 @@ type Options struct {
 	FromGraph        bool            // for ckv: project vectors from existing Graph-DB without rebuilding Graph
 	StandaloneDocs   bool            // for ckv: index a docs-only directory into vector_chunks without Graph symbols
 	Scope            *spi.BuildScope // optional pre-resolved scope (e.g., from `ckg --scope`)
+	ScopeFile        string          // optional path to build-scope.json produced by `cks filelist`
+	ExtraDocs        []string        // optional extra markdown/doc files or directories ingested with Verified=false
 	Languages        []string
 	BuildTags        []string
 	SkipTests        bool
@@ -185,6 +187,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			return nil, err
 		}
 	}
+	if strings.TrimSpace(opts.ScopeFile) != "" {
+		scope, err = applyScopeFileFilter(reg, absSrc, scope, opts)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	v2Store, err := v2sqlite.Open(dbPath)
 	if err != nil {
@@ -305,6 +313,13 @@ func populateKnowledge(
 		if err != nil {
 			return fmt.Errorf("v2 incremental knowledge sync: %w", err)
 		}
+		extraStats, err := ingestExtraDocs(ctx, v2Store, bridge, absSrc, buildRep.ViewGen, opts.ExtraDocs)
+		if err != nil {
+			return fmt.Errorf("v2 incremental extra-docs ingest: %w", err)
+		}
+		syncRep.DocChunksUpdated += extraStats.chunks
+		syncRep.LinksWritten += extraStats.links
+		syncRep.SupersededApplied += extraStats.superseded
 		res.IncrementalSync = syncRep
 
 		if buildRep.Route != "clean" ||
@@ -313,7 +328,9 @@ func populateKnowledge(
 			syncRep.CodeChunksDeleted > 0 ||
 			syncRep.DocChunksUpdated > 0 ||
 			syncRep.DocChunksDeleted > 0 ||
-			syncRep.CommitChunksAdded > 0 {
+			syncRep.CommitChunksAdded > 0 ||
+			extraStats.links > 0 ||
+			extraStats.superseded > 0 {
 			if err := v2Store.Analyze(); err != nil {
 				return fmt.Errorf("analyze v2 store after incremental sync: %w", err)
 			}
@@ -329,6 +346,13 @@ func populateKnowledge(
 	if err != nil {
 		return fmt.Errorf("v2 knowledge ingest: %w", err)
 	}
+	extraStats, err := ingestExtraDocs(ctx, v2Store, bridge, absSrc, buildRep.ViewGen, opts.ExtraDocs)
+	if err != nil {
+		return fmt.Errorf("v2 extra-docs ingest: %w", err)
+	}
+	ingestRep.DocChunks += extraStats.chunks
+	ingestRep.LinksWritten += extraStats.links
+	ingestRep.SupersededApplied += extraStats.superseded
 	res.FullIngest = ingestRep
 	if err := v2Store.Analyze(); err != nil {
 		return fmt.Errorf("analyze v2 store after knowledge ingest: %w", err)
@@ -374,6 +398,7 @@ func runVectorOnly(ctx context.Context, start time.Time, dbPath, absSrc string, 
 
 	activeGen, genErr := v2Store.ActiveViewGen()
 	useGraphProjection := !opts.StandaloneDocs && (opts.FromGraph || (genErr == nil && activeGen > 0))
+	usedInc := false
 	if useGraphProjection {
 		if genErr != nil || activeGen <= 0 {
 			return nil, fmt.Errorf("ckv from-graph requires an existing graph_v2.db with an active view_gen in %s", dbPath)
@@ -384,6 +409,7 @@ func runVectorOnly(ctx context.Context, start time.Time, dbPath, absSrc string, 
 		}
 		_, _, existingChunks, detErr := v2Store.DetectVectorEmbedConfig()
 		if opts.Incremental && detErr == nil && existingChunks > 0 {
+			usedInc = true
 			syncRep, err := knowledge.SyncWorkspaceIncremental(ctx, v2Store, bridge, knowledge.IncrementalSyncOptions{
 				Root:           absSrc,
 				ViewGen:        activeGen,
@@ -418,6 +444,20 @@ func runVectorOnly(ctx context.Context, start time.Time, dbPath, absSrc string, 
 			Route:   "standalone_docs",
 		}
 		res.FullIngest = ingestRep
+	}
+
+	extraStats, err := ingestExtraDocs(ctx, v2Store, bridge, absSrc, res.BuildReport.ViewGen, opts.ExtraDocs)
+	if err != nil {
+		return nil, fmt.Errorf("v2 ckv extra-docs ingest: %w", err)
+	}
+	if usedInc {
+		res.IncrementalSync.DocChunksUpdated += extraStats.chunks
+		res.IncrementalSync.LinksWritten += extraStats.links
+		res.IncrementalSync.SupersededApplied += extraStats.superseded
+	} else {
+		res.FullIngest.DocChunks += extraStats.chunks
+		res.FullIngest.LinksWritten += extraStats.links
+		res.FullIngest.SupersededApplied += extraStats.superseded
 	}
 
 	if err := v2Store.Analyze(); err != nil {

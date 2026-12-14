@@ -13,6 +13,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	rustscope "github.com/0xmhha/knowledge-system/pkg/scope/rust"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -260,6 +261,49 @@ func TestRustScopeExtractor_CargoExecguardIsolationAndOffline(t *testing.T) {
 		if line == "HOME="+realHome {
 			t.Fatalf("real HOME leaked despite IsolatedHome=true:\n%s", envText)
 		}
+	}
+}
+
+func TestRustScopeExtractor_WithCustomRunner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script shim")
+	}
+	root := t.TempDir()
+	binDir := t.TempDir()
+	markerEnvLog := filepath.Join(t.TempDir(), "custom-runner-env.log")
+
+	writeFile(t, filepath.Join(root, "Cargo.toml"), "[package]\nname = \"custom-runner\"\nversion = \"0.1.0\"\n")
+	writeFile(t, filepath.Join(root, "src/lib.rs"), "pub fn ok() {}\n")
+
+	cargoScript := "#!/bin/sh\n" +
+		"env >> '" + markerEnvLog + "'\n" +
+		"if [ \"$1\" = \"--version\" ]; then echo 'cargo 1.83.0-custom'; exit 0; fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(filepath.Join(binDir, "cargo"), []byte(cargoScript), 0o755); err != nil {
+		t.Fatalf("write fake cargo: %v", err)
+	}
+
+	t.Setenv("CUSTOM_RUNNER_MARKER", "custom-runner-active")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	customRunner := &execguard.Runner{
+		AllowedEnvKeys: append(execguard.DefaultAllowedEnvKeys(), "CUSTOM_RUNNER_MARKER"),
+	}
+	ext := rustscope.NewExtractor().WithRunner(customRunner)
+	scope, err := ext.Extract(context.Background(), root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract with custom runner: %v", err)
+	}
+	if scope.ToolchainHash == "" {
+		t.Fatal("expected non-empty ToolchainHash")
+	}
+	envBytes, err := os.ReadFile(markerEnvLog)
+	if err != nil {
+		t.Fatalf("read markerEnvLog: %v", err)
+	}
+	if !strings.Contains(string(envBytes), "CUSTOM_RUNNER_MARKER=custom-runner-active") {
+		t.Fatalf("expected custom runner to forward CUSTOM_RUNNER_MARKER, got:\n%s", string(envBytes))
 	}
 }
 

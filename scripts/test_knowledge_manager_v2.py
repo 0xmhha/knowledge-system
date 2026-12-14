@@ -10,6 +10,7 @@ Exercises real bin/cks and bin/ckg binaries end-to-end:
 - post_commit_hook.sh manager registration path (log-only, no ckg/cks in PATH)
 """
 import ast
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -183,7 +184,72 @@ class KnowledgeManagerV2Tests(unittest.TestCase):
         self.assertIn('calc.go', hook_log.read_text())
 
     def test_v2_refuses_v1_registration_and_foreign_dataset(self):
-        # Register a v1 project and confirm v2-sync / v2-status refuse it.
+        # 1. Explicit --engine v1 is rejected at registration with engine_removed.
+        v1_cli = run_manager(
+            'register', '--engine', 'v1',
+            '--source', str(self.source),
+            '--dataset', str(self.root / 'v1-cli-ds'),
+            '--state-dir', str(self.root / 'v1-cli-state'),
+            '--source-mode', 'committed',
+            '--embedder', 'hash',
+            '--cks-bin', str(CKS_BIN),
+            '--graph-bin', str(CKG_BIN),
+            expect_ok=False,
+        )
+        self.assertEqual(v1_cli.returncode, 2)
+        self.assertEqual(json.loads(v1_cli.stderr)['code'], 'engine_removed')
+
+        # 2. Registering WITHOUT --engine defaults to v2, runs doctor/v2-sync/v2-status/doctor --connect.
+        def_state = self.root / 'default-state'
+        def_ds = self.root / 'default-dataset'
+        def_reg = run_manager(
+            'register',
+            '--source', str(self.source),
+            '--dataset', str(def_ds),
+            '--state-dir', str(def_state),
+            '--source-mode', 'committed',
+            '--embedder', 'hash',
+            '--cks-bin', str(CKS_BIN),
+            '--graph-bin', str(CKG_BIN),
+        )
+        self.assertEqual(def_reg['engine'], 'v2')
+        def_setup = json.loads((def_state / 'setup.json').read_text())
+        self.assertEqual(def_setup['engine'], 'v2')
+        doc_def = run_manager('doctor', '--registration', def_reg['registration_file'])
+        self.assertEqual(doc_def['engine'], 'v2')
+        sync_def = run_manager('v2-sync', '--registration', def_reg['registration_file'])
+        self.assertEqual(sync_def['stage'], 'v2_synced')
+        doc_conn = run_manager('doctor', '--registration', def_reg['registration_file'], '--connect')
+        self.assertEqual(doc_conn['engine'], 'v2')
+        self.assertEqual(doc_conn['connection']['engine'], 'v2')
+
+        # 3. Missing `engine` in legacy setup.json defaults to v2, whereas explicit `engine: v1` is refused by v2-sync / v2-status.
+        spec = importlib.util.spec_from_file_location('km_manager_test_helper', str(MANAGER))
+        km_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(km_mod)
+
+        def resign_setup(state_dir, mutator):
+            setup_path = state_dir / 'setup.json'
+            reg_path = state_dir / 'registration.json'
+            setup_obj = json.loads(setup_path.read_text())
+            mutator(setup_obj)
+            setup_path.unlink()
+            km_mod.write_new(setup_path, setup_obj)
+            envelope = json.loads(reg_path.read_text())
+            payload = envelope['registration']
+            payload['files']['setup.json'] = km_mod.file_hash(setup_path)
+            reg_path.unlink()
+            km_mod.write_new(reg_path, {'registration': payload, 'checksum': km_mod.digest(payload)})
+
+        # 3a. Legacy setup.json lacking `engine` defaults to v2 cleanly.
+        resign_setup(def_state, lambda cfg: cfg.pop('engine', None))
+        doc_legacy = run_manager('doctor', '--registration', def_reg['registration_file'], '--connect')
+        self.assertEqual(doc_legacy['engine'], 'v2')
+        self.assertEqual(doc_legacy['connection']['engine'], 'v2')
+        status_legacy = run_manager('v2-status', '--registration', def_reg['registration_file'])
+        self.assertEqual(status_legacy['engine'], 'v2')
+
+        # 3b. Legacy setup.json explicitly marked `engine: v1` is rejected by v2-sync / v2-status.
         v1_state = self.root / 'v1-state'
         v1_ds = self.root / 'v1-dataset'
         v1_reg = run_manager(
@@ -198,12 +264,13 @@ class KnowledgeManagerV2Tests(unittest.TestCase):
             '--graph-bin', str(CKG_BIN),
             '--vector-bin', str(CKG_BIN),
         )
+        resign_setup(v1_state, lambda cfg: cfg.__setitem__('engine', 'v1'))
         for op in ('v2-sync', 'v2-status'):
             proc = run_manager(op, '--registration', v1_reg['registration_file'], expect_ok=False)
             self.assertEqual(proc.returncode, 2)
             self.assertEqual(json.loads(proc.stderr)['code'], 'v2_engine_required')
 
-        # Foreign dataset owner cannot be adopted by v2 registration.
+        # 4. Foreign dataset owner cannot be adopted by v2 registration.
         foreign_ds = self.root / 'foreign-ds'
         foreign_ds.mkdir()
         (foreign_ds / '.maintenance-project.json').write_text(json.dumps({'schema_version': 1, 'project_id': 'other-owner'}))

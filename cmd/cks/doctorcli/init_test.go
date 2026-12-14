@@ -1,6 +1,8 @@
 package doctorcli
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,5 +153,67 @@ func TestInitV2WritesLoadableEngineConfig(t *testing.T) {
 		Engine: "v2", Embedder: "openai", ModelName: "text-embedding-3-small",
 	}); err == nil {
 		t.Fatal("expected unsupported v2 embedder openai to fail")
+	}
+}
+
+func TestInitDefaultsToV2RejectsV1AndBuildsValidSetupPlan(t *testing.T) {
+	root, _ := doctorRepo(t)
+	other := t.TempDir()
+
+	// 1. Default `--engine` on NewInitCmd() is v2 and omits needing --engine on CLI.
+	cmd := NewInitCmd()
+	if got := cmd.Flag("engine").DefValue; got != setup.EngineV2 {
+		t.Fatalf("NewInitCmd --engine default = %q, want %q", got, setup.EngineV2)
+	}
+	cfgPath := filepath.Join(other, "cli-default", "setup.yaml")
+	dsPath := filepath.Join(other, "ds-cli-default")
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{
+		"--src", root,
+		"--dataset", dsPath,
+		"--config-out", cfgPath,
+		"--embedder", "hash",
+	})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("cks init default execute: %v", err)
+	}
+
+	// Generated config must load strictly as v2 and produce a valid cks setup plan.
+	loaded, err := setup.LoadConfigStrict(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfigStrict(cli default): %v", err)
+	}
+	if loaded.Engine != setup.EngineV2 || !loaded.IsV2() {
+		t.Fatalf("loaded engine = %q (IsV2=%v), want v2", loaded.Engine, loaded.IsV2())
+	}
+	plan, err := setup.BuildPlan(loaded)
+	if err != nil {
+		t.Fatalf("setup.BuildPlan(loaded from cks init): %v", err)
+	}
+	if len(plan.Steps) == 0 {
+		t.Fatal("expected non-empty setup plan from cks init config")
+	}
+
+	// 2. Explicit --engine v1 is rejected with ErrEngineRemoved / engine_removed.
+	v1Cmd := NewInitCmd()
+	v1Cmd.SetArgs([]string{
+		"--engine", "v1",
+		"--src", root,
+		"--dataset", filepath.Join(other, "ds-v1"),
+		"--config-out", filepath.Join(other, "v1-setup.yaml"),
+		"--embedder", "hash",
+	})
+	err = v1Cmd.Execute()
+	if !errors.Is(err, setup.ErrEngineRemoved) {
+		t.Fatalf("--engine v1 error = %v, want ErrEngineRemoved", err)
+	}
+	if !strings.Contains(err.Error(), "engine_removed") {
+		t.Fatalf("--engine v1 error = %q, expected engine_removed code", err.Error())
+	}
+
+	// 3. Removed v1 bgeonnx embedder is rejected cleanly even when engine is omitted.
+	if _, err := Init(root, filepath.Join(other, "ds-bge"), filepath.Join(other, "bge.yaml"), "bgeonnx", "bge-m3"); err == nil || !strings.Contains(err.Error(), "unknown v2 embedder") {
+		t.Fatalf("Init with bgeonnx error = %v, want unknown v2 embedder", err)
 	}
 }

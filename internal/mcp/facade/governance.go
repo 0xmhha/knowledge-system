@@ -156,10 +156,11 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 				if errRes != nil {
 					return errRes, nil
 				}
-				supersedes, errRes := validateTextArg(GovToolRecordDecision, "supersedes_chunk_id", req.GetString("supersedes_chunk_id", ""), false, maxQueryBytes)
-				if errRes != nil {
-					return errRes, nil
+				rawSupersedes := req.GetString("supersedes_chunk_id", "")
+				if len(rawSupersedes) > maxShortArgBytes {
+					return mcp.NewToolResultError(fmt.Sprintf("%s: supersedes_chunk_id exceeds maximum length (%d > %d bytes)", GovToolRecordDecision, len(rawSupersedes), maxShortArgBytes)), nil
 				}
+				supersedes := rawSupersedes
 				sourcePath, errRes := validateTextArg(GovToolRecordDecision, "source_path", req.GetString("source_path", ""), false, maxQueryBytes)
 				if errRes != nil {
 					return errRes, nil

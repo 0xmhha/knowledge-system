@@ -98,9 +98,8 @@ type Options struct {
 
 	// FilelistConfig is an optional build profile (a pack's filelist.yaml).
 	// When set, the plan first writes Out/build-scope.json with
-	// `cks filelist`. The file is recorded with the dataset; `cks build`
-	// resolves its own scope and has no files-from input, so only
-	// BuildOptions.Tags reach it (as --build-tags).
+	// `cks filelist` and passes it to `cks build` via `--scope-file`,
+	// alongside any BuildOptions.Tags (as `--build-tags`).
 	FilelistConfig string
 	// BuildOptions are the options of the build this dataset follows. Only
 	// Tags is supported by the v2 build; the target and binary options were
@@ -290,6 +289,9 @@ func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
 		mode = "ckg"
 	}
 	v2Cmd := []string{cksBin, "build", "--mode=" + mode, "--src", o.Src, "--out", o.Out}
+	if o.FilelistConfig != "" {
+		v2Cmd = append(v2Cmd, "--scope-file", o.ScopePath())
+	}
 	if len(o.BuildOptions.Tags) > 0 {
 		v2Cmd = append(v2Cmd, "--build-tags="+strings.Join(o.BuildOptions.Tags, ","))
 	}
@@ -324,6 +326,13 @@ func buildPlanV2(o Options, checkTarget func() error) (Plan, error) {
 		}
 		if o.MaxGitCommits > 0 {
 			v2Cmd = append(v2Cmd, fmt.Sprintf("--max-git-commits=%d", o.MaxGitCommits))
+		}
+		extraDocs, err := planExtraDocRoots(o)
+		if err != nil {
+			return Plan{}, err
+		}
+		for _, root := range extraDocs {
+			v2Cmd = append(v2Cmd, "--extra-docs", root)
 		}
 	}
 
@@ -379,4 +388,47 @@ func derivedFreshSteps(o Options, cksBin string) []Step {
 			[]string{cksBin, "domain", "glossary-gen", "--project", o.DomainKnowledge, "--out"}, o.GlossaryFile)
 	}
 	return steps
+}
+
+// planExtraDocRoots returns the ordered, deduplicated external document roots
+// to forward to `cks build --extra-docs`. Exported DomainKnowledge corpora are
+// included once retained/exported on disk (or RetainedCorporaPrepared is true).
+func planExtraDocRoots(o Options) ([]string, error) {
+	extra, err := ExtraDocumentRoots(o)
+	if err != nil {
+		return nil, err
+	}
+	var roots []string
+	seen := make(map[string]bool)
+	addRoot := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		key := filepath.Clean(trimmed)
+		if abs, err := filepath.Abs(trimmed); err == nil {
+			key = abs
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		roots = append(roots, trimmed)
+	}
+	if o.DomainKnowledge != "" {
+		domainDir := o.DomainCorpusDir()
+		if o.RetainedCorporaPrepared {
+			addRoot(domainDir)
+		} else if info, statErr := os.Stat(domainDir); statErr == nil && info.IsDir() {
+			addRoot(domainDir)
+		}
+	}
+	addRoot(o.SemanticCorpus)
+	for _, r := range extra {
+		addRoot(r)
+	}
+	if o.FlowCorpus != "" {
+		addRoot(filepath.Dir(o.FlowCorpus))
+	}
+	return roots, nil
 }

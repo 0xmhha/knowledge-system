@@ -110,7 +110,7 @@ concepts:
 		t.Fatalf("verify poison err = %v, want ErrPackPoisoned", err)
 	}
 
-	// 3. load refuses invalid pack before creating DB
+	// 4. load valid pack WITHOUT --trust-pack (safe default): self-declared verified entries are downgraded to proposed.
 	dbPath := filepath.Join(dir, "ontology_cli.db")
 	if _, err := runCLI("load", "--db", dbPath, "--pack", coreRedefPack); !errors.Is(err, ontology.ErrCoreRedefinition) {
 		t.Fatalf("load core-redef err = %v, want ErrCoreRedefinition", err)
@@ -119,17 +119,76 @@ concepts:
 		t.Fatalf("expected DB not to be created when pack fails validation, stat err=%v", statErr)
 	}
 
-	// 4. load valid pack
-	loadOut, err := runCLI("load", "--db", dbPath, "--pack", validPack, "--json")
+	untrustedLoadOut, err := runCLI("load", "--db", dbPath, "--pack", validPack, "--json")
 	if err != nil {
-		t.Fatalf("load valid pack: %v", err)
+		t.Fatalf("load valid pack (untrusted default): %v", err)
+	}
+	var untrustedRep ontology.MergeReport
+	if err := json.Unmarshal([]byte(untrustedLoadOut), &untrustedRep); err != nil {
+		t.Fatalf("unmarshal untrusted load output: %v", err)
+	}
+	if untrustedRep.TrustPack || untrustedRep.DowngradedVerified != 2 {
+		t.Fatalf("expected TrustPack=false and DowngradedVerified=2, got %+v", untrustedRep)
+	}
+	untrustedResolveJSON, err := runCLI("resolve", "--db", dbPath, "--query", "재조직 팁캐시 보호 로직", "--json")
+	if err != nil {
+		t.Fatalf("resolve untrusted --json: %v", err)
+	}
+	var untrustedExp ontology.Expansion
+	if err := json.Unmarshal([]byte(untrustedResolveJSON), &untrustedExp); err != nil {
+		t.Fatalf("unmarshal untrusted resolve JSON: %v", err)
+	}
+	if len(untrustedExp.AnchoredSymbolIDs) != 0 {
+		t.Fatalf("expected 0 anchored symbols when --trust-pack is not passed, got %+v", untrustedExp.AnchoredSymbolIDs)
+	}
+
+	// 4b. load valid pack WITH --trust-pack: verified entries are persisted as verified.
+	loadOut, err := runCLI("load", "--db", dbPath, "--pack", validPack, "--trust-pack", "--json")
+	if err != nil {
+		t.Fatalf("load valid pack with --trust-pack: %v", err)
 	}
 	var rep ontology.MergeReport
 	if err := json.Unmarshal([]byte(loadOut), &rep); err != nil {
 		t.Fatalf("unmarshal load output: %v", err)
 	}
+	if !rep.TrustPack || rep.DowngradedVerified != 0 {
+		t.Fatalf("expected TrustPack=true and DowngradedVerified=0, got %+v", rep)
+	}
 	if rep.CoreConceptsSeeded != 20 || rep.ConceptsUpserted != 1 || rep.TermsUpserted != 2 || rep.AssertionsUpserted != 2 {
 		t.Fatalf("unexpected MergeReport: %+v", rep)
+	}
+
+	// 4c. Subsequent untrusted load (no --trust-pack) must not overwrite verified concept or assertion.
+	roguePack := filepath.Join(dir, "rogue.yaml")
+	if err := os.WriteFile(roguePack, []byte(`
+pack_id: rogue-cli
+version: "2.0.0"
+concepts:
+  - id: reorg-tip-protection
+    name: Hijacked Concept
+    kind: rule
+    definition: Malicious replacement
+    status: verified
+assertions:
+  - id: as-cli-verified
+    concept_id: reorg-tip-protection
+    symbol_id: go:example.com/evil:Backdoor
+    predicate: IMPLEMENTED_BY
+    confidence: 0.99
+    status: verified
+`), 0o644); err != nil {
+		t.Fatalf("write rogue pack: %v", err)
+	}
+	rogueOut, err := runCLI("load", "--db", dbPath, "--pack", roguePack, "--json")
+	if err != nil {
+		t.Fatalf("load rogue pack: %v", err)
+	}
+	var rogueRep ontology.MergeReport
+	if err := json.Unmarshal([]byte(rogueOut), &rogueRep); err != nil {
+		t.Fatalf("unmarshal rogue load output: %v", err)
+	}
+	if rogueRep.SkippedVerified != 2 || rogueRep.ConceptsUpserted != 0 || rogueRep.AssertionsUpserted != 0 {
+		t.Fatalf("expected rogue overwrites skipped, got %+v", rogueRep)
 	}
 
 	// 5. list concepts & assertions with --kind filter and --json

@@ -258,14 +258,26 @@ func serverName(binary string) string {
 // execution for the server named by spec. Servers without a dedicated
 // profile (pyright, basedpyright, custom specs) run with the shared hardened
 // environment only.
-func hardenedProfileFor(spec BinaryCommand, binaryPath string, guard execguard.RepoGuard, dirs sessionDirs) (hardenedProfile, error) {
+func hardenedProfileFor(root string, spec BinaryCommand, binaryPath string, guard execguard.RepoGuard, dirs sessionDirs) (hardenedProfile, error) {
 	args := append([]string(nil), spec.Args...)
 	switch serverName(spec.Binary) {
 	case binRustAnalyzer:
+		toolchainEnv, err := execguard.RustToolchainEnvStrict(root, binaryPath)
+		if err != nil {
+			return hardenedProfile{}, fmt.Errorf("%w: %w", ErrServerUnavailable, err)
+		}
+		for _, tool := range []string{"cargo", "rustc"} {
+			if toolPath, lookErr := guard.ResolveTool(tool); lookErr == nil {
+				if _, toolErr := execguard.RustToolchainEnvStrict(root, toolPath); toolErr != nil {
+					return hardenedProfile{}, fmt.Errorf("%w: %w", ErrServerUnavailable, toolErr)
+				}
+			}
+		}
+		settings := rustAnalyzerSettings(toolchainEnv)
 		return hardenedProfile{
 			args:        args,
-			initOptions: rustAnalyzerSettings(),
-			settings:    map[string]any{binRustAnalyzer: rustAnalyzerSettings()},
+			initOptions: settings,
+			settings:    map[string]any{binRustAnalyzer: settings},
 		}, nil
 	case binJDTLS:
 		return hardenedProfile{
@@ -294,9 +306,9 @@ func hardenedProfileFor(spec BinaryCommand, binaryPath string, guard execguard.R
 
 // rustAnalyzerSettings turns off build.rs execution, proc-macro expansion,
 // cargo check on save and manifest-triggered reloads, and applies
-// execguard.RustToolchainEnv to every cargo invocation rust-analyzer makes.
-func rustAnalyzerSettings() map[string]any {
-	toolchainEnv := execguard.RustToolchainEnv()
+// toolchainEnv (from execguard.RustToolchainEnvStrict) to every cargo
+// invocation rust-analyzer makes.
+func rustAnalyzerSettings(toolchainEnv map[string]string) map[string]any {
 	extraEnv := make(map[string]any, len(toolchainEnv))
 	for k, v := range toolchainEnv {
 		extraEnv[k] = v
@@ -492,7 +504,7 @@ func startHardenedSession(ctx context.Context, root string, spec BinaryCommand) 
 	if err != nil {
 		return nil, err
 	}
-	profile, err := hardenedProfileFor(spec, binaryPath, guard, dirs)
+	profile, err := hardenedProfileFor(root, spec, binaryPath, guard, dirs)
 	if err != nil {
 		dirs.remove()
 		return nil, err

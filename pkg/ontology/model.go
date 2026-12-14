@@ -163,14 +163,27 @@ type Assertion struct {
 	ReviewedBy  string   `yaml:"reviewed_by,omitempty" json:"reviewed_by,omitempty"`
 }
 
-// MergeReport summarizes the records seeded and upserted by MergePack.
+// PackLoadOptions configures trust boundaries when merging a domain ontology pack
+// into an spi.OntologyStore. The zero value is safe by default (TrustPack: false),
+// downgrading self-declared status: verified entries to proposed and protecting
+// pre-existing verified entries from overwrite.
+type PackLoadOptions struct {
+	TrustPack bool `json:"trust_pack"`
+}
+
+// MergeReport summarizes the records seeded and upserted by MergePack and
+// MergePackWithOptions.
 type MergeReport struct {
-	PackID               string `json:"pack_id"`
-	Version              string `json:"version"`
-	CoreConceptsSeeded   int    `json:"core_concepts_seeded"`
-	ConceptsUpserted     int    `json:"concepts_upserted"`
-	TermsUpserted        int    `json:"terms_upserted"`
-	RequirementsUpserted int    `json:"requirements_upserted"`
-	EvidenceUpserted     int    `json:"evidence_upserted"`
-	AssertionsUpserted   int    `json:"assertions_upserted"`
+	PackID               string   `json:"pack_id"`
+	Version              string   `json:"version"`
+	CoreConceptsSeeded   int      `json:"core_concepts_seeded"`
+	ConceptsUpserted     int      `json:"concepts_upserted"`
+	TermsUpserted        int      `json:"terms_upserted"`
+	RequirementsUpserted int      `json:"requirements_upserted"`
+	EvidenceUpserted     int      `json:"evidence_upserted"`
+	AssertionsUpserted   int      `json:"assertions_upserted"`
+	TrustPack            bool     `json:"trust_pack,omitempty"`
+	DowngradedVerified   int      `json:"downgraded_verified,omitempty"`
+	SkippedVerified      int      `json:"skipped_verified,omitempty"`
+	Warnings             []string `json:"warnings,omitempty"`
 }

@@ -111,10 +111,23 @@ const HINTS: Record<ViewMode, string> = {
   matrix: '셀(i,j) = i위·j위 히트 간 코사인 유사도 — 진하면 중복, 옅으면 다양',
 };
 
-// dangerouslySetInnerHTML / 인라인 style 문자열에서 쓰는 dot 스타일
-// (CSS 모듈 해시 클래스는 innerHTML 에 매핑되지 않으므로 인라인).
-const DOT_STYLE =
-  'display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:middle;';
+const SAFE_COLOR_RE =
+  /^(?:#[0-9a-fA-F]{3,8}|hsl\(\s*\d+(?:\.\d+)?\s+\d+(?:\.\d+)?%\s+\d+(?:\.\d+)?%\s*\))$/;
+
+function safeCssColor(color: string, fallback = '#80868b'): string {
+  return SAFE_COLOR_RE.test(color) ? color : fallback;
+}
+
+function createTipElement<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  text?: string,
+  color?: string,
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  if (text !== undefined) el.textContent = text;
+  if (color !== undefined) el.style.color = color;
+  return el;
+}
 
 function colorOf(v: string | number): string {
   const key = String(v ?? '');
@@ -126,7 +139,7 @@ function colorOf(v: string | number): string {
 
 // cluster 색: 황금각 HSL — 인접 id 가 시각적으로 확실히 다른 색이 되도록.
 function clusterColor(id: number | null): string {
-  if (id == null || id < 0) return '#80868b';
+  if (typeof id !== 'number' || !Number.isFinite(id) || id < 0) return '#80868b';
   return `hsl(${(id * 137.508) % 360} 62% 42%)`;
 }
 
@@ -618,9 +631,14 @@ export default function Atlas() {
           const h = st.QRES.hits[g.idx];
           st.selChunk = h.chunk_id;
           tip.style.display = 'block'; tip.style.left = (mx + 14) + 'px'; tip.style.top = (my + 10) + 'px';
-          tip.innerHTML = `<b>#${g.idx + 1} ${h.symbol || h.citation.file.split('/').pop()}</b> ` +
-            `<span style="color:var(--hl)">${h.score.normalized.toFixed(3)}</span><br>` +
-            `${h.citation.file}:${h.citation.start_line}-${h.citation.end_line}`;
+          const title = h.symbol || h.citation.file.split('/').pop() || '';
+          tip.replaceChildren(
+            createTipElement('b', `#${g.idx + 1} ${title}`),
+            ' ',
+            createTipElement('span', h.score.normalized.toFixed(3), 'var(--hl)'),
+            document.createElement('br'),
+            `${h.citation.file}:${h.citation.start_line}-${h.citation.end_line}`,
+          );
         } else { st.selChunk = null; tip.style.display = 'none'; }
         draw(); return;
       }
@@ -632,8 +650,15 @@ export default function Atlas() {
             const v = st.QRES.sim[i] ? st.QRES.sim[i][j] : null;
             const a = st.QRES.hits[i], b = st.QRES.hits[j];
             tip.style.display = 'block'; tip.style.left = (mx + 14) + 'px'; tip.style.top = (my + 10) + 'px';
-            tip.innerHTML = `<b>#${i + 1} × #${j + 1}</b> = <b style="color:var(--hl)">${v == null ? '-' : v.toFixed(3)}</b><br>` +
-              `${a.symbol || a.citation.file.split('/').pop()} ↔ ${b.symbol || b.citation.file.split('/').pop()}`;
+            const labelA = a.symbol || a.citation.file.split('/').pop() || '';
+            const labelB = b.symbol || b.citation.file.split('/').pop() || '';
+            tip.replaceChildren(
+              createTipElement('b', `#${i + 1} × #${j + 1}`),
+              ' = ',
+              createTipElement('b', v == null ? '-' : v.toFixed(3), 'var(--hl)'),
+              document.createElement('br'),
+              `${labelA} ↔ ${labelB}`,
+            );
             return;
           }
         }
@@ -645,11 +670,26 @@ export default function Atlas() {
       if (best >= 0) {
         const m = st.META[best];
         tip.style.display = 'block'; tip.style.left = (mx + 14) + 'px'; tip.style.top = (my + 10) + 'px';
-        const cl = (m[8] != null && m[8] >= 0)
-          ? `<br><span style="${DOT_STYLE}background:${clusterColor(m[8])}"></span><span style="color:var(--sub)">군집: ${st.CLUSTER_LABELS[m[8]] || ('c' + m[8])}</span>`
-          : '';
-        tip.innerHTML = `<b>${m[1]}</b> <span style="color:var(--sub)">${m[5]}</span><br>${m[2]}:${m[6]}<br>` +
-          `<span style="color:var(--sub)">${m[3] || '-'} · ${m[4]}${m[7] === 1 ? ' · test' : ''}</span>${cl}`;
+        const nodes: (Node | string)[] = [
+          createTipElement('b', String(m[1] ?? '')),
+          ' ',
+          createTipElement('span', String(m[5] ?? ''), 'var(--sub)'),
+          document.createElement('br'),
+          `${m[2] ?? ''}:${m[6] ?? ''}`,
+          document.createElement('br'),
+          createTipElement('span', `${m[3] || '-'} · ${m[4] ?? ''}${m[7] === 1 ? ' · test' : ''}`, 'var(--sub)'),
+        ];
+        if (m[8] != null && m[8] >= 0) {
+          const dot = document.createElement('span');
+          dot.className = styles.dot;
+          dot.style.backgroundColor = safeCssColor(clusterColor(m[8]));
+          nodes.push(
+            document.createElement('br'),
+            dot,
+            createTipElement('span', `군집: ${st.CLUSTER_LABELS[m[8]] || ('c' + m[8])}`, 'var(--sub)'),
+          );
+        }
+        tip.replaceChildren(...nodes);
       } else tip.style.display = 'none';
       draw();
     };

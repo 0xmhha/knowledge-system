@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -239,6 +240,41 @@ func TestExtractor_TSCExecguardIsolation(t *testing.T) {
 		if line == "HOME="+realHome {
 			t.Fatalf("real HOME leaked despite IsolatedHome=true:\n%s", envText)
 		}
+	}
+}
+
+func TestExtractor_WithCustomRunner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script shim")
+	}
+	root := t.TempDir()
+	binDir := t.TempDir()
+	envLog := filepath.Join(t.TempDir(), "tsc-env.log")
+	writeTestFile(t, filepath.Join(root, "package.json"), `{"name":"custom-runner"}`)
+	writeTestFile(t, filepath.Join(root, "src/index.ts"), "export const ok = true;\n")
+	if err := os.WriteFile(filepath.Join(binDir, "tsc"), []byte("#!/bin/sh\nenv >> '"+envLog+"'\necho 'Version 5.99.0-custom'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUSTOM_TSC_MARKER", "active")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	customRunner := &execguard.Runner{
+		AllowedEnvKeys: append(execguard.DefaultAllowedEnvKeys(), "CUSTOM_TSC_MARKER"),
+	}
+	scope, err := NewExtractor().WithRunner(customRunner).Extract(context.Background(), root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract with custom runner: %v", err)
+	}
+	sum := sha256.Sum256([]byte("Version 5.99.0-custom"))
+	if scope.ToolchainHash != hex.EncodeToString(sum[:]) {
+		t.Fatalf("ToolchainHash = %q, want hash of custom tsc version", scope.ToolchainHash)
+	}
+	envBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(envBytes), "CUSTOM_TSC_MARKER=active") {
+		t.Fatalf("expected custom runner to forward CUSTOM_TSC_MARKER, got:\n%s", string(envBytes))
 	}
 }
 

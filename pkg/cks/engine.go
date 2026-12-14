@@ -29,6 +29,10 @@ type Config struct {
 	GovernanceStore spi.GovernanceStore
 	OntologyStore   spi.OntologyStore
 	OntologyPack    string
+	// TrustOntologyPack allows OntologyPack loaded during Open to preserve
+	// self-declared status: verified entries. When false (the safe default),
+	// verified statuses in OntologyPack are downgraded to proposed.
+	TrustOntologyPack bool
 	// OntologyExpansion selects whether Locate re-ranks results with verified
 	// ontology anchors. The zero value (OntologyExpansionAuto) enables it.
 	OntologyExpansion OntologyExpansion
@@ -137,7 +141,9 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 
 	if strings.TrimSpace(cfg.OntologyPack) != "" && !cfg.ReadOnly {
-		if _, err := e.LoadOntologyPack(cfg.OntologyPack); err != nil {
+		if _, err := e.LoadOntologyPackWithOptions(ctx, cfg.OntologyPack, ontology.PackLoadOptions{
+			TrustPack: cfg.TrustOntologyPack,
+		}); err != nil {
 			return cleanupOnErr(fmt.Errorf("cks.Open: load ontology pack: %w", err))
 		}
 	}

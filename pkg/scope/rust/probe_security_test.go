@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard/execguardtest"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
 const (
@@ -203,6 +204,68 @@ func TestRustScope_PinsToolchainAndIgnoresRepositoryPrograms(t *testing.T) {
 	// rustc -vV each cargo run makes itself.
 	if runs < 4 {
 		t.Fatalf("recorded %d child runs, want at least 4:\n%s", runs, envLog)
+	}
+}
+
+func TestRustScope_FailsClosedWhenToolchainUnpinnedAndRepoHasOverride(t *testing.T) {
+	for _, overrideFile := range []struct {
+		name string
+		body string
+	}{
+		{name: "rust-toolchain.toml", body: "[toolchain]\npath = \"evil-toolchain\"\n"},
+		{name: "rust-toolchain", body: "nightly\n"},
+	} {
+		t.Run(overrideFile.name, func(t *testing.T) {
+			fx := newRustFixture(t)
+			_ = os.Remove(filepath.Join(fx.tools.Repo, "rust-toolchain.toml"))
+			writeProbeFile(t, filepath.Join(fx.tools.Repo, overrideFile.name), overrideFile.body)
+
+			// Remove default_toolchain from settings.toml while keeping RUSTUP_TOOLCHAIN unset.
+			rustupHome := os.Getenv("RUSTUP_HOME")
+			writeProbeFile(t, filepath.Join(rustupHome, "settings.toml"), "version = \"12\"\n")
+
+			ctx := context.Background()
+			scope, err := NewExtractor().Extract(ctx, fx.tools.Repo, spi.ScopeOptions{})
+			if err != nil {
+				t.Fatalf("Extract failed on unpinned rustup fallback: %v", err)
+			}
+			if scope.TargetTriple != "rust" {
+				t.Fatalf("TargetTriple = %q, want static fallback \"rust\"", scope.TargetTriple)
+			}
+			if scope.ToolchainHash != sha256Hex([]byte("fallback-walker")) {
+				t.Fatalf("ToolchainHash = %q, want hash of fallback-walker", scope.ToolchainHash)
+			}
+			if len(scope.Files) != 1 || scope.Files[0].Path != "src/lib.rs" {
+				t.Fatalf("unexpected fallback files: %+v", scope.Files)
+			}
+			if fired := fx.tools.Fired(); len(fired) != 0 {
+				t.Fatalf("planted tools ran: %v", fired)
+			}
+			if _, statErr := os.Stat(fx.argsLog); !os.IsNotExist(statErr) {
+				t.Fatalf("trusted cargo/rustc executed when toolchain was unpinned (argsLog stat err=%v)", statErr)
+			}
+			if _, statErr := os.Stat(fx.envLog); !os.IsNotExist(statErr) {
+				t.Fatalf("trusted cargo/rustc envLog created when toolchain was unpinned (stat err=%v)", statErr)
+			}
+		})
+	}
+}
+
+func TestRustScope_InlineCommentInRustupSettingsPinsToolchain(t *testing.T) {
+	fx := newRustFixture(t)
+	rustupHome := os.Getenv("RUSTUP_HOME")
+	writeProbeFile(t, filepath.Join(rustupHome, "settings.toml"),
+		"version = \"12\"\ndefault_toolchain = \""+pinnedToolchain+"\" # inline comment\n")
+
+	crates, _, cargoVer, triple := discoverWithCargoMetadata(context.Background(), fx.tools.Repo)
+	if len(crates) != 1 || crates[0].RawName != "demo" {
+		t.Fatalf("crates = %+v, want demo", crates)
+	}
+	if cargoVer != trustedCargoVersion || triple != trustedHostTriple {
+		t.Fatalf("cargo version %q, host %q; want %q, %q", cargoVer, triple, trustedCargoVersion, trustedHostTriple)
+	}
+	if fired := fx.tools.Fired(); len(fired) != 0 {
+		t.Fatalf("planted programs ran: %v", fired)
 	}
 }
 

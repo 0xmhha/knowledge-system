@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/0xmhha/knowledge-system/internal/setup"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 )
@@ -58,11 +59,11 @@ func NewInitCmd() *cobra.Command {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
 		},
 	}
-	cmd.Flags().StringVar(&engine, "engine", "", "dataset engine: v1 (default) | v2 (unified graph_v2.db)")
+	cmd.Flags().StringVar(&engine, "engine", "v2", "dataset engine: v2 (unified graph_v2.db, default)")
 	cmd.Flags().StringVar(&src, "src", "", "Git source repository")
 	cmd.Flags().StringVar(&dataset, "dataset", "", "dataset root outside the source tree")
 	cmd.Flags().StringVar(&configPath, "config-out", "", "new setup YAML path; existing files are never overwritten")
-	cmd.Flags().StringVar(&embedder, "embedder", "", "embedding backend: ollama, bgeonnx, hash (v2), or mock (test only)")
+	cmd.Flags().StringVar(&embedder, "embedder", "", "embedding backend: ollama, hash, or mock (test only)")
 	cmd.Flags().StringVar(&model, "model-name", "", "embedding model name (required for real backends)")
 	cmd.Flags().IntVar(&embedDim, "embed-dim", 0, "optional embedding vector dimension (e.g. 512 for qwen3-embedding:4b MRL)")
 	cmd.Flags().StringVar(&projectID, "project-id", "", "stable project ID; generated once when omitted")
@@ -94,29 +95,20 @@ func InitWithProjectID(src, dataset, configPath, embedder, model, projectID stri
 	})
 }
 
-// InitWithOptions writes a setup YAML config supporting both v1 (default) and
-// unified CKS v2 (`--engine v2`) datasets.
+// InitWithOptions writes a setup YAML config defaulting to unified CKS v2 (`v2`).
+// Explicit `v1` requests are rejected cleanly with setup.ErrEngineRemoved.
 func InitWithOptions(opts InitOptions) (InitResult, error) {
-	eng := strings.ToLower(strings.TrimSpace(opts.Engine))
-	if eng != "" && eng != "v1" && eng != "v2" {
-		return InitResult{}, fmt.Errorf("init: invalid engine %q (supported: v1, v2)", opts.Engine)
+	eng, err := setup.NormalizeEngine(opts.Engine)
+	if err != nil {
+		return InitResult{}, fmt.Errorf("init: %w", err)
 	}
 	embedder := opts.Embedder
 	model := opts.ModelName
-	if eng == "v2" {
-		if embedder != "ollama" && embedder != "hash" && embedder != "mock" {
-			return InitResult{}, fmt.Errorf("init: unknown v2 embedder %q (supported: ollama, hash, mock)", embedder)
-		}
-		if embedder == "ollama" && model == "" {
-			return InitResult{}, fmt.Errorf("init: --model-name is required for %s", embedder)
-		}
-	} else {
-		if embedder != "ollama" && embedder != "bgeonnx" && embedder != "mock" {
-			return InitResult{}, fmt.Errorf("init: unknown embedder %q", embedder)
-		}
-		if embedder != "mock" && model == "" {
-			return InitResult{}, fmt.Errorf("init: --model-name is required for %s", embedder)
-		}
+	if embedder != "ollama" && embedder != "hash" && embedder != "mock" {
+		return InitResult{}, fmt.Errorf("init: unknown v2 embedder %q (supported: ollama, hash, mock)", embedder)
+	}
+	if embedder == "ollama" && model == "" {
+		return InitResult{}, fmt.Errorf("init: --model-name is required for %s", embedder)
 	}
 	if opts.EmbedDim < 0 {
 		return InitResult{}, fmt.Errorf("init: --embed-dim must be nonnegative")

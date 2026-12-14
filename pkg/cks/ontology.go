@@ -59,8 +59,23 @@ func (e *Engine) OntologyStore() spi.OntologyStore {
 
 // LoadOntologyPack validates, merges, and invalidates the cached ontology
 // resolver and domain-data probe from a YAML domain pack file. It fails closed
-// on Core 20 redefinitions or CISO sanitizer findings.
+// on Core 20 redefinitions or CISO sanitizer findings, and defaults to
+// PackLoadOptions{TrustPack: false} (downgrading self-declared verified entries
+// to proposed and protecting existing verified ontology). Use
+// LoadOntologyPackWithOptions with TrustPack: true for explicitly trusted packs.
 func (e *Engine) LoadOntologyPack(path string) (ontology.MergeReport, error) {
+	return e.LoadOntologyPackWithOptions(context.Background(), path, ontology.PackLoadOptions{})
+}
+
+// LoadOntologyPackWithOptions validates and merges a YAML domain ontology pack
+// file using explicit trust options, then invalidates the cached ontology
+// resolver and domain-data probe.
+func (e *Engine) LoadOntologyPackWithOptions(ctx context.Context, path string, opts ontology.PackLoadOptions) (ontology.MergeReport, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ontology.MergeReport{}, err
+		}
+	}
 	if e == nil {
 		return ontology.MergeReport{}, errors.New("cks.LoadOntologyPack: nil Engine")
 	}
@@ -70,11 +85,7 @@ func (e *Engine) LoadOntologyPack(path string) (ontology.MergeReport, error) {
 	if e.ontologyStore == nil {
 		return ontology.MergeReport{}, errors.New("cks.LoadOntologyPack: ontology store not configured")
 	}
-	pack, err := ontology.LoadPackFile(path)
-	if err != nil {
-		return ontology.MergeReport{}, err
-	}
-	rep, err := ontology.MergePack(e.ontologyStore, pack)
+	rep, err := ontology.LoadPackFileWithOptions(ctx, e.ontologyStore, path, opts)
 	if err != nil {
 		return ontology.MergeReport{}, err
 	}

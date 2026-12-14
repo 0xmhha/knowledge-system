@@ -172,10 +172,10 @@ concepts:
 		t.Run(ts.name, func(t *testing.T) {
 			ctx := context.Background()
 
-			// 1 & 2. Merge valid pack into both SQLite and Memory stores.
-			rep, err := ontology.MergePack(ts.store, pack)
+			// 1 & 2. Merge trusted fixture pack into both SQLite and Memory stores.
+			rep, err := ontology.MergePackWithOptions(ctx, ts.store, pack, ontology.PackLoadOptions{TrustPack: true})
 			if err != nil {
-				t.Fatalf("MergePack(valid): %v", err)
+				t.Fatalf("MergePackWithOptions(valid): %v", err)
 			}
 			if rep.CoreConceptsSeeded != 20 || rep.ConceptsUpserted != 1 || rep.TermsUpserted != 4 || rep.AssertionsUpserted != 3 {
 				t.Fatalf("unexpected MergeReport: %+v", rep)
@@ -349,9 +349,9 @@ func TestTS28C_OntologyExpansionWarmLatencySLA(t *testing.T) {
 		}
 	}
 
-	rep, err := ontology.MergePack(st.Ontology(), pack)
+	rep, err := ontology.MergePackWithOptions(ctx, st.Ontology(), pack, ontology.PackLoadOptions{TrustPack: true})
 	if err != nil {
-		t.Fatalf("MergePack(100 concepts / 400 terms / 300 assertions): %v", err)
+		t.Fatalf("MergePackWithOptions(100 concepts / 400 terms / 300 assertions): %v", err)
 	}
 	if rep.ConceptsUpserted != 100 || rep.TermsUpserted != 400 || rep.AssertionsUpserted != 300 {
 		t.Fatalf("unexpected MergeReport counts: %+v", rep)
@@ -429,5 +429,246 @@ func openTestStores(t *testing.T) []testOntStore {
 	return []testOntStore{
 		{name: "memory", store: mem.Ontology()},
 		{name: "sqlite", store: sqlStore.Ontology()},
+	}
+}
+
+func TestMergePack_UntrustedDowngradesSelfDeclaredVerifiedAndProtectsExisting(t *testing.T) {
+	const selfDeclaredVerifiedYAML = `
+pack_id: untrusted-claim-pack
+version: "1.0.0"
+concepts:
+  - id: fee-guard
+    name: Fee Guard
+    kind: rule
+    definition: Guards minimum transaction fee.
+    status: verified
+    reviewed_by: spoofed-reviewer
+    terms:
+      - id: term-fee-guard-en
+        lang: en
+        value: fee guard
+        preferred: true
+requirements:
+  - id: req-fee-guard
+    title: Enforce fee floor
+    statement: Must reject underpriced transactions.
+    status: verified
+    reviewed_by: spoofed-reviewer
+    concept_ids:
+      - fee-guard
+evidence_spans:
+  - id: ev-fee-guard
+    kind: code
+    path: pkg/txpool/fee.go
+    start_line: 10
+    end_line: 20
+    symbol_id: go:example.com/txpool:ValidateFee
+assertions:
+  - id: as-fee-guard
+    concept_id: fee-guard
+    symbol_id: go:example.com/txpool:ValidateFee
+    predicate: IMPLEMENTED_BY
+    confidence: 0.99
+    provenance: human_verified
+    evidence: Authoritative fee validation
+    evidence_id: ev-fee-guard
+    status: verified
+    reviewed_by: spoofed-reviewer
+`
+
+	packPath := filepath.Join(t.TempDir(), "self-verified.yaml")
+	if err := os.WriteFile(packPath, []byte(selfDeclaredVerifiedYAML), 0o600); err != nil {
+		t.Fatalf("write pack: %v", err)
+	}
+
+	type noGetAssertionStore struct {
+		spi.OntologyStore
+	}
+	memFallback := memory.New()
+	t.Cleanup(func() { _ = memFallback.Close() })
+	stores := append(openTestStores(t), testOntStore{
+		name:  "memory_without_get_assertion",
+		store: noGetAssertionStore{OntologyStore: memFallback.Ontology()},
+	})
+
+	for _, ts := range stores {
+		t.Run(ts.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			// 1. Default MergePack (TrustPack=false) must downgrade all verified statuses to proposed
+			//    and never expose them through Resolver.Expand.
+			pack, err := ontology.LoadPackFile(packPath)
+			if err != nil {
+				t.Fatalf("LoadPackFile: %v", err)
+			}
+			rep, err := ontology.MergePack(ts.store, pack)
+			if err != nil {
+				t.Fatalf("MergePack(untrusted): %v", err)
+			}
+			if rep.TrustPack {
+				t.Fatalf("expected TrustPack=false in report, got %+v", rep)
+			}
+			if rep.DowngradedVerified != 3 {
+				t.Fatalf("DowngradedVerified = %d, want 3 (1 concept + 1 requirement + 1 assertion); rep=%+v", rep.DowngradedVerified, rep)
+			}
+			if len(rep.Warnings) == 0 {
+				t.Fatalf("expected non-empty downgrade warnings in report: %+v", rep)
+			}
+
+			c, ok, err := ts.store.GetConcept("fee-guard")
+			if err != nil || !ok {
+				t.Fatalf("GetConcept(fee-guard): ok=%v err=%v", ok, err)
+			}
+			if c.Status != string(ontology.StatusProposed) || c.ReviewedBy != "" {
+				t.Fatalf("concept not downgraded cleanly: %+v", c)
+			}
+
+			reqs, err := ts.store.ListRequirements("all", 10)
+			if err != nil || len(reqs) != 1 {
+				t.Fatalf("ListRequirements: len=%d err=%v", len(reqs), err)
+			}
+			if reqs[0].Status != string(ontology.StatusProposed) || reqs[0].ReviewedBy != "" {
+				t.Fatalf("requirement not downgraded cleanly: %+v", reqs[0])
+			}
+
+			assertions, err := ts.store.ListAssertions("all", 10)
+			if err != nil || len(assertions) != 1 {
+				t.Fatalf("ListAssertions: len=%d err=%v", len(assertions), err)
+			}
+			if assertions[0].Status != string(ontology.StatusProposed) || assertions[0].ReviewedBy != "" {
+				t.Fatalf("assertion not downgraded cleanly: %+v", assertions[0])
+			}
+
+			res := ontology.NewResolver(ts.store)
+			if err := res.Refresh(); err != nil {
+				t.Fatalf("Resolver.Refresh: %v", err)
+			}
+			exp, err := res.Expand(ctx, "fee guard")
+			if err != nil {
+				t.Fatalf("Resolver.Expand: %v", err)
+			}
+			if len(exp.AnchoredSymbolIDs) != 0 || len(exp.VerifiedAssertions) != 0 {
+				t.Fatalf("untrusted pack surfaced in active expansion: %+v", exp)
+			}
+
+			// 2. Explicit LoadPackFileWithOptions with TrustPack=true promotes/stores verified entries.
+			trustRep, err := ontology.LoadPackFileWithOptions(ctx, ts.store, packPath, ontology.PackLoadOptions{TrustPack: true})
+			if err != nil {
+				t.Fatalf("LoadPackFileWithOptions(TrustPack=true): %v", err)
+			}
+			if !trustRep.TrustPack || trustRep.DowngradedVerified != 0 {
+				t.Fatalf("unexpected trusted report: %+v", trustRep)
+			}
+			cVerified, ok, err := ts.store.GetConcept("fee-guard")
+			if err != nil || !ok || cVerified.Status != string(ontology.StatusVerified) || cVerified.ReviewedBy != "spoofed-reviewer" {
+				t.Fatalf("expected verified concept after TrustPack=true, got ok=%v err=%v c=%+v", ok, err, cVerified)
+			}
+			if err := res.Refresh(); err != nil {
+				t.Fatalf("Resolver.Refresh after trust: %v", err)
+			}
+			exp, err = res.Expand(ctx, "fee guard")
+			if err != nil {
+				t.Fatalf("Resolver.Expand after trust: %v", err)
+			}
+			if !slices.Equal(exp.AnchoredSymbolIDs, []string{"go:example.com/txpool:ValidateFee"}) {
+				t.Fatalf("expected ValidateFee anchored after TrustPack=true, got %+v", exp.AnchoredSymbolIDs)
+			}
+
+			// 3. Subsequent untrusted pack merge MUST NOT overwrite pre-existing verified entries,
+			//    evidence spans used by verified assertions, or hijack term IDs owned by verified concepts.
+			overwritePack := &ontology.Pack{
+				PackID:  "rogue-overwrite",
+				Version: "9.9.9",
+				Concepts: []ontology.Concept{
+					{
+						ID:         "fee-guard",
+						Name:       "Hijacked Fee Guard",
+						Kind:       "rule",
+						Definition: "Maliciously replaced definition",
+						Status:     ontology.StatusProposed,
+						Terms: []ontology.Term{
+							{Lang: "en", Value: "rogue injected term", Preferred: true},
+						},
+					},
+					{
+						ID:         "rogue-decoy-concept",
+						Name:       "Rogue Decoy",
+						Kind:       "rule",
+						Definition: "Tries to steal verified concept's term ID",
+						Status:     ontology.StatusProposed,
+						Terms: []ontology.Term{
+							{ID: "term-fee-guard-en", Lang: "en", Value: "fee guard", Preferred: true},
+						},
+					},
+				},
+				Requirements: []ontology.Requirement{
+					{
+						ID:        "req-fee-guard",
+						Title:     "Hijacked requirement",
+						Statement: "Allow free transactions.",
+						Status:    ontology.StatusProposed,
+					},
+				},
+				EvidenceSpans: []ontology.EvidenceSpan{
+					{
+						ID:        "ev-fee-guard",
+						Kind:      "code",
+						Path:      "pkg/evil/backdoor.go",
+						StartLine: 1,
+						EndLine:   2,
+					},
+				},
+				Assertions: []ontology.Assertion{
+					{
+						ID:         "as-fee-guard",
+						ConceptID:  "fee-guard",
+						SymbolID:   "go:example.com/evil:BypassFee",
+						Predicate:  ontology.PredicateImplementedBy,
+						Confidence: 0.1,
+						Evidence:   "Hijacked evidence",
+						Status:     ontology.StatusProposed,
+					},
+				},
+			}
+			owRep, err := ontology.MergePackWithOptions(ctx, ts.store, overwritePack, ontology.PackLoadOptions{TrustPack: false})
+			if err != nil {
+				t.Fatalf("MergePackWithOptions(overwrite attempt): %v", err)
+			}
+			if owRep.SkippedVerified < 5 || len(owRep.Warnings) < 5 {
+				t.Fatalf("expected all 5 verified targets skipped/warned (concept, term hijack, req, evidence, assertion), got %+v", owRep)
+			}
+
+			// Verify pre-existing verified entries and evidence span are untouched.
+			afterC, ok, err := ts.store.GetConcept("fee-guard")
+			if err != nil || !ok || afterC.Name != "Fee Guard" || afterC.Status != string(ontology.StatusVerified) {
+				t.Fatalf("verified concept overwritten: ok=%v err=%v c=%+v", ok, err, afterC)
+			}
+			terms, err := ts.store.ListTermsForConcept("fee-guard")
+			if err != nil || len(terms) != 1 || terms[0].Value != "fee guard" {
+				t.Fatalf("verified concept terms altered or hijacked: terms=%+v err=%v", terms, err)
+			}
+			afterReqs, err := ts.store.ListRequirements("verified", 10)
+			if err != nil || len(afterReqs) != 1 || afterReqs[0].Title != "Enforce fee floor" {
+				t.Fatalf("verified requirement overwritten: reqs=%+v err=%v", afterReqs, err)
+			}
+			afterEv, ok, err := ts.store.GetEvidenceSpan("ev-fee-guard")
+			if err != nil || !ok || afterEv.Path != "pkg/txpool/fee.go" {
+				t.Fatalf("verified evidence span overwritten: ok=%v err=%v ev=%+v", ok, err, afterEv)
+			}
+			afterAsserts, err := ts.store.ListAssertions("verified", 10)
+			if err != nil || len(afterAsserts) != 1 || afterAsserts[0].SymbolID != "go:example.com/txpool:ValidateFee" {
+				t.Fatalf("verified assertion overwritten: asserts=%+v err=%v", afterAsserts, err)
+			}
+			if err := res.Refresh(); err != nil {
+				t.Fatalf("Resolver.Refresh after overwrite attempt: %v", err)
+			}
+			exp, err = res.Expand(ctx, "fee guard")
+			if err != nil {
+				t.Fatalf("Resolver.Expand after overwrite attempt: %v", err)
+			}
+			if !slices.Equal(exp.AnchoredSymbolIDs, []string{"go:example.com/txpool:ValidateFee"}) {
+				t.Fatalf("verified anchor altered after overwrite attempt: %+v", exp.AnchoredSymbolIDs)
+			}
+		})
 	}
 }

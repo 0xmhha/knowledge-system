@@ -226,9 +226,48 @@ func TestExtractor_DefaultGOPROXYOffIsolation(t *testing.T) {
 	if sanitized["GOFLAGS"] != "" || sanitized["GOWORK"] != "off" {
 		t.Fatalf("Go isolation overridden: GOFLAGS=%q GOWORK=%q", sanitized["GOFLAGS"], sanitized["GOWORK"])
 	}
+	if sanitized["GOTOOLCHAIN"] != "local" || sanitized["GOENV"] != "off" {
+		t.Fatalf("Go toolchain/env isolation overridden: GOTOOLCHAIN=%q GOENV=%q", sanitized["GOTOOLCHAIN"], sanitized["GOENV"])
+	}
 	for key, want := range execguard.GitIsolatedEnv() {
 		if got, ok := sanitized[key]; !ok || got != want {
 			t.Fatalf("Git isolation overridden: %s = %q (set=%v), want %q", key, got, ok, want)
 		}
+	}
+}
+
+func TestExtractor_NonexistentToolchainNoDownloadAndCustomRunner(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	t.Setenv("GOPROXY", srv.URL)
+	t.Setenv("GOTOOLCHAIN", "auto")
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/localtc\n\ngo 1.24\n\ntoolchain go1.99.99\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	customRunner := &execguard.Runner{
+		DefaultTimeout: execguard.DefaultTimeout,
+		MaxOutputBytes: 1 << 20,
+		AllowedEnvKeys: execguard.DefaultGoEnvAllowlist(),
+	}
+	scope, err := NewExtractor().WithRunner(customRunner).Extract(context.Background(), dir, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract with nonexistent toolchain and custom runner: %v", err)
+	}
+	if len(scope.Files) != 1 || scope.Files[0].Path != "main.go" {
+		t.Fatalf("unexpected scope files: %+v", scope.Files)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP hits to fake GOPROXY despite toolchain go1.99.99, got %d", got)
 	}
 }

@@ -2,15 +2,20 @@ package cc_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	ccscope "github.com/0xmhha/knowledge-system/pkg/scope/cc"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -180,6 +185,40 @@ func TestExtractor_FallbackTreeWalk(t *testing.T) {
 	}
 	if byPath["tests/unit_test.c"].Layer != model.LayerTest {
 		t.Fatalf("tests/unit_test.c layer = %q, want test", byPath["tests/unit_test.c"].Layer)
+	}
+}
+
+func TestExtractor_WithCustomRunner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script shim")
+	}
+	root := t.TempDir()
+	binDir := t.TempDir()
+	envLog := filepath.Join(t.TempDir(), "cc-env.log")
+	writeFile(t, filepath.Join(root, "src/main.c"), "int main(void) { return 0; }\n")
+	if err := os.WriteFile(filepath.Join(binDir, "clangd"), []byte("#!/bin/sh\nenv >> '"+envLog+"'\necho 'custom clangd 99.0'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUSTOM_CC_MARKER", "active")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	customRunner := &execguard.Runner{
+		AllowedEnvKeys: append(execguard.DefaultAllowedEnvKeys(), "CUSTOM_CC_MARKER"),
+	}
+	scope, err := ccscope.NewExtractor().WithRunner(customRunner).Extract(context.Background(), root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract with custom runner: %v", err)
+	}
+	sum := sha256.Sum256([]byte("custom clangd 99.0"))
+	if scope.ToolchainHash != hex.EncodeToString(sum[:]) {
+		t.Fatalf("ToolchainHash = %q, want hash of custom clangd version", scope.ToolchainHash)
+	}
+	envBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(envBytes), "CUSTOM_CC_MARKER=active") {
+		t.Fatalf("expected custom runner to forward CUSTOM_CC_MARKER, got:\n%s", string(envBytes))
 	}
 }
 

@@ -30,7 +30,14 @@ V2_REQUIRED_TOOLS = {
 
 def load_v2_setup(r):
     setup = strict_read(Path(r['state_root']) / 'setup.json')
-    require(setup.get('engine') == 'v2', 'v2_engine_required')
+    raw_engine = setup.get('engine')
+    if raw_engine is None:
+        engine = 'v2'
+    elif isinstance(raw_engine, str):
+        engine = raw_engine.strip().lower() or 'v2'
+    else:
+        engine = ''
+    require(engine == 'v2', 'v2_engine_required')
     return setup
 
 

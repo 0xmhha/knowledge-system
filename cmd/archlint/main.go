@@ -14,7 +14,7 @@ func main() {
 	var cfg Config
 	flag.StringVar(&cfg.RootDir, "root", ".", "repository root directory containing go.mod")
 	flag.BoolVar(&cfg.JSONOutput, "json", false, "emit structured JSON report")
-	flag.BoolVar(&cfg.CheckMetrics, "strict-metrics", false, "enforce AF-06 non-test LOC and internal fan-out gates on pkg/*")
+	flag.BoolVar(&cfg.CheckMetrics, "strict-metrics", false, "enforce AF-06 package LOC/fan-out and AST function size/complexity gates")
 	flag.BoolVar(&cfg.EnforceNoTransitional, "enforce-no-transitional", false, "disable transitional legacy exemptions (strict v2 target mode)")
 	flag.Parse()
 

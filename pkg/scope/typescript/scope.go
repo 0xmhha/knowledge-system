@@ -33,7 +33,7 @@ const (
 	tscMetadataMaxBytes = 16 << 20
 )
 
-var tscRunner = execguard.NewRunner()
+var defaultTSCRunner = execguard.NewRunner()
 
 func tscIsolatedEnv() map[string]string {
 	return map[string]string{
@@ -56,11 +56,31 @@ type TSConfig struct {
 }
 
 // Extractor implements spi.ScopeExtractor for TypeScript and JavaScript projects.
-type Extractor struct{}
+type Extractor struct {
+	// Runner optionally overrides the subprocess runner used for tsc probes.
+	// When nil, defaultTSCRunner is used.
+	Runner *execguard.Runner
+}
 
 // NewExtractor returns a TypeScript/JavaScript ScopeExtractor.
 func NewExtractor() *Extractor {
 	return &Extractor{}
+}
+
+// WithRunner sets an explicit subprocess runner on e and returns e.
+func (e *Extractor) WithRunner(r *execguard.Runner) *Extractor {
+	if e == nil {
+		e = NewExtractor()
+	}
+	e.Runner = r
+	return e
+}
+
+func (e *Extractor) effectiveRunner() *execguard.Runner {
+	if e != nil && e.Runner != nil {
+		return e.Runner
+	}
+	return defaultTSCRunner
 }
 
 // BuildSystem returns "tsc".
@@ -140,7 +160,7 @@ func parseTSConfigFile(root, filePath string, data []byte, depth int) (TSConfig,
 // Extract extracts the exact TypeScript/JavaScript BuildScope for root,
 // excluding node_modules, build outputs, *.min.js, *.bundle.js, *.d.ts, and
 // minified single-line >4KB bundles, while classifying tests and generated files.
-func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
+func (e *Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -171,14 +191,14 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	hasTSC := lookErr == nil
 	tcVersion := "fallback-walker"
 	if hasTSC {
-		if v := readTSCVersion(ctx, tscPath, absRoot); v != "" {
+		if v := e.readTSCVersion(ctx, tscPath, absRoot); v != "" {
 			tcVersion = v
 		}
 	}
 
 	var candidateRelPaths []string
 	if hasTSC && hasTSConfig {
-		if listed, err := runTSCListFiles(ctx, tscPath, absRoot); err == nil && len(listed) > 0 {
+		if listed, err := e.runTSCListFiles(ctx, tscPath, absRoot); err == nil && len(listed) > 0 {
 			candidateRelPaths = listed
 		}
 	}
@@ -250,8 +270,8 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	return scope, nil
 }
 
-func runTSCListFiles(ctx context.Context, tscPath, absRoot string) ([]string, error) {
-	res, err := tscRunner.Run(ctx, tscPath, []string{"--noEmit", "--listFilesOnly"}, execguard.Options{
+func (e *Extractor) runTSCListFiles(ctx context.Context, tscPath, absRoot string) ([]string, error) {
+	res, err := e.effectiveRunner().Run(ctx, tscPath, []string{"--noEmit", "--listFilesOnly"}, execguard.Options{
 		Dir:            absRoot,
 		Timeout:        tscMetadataTimeout,
 		MaxOutputBytes: tscMetadataMaxBytes,
@@ -546,8 +566,8 @@ func readPackageDeps(absRoot string) []spi.ExternalModule {
 	return out
 }
 
-func readTSCVersion(ctx context.Context, tscPath, dir string) string {
-	res, err := tscRunner.Run(ctx, tscPath, []string{"--version"}, execguard.Options{
+func (e *Extractor) readTSCVersion(ctx context.Context, tscPath, dir string) string {
+	res, err := e.effectiveRunner().Run(ctx, tscPath, []string{"--version"}, execguard.Options{
 		Dir:            dir,
 		Timeout:        tscVersionTimeout,
 		MaxOutputBytes: tscVersionMaxBytes,

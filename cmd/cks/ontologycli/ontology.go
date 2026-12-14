@@ -35,9 +35,10 @@ func NewCmd() *cobra.Command {
 
 func newLoadCmd() *cobra.Command {
 	var (
-		dbPath   string
-		packPath string
-		jsonOut  bool
+		dbPath    string
+		packPath  string
+		trustPack bool
+		jsonOut   bool
 	)
 	cmd := &cobra.Command{
 		Use:   "load",
@@ -68,7 +69,9 @@ func newLoadCmd() *cobra.Command {
 				return fmt.Errorf("migrate sqlite db: %w", err)
 			}
 
-			rep, err := ontology.MergePack(st.Ontology(), pack)
+			rep, err := ontology.MergePackWithOptions(c.Context(), st.Ontology(), pack, ontology.PackLoadOptions{
+				TrustPack: trustPack,
+			})
 			if err != nil {
 				return err
 			}
@@ -77,16 +80,26 @@ func newLoadCmd() *cobra.Command {
 				return writeJSON(c, rep)
 			}
 			_, err = fmt.Fprintf(c.OutOrStdout(),
-				"loaded ontology pack %s@%s (core_seeded=%d, concepts=%d, terms=%d, requirements=%d, evidence=%d, assertions=%d)\n",
+				"loaded ontology pack %s@%s (core_seeded=%d, concepts=%d, terms=%d, requirements=%d, evidence=%d, assertions=%d, trust_pack=%t, downgraded_verified=%d, skipped_verified=%d)\n",
 				rep.PackID, rep.Version, rep.CoreConceptsSeeded,
 				rep.ConceptsUpserted, rep.TermsUpserted, rep.RequirementsUpserted,
 				rep.EvidenceUpserted, rep.AssertionsUpserted,
+				rep.TrustPack, rep.DowngradedVerified, rep.SkippedVerified,
 			)
-			return err
+			if err != nil {
+				return err
+			}
+			for _, w := range rep.Warnings {
+				if _, wErr := fmt.Fprintf(c.ErrOrStderr(), "warning: %s\n", w); wErr != nil {
+					return wErr
+				}
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&dbPath, "db", "", "path to unified CKS SQLite database")
 	cmd.Flags().StringVar(&packPath, "pack", "", "path to YAML domain ontology pack")
+	cmd.Flags().BoolVar(&trustPack, "trust-pack", false, "allow status: verified entries in the pack to be stored as verified (default false downgrades them to proposed)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit structured JSON output")
 	return cmd
 }

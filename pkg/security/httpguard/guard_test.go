@@ -126,6 +126,95 @@ func TestWrapLocalServer_HostOriginAndHeaders(t *testing.T) {
 	assertSecurityHeaders(t, recGoodOrigin.Result())
 }
 
+func TestLoopbackHostOnly_ForwardedHostRejection(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	wrapped := WrapLocalServer(inner)
+	wrappedCSP := WrapLocalServerWithCSP("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'", inner)
+	direct := LoopbackHostOnly(inner)
+
+	cases := []struct {
+		name       string
+		headers    map[string][]string
+		wantStatus int
+	}{
+		{
+			name:       "rejects X-Forwarded-Host evil.example",
+			headers:    map[string][]string{"X-Forwarded-Host": {"evil.example"}},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "rejects X-Forwarded-Host loopback smuggling",
+			headers:    map[string][]string{"X-Forwarded-Host": {"127.0.0.1:3001"}},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "rejects multiple X-Forwarded-Host with non-empty entry",
+			headers:    map[string][]string{"X-Forwarded-Host": {"", "127.0.0.1:3001"}},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "allows empty X-Forwarded-Host",
+			headers:    map[string][]string{"X-Forwarded-Host": {""}},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "rejects Forwarded with host=evil.example",
+			headers:    map[string][]string{"Forwarded": {"for=192.0.2.1; host=evil.example"}},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "rejects Forwarded with uppercase HOST loopback",
+			headers:    map[string][]string{"Forwarded": {"for=127.0.0.1; HOST=\"127.0.0.1:3001\""}},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "rejects Forwarded with comma-separated element containing host=",
+			headers:    map[string][]string{"Forwarded": {"for=127.0.0.1, proto=http;host=127.0.0.1:3001"}},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "allows Forwarded without host=",
+			headers:    map[string][]string{"Forwarded": {"for=127.0.0.1; proto=http; by=127.0.0.1"}},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "allows quoted value containing semicolon host= inside for param",
+			headers:    map[string][]string{"Forwarded": {"for=\"proxy;host=evil\"; proto=http"}},
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for name, h := range map[string]http.Handler{
+				"WrapLocalServer":        wrapped,
+				"WrapLocalServerWithCSP": wrappedCSP,
+				"LoopbackHostOnly":       direct,
+			} {
+				req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v2/manifest", nil)
+				req.Host = "127.0.0.1:8080"
+				for k, vals := range tc.headers {
+					for _, v := range vals {
+						req.Header.Add(k, v)
+					}
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				resp := rec.Result()
+				if resp.StatusCode != tc.wantStatus {
+					t.Fatalf("%s: status = %d, want %d", name, resp.StatusCode, tc.wantStatus)
+				}
+				if name != "LoopbackHostOnly" {
+					assertSecurityHeaders(t, resp)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateLoopbackURL(t *testing.T) {
 	validLoopback := []string{
 		"http://127.0.0.1:8081",

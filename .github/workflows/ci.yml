@@ -184,9 +184,6 @@ jobs:
 
   vuln-scan:
     runs-on: ubuntu-latest
-    # Advisory-only: the vulnerability DB moves independently of this repo,
-    # so new findings should not block unrelated changes.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v7

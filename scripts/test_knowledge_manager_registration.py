@@ -37,11 +37,32 @@ class RegistrationTests(unittest.TestCase):
         value,path = self.register()
         r = manager.load_registration(str(path))
         self.assertEqual(value['stage'],'registered_not_built')
+        self.assertEqual(value['engine'],'v2')
+        setup_cfg = json.loads((self.state/'setup.json').read_text())
+        self.assertEqual(setup_cfg['engine'],'v2')
         self.assertEqual(before,{p.name:p.read_bytes()for p in self.source.iterdir()})
         self.assertFalse(self.dataset.exists())
         self.assertTrue(r['project_id'].startswith('project-'))
         self.assertEqual(set(r['files']),{'setup.json','cks.json','sanitization_rules.yaml'})
         self.assertEqual(self.state.stat().st_mode & 0o777,0o700)
+
+    def test_register_defaults_to_v2_and_rejects_v1(self):
+        # Omitting --vector-bin defaults cleanly to cks_bin under default v2 engine.
+        args_no_vec = argparse.Namespace(**vars(self.args))
+        args_no_vec.vector_bin = None
+        value = manager.register(args_no_vec)
+        self.assertEqual(value['engine'], 'v2')
+        setup_cfg = json.loads((self.state/'setup.json').read_text())
+        self.assertEqual(setup_cfg['engine'], 'v2')
+        self.assertEqual(setup_cfg['embedder'], 'hash')
+
+        for engine_val, expected_code in (('v1', 'engine_removed'), ('V1', 'engine_removed'), ('v9', 'engine_invalid')):
+            bad = argparse.Namespace(**vars(self.args))
+            bad.state_dir = str(self.root/f'state-{engine_val}')
+            bad.dataset = str(self.root/f'ds-{engine_val}')
+            bad.engine = engine_val
+            with self.assertRaisesRegex(manager.Failure, f'^{expected_code}$'):
+                manager.register(bad)
 
     def test_same_name_and_source_bytes_do_not_share_project_identity(self):
         a,_ = self.register()

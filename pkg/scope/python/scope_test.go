@@ -4,9 +4,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -75,6 +78,39 @@ dependencies = [
 	}
 	if len(scope.EntryPoints) != 1 || scope.EntryPoints[0] != "app/main.py" {
 		t.Fatalf("EntryPoints = %v, want [app/main.py]", scope.EntryPoints)
+	}
+}
+
+func TestExtractor_WithCustomRunner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script shim")
+	}
+	root := t.TempDir()
+	binDir := t.TempDir()
+	envLog := filepath.Join(t.TempDir(), "py-env.log")
+	writeFile(t, filepath.Join(root, "main.py"), "def main():\n    return 1\n")
+	if err := os.WriteFile(filepath.Join(binDir, "python3"), []byte("#!/bin/sh\nenv >> '"+envLog+"'\necho 'Python 3.12.0-custom'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUSTOM_PY_MARKER", "active")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	customRunner := &execguard.Runner{
+		AllowedEnvKeys: append(execguard.DefaultAllowedEnvKeys(), "CUSTOM_PY_MARKER"),
+	}
+	scope, err := NewExtractor().WithRunner(customRunner).Extract(context.Background(), root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract with custom runner: %v", err)
+	}
+	if scope.ToolchainHash != sha256Hex([]byte("Python 3.12.0-custom")) {
+		t.Fatalf("ToolchainHash = %q, want hash of custom version", scope.ToolchainHash)
+	}
+	envBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(envBytes), "CUSTOM_PY_MARKER=active") {
+		t.Fatalf("expected custom runner to forward CUSTOM_PY_MARKER, got:\n%s", string(envBytes))
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
 	"github.com/0xmhha/knowledge-system/pkg/model"
@@ -50,12 +51,18 @@ const (
 	linkRoleMotivates     = "motivates"
 	decisionLinkWeight    = 1.0
 
-	titleSummaryMaxLen    = 120
-	decisionIDPrefixLen   = 12
-	contextPrefixMaxSyms  = 6
-	sessionPrincipalBytes = 6
-	decisionIDNonceBytes  = 4
+	titleSummaryMaxLen      = 120
+	decisionIDPrefixLen     = 12
+	contextPrefixMaxSyms    = 6
+	sessionPrincipalBytes   = 6
+	decisionIDNonceBytes    = 4
+	maxSupersedesChunkIDLen = 256
 )
+
+// ErrInvalidSupersedesTarget indicates supersedes_chunk_id is malformed,
+// points to a missing, already-superseded, quarantined, or protected chunk,
+// or attempts self-supersession.
+var ErrInvalidSupersedesTarget = fmt.Errorf("%w: invalid supersedes_chunk_id", ErrInvalidInput)
 
 // Manager coordinates approval-gated governance over narrow spi.GovernanceStore,
 // optional spi.GraphReader, and optional spi.VectorStore ports.
@@ -166,7 +173,8 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 	rationaleSlot := ResolveRationaleSlot(req)
 	sourcePath := filepath.ToSlash(strings.TrimSpace(req.SourcePath))
 	commitSHA := strings.TrimSpace(req.CommitSHA)
-	supersedesID := strings.TrimSpace(req.SupersedesChunkID)
+	rawSupersedes := req.SupersedesChunkID
+	supersedesID := strings.TrimSpace(rawSupersedes)
 	symbolIDs := DedupCleanStrings(req.SymbolIDs)
 
 	// Gate 1: deterministic SymbolID verification.
@@ -180,7 +188,7 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 	now := m.opts.NowFn()
 
 	// Gate 2: anti-poisoning, prompt-injection, and secret scan across every
-	// caller-supplied field.
+	// caller-supplied field (including supersedes_chunk_id).
 	if sanRes := m.san.ScanFields(
 		req.Title,
 		req.BodyText,
@@ -190,12 +198,25 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 		proposerLabel,
 		sourcePath,
 		commitSHA,
+		rawSupersedes,
 	); sanRes.Blocked || sanRes.HasControlSpoofing {
 		rule := FormatSanitizerRuleNames(sanRes.Findings)
-		if err := m.recordBlockedPoisoning(ctx, symbolIDs, supersedesID, sourcePath, commitSHA, principal, contentSHA, rule, now); err != nil {
+		storedSup := supersedesID
+		if supSan := m.san.Scan(rawSupersedes); supSan.Blocked || supSan.HasControlSpoofing {
+			storedSup = ""
+		}
+		if err := m.recordBlockedPoisoning(ctx, symbolIDs, storedSup, sourcePath, commitSHA, principal, contentSHA, rule, now); err != nil {
 			return nil, fmt.Errorf("%w (%s; audit log failed: %w)", ErrPoisoningDetected, rule, err)
 		}
 		return nil, fmt.Errorf("%w: matched rule %s", ErrPoisoningDetected, rule)
+	}
+
+	// RR-B06: Validate supersedes_chunk_id format, target existence, active state,
+	// and non-protected status before conflict checks or staging.
+	if rawSupersedes != "" {
+		if err := m.validateSupersedesTarget(rawSupersedes, ""); err != nil {
+			return nil, err
+		}
 	}
 
 	// Gate 3: read-only semantic conflict check.
@@ -332,7 +353,7 @@ func (m *Manager) Approve(ctx context.Context, decisionID, approver, reviewNote 
 			return nil, err
 		}
 	}
-	if sanRes := m.san.ScanFields(pd.Title, pd.BodyText); sanRes.Blocked || sanRes.HasControlSpoofing {
+	if sanRes := m.san.ScanFields(pd.Title, pd.BodyText, pd.SupersedesChunkID); sanRes.Blocked || sanRes.HasControlSpoofing {
 		rule := FormatSanitizerRuleNames(sanRes.Findings)
 		if err := m.appendAudit(ctx, spi.GovernanceAuditEntry{
 			DecisionID:    decisionID,
@@ -345,6 +366,13 @@ func (m *Manager) Approve(ctx context.Context, decisionID, approver, reviewNote 
 			return nil, fmt.Errorf("%w: matched rule %s (audit log failed: %w)", ErrPoisoningDetected, rule, err)
 		}
 		return nil, fmt.Errorf("%w: matched rule %s", ErrPoisoningDetected, rule)
+	}
+
+	selfChunkID := decisionChunkIDPrefix + decisionID
+	if pd.SupersedesChunkID != "" {
+		if err := m.validateApproveSupersedesTarget(decisionID, pd.SupersedesChunkID, selfChunkID); err != nil {
+			return nil, err
+		}
 	}
 
 	chunk, links := m.buildPromotion(vg, pd, symbolIDs, now)
@@ -365,6 +393,14 @@ func (m *Manager) Approve(ctx context.Context, decisionID, approver, reviewNote 
 	}
 
 	m.writeMu.Lock()
+	// Re-validate under writeMu right before PromoteDecision to prevent TOCTOU
+	// races with concurrent approvals or target mutations during embedding.
+	if pd.SupersedesChunkID != "" {
+		if err := m.validateApproveSupersedesTarget(decisionID, pd.SupersedesChunkID, selfChunkID); err != nil {
+			m.writeMu.Unlock()
+			return nil, err
+		}
+	}
 	err = m.gov.PromoteDecision(ctx, decisionID, approver, reviewNote, now, spi.DecisionPromotion{
 		Chunk:             chunk,
 		Links:             links,
@@ -550,6 +586,122 @@ func (m *Manager) verifySymbolIDs(symbolIDs []string) (int64, error) {
 		}
 	}
 	return vg, nil
+}
+
+func (m *Manager) validateApproveSupersedesTarget(decisionID, supersedesID, selfChunkID string) error {
+	if cur, lerr := m.loadDecision(decisionID); lerr == nil && cur.Status != statusPending {
+		return fmt.Errorf("%w: cannot approve decision in status %q", ErrInvalidTransition, cur.Status)
+	}
+	err := m.validateSupersedesTarget(supersedesID, selfChunkID)
+	if err != nil {
+		// Re-check status so concurrent Approve calls on the same decisionID report ErrInvalidTransition.
+		if cur, lerr := m.loadDecision(decisionID); lerr == nil && cur.Status != statusPending {
+			return fmt.Errorf("%w: cannot approve decision in status %q", ErrInvalidTransition, cur.Status)
+		}
+	}
+	return err
+}
+
+func (m *Manager) validateSupersedesTarget(supersedesID, selfChunkID string) error {
+	if err := validateSupersedesChunkIDFormat(supersedesID); err != nil {
+		return err
+	}
+	if selfChunkID != "" && supersedesID == selfChunkID {
+		return fmt.Errorf("%w: decision cannot supersede itself (%q)", ErrInvalidSupersedesTarget, supersedesID)
+	}
+	if m.vec == nil {
+		return fmt.Errorf("%w: vector store unavailable to verify target %q", ErrInvalidSupersedesTarget, supersedesID)
+	}
+	rows, err := m.vec.GetVectorChunksByIDs([]string{supersedesID})
+	if err != nil {
+		return fmt.Errorf("verify supersedes_chunk_id %q: %w", supersedesID, err)
+	}
+	if len(rows) != 1 {
+		return fmt.Errorf("%w: target chunk %q does not exist", ErrInvalidSupersedesTarget, supersedesID)
+	}
+	target := rows[0]
+	if target.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) || target.AuthorType == string(sanitizer.TrustQuarantinedUntrusted) {
+		return fmt.Errorf("%w: target chunk %q is quarantined", ErrInvalidSupersedesTarget, supersedesID)
+	}
+	if target.ValidUntil != nil || strings.TrimSpace(target.SupersededBy) != "" || target.DriftStatus == "superseded" {
+		return fmt.Errorf("%w: target chunk %q is already superseded", ErrInvalidSupersedesTarget, supersedesID)
+	}
+	if isProtectedGovernanceSupersedeTarget(target.ChunkID, target.SourceKind) {
+		return fmt.Errorf("%w: target chunk %q (source_kind=%q) is protected and cannot be superseded by a proposal", ErrInvalidSupersedesTarget, supersedesID, target.SourceKind)
+	}
+	return nil
+}
+
+func validateSupersedesChunkIDFormat(id string) error {
+	if id == "" {
+		return fmt.Errorf("%w: empty supersedes_chunk_id", ErrInvalidSupersedesTarget)
+	}
+	if len(id) > maxSupersedesChunkIDLen {
+		return fmt.Errorf("%w: exceeds maximum length (%d > %d bytes)", ErrInvalidSupersedesTarget, len(id), maxSupersedesChunkIDLen)
+	}
+	if strings.Contains(id, "..") || strings.Contains(id, "//") {
+		return fmt.Errorf("%w: invalid path segment in %q", ErrInvalidSupersedesTarget, id)
+	}
+	for i, r := range id {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r > 0x7f {
+			return fmt.Errorf("%w: whitespace or non-ASCII/control character not permitted", ErrInvalidSupersedesTarget)
+		}
+		if !isAllowedChunkIDRune(r) {
+			return fmt.Errorf("%w: invalid character %q in chunk_id", ErrInvalidSupersedesTarget, r)
+		}
+		if i == 0 && !isASCIIAlphaNum(r) {
+			return fmt.Errorf("%w: chunk_id must start with an alphanumeric character", ErrInvalidSupersedesTarget)
+		}
+	}
+	last := rune(id[len(id)-1])
+	if last == '/' || last == ':' || last == '.' {
+		return fmt.Errorf("%w: invalid trailing character %q in chunk_id", ErrInvalidSupersedesTarget, last)
+	}
+	if colon := strings.IndexByte(id, ':'); colon >= 0 {
+		prefix := strings.ToLower(id[:colon])
+		rest := id[colon+1:]
+		if rest == "" {
+			return fmt.Errorf("%w: missing chunk identifier after prefix %q", ErrInvalidSupersedesTarget, prefix)
+		}
+		if isProtectedSupersedePrefix(prefix) {
+			return fmt.Errorf("%w: protected target prefix %q cannot be superseded by a proposal", ErrInvalidSupersedesTarget, prefix)
+		}
+		switch prefix {
+		case "adr", "inv", "invariant", "decision", "dec", "doc", "incident", "inc", "pr", "warn", "summary", "custom":
+		default:
+			return fmt.Errorf("%w: unsupported chunk_id prefix %q", ErrInvalidSupersedesTarget, prefix)
+		}
+	}
+	return nil
+}
+
+func isAllowedChunkIDRune(r rune) bool {
+	return isASCIIAlphaNum(r) || r == ':' || r == '_' || r == '.' || r == '/' || r == '#' || r == '-'
+}
+
+func isASCIIAlphaNum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+func isProtectedSupersedePrefix(prefix string) bool {
+	switch prefix {
+	case "policy", "code", "commit", "system", "domain", "quar":
+		return true
+	default:
+		return false
+	}
+}
+
+func isProtectedGovernanceSupersedeTarget(chunkID, sourceKind string) bool {
+	switch strings.ToLower(strings.TrimSpace(sourceKind)) {
+	case "adr", "invariant", "decision", "doc", "incident", "pr":
+	default:
+		return true
+	}
+	if colon := strings.IndexByte(chunkID, ':'); colon >= 0 {
+		return isProtectedSupersedePrefix(strings.ToLower(strings.TrimSpace(chunkID[:colon])))
+	}
+	return false
 }
 
 // recordBlockedPoisoning stores a redacted 'rejected' row and its

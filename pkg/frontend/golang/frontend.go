@@ -8,7 +8,6 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -3353,44 +3352,6 @@ func unwrapParensExpr(e ast.Expr) ast.Expr {
 	}
 }
 
-var goAllowedEnvKeys = append(
-	execguard.DefaultAllowedEnvKeys(),
-	"HOME",
-	"XDG_CACHE_HOME",
-	"GOROOT",
-	"GOPATH",
-	"GOMODCACHE",
-	"GOCACHE",
-	"GOTMPDIR",
-	"GOTOOLCHAIN",
-	"GOPROXY",
-	"GONOPROXY",
-	"GOSUMDB",
-	"GONOSUMDB",
-	"GOPRIVATE",
-	"GOENV",
-	"TMP",
-	"TEMP",
-	"GOOS",
-	"GOARCH",
-	"GOARM",
-	"GOAMD64",
-	"CGO_ENABLED",
-	"CC",
-	"CXX",
-	"AR",
-	"SDKROOT",
-	"DEVELOPER_DIR",
-)
-
-var allowedGoEnvSet = func() map[string]struct{} {
-	m := make(map[string]struct{}, len(goAllowedEnvKeys))
-	for _, k := range goAllowedEnvKeys {
-		m[k] = struct{}{}
-	}
-	return m
-}()
-
 func loadGoPackages(ctx context.Context, scope spi.BuildScope, patterns []string, tests bool) ([]*packages.Package, error) {
 	// go/packages starts "go" by bare name through os/exec, which resolves
 	// it against this process's PATH; refuse when that is a go binary inside
@@ -3400,7 +3361,7 @@ func loadGoPackages(ctx context.Context, scope spi.BuildScope, patterns []string
 	if err := guard.CheckInherited(goCommand); err != nil {
 		return nil, fmt.Errorf("frontends/golang: %w", err)
 	}
-	env := sanitizeEnvPath(buildEnvSlice(scope.Env), guard)
+	env := buildEnvSliceForRepo(scope.Root, &guard, scope.Env)
 	var buildFlags []string
 	if len(scope.BuildTags) > 0 {
 		buildFlags = append(buildFlags, "-tags="+strings.Join(scope.BuildTags, ","))
@@ -3457,40 +3418,18 @@ func hasBuildVCSFlag(flags []string) bool {
 	return false
 }
 
+func buildEnvSliceForRepo(repoRoot string, guard *execguard.RepoGuard, overrides map[string]string) []string {
+	return execguard.BuildGoEnv(execguard.GoEnvOptions{
+		RepoDir:                repoRoot,
+		Guard:                  guard,
+		Extra:                  overrides,
+		AllowNetworkProxy:      overrides["GOPROXY"] != "",
+		AllowToolchainDownload: overrides["GOTOOLCHAIN"] != "",
+	})
+}
+
 func buildEnvSlice(overrides map[string]string) []string {
-	envMap := make(map[string]string, len(goAllowedEnvKeys)+16)
-	for _, k := range goAllowedEnvKeys {
-		if k == "GOPROXY" {
-			continue
-		}
-		if v, ok := os.LookupEnv(k); ok {
-			envMap[k] = v
-		}
-	}
-	// Default GOPROXY=off so untrusted repositories cannot trigger network module
-	// fetches unless the caller explicitly passes GOPROXY in overrides.
-	envMap["GOPROXY"] = "off"
-	for k, v := range overrides {
-		if _, ok := allowedGoEnvSet[k]; ok {
-			envMap[k] = v
-		}
-	}
-	for k, v := range execguard.GoIsolatedEnv() {
-		envMap[k] = v
-	}
-	for k, v := range execguard.GitIsolatedEnv() {
-		envMap[k] = v
-	}
-	keys := make([]string, 0, len(envMap))
-	for k := range envMap {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+envMap[k])
-	}
-	return out
+	return buildEnvSliceForRepo("", nil, overrides)
 }
 
 func sortEdgesDeterministic(edges []spi.EdgeSpec) {

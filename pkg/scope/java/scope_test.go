@@ -2,14 +2,19 @@ package java_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	javascope "github.com/0xmhha/knowledge-system/pkg/scope/java"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -142,6 +147,40 @@ public class Main {}
 	writeJavaScopeFile(t, filepath.Join(bareRoot, "src/Foo.java"), "public class Foo {}\n")
 	if !javascope.NewExtractor().Detect(bareRoot) {
 		t.Fatalf("Detect(src/**/*.java) = false, want true")
+	}
+}
+
+func TestJavaScopeExtractor_WithCustomRunner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script shim")
+	}
+	root := t.TempDir()
+	binDir := t.TempDir()
+	envLog := filepath.Join(t.TempDir(), "java-env.log")
+	writeJavaScopeFile(t, filepath.Join(root, "src/main/java/App.java"), "public class App {}\n")
+	if err := os.WriteFile(filepath.Join(binDir, "javac"), []byte("#!/bin/sh\nenv >> '"+envLog+"'\necho 'javac 21.0.99-custom'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUSTOM_JAVA_MARKER", "active")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	customRunner := &execguard.Runner{
+		AllowedEnvKeys: append(execguard.DefaultAllowedEnvKeys(), "CUSTOM_JAVA_MARKER"),
+	}
+	scope, err := javascope.NewExtractor().WithRunner(customRunner).Extract(context.Background(), root, spi.ScopeOptions{})
+	if err != nil {
+		t.Fatalf("Extract with custom runner: %v", err)
+	}
+	sum := sha256.Sum256([]byte("javac 21.0.99-custom"))
+	if scope.ToolchainHash != hex.EncodeToString(sum[:]) {
+		t.Fatalf("ToolchainHash = %q, want hash of custom javac version", scope.ToolchainHash)
+	}
+	envBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(envBytes), "CUSTOM_JAVA_MARKER=active") {
+		t.Fatalf("expected custom runner to forward CUSTOM_JAVA_MARKER, got:\n%s", string(envBytes))
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/ontology"
 	goscope "github.com/0xmhha/knowledge-system/pkg/scope/golang"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
@@ -1249,8 +1250,8 @@ assertions:
 			if err := os.WriteFile(packPath, []byte(pack), 0o600); err != nil {
 				t.Fatalf("write pack: %v", err)
 			}
-			if _, err := auto.LoadOntologyPack(packPath); err != nil {
-				t.Fatalf("LoadOntologyPack: %v", err)
+			if _, err := auto.LoadOntologyPackWithOptions(ctx, packPath, ontology.PackLoadOptions{TrustPack: true}); err != nil {
+				t.Fatalf("LoadOntologyPackWithOptions: %v", err)
 			}
 
 			for _, tc := range []struct {
