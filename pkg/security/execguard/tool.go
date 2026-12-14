@@ -33,12 +33,19 @@ var ErrToolUnavailable = errors.New("execguard: tool unavailable")
 var ErrToolInRepository = errors.New("execguard: tool resolves inside the repository")
 
 // RepoGuard decides whether paths lie inside untrusted repository roots. It
-// compares the lexical and the symlink-resolved form of both the path and
-// each root, so neither a symlinked root nor a symlink that points into a
-// root escapes the check. The zero value guards no directory; its
-// SanitizePath still drops empty and relative entries.
+// compares the lexical, symlink-resolved (including non-existent suffixes under
+// symlinked parents), case-normalized (on darwin/windows), and inode-matched
+// (os.SameFile across existing ancestors) forms of both the path and each
+// root, so neither a symlinked root, a symlink into a root, nor a
+// case-variant path alias escapes the check. The zero value guards no
+// directory; its SanitizePath still drops empty and relative entries.
 type RepoGuard struct {
-	roots []string
+	roots []guardedRoot
+}
+
+type guardedRoot struct {
+	path string
+	info os.FileInfo
 }
 
 // NewRepoGuard returns a guard for repoRoot and for every non-empty root in
@@ -57,15 +64,18 @@ func NewRepoGuard(repoRoot string, more ...string) RepoGuard {
 }
 
 // guardRoots returns the absolute form of root and, when it differs, its
-// symlink-resolved form.
-func guardRoots(root string) []string {
+// symlink-resolved form (resolving existing parent symlinks even when the leaf
+// path does not yet exist).
+func guardRoots(root string) []guardedRoot {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		abs = filepath.Clean(root)
 	}
-	roots := []string{abs}
-	if real, err := filepath.EvalSymlinks(abs); err == nil && real != abs {
-		roots = append(roots, real)
+	absInfo, _ := os.Stat(abs)
+	roots := []guardedRoot{{path: abs, info: absInfo}}
+	if real, err := resolvePathWithSymlinks(abs, 0); err == nil && real != abs {
+		realInfo, _ := os.Stat(real)
+		roots = append(roots, guardedRoot{path: real, info: realInfo})
 	}
 	return roots
 }
@@ -73,22 +83,51 @@ func guardRoots(root string) []string {
 // Contains reports whether path is one of the guarded roots or lies under one.
 // A relative path is taken relative to the current directory.
 func (g RepoGuard) Contains(path string) bool {
+	if len(g.roots) == 0 {
+		return false
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		abs = filepath.Clean(path)
 	}
 	candidates := []string{abs}
-	if real, err := filepath.EvalSymlinks(abs); err == nil && real != abs {
+	if real, err := resolvePathWithSymlinks(abs, 0); err == nil && real != abs {
 		candidates = append(candidates, real)
 	}
 	for _, root := range g.roots {
 		for _, cand := range candidates {
-			if isWithin(cand, root) {
+			if isWithin(cand, root.path) {
 				return true
 			}
 		}
 	}
+	for _, cand := range candidates {
+		if g.hasSameFileAncestor(cand) {
+			return true
+		}
+	}
 	return false
+}
+
+// hasSameFileAncestor walks existing ancestors of path and checks os.SameFile
+// against each guarded root's stat info so case-insensitive filesystems (on
+// any OS) and directory aliases cannot bypass lexical containment.
+func (g RepoGuard) hasSameFileAncestor(path string) bool {
+	cur := filepath.Clean(path)
+	for {
+		if info, err := os.Stat(cur); err == nil {
+			for _, root := range g.roots {
+				if root.info != nil && os.SameFile(info, root.info) {
+					return true
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
 }
 
 // SanitizePath returns pathList without its empty, relative and
@@ -202,6 +241,10 @@ func (g RepoGuard) resolveExplicit(name string) (string, error) {
 }
 
 func isWithin(path, root string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		path = strings.ToLower(path)
+		root = strings.ToLower(root)
+	}
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
 		return false

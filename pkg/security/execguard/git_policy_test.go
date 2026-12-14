@@ -25,12 +25,18 @@ func TestPrepareGit_ArgumentPolicy(t *testing.T) {
 	}{
 		{name: "log gets diff-driver guards", args: []string{"log", "-p", "-n1"},
 			wantArgs: []string{"log", "--no-ext-diff", "--no-textconv", "--submodule=short", "-p", "-n1"}},
+		{name: "reflog gets diff-driver guards", args: []string{"reflog", "--all", "--pretty=%H"},
+			wantArgs: []string{"reflog", "--no-ext-diff", "--no-textconv", "--submodule=short", "--all", "--pretty=%H"}},
 		{name: "status ignores submodule worktrees", args: []string{"status", "--porcelain"},
 			wantArgs: []string{"status", "--ignore-submodules=dirty", "--porcelain"}},
 		{name: "reset does not recurse", args: []string{"reset", "--hard"},
 			wantArgs: []string{"reset", "--no-recurse-submodules", "--hard"}},
 		{name: "read-only plumbing is unchanged", args: []string{"rev-parse", "HEAD"},
 			wantArgs: []string{"rev-parse", "HEAD"}},
+		{name: "config set value is allowed", args: []string{"config", "core.logAllRefUpdates", "always"},
+			wantArgs: []string{"config", "core.logAllRefUpdates", "always"}},
+		{name: "config --get-regexp edit is allowed", args: []string{"config", "--get-regexp", "edit"},
+			wantArgs: []string{"config", "--get-regexp", "edit"}},
 		{name: "pathspec after -- is not an option", args: []string{"log", "--", "--textconv"},
 			wantArgs: []string{"log", "--no-ext-diff", "--no-textconv", "--submodule=short", "--", "--textconv"}},
 		{name: "worktree add without checkout", args: []string{"worktree", "add", "--no-checkout", "--detach", "p", "HEAD"},
@@ -40,10 +46,20 @@ func TestPrepareGit_ArgumentPolicy(t *testing.T) {
 		{name: "unreviewed subcommand", args: []string{"blame", "a.txt"}, wantErr: true},
 		{name: "cat-file can run filters", args: []string{"cat-file", "--filters", "HEAD:a"}, wantErr: true},
 		{name: "textconv re-enabled", args: []string{"log", "-p", "--textconv"}, wantErr: true},
+		{name: "reflog textconv re-enabled", args: []string{"reflog", "-p", "--textconv"}, wantErr: true},
 		{name: "external diff re-enabled", args: []string{"diff", "--ext-diff"}, wantErr: true},
 		{name: "submodule recursion", args: []string{"checkout", "--recurse-submodules", "HEAD"}, wantErr: true},
 		{name: "submodule recursion with value", args: []string{"fetch", "--recurse-submodules=yes", "x"}, wantErr: true},
 		{name: "submodule diff", args: []string{"show", "--submodule=diff"}, wantErr: true},
+		{name: "status ignore-submodules=none", args: []string{"status", "--ignore-submodules=none"}, wantErr: true},
+		{name: "status ignore-submodules bare", args: []string{"status", "--ignore-submodules"}, wantErr: true},
+		{name: "status no-ignore-submodules", args: []string{"status", "--no-ignore-submodules"}, wantErr: true},
+		{name: "config -e", args: []string{"config", "-e"}, wantErr: true},
+		{name: "config --edit", args: []string{"config", "--edit"}, wantErr: true},
+		{name: "config --edit=true", args: []string{"config", "--edit=true"}, wantErr: true},
+		{name: "config bundled -ze", args: []string{"config", "-ze"}, wantErr: true},
+		{name: "config edit subcommand", args: []string{"config", "edit"}, wantErr: true},
+		{name: "config --local edit subcommand", args: []string{"config", "--local", "edit"}, wantErr: true},
 		{name: "worktree add with checkout", args: []string{"worktree", "add", "--detach", "p", "HEAD"}, wantErr: true},
 		{name: "worktree remove without force", args: []string{"worktree", "remove", "p"}, wantErr: true},
 		{name: "worktree move", args: []string{"worktree", "move", "a", "b"}, wantErr: true},
@@ -116,6 +132,18 @@ func TestPrepareGit_NeutralizesRepositoryFilterDrivers(t *testing.T) {
 	if v := lastValue(t, inv.Env, "protocol.file.allow"); v != "always" {
 		t.Fatalf("trusted override lost: protocol.file.allow = %q", v)
 	}
+	if v := inv.Env["GIT_ALLOW_PROTOCOL"]; v != "file" {
+		t.Fatalf("GIT_ALLOW_PROTOCOL = %q, want %q", v, "file")
+	}
+
+	// Without trusted protocol overrides, GIT_ALLOW_PROTOCOL blocks all transports.
+	inv, err = r.PrepareGit(context.Background(), repo, []string{"fetch", "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := inv.Env["GIT_ALLOW_PROTOCOL"]; !ok || v != "" {
+		t.Fatalf("GIT_ALLOW_PROTOCOL = %q (ok=%v), want empty string", v, ok)
+	}
 }
 
 func TestPrepareGit_RefusesUnboundedDriverInventory(t *testing.T) {
@@ -171,15 +199,52 @@ func TestGitIsolatedEnv_Contract(t *testing.T) {
 	}
 }
 
+func TestParseRepoConfigInventoryAndAllowedProtocols(t *testing.T) {
+	raw := []byte("filter.evil.smudge\nx\x00core.worktree\n../wt\x00filter..clean\ny\x00")
+	drivers, worktrees, err := parseRepoConfigInventory(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(drivers, []string{"", "evil"}) {
+		t.Fatalf("drivers = %q, want [\"\" evil]", drivers)
+	}
+	if !slices.Equal(worktrees, []string{"../wt"}) {
+		t.Fatalf("worktrees = %q, want [../wt]", worktrees)
+	}
+
+	// Valueless core.worktree is recorded as empty and rejected by verifyWorktreesWithinRepo.
+	_, wtEmpty, err := parseRepoConfigInventory([]byte("core.worktree\x00"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(wtEmpty, []string{""}) {
+		t.Fatalf("wtEmpty = %q, want [\"\"]", wtEmpty)
+	}
+
+	// allowedGitProtocols ignores protocol.allow and honors last-write-wins per scheme.
+	got := allowedGitProtocols([]GitConfig{
+		{Key: "protocol.allow", Value: "always"},
+		{Key: "protocol.file.allow", Value: "always"},
+		{Key: "protocol.https.allow", Value: "always"},
+		{Key: "protocol.https.allow", Value: "never"},
+	})
+	if got != "file" {
+		t.Fatalf("allowedGitProtocols = %q, want %q", got, "file")
+	}
+}
+
 // requireHardenedEnv checks the invariants every git child relies on.
 func requireHardenedEnv(t *testing.T, env map[string]string) {
 	t.Helper()
 	for k, v := range map[string]string{
 		"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.DevNull, "GIT_NO_LAZY_FETCH": "1",
 		"GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+		"GIT_SSH_COMMAND": "false", "GIT_SSH": "false", "GIT_PROXY_COMMAND": "false",
+		"GIT_ASKPASS": "", "SSH_ASKPASS": "", "GIT_EDITOR": "false",
 	} {
-		if env[k] != v {
-			t.Fatalf("%s = %q, want %q", k, env[k], v)
+		got, ok := env[k]
+		if !ok || got != v {
+			t.Fatalf("%s = %q (set=%v), want %q", k, got, ok, v)
 		}
 	}
 	pairs := configPairs(t, env)

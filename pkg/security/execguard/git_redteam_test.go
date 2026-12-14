@@ -2,6 +2,7 @@ package execguard_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -57,6 +58,89 @@ func TestRunGit_RedTeamRepositoryCommandVectors(t *testing.T) {
 			fires:   []string{"textconv"},
 			run: func(t *testing.T, f *execguardtest.Fixture, dir string) {
 				requireContains(t, runGit(t, dir, "log", "-p", "-n1", "--unified=0", "--no-color"), "+world")
+			},
+		},
+		{
+			name: "diff driver textconv on reflog -p",
+			build: historyWithConfig("*.txt diff=evil\n", func(f *execguardtest.Fixture) string {
+				return "[diff \"evil\"]\n\ttextconv = " + f.Passthrough("reflogtextconv")
+			}),
+			control: []string{"reflog", "-p", "-n1"},
+			fires:   []string{"reflogtextconv"},
+			run: func(t *testing.T, f *execguardtest.Fixture, dir string) {
+				requireContains(t, runGit(t, dir, "reflog", "-p", "-n1", "--unified=0", "--no-color"), "+world")
+			},
+		},
+		{
+			name: "protocol.ext.allow=always with ext:: on fetch",
+			build: historyWithConfig("", func(f *execguardtest.Fixture) string {
+				return fmt.Sprintf("[protocol \"ext\"]\n\tallow = always\n[remote \"origin\"]\n\turl = ext::%s", f.Trap("extfetch"))
+			}),
+			control: []string{"fetch", "origin"},
+			fires:   []string{"extfetch"},
+			run: func(t *testing.T, f *execguardtest.Fixture, dir string) {
+				if res, err := r.RunGit(ctx, dir, []string{"fetch", "origin"}, execguard.Options{}); err == nil {
+					t.Fatalf("hardened fetch origin (ext::) unexpectedly succeeded: %s", res.Stdout)
+				}
+			},
+		},
+		{
+			name: "protocol.ssh.allow=always with core.sshCommand on fetch",
+			build: historyWithConfig("", func(f *execguardtest.Fixture) string {
+				return fmt.Sprintf("[protocol \"ssh\"]\n\tallow = always\n[core]\n\tsshCommand = %s\n[remote \"origin\"]\n\turl = ssh://127.0.0.1/repo.git", f.Trap("sshcmd"))
+			}),
+			control: []string{"fetch", "origin"},
+			fires:   []string{"sshcmd"},
+			run: func(t *testing.T, f *execguardtest.Fixture, dir string) {
+				if res, err := r.RunGit(ctx, dir, []string{"fetch", "origin"}, execguard.Options{}); err == nil {
+					t.Fatalf("hardened fetch origin (ssh) unexpectedly succeeded: %s", res.Stdout)
+				}
+				// Even if a trusted caller ever enabled ssh protocol, core.sshCommand / GIT_SSH_COMMAND stays neutralized.
+				if res, err := r.RunGit(ctx, dir, []string{"fetch", "origin"}, execguard.Options{}, execguard.GitConfig{Key: "protocol.ssh.allow", Value: "always"}); err == nil {
+					t.Fatalf("hardened fetch origin with trusted ssh allow unexpectedly succeeded: %s", res.Stdout)
+				}
+			},
+		},
+		{
+			name: "protocol.git.allow=always with core.gitProxy on fetch",
+			build: historyWithConfig("", func(f *execguardtest.Fixture) string {
+				return fmt.Sprintf("[protocol \"git\"]\n\tallow = always\n[core]\n\tgitProxy = %s\n[remote \"origin\"]\n\turl = git://127.0.0.1:9/repo.git", f.Trap("gitproxy"))
+			}),
+			control: []string{"fetch", "origin"},
+			fires:   []string{"gitproxy"},
+			run: func(t *testing.T, f *execguardtest.Fixture, dir string) {
+				if res, err := r.RunGit(ctx, dir, []string{"fetch", "origin"}, execguard.Options{}); err == nil {
+					t.Fatalf("hardened fetch origin (gitProxy) unexpectedly succeeded: %s", res.Stdout)
+				}
+				// Even with protocol.git.allow enabled, GIT_PROXY_COMMAND=false blocks core.gitProxy.
+				if res, err := r.RunGit(ctx, dir, []string{"fetch", "origin"}, execguard.Options{}, execguard.GitConfig{Key: "protocol.git.allow", Value: "always"}); err == nil {
+					t.Fatalf("hardened fetch origin with trusted git allow unexpectedly succeeded: %s", res.Stdout)
+				}
+			},
+		},
+		{
+			name: "protocol.custom.allow=always with custom remote helper on fetch",
+			build: historyWithConfig("", func(f *execguardtest.Fixture) string {
+				return "[protocol \"myevil\"]\n\tallow = always\n[remote \"origin\"]\n\turl = myevil::payload"
+			}),
+			prepare: func(t *testing.T, f *execguardtest.Fixture, _ string) {
+				helperBin := f.Path("helperbin")
+				trap := f.Trap("customhelper")
+				helperPath := filepath.Join(helperBin, "git-remote-myevil")
+				if err := os.MkdirAll(helperBin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(helperPath, []byte("#!/bin/sh\nexec "+trap+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", helperBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			},
+			control: []string{"fetch", "origin"},
+			fires:   []string{"customhelper"},
+			run: func(t *testing.T, f *execguardtest.Fixture, dir string) {
+				if res, err := r.RunGit(ctx, dir, []string{"fetch", "origin"}, execguard.Options{}); err == nil {
+					t.Fatalf("hardened fetch origin (custom helper) unexpectedly succeeded: %s", res.Stdout)
+				}
 			},
 		},
 		{
@@ -344,6 +428,130 @@ func TestRunGit_PagerUnderTTY(t *testing.T) {
 		t.Fatalf("hardened git log on a terminal failed: %v", err)
 	}
 	f.RequireQuiet("hardened git log on a terminal")
+}
+
+func TestRunGit_RedTeamPolicyAndWorktreeBypassVectors(t *testing.T) {
+	ctx := context.Background()
+	r := execguard.NewRunner()
+
+	t.Run("status --ignore-submodules=none is rejected and submodule clean filter does not fire", func(t *testing.T) {
+		f := execguardtest.New(t)
+		f.Write(f.Repo, "a.txt", baseText)
+		f.CommitAll(f.Repo, "base")
+		sub := f.AddSubmodule(f.Repo, "sub", map[string]string{
+			".gitattributes": "*.txt filter=subfilter\n", "f.txt": baseText,
+		}, "f.txt")
+		f.AppendConfig(sub, "[filter \"subfilter\"]\n\tclean = "+f.Passthrough("subclean"))
+		f.StatDirty(filepath.Join(f.Repo, "sub", "f.txt"))
+
+		_, _ = f.Unhardened(f.Repo, nil, "status", "--ignore-submodules=none")
+		f.RequireFired("unhardened status --ignore-submodules=none", "subclean")
+
+		for _, args := range [][]string{
+			{"status", "--ignore-submodules=none"},
+			{"status", "--ignore-submodules=all"},
+			{"status", "--ignore-submodules"},
+			{"status", "--no-ignore-submodules"},
+		} {
+			if _, err := r.RunGit(ctx, f.Repo, args, execguard.Options{}); !errors.Is(err, execguard.ErrUnsafeGitArgs) {
+				t.Fatalf("RunGit(%v) error = %v, want ErrUnsafeGitArgs", args, err)
+			}
+		}
+		f.RequireQuiet("hardened status --ignore-submodules overrides")
+	})
+
+	t.Run("config -e, --edit, and edit subcommand cannot invoke core.editor", func(t *testing.T) {
+		f := execguardtest.New(t)
+		historyWithConfig("", func(f *execguardtest.Fixture) string {
+			return "[core]\n\teditor = " + f.Trap("editor")
+		})(f)
+
+		_, _ = f.Unhardened(f.Repo, nil, "config", "-e")
+		f.RequireFired("unhardened config -e", "editor")
+
+		for _, args := range [][]string{
+			{"config", "-e"},
+			{"config", "--edit"},
+			{"config", "-ze"},
+			{"config", "edit"},
+			{"config", "--local", "edit"},
+		} {
+			if _, err := r.RunGit(ctx, f.Repo, args, execguard.Options{}); !errors.Is(err, execguard.ErrUnsafeGitArgs) {
+				t.Fatalf("RunGit(%v) error = %v, want ErrUnsafeGitArgs", args, err)
+			}
+		}
+		f.RequireQuiet("hardened config edit variants")
+	})
+
+	t.Run("GitIsolatedEnv blocks protocol.ext.allow, core.sshCommand, and core.gitProxy", func(t *testing.T) {
+		f := execguardtest.New(t)
+		historyWithConfig("", func(f *execguardtest.Fixture) string {
+			return fmt.Sprintf(
+				"[protocol \"ext\"]\n\tallow = always\n"+
+					"[protocol \"ssh\"]\n\tallow = always\n"+
+					"[protocol \"git\"]\n\tallow = always\n"+
+					"[core]\n\tsshCommand = %s\n\tgitProxy = %s\n"+
+					"[remote \"rext\"]\n\turl = ext::%s\n"+
+					"[remote \"rssh\"]\n\turl = ssh://127.0.0.1/repo.git\n"+
+					"[remote \"rgit\"]\n\turl = git://127.0.0.1:9/repo.git\n",
+				f.Trap("envssh"), f.Trap("envproxy"), f.Trap("envext"))
+		})(f)
+
+		_, _ = f.Unhardened(f.Repo, nil, "fetch", "rext")
+		_, _ = f.Unhardened(f.Repo, nil, "fetch", "rssh")
+		_, _ = f.Unhardened(f.Repo, nil, "fetch", "rgit")
+		f.RequireFired("unhardened remote fetches", "envext", "envssh", "envproxy")
+
+		for _, rem := range []string{"rext", "rssh", "rgit"} {
+			_, _ = r.Run(ctx, "git", []string{"-C", f.Repo, "fetch", rem}, execguard.Options{
+				IsolatedHome: true,
+				ExtraEnv:     execguard.GitIsolatedEnv(),
+				RepoRoot:     f.Repo,
+			})
+		}
+		f.RequireQuiet("GitIsolatedEnv remote fetches")
+	})
+
+	t.Run("core.worktree escaping repository is rejected without reading or writing outside", func(t *testing.T) {
+		f := execguardtest.New(t)
+		historyWithConfig("", nil)(f)
+		outside := f.Path("outside")
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.Write(outside, "secret.txt", "secret\n")
+		f.AppendConfig(f.Repo, "[core]\n\tworktree = "+outside)
+
+		out, _ := f.Unhardened(f.Repo, nil, "status", "--porcelain")
+		requireContains(t, out, "secret.txt")
+
+		for _, args := range [][]string{
+			{"status", "--porcelain"},
+			{"diff"},
+			{"ls-files", "--others"},
+			{"reset", "--hard"},
+		} {
+			if _, err := r.RunGit(ctx, f.Repo, args, execguard.Options{}); !errors.Is(err, execguard.ErrUnsafeGitArgs) {
+				t.Fatalf("RunGit(%v) with escaping core.worktree = %v, want ErrUnsafeGitArgs", args, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(outside, "a.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("hardened reset --hard wrote a.txt into escaping core.worktree: %v", err)
+		}
+	})
+
+	t.Run("submodule with in-repository relative core.worktree remains functional", func(t *testing.T) {
+		f := execguardtest.New(t)
+		f.Write(f.Repo, "a.txt", baseText)
+		f.CommitAll(f.Repo, "base")
+		sub := f.AddSubmodule(f.Repo, "sub", map[string]string{"f.txt": baseText}, "f.txt")
+
+		res, err := r.RunGit(ctx, sub, []string{"status", "--porcelain"}, execguard.Options{})
+		if err != nil {
+			t.Fatalf("RunGit status in submodule failed: %v\n%s", err, res.Stderr)
+		}
+		requireEqual(t, "submodule status", string(res.Stdout), "")
+	})
 }
 
 // historyWithConfig commits attributes and two versions of a.txt, then

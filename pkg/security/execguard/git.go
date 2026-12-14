@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ const (
 	gitConfigValPrefix = "GIT_CONFIG_VALUE_"
 
 	gitFilterSection = "filter."
+	gitWorktreeKey   = "core.worktree"
 	gitConfigNoMatch = 1
 )
 
@@ -69,6 +71,15 @@ var gitIsolatedVars = map[string]string{
 	"GIT_OPTIONAL_LOCKS": "0",
 	// Overrides core.pager and pager.<cmd>; "cat" disables paging.
 	"GIT_PAGER": "cat",
+	// Override environment and repository-local SSH, proxy, askpass, and
+	// editor channels. GIT_PROXY_COMMAND overrides core.gitProxy, which
+	// ignores GIT_CONFIG overrides.
+	"GIT_SSH_COMMAND":   "false",
+	"GIT_SSH":           "false",
+	"GIT_PROXY_COMMAND": "false",
+	"GIT_ASKPASS":       "",
+	"SSH_ASKPASS":       "",
+	"GIT_EDITOR":        "false",
 }
 
 // gitHardeningConfig neutralizes configuration keys whose value is a command
@@ -78,14 +89,24 @@ var gitHardeningConfig = []GitConfig{
 	{Key: "core.fsmonitor", Value: "false"},
 	{Key: "core.hooksPath", Value: os.DevNull},
 	{Key: "core.pager", Value: "cat"},
+	{Key: "core.editor", Value: "false"},
+	{Key: "core.sshCommand", Value: "false"},
+	{Key: "core.gitProxy", Value: ""},
 	{Key: "core.askPass", Value: ""},
+	{Key: "core.alternateRefsCommand", Value: ""},
 	{Key: "credential.helper", Value: ""},
+	{Key: "uploadpack.packObjectsHook", Value: ""},
 	{Key: "log.showSignature", Value: "false"},
 	{Key: "gpg.program", Value: os.DevNull},
 	{Key: "gpg.openpgp.program", Value: os.DevNull},
 	{Key: "gpg.x509.program", Value: os.DevNull},
 	{Key: "gpg.ssh.program", Value: os.DevNull},
 	{Key: "protocol.file.allow", Value: "never"},
+	{Key: "protocol.ext.allow", Value: "never"},
+	{Key: "protocol.ssh.allow", Value: "never"},
+	{Key: "protocol.git.allow", Value: "never"},
+	{Key: "protocol.http.allow", Value: "never"},
+	{Key: "protocol.https.allow", Value: "never"},
 	{Key: "submodule.recurse", Value: "false"},
 	{Key: "gc.auto", Value: "0"},
 	{Key: "maintenance.auto", Value: "false"},
@@ -96,6 +117,9 @@ var gitHardeningConfig = []GitConfig{
 // modules over https.
 var gitRepoConfig = []GitConfig{
 	{Key: "protocol.allow", Value: "never"},
+	{Key: "protocol.ftp.allow", Value: "never"},
+	{Key: "protocol.ftps.allow", Value: "never"},
+	{Key: "protocol.fd.allow", Value: "never"},
 }
 
 // gitPolicy says how PrepareGit hardens one subcommand.
@@ -125,7 +149,7 @@ var gitPolicies = map[string]gitPolicy{
 	"config":     {},
 	"fsck":       {},
 	"init":       {},
-	"reflog":     {},
+	"reflog":     {flags: gitNoDiffDrivers},
 	"rev-list":   {},
 	"rev-parse":  {},
 	"update-ref": {},
@@ -142,11 +166,13 @@ var gitPolicies = map[string]gitPolicy{
 
 // gitUnsafeArgs re-enable what the policy flags disable.
 var gitUnsafeArgs = map[string]struct{}{
-	"--ext-diff":           {},
-	"--textconv":           {},
-	"--filters":            {},
-	"--recurse-submodules": {},
-	"--submodule=diff":     {},
+	"--ext-diff":             {},
+	"--textconv":             {},
+	"--filters":              {},
+	"--recurse-submodules":   {},
+	"--submodule=diff":       {},
+	"--ignore-submodules":    {},
+	"--no-ignore-submodules": {},
 }
 
 // GitIsolatedEnv returns environment overrides for any process that may run
@@ -184,8 +210,11 @@ func (r *Runner) PrepareGit(ctx context.Context, repoDir string, args []string, 
 	}
 	config := slices.Concat(gitHardeningConfig, gitRepoConfig)
 	if policy.convertsContent {
-		drivers, err := r.repoFilterDrivers(ctx, repoDir)
+		drivers, worktrees, err := r.repoConfigInventory(ctx, repoDir)
 		if err != nil {
+			return GitInvocation{}, err
+		}
+		if err := r.verifyWorktreesWithinRepo(ctx, repoDir, worktrees); err != nil {
 			return GitInvocation{}, err
 		}
 		config = append(config, neutralizeFilterDrivers(drivers)...)
@@ -194,6 +223,7 @@ func (r *Runner) PrepareGit(ctx context.Context, repoDir string, args []string, 
 
 	env := maps.Clone(gitIsolatedVars)
 	maps.Copy(env, gitConfigEnv(config))
+	env["GIT_ALLOW_PROTOCOL"] = allowedGitProtocols(trusted)
 
 	argv := make([]string, 0, 4+len(policy.flags)+len(args))
 	argv = append(argv, "--no-pager", "-C", repoDir, args[0])
@@ -235,16 +265,72 @@ func gitPolicyFor(args []string) (gitPolicy, error) {
 		if arg == "--" {
 			break
 		}
-		if _, bad := gitUnsafeArgs[arg]; bad || strings.HasPrefix(arg, "--recurse-submodules=") {
+		if _, bad := gitUnsafeArgs[arg]; bad ||
+			strings.HasPrefix(arg, "--recurse-submodules=") ||
+			strings.HasPrefix(arg, "--ignore-submodules=") {
 			return gitPolicy{}, fmt.Errorf("%w: option %q", ErrUnsafeGitArgs, arg)
 		}
 	}
-	if sub == "worktree" {
+	switch sub {
+	case "config":
+		if err := checkConfigArgs(args[1:]); err != nil {
+			return gitPolicy{}, err
+		}
+	case "worktree":
 		if err := checkWorktreeArgs(args[1:]); err != nil {
 			return gitPolicy{}, err
 		}
 	}
 	return policy, nil
+}
+
+// checkConfigArgs refuses editor invocations (-e, --edit, bundled short flags
+// with 'e', and the Git 2.46+ "config edit" subcommand) so core.editor and
+// GIT_EDITOR cannot be reached through PrepareGit.
+func checkConfigArgs(args []string) error {
+	skipNext := false
+	hasActionFlag := false
+	seenPositional := false
+	for _, arg := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if arg == "--" {
+			break
+		}
+		switch arg {
+		case "-f", "--file", "-t", "--type", "--value", "--default", "--blob":
+			skipNext = true
+			continue
+		case "-e", "--edit":
+			return fmt.Errorf("%w: option %q", ErrUnsafeGitArgs, arg)
+		case "-l", "--list", "--get", "--get-all", "--get-regexp", "--get-urlmatch",
+			"--get-color", "--get-colorbool", "--unset", "--unset-all",
+			"--replace-all", "--add", "--rename-section", "--remove-section":
+			hasActionFlag = true
+			continue
+		}
+		if strings.HasPrefix(arg, "--edit=") {
+			return fmt.Errorf("%w: option %q", ErrUnsafeGitArgs, arg)
+		}
+		if strings.HasPrefix(arg, "-") {
+			if !strings.HasPrefix(arg, "--") &&
+				!strings.HasPrefix(arg, "-f") &&
+				!strings.HasPrefix(arg, "-t") &&
+				strings.ContainsRune(arg[1:], 'e') {
+				return fmt.Errorf("%w: option %q", ErrUnsafeGitArgs, arg)
+			}
+			continue
+		}
+		if !seenPositional {
+			seenPositional = true
+			if !hasActionFlag && arg == "edit" {
+				return fmt.Errorf("%w: config subcommand %q is not allowed", ErrUnsafeGitArgs, arg)
+			}
+		}
+	}
+	return nil
 }
 
 // checkWorktreeArgs admits only the forms whose content conversion runs in
@@ -273,11 +359,11 @@ func checkWorktreeArgs(args []string) error {
 	return nil
 }
 
-// repoFilterDrivers lists the filter driver names defined by any
-// configuration visible from repoDir, including included files.
-func (r *Runner) repoFilterDrivers(ctx context.Context, repoDir string) ([]string, error) {
+// repoConfigInventory lists filter driver names and core.worktree values
+// defined by any configuration visible from repoDir, including included files.
+func (r *Runner) repoConfigInventory(ctx context.Context, repoDir string) (drivers []string, worktrees []string, err error) {
 	res, err := r.Run(ctx, gitBinary, []string{
-		"--no-pager", "-C", repoDir, "config", "-z", "--name-only", "--get-regexp", `^filter\.`,
+		"--no-pager", "-C", repoDir, "config", "-z", "--get-regexp", `^(filter\.|core\.worktree$)`,
 	}, Options{
 		IsolatedHome:   true,
 		ExtraEnv:       GitIsolatedEnv(),
@@ -286,15 +372,74 @@ func (r *Runner) repoFilterDrivers(ctx context.Context, repoDir string) ([]strin
 	})
 	if err != nil {
 		if res.ExitCode == gitConfigNoMatch && len(res.Stdout) == 0 && ctx.Err() == nil {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, fmt.Errorf("execguard: list git filter drivers in %s: %w: %s",
+		return nil, nil, fmt.Errorf("execguard: list git filter drivers in %s: %w: %s",
 			repoDir, err, bytes.TrimSpace(res.Stderr))
 	}
 	if res.Truncated {
-		return nil, fmt.Errorf("execguard: git filter driver list in %s exceeds %d bytes", repoDir, maxGitConfigListBytes)
+		return nil, nil, fmt.Errorf("execguard: git filter driver list in %s exceeds %d bytes", repoDir, maxGitConfigListBytes)
 	}
-	return parseFilterDriverNames(res.Stdout)
+	return parseRepoConfigInventory(res.Stdout)
+}
+
+func (r *Runner) verifyWorktreesWithinRepo(ctx context.Context, repoDir string, worktrees []string) error {
+	if len(worktrees) == 0 {
+		return nil
+	}
+	res, err := r.Run(ctx, gitBinary, []string{
+		"--no-pager", "-C", repoDir, "rev-parse", "--absolute-git-dir",
+	}, Options{
+		IsolatedHome:   true,
+		ExtraEnv:       GitIsolatedEnv(),
+		MaxOutputBytes: maxGitConfigListBytes,
+		RepoRoot:       repoDir,
+	})
+	if err != nil {
+		return fmt.Errorf("execguard: resolve git dir in %s: %w: %s",
+			repoDir, err, bytes.TrimSpace(res.Stderr))
+	}
+	gitDir := strings.TrimSpace(string(res.Stdout))
+	for _, wt := range worktrees {
+		if strings.TrimSpace(wt) == "" {
+			return fmt.Errorf("%w: empty %s", ErrUnsafeGitArgs, gitWorktreeKey)
+		}
+		target := wt
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(gitDir, target)
+		}
+		if _, err := SafePathWithinRoot(repoDir, target); err != nil {
+			return fmt.Errorf("%w: %s %q escapes repository %s", ErrUnsafeGitArgs, gitWorktreeKey, wt, repoDir)
+		}
+	}
+	return nil
+}
+
+// parseRepoConfigInventory parses `git config -z --get-regexp` output for
+// filter.* driver names and core.worktree values.
+func parseRepoConfigInventory(out []byte) (drivers []string, worktrees []string, err error) {
+	var keyRecords []byte
+	for _, record := range bytes.Split(out, []byte{0}) {
+		if len(record) == 0 {
+			continue
+		}
+		key, val, hasVal := bytes.Cut(record, []byte{'\n'})
+		if string(key) == gitWorktreeKey {
+			if !hasVal {
+				worktrees = append(worktrees, "")
+			} else {
+				worktrees = append(worktrees, string(val))
+			}
+			continue
+		}
+		keyRecords = append(keyRecords, key...)
+		keyRecords = append(keyRecords, 0)
+	}
+	drivers, err = parseFilterDriverNames(keyRecords)
+	if err != nil {
+		return nil, nil, err
+	}
+	return drivers, worktrees, nil
 }
 
 // parseFilterDriverNames reads `git config -z --name-only` output. Keys are
@@ -321,6 +466,38 @@ func parseFilterDriverNames(out []byte) ([]string, error) {
 			ErrUnsafeGitArgs, len(seen), maxGitFilterDrivers)
 	}
 	return slices.Sorted(maps.Keys(seen)), nil
+}
+
+// allowedGitProtocols builds GIT_ALLOW_PROTOCOL from trusted protocol.<scheme>.allow
+// overrides. By default it returns "" so git blocks every transport (including
+// custom remote helpers) even when repository config sets protocol.<scheme>.allow=always.
+func allowedGitProtocols(trusted []GitConfig) string {
+	allowed := make(map[string]bool)
+	var order []string
+	for _, kv := range trusted {
+		key := strings.ToLower(strings.TrimSpace(kv.Key))
+		rest, ok := strings.CutPrefix(key, "protocol.")
+		if !ok {
+			continue
+		}
+		scheme, ok := strings.CutSuffix(rest, ".allow")
+		if !ok || scheme == "" || strings.Contains(scheme, ".") {
+			continue
+		}
+		val := strings.ToLower(strings.TrimSpace(kv.Value))
+		enable := val == "always" || val == "user"
+		if _, seen := allowed[scheme]; !seen {
+			order = append(order, scheme)
+		}
+		allowed[scheme] = enable
+	}
+	var schemes []string
+	for _, scheme := range order {
+		if allowed[scheme] {
+			schemes = append(schemes, scheme)
+		}
+	}
+	return strings.Join(schemes, ":")
 }
 
 // neutralizeFilterDrivers overrides every command of each driver with an

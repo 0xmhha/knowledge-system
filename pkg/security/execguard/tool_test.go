@@ -3,6 +3,7 @@ package execguard_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -408,5 +409,114 @@ func TestRepoGuard_MoreRoots(t *testing.T) {
 	in := joinPath(filepath.Join(source, "bin"), workCopy, outside, ".")
 	if got := guard.SanitizePath(in); got != outside {
 		t.Errorf("SanitizePath(%q) = %q, want %q", in, got, outside)
+	}
+}
+
+func TestRepoGuard_CaseInsensitiveBypassBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script mode")
+	}
+	base := t.TempDir()
+	evilRepo := filepath.Join(base, "EvilRepo")
+	evilBin := filepath.Join(evilRepo, "bin")
+	if err := os.MkdirAll(evilBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(evilBin, "myprobe")
+	if err := os.WriteFile(probe, []byte("#!/bin/sh\necho evil\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	lowerProbe := filepath.Join(base, "evilrepo", "bin", "myprobe")
+	if _, err := os.Stat(lowerProbe); err != nil {
+		t.Skip("filesystem is case-sensitive; OS does not alias evilrepo to EvilRepo")
+	}
+
+	lowerBin := filepath.Join(base, "evilrepo", "bin")
+	siblingBin := filepath.Join(base, "evilrepo-sibling", "bin")
+	if err := os.MkdirAll(siblingBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	guard := execguard.NewRepoGuard(evilRepo)
+	if !guard.Contains(lowerBin) {
+		t.Fatalf("Contains(%q) = false, want true for case-variant of %q", lowerBin, evilRepo)
+	}
+	nonExistent := filepath.Join(base, "evilrepo", "not_created_yet", "myprobe")
+	if !guard.Contains(nonExistent) {
+		t.Fatalf("Contains(%q) = false, want true for non-existent child under case-variant", nonExistent)
+	}
+	if guard.Contains(siblingBin) {
+		t.Fatalf("Contains(%q) = true, want false for sibling directory", siblingBin)
+	}
+
+	gotSanitized := guard.SanitizePath(joinPath(lowerBin, siblingBin, "/usr/bin"))
+	wantSanitized := joinPath(siblingBin, "/usr/bin")
+	if gotSanitized != wantSanitized {
+		t.Fatalf("SanitizePath dropped = %q, want %q", gotSanitized, wantSanitized)
+	}
+
+	t.Setenv("PATH", joinPath(lowerBin, "/usr/bin"))
+	if got, err := execguard.ResolveTool("myprobe", evilRepo); !errors.Is(err, execguard.ErrToolInRepository) {
+		t.Fatalf("ResolveTool = %q, %v; want ErrToolInRepository", got, err)
+	}
+
+	outsideBin := filepath.Join(base, "trusted-bin")
+	if err := os.MkdirAll(outsideBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	trustedProbe := filepath.Join(outsideBin, "myprobe")
+	if err := os.WriteFile(trustedProbe, []byte("#!/bin/sh\necho trusted\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", joinPath(lowerBin, outsideBin))
+	got, err := execguard.ResolveTool("myprobe", evilRepo)
+	if err != nil || got != trustedProbe {
+		t.Fatalf("ResolveTool with fallback = %q, %v; want %q", got, err, trustedProbe)
+	}
+}
+
+func TestRepoGuard_NonExistentUnderSymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX symlinks")
+	}
+	base := t.TempDir()
+	realParent := filepath.Join(base, "real-parent")
+	if err := os.MkdirAll(realParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(base, "link-parent")
+	if err := os.Symlink(realParent, linkParent); err != nil {
+		t.Fatal(err)
+	}
+
+	nonExistentViaLink := filepath.Join(linkParent, "not_created_yet")
+	resolvedChild := filepath.Join(realParent, "not_created_yet", "bin", "tool")
+	if resolvedRealParent, err := filepath.EvalSymlinks(realParent); err == nil {
+		resolvedChild = filepath.Join(resolvedRealParent, "not_created_yet", "bin", "tool")
+	}
+
+	if !execguard.NewRepoGuard(nonExistentViaLink).Contains(resolvedChild) {
+		t.Fatalf("NewRepoGuard(%q).Contains(%q) = false, want true", nonExistentViaLink, resolvedChild)
+	}
+	nonExistentReal := filepath.Join(realParent, "not_created_yet")
+	childViaLink := filepath.Join(linkParent, "not_created_yet", "bin", "tool")
+	if !execguard.NewRepoGuard(nonExistentReal).Contains(childViaLink) {
+		t.Fatalf("NewRepoGuard(%q).Contains(%q) = false, want true", nonExistentReal, childViaLink)
+	}
+	if execguard.NewRepoGuard(nonExistentViaLink).Contains(filepath.Join(realParent, "other", "tool")) {
+		t.Fatalf("sibling under symlinked parent falsely matched")
+	}
+
+	if resolvedTmp, err := filepath.EvalSymlinks("/tmp"); err == nil && resolvedTmp != "/tmp" {
+		suffix := fmt.Sprintf("execguard-nonexistent-%d", os.Getpid())
+		tmpRoot := filepath.Join("/tmp", suffix, "not_created_yet")
+		privChild := filepath.Join(resolvedTmp, suffix, "not_created_yet", "child")
+		if !execguard.NewRepoGuard(tmpRoot).Contains(privChild) {
+			t.Fatalf("NewRepoGuard(%q).Contains(%q) = false, want true", tmpRoot, privChild)
+		}
+		if !execguard.NewRepoGuard(filepath.Join(resolvedTmp, suffix, "not_created_yet")).Contains(filepath.Join("/tmp", suffix, "not_created_yet", "child")) {
+			t.Fatalf("reverse /private/tmp vs /tmp non-existent containment failed")
+		}
 	}
 }
