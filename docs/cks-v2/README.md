@@ -9,6 +9,7 @@ This directory consolidates the core architecture, schema contracts, stage-by-st
 | [Architecture & Schema Contract](./ARCHITECTURE-AND-SCHEMA.md) | Unified SQLite v2.5 single-DB schema (`graph_v2.db`), Universal `SymbolID` v2 grammar, 3-Tier Language SPI, INT8/FP32 hybrid vector bridge, CJK/code tokenization, 3-tier approval-gated governance, and 7-tool compact `CKX1` MCP facade |
 | [Evaluation & Verification Results](./EVALUATION-AND-VERIFICATION.md) | 50-case multilingual golden suite (`eval/golden`), 60-case unbiased vector+system suite (`eval/ckvgolden` with sealed holdout), 3-model Ollama comparison (`qwen3-embedding:0.6b`, `qwen3-embedding:4b` MRL 512d, `bge-m3`), lifecycle/anti-poisoning (S6), and 10K/50K INT8 slab Pareto benchmarks (S7) |
 | [Performance Benchmark: CKS v2 vs `grep`](./BENCHMARK-VS-GREP.md) | Real-repository head-to-head latency, token footprint (`CKX1` vs `JSON` vs `git grep` vs `grep -rnI`), cold build vs incremental `cks reindex --v2`, and identified optimization targets |
+| [Remaining P2 Decision Guide](./REMAINING-P2-DECISIONS.md) | Decision sheets, live `main@05715b58` metrics, option trade-offs, and acceptance criteria for the 8 remaining/deferred P2 items (`RR-C1`, `RR-C2`, `RR-C11`, `RR-C12`, `RR-D7`, `RR-E1`, `RR-E2`, `RR-E3`) |
 
 ## Quick Command Reference
 

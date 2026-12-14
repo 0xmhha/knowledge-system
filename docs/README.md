@@ -12,7 +12,7 @@ These entry points describe the current repository. Source files, registered too
 | Read the implementation-before audit | [upper work-item audit](./spec-driven/UPPER-WORK-ITEMS-AUDIT.md) |
 | Read completed implementations and pending independent acceptance | [implementation specification and progress](./spec-driven/UPPER-WORK-ITEMS-IMPLEMENTATION.md) |
 | Prepare operational and independent acceptance | [targets and criteria](./spec-driven/OPERATIONAL-ACCEPTANCE-PLAN.md), [acceptance ledger](./spec-driven/OPERATIONAL-ACCEPTANCE-PROGRESS.json), [protocol and freeze checklist](./spec-driven/OPERATIONAL-ACCEPTANCE-PROTOCOL.md) |
-| Find all remaining work | [remaining work](./REMAINING-WORK.md) |
+| Find all remaining work | [remaining work](./REMAINING-WORK.md), [CKS v2 remaining P2 decisions](./cks-v2/REMAINING-P2-DECISIONS.md) |
 | Resume development and verify completion | [new-machine handoff](./spec-driven/MACHINE-HANDOFF.md), [current handoff](./spec-driven/CURRENT-HANDOFF.md), [execution specification](./spec-driven/REFACTORING-EXECUTION-SPEC.md), [progress ledger](./spec-driven/REFACTORING-PROGRESS.json) |
 | Query code and meaning over MCP | [CKS v2 architecture](./cks-v2/ARCHITECTURE-AND-SCHEMA.md), [knowledge manager](../plugins/knowledge-manager/README.md) |
 | Graph APIs, schema and cache | [graph index](./graph/DOC-MAP.md) |
