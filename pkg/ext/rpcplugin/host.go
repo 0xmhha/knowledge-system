@@ -4,10 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"os/exec"
 	"strings"
+	"sync"
 
 	"github.com/0xmhha/knowledge-system/pkg/ext"
 	"github.com/0xmhha/knowledge-system/pkg/model"
@@ -49,6 +54,8 @@ type HostBackend struct {
 type HostOptions struct {
 	MaxFrameBytes   int
 	DefaultProposer string
+	PluginBinary    string
+	BoundPrincipal  string
 }
 
 // HostServer serves CKS-EXT-1 read-only and proposal-only JSON-RPC 2.0 requests
@@ -57,6 +64,74 @@ type HostServer struct {
 	backend         HostBackend
 	maxFrameBytes   int
 	defaultProposer string
+	binaryHash      string
+	principalMu     sync.RWMutex
+	boundPrincipal  string
+	principalLocked bool
+}
+
+// ComputeBinarySHA256 computes the SHA-256 hex digest of binaryPath's contents,
+// falling back to SHA-256 of the path string when the file cannot be read.
+func ComputeBinarySHA256(binaryPath string) string {
+	trimmed := strings.TrimSpace(binaryPath)
+	if trimmed == "" {
+		sum := sha256.Sum256(nil)
+		return hex.EncodeToString(sum[:])
+	}
+	resolved := trimmed
+	if _, err := os.Stat(resolved); err != nil {
+		if looked, lerr := exec.LookPath(trimmed); lerr == nil {
+			resolved = looked
+		}
+	}
+	if f, err := os.Open(resolved); err == nil {
+		defer func() { _ = f.Close() }()
+		if info, serr := f.Stat(); serr == nil && info.Mode().IsRegular() {
+			h := sha256.New()
+			if _, cerr := io.Copy(h, f); cerr == nil {
+				return hex.EncodeToString(h.Sum(nil))
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
+}
+
+// FormatPluginPrincipal returns a host-bound principal string
+// "ext:<manifestName>@<binarySHA256[:12]>".
+func FormatPluginPrincipal(manifestName, binarySHA256 string) string {
+	cleanName := sanitizePluginPrincipalName(manifestName)
+	hashHex := strings.ToLower(strings.TrimSpace(binarySHA256))
+	if len(hashHex) < 12 {
+		sum := sha256.Sum256([]byte(hashHex))
+		hashHex = hex.EncodeToString(sum[:])
+	}
+	return "ext:" + cleanName + "@" + hashHex[:12]
+}
+
+// ComputePluginPrincipal hashes binaryPath and returns "ext:<manifestName>@<binarySHA256[:12]>".
+func ComputePluginPrincipal(manifestName, binaryPath string) string {
+	return FormatPluginPrincipal(manifestName, ComputeBinarySHA256(binaryPath))
+}
+
+func sanitizePluginPrincipalName(name string) string {
+	trimmed := strings.TrimSpace(name)
+	var b strings.Builder
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	clean := strings.Trim(b.String(), "_")
+	if clean == "" {
+		return "plugin"
+	}
+	return clean
 }
 
 // NewHostServer creates a HostServer. If backend.Sink is nil and a GovernanceStore
@@ -70,6 +145,16 @@ func NewHostServer(backend HostBackend, opts HostOptions) *HostServer {
 	if proposer == "" {
 		proposer = "rpcplugin"
 	}
+	hashTarget := strings.TrimSpace(opts.PluginBinary)
+	if hashTarget == "" {
+		hashTarget = proposer
+	}
+	binaryHash := ComputeBinarySHA256(hashTarget)
+	bound := strings.TrimSpace(opts.BoundPrincipal)
+	locked := bound != ""
+	if !locked {
+		bound = FormatPluginPrincipal(proposer, binaryHash)
+	}
 	if backend.Sink == nil && (backend.Governance != nil || backend.Ontology != nil) {
 		backend.Sink = ext.NewQuarantineProposalSink(backend.Governance, backend.Ontology, nil)
 	}
@@ -77,7 +162,35 @@ func NewHostServer(backend HostBackend, opts HostOptions) *HostServer {
 		backend:         backend,
 		maxFrameBytes:   maxBytes,
 		defaultProposer: proposer,
+		binaryHash:      binaryHash,
+		boundPrincipal:  bound,
+		principalLocked: locked,
 	}
+}
+
+// Principal returns the host-assigned rate-limit and audit actor principal for this HostServer.
+func (s *HostServer) Principal() string {
+	if s == nil {
+		return ""
+	}
+	s.principalMu.RLock()
+	defer s.principalMu.RUnlock()
+	return s.boundPrincipal
+}
+
+// SetBoundPrincipal updates the host-bound principal after manifest validation.
+func (s *HostServer) SetBoundPrincipal(principal string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(principal)
+	if trimmed == "" {
+		return
+	}
+	s.principalMu.Lock()
+	s.boundPrincipal = trimmed
+	s.principalLocked = true
+	s.principalMu.Unlock()
 }
 
 // ServeStdio reads bounded NDJSON JSON-RPC 2.0 frames from in, dispatches each
@@ -168,6 +281,12 @@ func (s *HostServer) handleHandshake(req Request) Response {
 		if err := manifest.Validate(); err != nil {
 			return errorResponse(req.ID, CodeInvalidParams, redact.RedactText(err.Error()), nil)
 		}
+		s.principalMu.Lock()
+		if !s.principalLocked {
+			s.boundPrincipal = FormatPluginPrincipal(manifest.Name, s.binaryHash)
+			s.principalLocked = true
+		}
+		s.principalMu.Unlock()
 	}
 
 	return resultResponse(req.ID, map[string]any{
@@ -416,14 +535,25 @@ func (s *HostServer) handleProposeDecision(ctx context.Context, req Request) Res
 		}
 	}
 
-	proposer := strings.TrimSpace(params.Proposer)
-	if proposer == "" {
-		proposer = s.defaultProposer
+	decCopy := *dec
+	if dec.SymbolIDs != nil {
+		decCopy.SymbolIDs = append([]string(nil), dec.SymbolIDs...)
+	}
+	principal := s.Principal()
+	if label := strings.TrimSpace(params.Proposer); label != "" && label != principal {
+		if strings.TrimSpace(decCopy.BodyText) == "" {
+			decCopy.BodyText = strings.TrimSpace(decCopy.Title)
+		}
+		if decCopy.BodyText != "" {
+			decCopy.BodyText += "\n\n[proposer_label: " + label + "]"
+		} else {
+			decCopy.BodyText = "[proposer_label: " + label + "]"
+		}
 	}
 
-	receipt, err := s.backend.Sink.Submit(ctx, proposer, ext.KnowledgeProposal{
+	receipt, err := s.backend.Sink.Submit(ctx, principal, ext.KnowledgeProposal{
 		ProposalType:      "decision",
-		Decision:          dec,
+		Decision:          &decCopy,
 		ActiveInRetrieval: false,
 	})
 	if err != nil {
@@ -463,14 +593,19 @@ func (s *HostServer) handleProposeAssertion(ctx context.Context, req Request) Re
 		}
 	}
 
-	proposer := strings.TrimSpace(params.Proposer)
-	if proposer == "" {
-		proposer = s.defaultProposer
+	assertionCopy := *assertion
+	principal := s.Principal()
+	if label := strings.TrimSpace(params.Proposer); label != "" && label != principal {
+		if strings.TrimSpace(assertionCopy.Evidence) != "" {
+			assertionCopy.Evidence += "\n\n[proposer_label: " + label + "]"
+		} else {
+			assertionCopy.Evidence = "[proposer_label: " + label + "]"
+		}
 	}
 
-	receipt, err := s.backend.Sink.Submit(ctx, proposer, ext.KnowledgeProposal{
+	receipt, err := s.backend.Sink.Submit(ctx, principal, ext.KnowledgeProposal{
 		ProposalType:      "assertion",
-		Assertion:         assertion,
+		Assertion:         &assertionCopy,
 		ActiveInRetrieval: false,
 	})
 	if err != nil {

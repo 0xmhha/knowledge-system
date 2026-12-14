@@ -16,6 +16,12 @@ const (
 	MaxPerSession = 20
 	// MaxTotalPending is the default global pending decision cap across all principals.
 	MaxTotalPending = 200
+	// MaxBlockedPerPrincipal caps persisted blocked_poisoning rows per principal.
+	MaxBlockedPerPrincipal = 20
+	// MaxActorIdentityLen caps reviewer, approver, and revoke actor lengths.
+	MaxActorIdentityLen = 128
+	// MinSoakSecondsEnvVar configures MinSoakSeconds when Options.MinSoakSeconds is 0.
+	MinSoakSecondsEnvVar = "CKS_GOVERNANCE_MIN_SOAK_SECONDS"
 )
 
 var (
@@ -41,14 +47,18 @@ var (
 
 // Options configures Manager rate limits, soak period, clock, and dependencies.
 type Options struct {
-	MaxPerSession    int
-	MaxTotalPending  int
-	MinSoakSeconds   int64
-	SessionPrincipal string
-	NowFn            func() int64
-	Sanitizer        *sanitizer.Sanitizer
-	Embedder         spi.Embedder
+	MaxPerSession          int
+	MaxTotalPending        int
+	MaxBlockedPerPrincipal int
+	MinSoakSeconds         int64
+	SessionPrincipal       string
+	NowFn                  func() int64
+	Sanitizer              *sanitizer.Sanitizer
+	Embedder               spi.Embedder
 }
+
+// Config is an alias for Options for callers configuring governance policy.
+type Config = Options
 
 // RecordRequest captures a proposed architectural or domain decision to be
 // quarantined in pending state pending human approval.

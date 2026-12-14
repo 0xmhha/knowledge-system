@@ -16,6 +16,12 @@ func AppendAuditLogTx(tx *sql.Tx, decisionID, action, actor, reason, contentSHA2
 	return decisionlog.AppendAuditLogTx(tx, decisionID, action, actor, reason, contentSHA256, atUnix)
 }
 
+// AppendAuditLogTxWithKey appends one hash-chained decision_audit_log row
+// inside tx, signing entry_hash as hmac-v2 when len(key) > 0.
+func AppendAuditLogTxWithKey(tx *sql.Tx, key []byte, decisionID, action, actor, reason, contentSHA256 string, atUnix int64) error {
+	return decisionlog.AppendAuditLogTxWithKey(tx, key, decisionID, action, actor, reason, contentSHA256, atUnix)
+}
+
 // upsertPromotedChunkTx writes chunk exactly as given (no defaulting) and
 // replaces its vector_chunks_fts row.
 func upsertPromotedChunkTx(ctx context.Context, tx *sql.Tx, chunk model.VectorChunk) error {

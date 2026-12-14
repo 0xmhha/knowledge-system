@@ -2,9 +2,13 @@ package sqlite
 
 import (
 	"context"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite/internal/decisionlog"
+	"github.com/0xmhha/knowledge-system/pkg/store/storetest"
 )
 
 // Golden hashes computed outside Go (Python hashlib/json) with the audit-chain
@@ -80,4 +84,57 @@ func TestVerifyAuditChain_AcceptsAndExtendsLegacyRows(t *testing.T) {
 	if err := st.VerifyAuditChain(); err != nil {
 		t.Fatalf("VerifyAuditChain after append: %v", err)
 	}
+}
+
+func TestVerifyAuditChainWithKey_HMACv2_AndConcurrentContract_RRB17(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if err := st.ProposeDecision(spi.GovernanceProposal{
+		DecisionID: "dec-hmac-1", Title: "HMAC Test", BodyText: "Body", Proposer: "sess-1", ContentSHA256: "sha-1", CreatedAt: 1700000000,
+	}); err != nil {
+		t.Fatalf("ProposeDecision: %v", err)
+	}
+
+	key := []byte("sqlite-hmac-secret")
+	tx, err := st.DB().Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := decisionlog.AppendAuditLogTxWithKey(tx, key, "dec-hmac-1", "approved", "lead", "verified", "sha-1", 1700000050); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("AppendAuditLogTxWithKey: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	if err := st.VerifyAuditChain(); err == nil || !strings.Contains(err.Error(), "HMAC key") {
+		t.Fatalf("expected missing HMAC key error, got %v", err)
+	}
+	if err := st.VerifyAuditChainWithKey([]byte("wrong-key")); err == nil {
+		t.Fatal("expected wrong HMAC key failure")
+	}
+	status, err := st.AuditChainStatus(key)
+	if err != nil || !status.Valid || status.Entries != 2 || !strings.HasPrefix(status.HeadHash, spi.AuditHMACPrefix) {
+		t.Fatalf("AuditChainStatus = (%+v, %v)", status, err)
+	}
+
+	storetest.RunConcurrentAuditChainContract(t, func(t *testing.T) storetest.StoreBundle {
+		t.Helper()
+		fSt, err := Open(filepath.Join(t.TempDir(), "conc.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := fSt.Migrate(); err != nil {
+			_ = fSt.Close()
+			t.Fatalf("Migrate: %v", err)
+		}
+		return storetest.StoreBundle{Governance: fSt.Governance(), Close: fSt.Close}
+	})
 }

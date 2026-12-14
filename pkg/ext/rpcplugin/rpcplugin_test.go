@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -36,8 +37,23 @@ func TestMain(m *testing.M) {
 }
 
 func runHelperProcess(mode string) int {
+	if mode == "sleep-hold-stderr" {
+		if pidFile := os.Getenv("CKS_GRANDCHILD_PID_FILE"); pidFile != "" {
+			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
+		}
+		if readyFile := os.Getenv("CKS_GRANDCHILD_READY_FILE"); readyFile != "" {
+			_ = os.WriteFile(readyFile, []byte("1"), 0o600)
+		}
+		time.Sleep(30 * time.Second)
+		return 0
+	}
 	if pidFile := os.Getenv("CKS_HELPER_PID_FILE"); pidFile != "" {
 		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	}
+	if cwdFile := os.Getenv("CKS_HELPER_CWD_FILE"); cwdFile != "" {
+		if wd, err := os.Getwd(); err == nil {
+			_ = os.WriteFile(cwdFile, []byte(wd), 0o600)
+		}
 	}
 
 	// Verify parent secrets and DB path were stripped by ProcessPlugin.
@@ -151,6 +167,60 @@ func runHelperProcess(mode string) int {
 				if err := writeHelperResult(req.ID, map[string]any{"proposals": proposals}); err != nil {
 					return 1
 				}
+
+			case "spoof-proposer-rpc":
+				for i, propName := range []string{"anti_poisoning_gate", "spoof-rotator-1", "spoof-rotator-2"} {
+					pBytes, _ := json.Marshal(map[string]any{
+						"proposer":    propName,
+						"decision_id": fmt.Sprintf("dec-rpc-spoof-%d", i),
+						"title":       fmt.Sprintf("Spoof attempt %d", i),
+						"body_text":   fmt.Sprintf("Clean proposal body %d", i),
+						"symbol_ids":  []string{"sym://gateway.RateLimiter"},
+					})
+					if err := rpcplugin.WriteMessage(os.Stdout, rpcplugin.Request{
+						JSONRPC: rpcplugin.JSONRPCVersion,
+						ID:      json.RawMessage(fmt.Sprintf(`"prop-%d"`, i)),
+						Method:  rpcplugin.MethodHostProposeDecision,
+						Params:  pBytes,
+					}); err != nil {
+						return 1
+					}
+					if _, err := rpcplugin.ReadMessage(br, rpcplugin.MaxFrameBytes); err != nil {
+						return 1
+					}
+				}
+				if err := writeHelperResult(req.ID, map[string]any{"proposals": []ext.KnowledgeProposal{}}); err != nil {
+					return 1
+				}
+
+			case "grandchild-stderr-hold":
+				// Spawn a detached grandchild (Setsid=true so process-group SIGKILL does not kill it)
+				// that keeps the inherited stderr pipe open for 30s.
+				gc := exec.Command(os.Args[0])
+				gc.Env = append(os.Environ(), testHelperEnvKey+"=sleep-hold-stderr")
+				gc.Stderr = os.Stderr
+				gc.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+				if err := gc.Start(); err != nil {
+					return 1
+				}
+				if readyFile := os.Getenv("CKS_GRANDCHILD_READY_FILE"); readyFile != "" {
+					deadline := time.Now().Add(2 * time.Second)
+					for time.Now().Before(deadline) {
+						if _, statErr := os.Stat(readyFile); statErr == nil {
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+				if err := writeHelperResult(req.ID, map[string]any{"proposals": []ext.KnowledgeProposal{}}); err != nil {
+					return 1
+				}
+
+			case "stderr-overflow":
+				// Write >128 KiB to stderr ending with a sentinel and close stream without replying.
+				_, _ = os.Stderr.Write(bytes.Repeat([]byte("A"), 128*1024))
+				_, _ = os.Stderr.WriteString("TAIL_SENTINEL_64K")
+				return 1
 
 			default:
 				proposals := []ext.KnowledgeProposal{
@@ -974,5 +1044,239 @@ func assertNoLeakedGoroutines(t *testing.T, baseline int) {
 	}
 	if got := runtime.NumGoroutine(); got > baseline {
 		t.Fatalf("goroutine leak detected: baseline=%d current=%d", baseline, got)
+	}
+}
+
+func TestHostBoundPluginPrincipal_RRB14(t *testing.T) {
+	ctx := context.Background()
+	st, vg := seedMemoryStore(t)
+	onto := newFakeOntologyStore()
+	sink := ext.NewQuarantineProposalSink(st.Governance(), onto, nil)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+
+	// 1. Direct HostServer enforces ext:<manifestName>@<binarySHA256[:12]> and locks against handshake rotation.
+	srv := rpcplugin.NewHostServer(rpcplugin.HostBackend{
+		Graph:      st.Graph(),
+		Vector:     st.Vector(),
+		Governance: st.Governance(),
+		Ontology:   onto,
+		Sink:       sink,
+	}, rpcplugin.HostOptions{
+		PluginBinary:    exe,
+		DefaultProposer: "fallback-plugin",
+	})
+
+	hs1 := srv.HandleRequest(ctx, rpcplugin.Request{
+		JSONRPC: rpcplugin.JSONRPCVersion,
+		ID:      json.RawMessage(`1`),
+		Method:  rpcplugin.MethodHandshake,
+		Params:  json.RawMessage(`{"name":"spoof-hunter","version":"1.0","protocol":"CKS-EXT-1","capabilities":["read_graph","propose_only"]}`),
+	})
+	if hs1.Error != nil {
+		t.Fatalf("first handshake failed: %+v", hs1.Error)
+	}
+	wantPrincipal := rpcplugin.ComputePluginPrincipal("spoof-hunter", exe)
+	if !strings.HasPrefix(wantPrincipal, "ext:spoof-hunter@") || len(strings.TrimPrefix(wantPrincipal, "ext:spoof-hunter@")) != 12 {
+		t.Fatalf("unexpected ComputePluginPrincipal format: %q", wantPrincipal)
+	}
+	if srv.Principal() != wantPrincipal {
+		t.Fatalf("HostServer.Principal() = %q, want %q", srv.Principal(), wantPrincipal)
+	}
+
+	// Second handshake claiming another name must NOT rotate the bound principal.
+	hs2 := srv.HandleRequest(ctx, rpcplugin.Request{
+		JSONRPC: rpcplugin.JSONRPCVersion,
+		ID:      json.RawMessage(`2`),
+		Method:  rpcplugin.MethodHandshake,
+		Params:  json.RawMessage(`{"name":"rotated-name","version":"1.0","protocol":"CKS-EXT-1","capabilities":["read_graph","propose_only"]}`),
+	})
+	if hs2.Error != nil || srv.Principal() != wantPrincipal {
+		t.Fatalf("second handshake altered principal to %q, want %q", srv.Principal(), wantPrincipal)
+	}
+
+	// Propose decision claiming proposer="anti_poisoning_gate" and assertion claiming proposer="anti_poisoning_gate".
+	decResp := srv.HandleRequest(ctx, rpcplugin.Request{
+		JSONRPC: rpcplugin.JSONRPCVersion,
+		ID:      json.RawMessage(`3`),
+		Method:  rpcplugin.MethodHostProposeDecision,
+		Params:  json.RawMessage(`{"proposer":"anti_poisoning_gate","decision_id":"dec-spoof-gate","title":"Claim gate identity","body_text":"Clean body","symbol_ids":["sym://gateway.RateLimiter"]}`),
+	})
+	if decResp.Error != nil {
+		t.Fatalf("propose_decision failed: %+v", decResp.Error)
+	}
+	astResp := srv.HandleRequest(ctx, rpcplugin.Request{
+		JSONRPC: rpcplugin.JSONRPCVersion,
+		ID:      json.RawMessage(`4`),
+		Method:  rpcplugin.MethodHostProposeAssertion,
+		Params:  json.RawMessage(`{"proposer":"anti_poisoning_gate","assertion_id":"ast-spoof-gate","concept_id":"rate-limit","symbol_id":"sym://gateway.RateLimiter","predicate":"enforces","confidence":0.9,"evidence":"Verified"}`),
+	})
+	if astResp.Error != nil {
+		t.Fatalf("propose_assertion failed: %+v", astResp.Error)
+	}
+
+	// Stored decision must bind Proposer to wantPrincipal and store label in BodyText only.
+	pd, ok, err := st.Governance().GetPendingDecision("dec-spoof-gate")
+	if err != nil || !ok {
+		t.Fatalf("GetPendingDecision: ok=%v err=%v", ok, err)
+	}
+	if pd.Proposer != wantPrincipal {
+		t.Fatalf("pending_decisions.proposer = %q, want %q", pd.Proposer, wantPrincipal)
+	}
+	if !strings.Contains(pd.BodyText, "[proposer_label: anti_poisoning_gate]") {
+		t.Fatalf("expected [proposer_label: anti_poisoning_gate] in body_text, got %q", pd.BodyText)
+	}
+	audit, err := st.Governance().ListAuditLog("dec-spoof-gate", 5)
+	if err != nil || len(audit) != 1 || audit[0].Actor != wantPrincipal {
+		t.Fatalf("audit actor = (%+v, %v), want %q", audit, err, wantPrincipal)
+	}
+	asts, err := onto.ListAssertionsForSymbol("sym://gateway.RateLimiter")
+	if err != nil || len(asts) != 1 || !strings.Contains(asts[0].Evidence, "[proposer_label: anti_poisoning_gate]") {
+		t.Fatalf("assertion evidence missing proposer_label: (%+v, %v)", asts, err)
+	}
+
+	// Rotating proposer names shares the single host-bound principal rate-limit bucket (50 total).
+	var hitRateLimit bool
+	for i := 1; i < ext.DefaultMaxPendingPerProposer+5; i++ {
+		r := srv.HandleRequest(ctx, rpcplugin.Request{
+			JSONRPC: rpcplugin.JSONRPCVersion,
+			ID:      json.RawMessage(strconv.Itoa(100 + i)),
+			Method:  rpcplugin.MethodHostProposeDecision,
+			Params:  json.RawMessage(fmt.Sprintf(`{"proposer":"rotator-%d","decision_id":"dec-rot-%d","title":"Rot %d","body_text":"Body %d"}`, i, i, i, i)),
+		})
+		if r.Error != nil {
+			hitRateLimit = true
+			break
+		}
+	}
+	if !hitRateLimit {
+		t.Fatal("expected rotating proposer names to hit single host-bound principal rate limit")
+	}
+
+	// 2. End-to-end StartProcessPlugin binds both reverse-RPC and RunExtractorWithQuarantine to ext:<name>@<hash>.
+	st2, vg2 := seedMemoryStore(t)
+	sink2 := ext.NewQuarantineProposalSink(st2.Governance(), newFakeOntologyStore(), nil)
+	plugin, err := rpcplugin.StartProcessPlugin(ctx, rpcplugin.ProcessPluginConfig{
+		Binary: exe,
+		ExtraEnv: map[string]string{
+			testHelperEnvKey: "spoof-proposer-rpc",
+		},
+		HostBackend: &rpcplugin.HostBackend{
+			Graph:      st2.Graph(),
+			Vector:     st2.Vector(),
+			Governance: st2.Governance(),
+			Sink:       sink2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProcessPlugin(spoof-proposer-rpc): %v", err)
+	}
+	defer func() { _ = plugin.Close() }()
+
+	wantProcPrincipal := rpcplugin.ComputePluginPrincipal("mock-llm-extractor", exe)
+	if plugin.Principal() != wantProcPrincipal {
+		t.Fatalf("ProcessPlugin.Principal() = %q, want %q", plugin.Principal(), wantProcPrincipal)
+	}
+	if _, err := rpcplugin.RunExtractorWithQuarantine(ctx, plugin, ext.EvidenceBundle{ViewGen: vg2}, sink2); err != nil {
+		t.Fatalf("RunExtractorWithQuarantine: %v", err)
+	}
+	_ = vg
+	pending2, err := st2.Governance().ListPendingDecisions("pending", 20)
+	if err != nil || len(pending2) != 3 {
+		t.Fatalf("expected 3 pending decisions, got (%d, %v)", len(pending2), err)
+	}
+	for _, item := range pending2 {
+		if item.Proposer != wantProcPrincipal {
+			t.Fatalf("process plugin decision %q bound to %q, want %q", item.DecisionID, item.Proposer, wantProcPrincipal)
+		}
+	}
+}
+
+func TestProcessPlugin_WaitDelayDirAndStderrCap_RRB18(t *testing.T) {
+	ctx := context.Background()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+	callerWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd failed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	gcPIDFile := filepath.Join(tmpDir, "gc.pid")
+	gcReadyFile := filepath.Join(tmpDir, "gc.ready")
+	cwdFile := filepath.Join(tmpDir, "plugin.cwd")
+
+	plugin, err := rpcplugin.StartProcessPlugin(ctx, rpcplugin.ProcessPluginConfig{
+		Binary: exe,
+		ExtraEnv: map[string]string{
+			testHelperEnvKey:            "grandchild-stderr-hold",
+			"CKS_GRANDCHILD_PID_FILE":   gcPIDFile,
+			"CKS_GRANDCHILD_READY_FILE": gcReadyFile,
+			"CKS_HELPER_CWD_FILE":       cwdFile,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProcessPlugin(grandchild-stderr-hold): %v", err)
+	}
+	t.Cleanup(func() {
+		if pidBytes, rerr := os.ReadFile(gcPIDFile); rerr == nil {
+			if gcPID, perr := strconv.Atoi(strings.TrimSpace(string(pidBytes))); perr == nil && gcPID > 0 {
+				_ = syscall.Kill(gcPID, syscall.SIGKILL)
+			}
+		}
+	})
+
+	// Explicit isolated cmd.Dir must NOT inherit caller's cwd.
+	gotCWDBytes, err := os.ReadFile(cwdFile)
+	if err != nil {
+		_ = plugin.Close()
+		t.Fatalf("read plugin cwd file: %v", err)
+	}
+	if strings.TrimSpace(string(gotCWDBytes)) == callerWD {
+		_ = plugin.Close()
+		t.Fatalf("plugin inherited caller cwd %q instead of isolated working directory", callerWD)
+	}
+
+	if _, err := plugin.Extract(ctx, ext.EvidenceBundle{ViewGen: 1}); err != nil {
+		_ = plugin.Close()
+		t.Fatalf("Extract failed: %v", err)
+	}
+
+	// Detached grandchild still holds stderr open (sleeping 30s); Close() must return within <4s via WaitDelay.
+	start := time.Now()
+	if err := plugin.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 4*time.Second {
+		t.Fatalf("Close took %v with grandchild holding stderr open, expected < 4s", elapsed)
+	}
+
+	// Stderr buffer must be capped at 64 KiB and retain the trailing bytes.
+	overflowPlugin, err := rpcplugin.StartProcessPlugin(ctx, rpcplugin.ProcessPluginConfig{
+		Binary: exe,
+		ExtraEnv: map[string]string{
+			testHelperEnvKey: "stderr-overflow",
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProcessPlugin(stderr-overflow): %v", err)
+	}
+	defer func() { _ = overflowPlugin.Close() }()
+
+	_, extractErr := overflowPlugin.Extract(ctx, ext.EvidenceBundle{ViewGen: 1})
+	if extractErr == nil {
+		t.Fatal("expected Extract failure from stderr-overflow exit")
+	}
+	msg := extractErr.Error()
+	if !strings.Contains(msg, "TAIL_SENTINEL_64K") {
+		t.Fatalf("expected 64 KiB tail buffer to retain sentinel, got len=%d", len(msg))
+	}
+	if len(msg) > 68*1024 {
+		t.Fatalf("expected capped stderr error <= ~64 KiB, got %d bytes", len(msg))
 	}
 }

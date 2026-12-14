@@ -2,13 +2,18 @@ package spi
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
 )
@@ -394,6 +399,16 @@ type GovernanceAuditEntry struct {
 // AuditGenesisHash is the prev_hash of the first hash-chained audit entry.
 const AuditGenesisHash = "genesis"
 
+// AuditHMACPrefix tags entry_hash values computed with AuditEntryHMAC.
+const AuditHMACPrefix = "hmac-v2:"
+
+// AuditChainVerification summarizes the outcome of verifying an audit log chain.
+type AuditChainVerification struct {
+	Valid    bool   `json:"valid"`
+	Entries  int    `json:"entries"`
+	HeadHash string `json:"head_hash"`
+}
+
 var (
 	// ErrDecisionNotFound is wrapped by GovernanceStore lifecycle methods when no
 	// proposal exists for the requested decision_id.
@@ -493,6 +508,113 @@ func AuditEntryHash(prevHash, decisionID, action, actor string, atUnix int64, pa
 	raw := prevHash + "|" + decisionID + "|" + action + "|" + actor + "|" + strconv.FormatInt(atUnix, 10) + "|" + payloadSHA256
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
+}
+
+// AuditEntryHMAC returns a length-prefixed HMAC-SHA256 audit entry digest
+// tagged with AuditHMACPrefix ("hmac-v2:<hex>") to prevent delimiter collisions
+// across fields and allow keyed verification against external secrets.
+func AuditEntryHMAC(key []byte, prevHash, decisionID, action, actor, timestamp, payloadSHA256 string) string {
+	mac := hmac.New(sha256.New, key)
+	writeLengthPrefixedAuditFields(mac, "cks-audit-hmac-v2", prevHash, decisionID, action, actor, timestamp, payloadSHA256)
+	return AuditHMACPrefix + hex.EncodeToString(mac.Sum(nil))
+}
+
+func writeLengthPrefixedAuditFields(w io.Writer, fields ...string) {
+	var lenBuf [4]byte
+	for _, f := range fields {
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(f)))
+		_, _ = w.Write(lenBuf[:])
+		_, _ = w.Write([]byte(f))
+	}
+}
+
+// VerifyAuditEntries walks entries in insertion order and verifies the audit
+// hash chain. Leading legacy unhashed rows are skipped; v1 SHA-256 entries
+// verify with or without key; hmac-v2 entries require key and constant-time HMAC check.
+func VerifyAuditEntries(entries []GovernanceAuditEntry, key []byte) (AuditChainVerification, error) {
+	res := AuditChainVerification{Entries: len(entries)}
+	expectedPrev := AuditGenesisHash
+	seenHashed := false
+	for _, e := range entries {
+		if !seenHashed && e.EntryHash == "" && e.PrevHash == "" && e.PayloadSHA256 == "" {
+			continue
+		}
+		seenHashed = true
+		if e.PrevHash != expectedPrev {
+			return res, fmt.Errorf("governance: audit chain broken at audit_id %d: prev_hash %q != expected %q",
+				e.AuditID, e.PrevHash, expectedPrev)
+		}
+		if e.PayloadSHA256 != AuditPayloadSHA256(e.Reason, e.ContentSHA256) {
+			return res, fmt.Errorf("governance: audit payload tamper detected at audit_id %d: payload_sha256 mismatch", e.AuditID)
+		}
+		if err := verifySingleAuditEntryHash(e, key); err != nil {
+			return res, err
+		}
+		expectedPrev = e.EntryHash
+		res.HeadHash = e.EntryHash
+	}
+	res.Valid = true
+	return res, nil
+}
+
+func verifySingleAuditEntryHash(e GovernanceAuditEntry, key []byte) error {
+	if strings.HasPrefix(e.EntryHash, AuditHMACPrefix) {
+		if len(key) == 0 {
+			return fmt.Errorf("governance: audit entry %d requires HMAC key for hmac-v2 verification", e.AuditID)
+		}
+		want := AuditEntryHMAC(key, e.PrevHash, e.DecisionID, e.Action, e.Actor, strconv.FormatInt(e.CreatedAt, 10), e.PayloadSHA256)
+		if !hmac.Equal([]byte(e.EntryHash), []byte(want)) {
+			return fmt.Errorf("governance: audit entry tamper detected at audit_id %d: hmac mismatch", e.AuditID)
+		}
+		return nil
+	}
+	if e.EntryHash != AuditEntryHash(e.PrevHash, e.DecisionID, e.Action, e.Actor, e.CreatedAt, e.PayloadSHA256) {
+		return fmt.Errorf("governance: audit entry tamper detected at audit_id %d: entry_hash mismatch", e.AuditID)
+	}
+	return nil
+}
+
+// NormalizeProposal canonicalizes a GovernanceProposal before persistence in
+// StageDecision across all storage backends.
+func NormalizeProposal(proposal GovernanceProposal) (GovernanceProposal, error) {
+	p := proposal
+	if proposal.ReviewedAt != nil {
+		v := *proposal.ReviewedAt
+		p.ReviewedAt = &v
+	}
+	p.DecisionID = strings.TrimSpace(p.DecisionID)
+	if p.DecisionID == "" {
+		return p, errors.New("decision_id is required")
+	}
+	p.Title = strings.TrimSpace(p.Title)
+	p.BodyText = strings.TrimSpace(p.BodyText)
+	if p.Title == "" && p.BodyText == "" {
+		return p, errors.New("title or body_text is required")
+	}
+	if p.BodyText == "" {
+		p.BodyText = p.Title
+	}
+	p.Status = strings.ToLower(strings.TrimSpace(p.Status))
+	if p.Status == "" {
+		p.Status = "pending"
+	}
+	switch p.Status {
+	case "pending", "approved", "rejected", "revoked":
+	default:
+		return p, fmt.Errorf("invalid status %q", p.Status)
+	}
+	p.SymbolIDsJSON = strings.TrimSpace(p.SymbolIDsJSON)
+	if p.SymbolIDsJSON == "" {
+		p.SymbolIDsJSON = "[]"
+	}
+	p.ConflictWarningsJSON = strings.TrimSpace(p.ConflictWarningsJSON)
+	if p.ConflictWarningsJSON == "" {
+		p.ConflictWarningsJSON = "[]"
+	}
+	if p.CreatedAt <= 0 {
+		p.CreatedAt = time.Now().UTC().Unix()
+	}
+	return p, nil
 }
 
 // OntologyConcept represents a domain concept, invariant, or architectural boundary.

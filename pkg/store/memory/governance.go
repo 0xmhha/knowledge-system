@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,9 +41,9 @@ func (s *Store) StageDecision(ctx context.Context, proposal spi.GovernancePropos
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	stored, err := normalizeProposal(proposal)
+	stored, err := spi.NormalizeProposal(proposal)
 	if err != nil {
-		return err
+		return fmt.Errorf("memory.StageDecision: %w", err)
 	}
 	action := strings.TrimSpace(note.Action)
 	if action == "" {
@@ -64,43 +65,6 @@ func (s *Store) StageDecision(ctx context.Context, proposal spi.GovernancePropos
 	s.pendingDecisions[stored.DecisionID] = stored
 	s.appendHashedAuditLocked(stored.DecisionID, action, stored.Proposer, note.Reason, stored.ContentSHA256, stored.CreatedAt)
 	return nil
-}
-
-func normalizeProposal(proposal spi.GovernanceProposal) (spi.GovernanceProposal, error) {
-	p := cloneProposal(proposal)
-	p.DecisionID = strings.TrimSpace(p.DecisionID)
-	if p.DecisionID == "" {
-		return p, errors.New("memory.StageDecision: decision_id is required")
-	}
-	p.Title = strings.TrimSpace(p.Title)
-	p.BodyText = strings.TrimSpace(p.BodyText)
-	if p.Title == "" && p.BodyText == "" {
-		return p, errors.New("memory.StageDecision: title or body_text is required")
-	}
-	if p.BodyText == "" {
-		p.BodyText = p.Title
-	}
-	p.Status = strings.ToLower(strings.TrimSpace(p.Status))
-	if p.Status == "" {
-		p.Status = decisionStatusPending
-	}
-	switch p.Status {
-	case decisionStatusPending, decisionStatusApproved, decisionStatusRejected, decisionStatusRevoked:
-	default:
-		return p, fmt.Errorf("memory.StageDecision: invalid status %q", p.Status)
-	}
-	p.SymbolIDsJSON = strings.TrimSpace(p.SymbolIDsJSON)
-	if p.SymbolIDsJSON == "" {
-		p.SymbolIDsJSON = "[]"
-	}
-	p.ConflictWarningsJSON = strings.TrimSpace(p.ConflictWarningsJSON)
-	if p.ConflictWarningsJSON == "" {
-		p.ConflictWarningsJSON = "[]"
-	}
-	if p.CreatedAt <= 0 {
-		p.CreatedAt = time.Now().UTC().Unix()
-	}
-	return p, nil
 }
 
 func (s *Store) countPendingLocked(contentSHA256, proposer string) spi.PendingDecisionCounts {
@@ -303,13 +267,19 @@ func (s *Store) RevokeDecision(ctx context.Context, decisionID, actor, reason st
 
 // AppendAuditEvent appends one standalone hash-chained audit entry.
 func (s *Store) AppendAuditEvent(ctx context.Context, entry spi.GovernanceAuditEntry) error {
+	return s.AppendAuditEventWithKey(ctx, nil, entry)
+}
+
+// AppendAuditEventWithKey appends one standalone hash-chained audit entry,
+// signing entry_hash as hmac-v2 when len(key) > 0 or v1 SHA-256 otherwise.
+func (s *Store) AppendAuditEventWithKey(ctx context.Context, key []byte, entry spi.GovernanceAuditEntry) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.appendHashedAuditLocked(entry.DecisionID, entry.Action, entry.Actor, entry.Reason, entry.ContentSHA256, entry.CreatedAt)
+	s.appendHashedAuditLockedWithKey(key, entry.DecisionID, entry.Action, entry.Actor, entry.Reason, entry.ContentSHA256, entry.CreatedAt)
 	return nil
 }
 
@@ -366,38 +336,38 @@ func (s *Store) ListAuditLog(decisionID string, limit int) ([]spi.GovernanceAudi
 // VerifyAuditChain walks the audit log in insertion order and verifies the
 // SHA-256 hash chain (prev_hash, payload_sha256, entry_hash).
 func (s *Store) VerifyAuditChain() error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	return s.VerifyAuditChainWithKey(nil)
+}
 
-	expectedPrev := spi.AuditGenesisHash
-	seenHashed := false
-	for _, e := range s.auditLog {
-		if !seenHashed && e.EntryHash == "" && e.PrevHash == "" && e.PayloadSHA256 == "" {
-			continue
-		}
-		seenHashed = true
-		if e.PrevHash != expectedPrev {
-			return fmt.Errorf("governance: audit chain broken at audit_id %d: prev_hash %q != expected %q",
-				e.AuditID, e.PrevHash, expectedPrev)
-		}
-		if e.PayloadSHA256 != spi.AuditPayloadSHA256(e.Reason, e.ContentSHA256) {
-			return fmt.Errorf("governance: audit payload tamper detected at audit_id %d: payload_sha256 mismatch", e.AuditID)
-		}
-		if e.EntryHash != spi.AuditEntryHash(e.PrevHash, e.DecisionID, e.Action, e.Actor, e.CreatedAt, e.PayloadSHA256) {
-			return fmt.Errorf("governance: audit entry tamper detected at audit_id %d: entry_hash mismatch", e.AuditID)
-		}
-		expectedPrev = e.EntryHash
-	}
-	return nil
+// VerifyAuditChainWithKey verifies the audit log hash chain, validating hmac-v2
+// entries using key while preserving backward compatibility for legacy and v1 rows.
+func (s *Store) VerifyAuditChainWithKey(key []byte) error {
+	_, err := s.AuditChainStatus(key)
+	return err
+}
+
+// AuditChainStatus verifies the in-memory audit log chain and returns status.
+func (s *Store) AuditChainStatus(key []byte) (spi.AuditChainVerification, error) {
+	s.mu.RLock()
+	entries := append([]spi.GovernanceAuditEntry(nil), s.auditLog...)
+	s.mu.RUnlock()
+	return spi.VerifyAuditEntries(entries, key)
 }
 
 func (s *Store) appendHashedAuditLocked(decisionID, action, actor, reason, contentSHA256 string, atUnix int64) {
+	s.appendHashedAuditLockedWithKey(nil, decisionID, action, actor, reason, contentSHA256, atUnix)
+}
+
+func (s *Store) appendHashedAuditLockedWithKey(key []byte, decisionID, action, actor, reason, contentSHA256 string, atUnix int64) {
 	prevHash := spi.AuditGenesisHash
 	if n := len(s.auditLog); n > 0 && s.auditLog[n-1].EntryHash != "" {
 		prevHash = s.auditLog[n-1].EntryHash
 	}
 	payloadSHA := spi.AuditPayloadSHA256(reason, contentSHA256)
 	entryHash := spi.AuditEntryHash(prevHash, decisionID, action, actor, atUnix, payloadSHA)
+	if len(key) > 0 {
+		entryHash = spi.AuditEntryHMAC(key, prevHash, decisionID, action, actor, strconv.FormatInt(atUnix, 10), payloadSHA)
+	}
 
 	auditID := int64(len(s.auditLog) + 1)
 	s.auditLog = append(s.auditLog, spi.GovernanceAuditEntry{

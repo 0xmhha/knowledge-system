@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,7 +26,8 @@ const (
 	defaultStartupTimeout  = 10 * time.Second
 	defaultCallTimeout     = 30 * time.Second
 	defaultShutdownTimeout = 300 * time.Millisecond
-	maxStderrCaptureBytes  = 16 * 1024
+	defaultWaitDelay       = 2 * time.Second
+	maxStderrCaptureBytes  = 64 * 1024
 )
 
 // ProcessPluginConfig configures an isolated out-of-process CKS-EXT-1 plugin.
@@ -46,12 +48,16 @@ type incomingFrame struct {
 	resp *Response
 }
 
-// ProcessPlugin runs an external CKS-EXT-1 binary in its own process group
-// with a sanitized environment allowlist (no parent secrets or DB paths) and
-// implements ext.ImplicitKnowledgeExtractor.
+// ProcessPlugin runs an operator-installed CKS-EXT-1 binary in its own
+// process group with a sanitized environment allowlist, an explicit working
+// directory, a host-bound principal, and bounded process cleanup (this is
+// process-level isolation and NOT an OS-level kernel sandbox). It implements
+// ext.ImplicitKnowledgeExtractor.
 type ProcessPlugin struct {
 	cfg           ProcessPluginConfig
 	manifest      ext.ExtensionManifest
+	principal     string
+	workDirTemp   string
 	cmd           *exec.Cmd
 	host          *HostServer
 	maxFrameBytes int
@@ -106,18 +112,33 @@ func StartProcessPlugin(ctx context.Context, cfg ProcessPluginConfig) (*ProcessP
 		maxBytes = MaxFrameBytes
 	}
 
+	workDir, workDirTemp, err := resolvePluginWorkDir(cfg.Dir, cfg.Binary)
+	if err != nil {
+		return nil, fmt.Errorf("rpcplugin: resolve plugin working dir: %w", err)
+	}
+	cleanupWorkDir := func() {
+		if workDirTemp != "" {
+			_ = os.RemoveAll(workDirTemp)
+		}
+	}
+
+	binaryHash := ComputeBinarySHA256(cfg.Binary)
+
 	cmd := exec.Command(cfg.Binary, cfg.Args...)
-	cmd.Dir = cfg.Dir
+	cmd.Dir = workDir
+	cmd.WaitDelay = defaultWaitDelay
 	cmd.Env = buildSanitizedEnv(cfg.AllowedEnvKeys, cfg.ExtraEnv)
 	configureProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cleanupWorkDir()
 		return nil, fmt.Errorf("rpcplugin: open stdin pipe: %w", err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
+		cleanupWorkDir()
 		return nil, fmt.Errorf("rpcplugin: open stdout pipe: %w", err)
 	}
 	stderrBuf := &cappedTailBuffer{limit: maxStderrCaptureBytes}
@@ -125,17 +146,23 @@ func StartProcessPlugin(ctx context.Context, cfg ProcessPluginConfig) (*ProcessP
 
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		cleanupWorkDir()
 		return nil, fmt.Errorf("rpcplugin: start plugin: %w", err)
 	}
 
 	var host *HostServer
 	if cfg.HostBackend != nil {
-		host = NewHostServer(*cfg.HostBackend, HostOptions{MaxFrameBytes: maxBytes})
+		host = NewHostServer(*cfg.HostBackend, HostOptions{
+			MaxFrameBytes:  maxBytes,
+			PluginBinary:   cfg.Binary,
+			BoundPrincipal: FormatPluginPrincipal("unverified", binaryHash),
+		})
 	}
 
 	runCtx, runCancel := context.WithCancel(context.Background())
 	p := &ProcessPlugin{
 		cfg:           cfg,
+		workDirTemp:   workDirTemp,
 		cmd:           cmd,
 		host:          host,
 		maxFrameBytes: maxBytes,
@@ -170,8 +197,20 @@ func StartProcessPlugin(ctx context.Context, cfg ProcessPluginConfig) (*ProcessP
 		return nil, fmt.Errorf("rpcplugin: plugin %q must declare capability %q", manifest.Name, ext.CapProposeOnly)
 	}
 	p.manifest = manifest
+	p.principal = FormatPluginPrincipal(manifest.Name, binaryHash)
+	if p.host != nil {
+		p.host.SetBoundPrincipal(p.principal)
+	}
 
 	return p, nil
+}
+
+// Principal returns the host-assigned plugin principal ("ext:<manifestName>@<binarySHA256[:12]>").
+func (p *ProcessPlugin) Principal() string {
+	if p == nil {
+		return ""
+	}
+	return p.principal
 }
 
 // Manifest returns the verified CKS-EXT-1 manifest reported on startup.
@@ -241,6 +280,9 @@ func (p *ProcessPlugin) Close() error {
 			<-p.waitDone
 		}
 		<-p.readerDone
+		if p.workDirTemp != "" {
+			_ = os.RemoveAll(p.workDirTemp)
+		}
 	})
 	return p.closeErr
 }
@@ -514,7 +556,12 @@ func RunExtractorWithQuarantine(
 		return nil, err
 	}
 
-	proposer := extractor.Manifest().Name
+	proposer := FormatPluginPrincipal(extractor.Manifest().Name, ComputeBinarySHA256(extractor.Manifest().Name))
+	if bound, ok := extractor.(interface{ Principal() string }); ok {
+		if bp := strings.TrimSpace(bound.Principal()); bp != "" {
+			proposer = bp
+		}
+	}
 	receipts := make([]ext.ProposalReceipt, 0, len(proposals))
 	var errs []error
 	for _, prop := range proposals {
@@ -528,9 +575,24 @@ func RunExtractorWithQuarantine(
 	return receipts, errors.Join(errs...)
 }
 
+func resolvePluginWorkDir(cfgDir, binary string) (workDir string, tempDir string, err error) {
+	if trimmed := strings.TrimSpace(cfgDir); trimmed != "" {
+		return trimmed, "", nil
+	}
+	tmp, merr := os.MkdirTemp("", "cks-rpcplugin-*")
+	if merr == nil {
+		_ = os.Chmod(tmp, 0o700)
+		return tmp, tmp, nil
+	}
+	if absBin, aerr := filepath.Abs(binary); aerr == nil {
+		return filepath.Dir(absBin), "", nil
+	}
+	return os.TempDir(), "", nil
+}
+
 type cappedTailBuffer struct {
 	mu    sync.Mutex
-	buf   bytes.Buffer
+	buf   []byte
 	limit int
 }
 
@@ -541,20 +603,22 @@ func (b *cappedTailBuffer) Write(p []byte) (int, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.buf.Len() >= b.limit {
+	if n >= b.limit {
+		b.buf = append(b.buf[:0], p[n-b.limit:]...)
 		return n, nil
 	}
-	rem := b.limit - b.buf.Len()
-	if n > rem {
-		b.buf.Write(p[:rem])
+	if len(b.buf)+n > b.limit {
+		drop := len(b.buf) + n - b.limit
+		copy(b.buf, b.buf[drop:])
+		b.buf = append(b.buf[:len(b.buf)-drop], p...)
 		return n, nil
 	}
-	b.buf.Write(p)
+	b.buf = append(b.buf, p...)
 	return n, nil
 }
 
 func (b *cappedTailBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.String()
+	return string(b.buf)
 }

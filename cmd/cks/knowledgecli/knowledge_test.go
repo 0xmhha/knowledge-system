@@ -13,8 +13,10 @@ import (
 
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/governance"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
@@ -388,5 +390,179 @@ func TestKnowledgeCLI_ReadOnlyDBPendingAndAudit(t *testing.T) {
 	}
 	if auditPayload.Count != 2 {
 		t.Fatalf("expected 2 audit entries (staged+approved), got %d: %s", auditPayload.Count, auditOut)
+	}
+}
+
+func TestKnowledgeCLI_AuditVerifyAndHMAC_RRB17(t *testing.T) {
+	ctx := context.Background()
+	dbPath, symID := setupTempGovernanceDB(t)
+
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	br := vector.NewBridge(st, vector.NewLocalHashEmbedder(256))
+	gov, err := knowledge.NewGovernanceEngine(st, br, knowledge.GovernanceOptions{})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewGovernanceEngine: %v", err)
+	}
+	staged, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
+		Title:     "Audit chain verification target",
+		BodyText:  "Keep audit chain linear and verifiable.",
+		SymbolIDs: []string{symID},
+		Proposer:  "agent-audit",
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("StageDecision: %v", err)
+	}
+	if _, err := gov.ApproveDecision(ctx, staged.DecisionID, "lead-eng", "verified"); err != nil {
+		_ = st.Close()
+		t.Fatalf("ApproveDecision: %v", err)
+	}
+	_ = st.Close()
+
+	// 1. Clean v1 SHA-256 DB passes --verify (JSON and text).
+	verifyOut, err := execute(t, "audit", "--db", dbPath, "--verify")
+	if err != nil {
+		t.Fatalf("audit --verify clean failed: %v\n%s", err, verifyOut)
+	}
+	var verifyPayload struct {
+		Valid    bool   `json:"valid"`
+		Entries  int    `json:"entries"`
+		HeadHash string `json:"head_hash"`
+	}
+	if err := json.Unmarshal([]byte(verifyOut), &verifyPayload); err != nil {
+		t.Fatalf("unmarshal audit --verify: %v\n%s", err, verifyOut)
+	}
+	if !verifyPayload.Valid || verifyPayload.Entries != 2 || verifyPayload.HeadHash == "" {
+		t.Fatalf("unexpected audit --verify payload: %+v", verifyPayload)
+	}
+
+	textOut, err := execute(t, "audit", "--db", dbPath, "--verify", "--format", "text")
+	if err != nil || !strings.Contains(textOut, "valid=true entries=2 head_hash="+verifyPayload.HeadHash) {
+		t.Fatalf("audit --verify --format text = (%q, %v)", textOut, err)
+	}
+
+	// 2. Append an hmac-v2 entry and verify with --hmac-key-env.
+	hmacKey := "cli-test-hmac-secret"
+	st2, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	tx, err := st2.DB().Begin()
+	if err != nil {
+		_ = st2.Close()
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := sqlite.AppendAuditLogTxWithKey(tx, []byte(hmacKey), staged.DecisionID, "audited", "sec-auditor", "attestation", staged.ContentSHA256, 1700001000); err != nil {
+		_ = tx.Rollback()
+		_ = st2.Close()
+		t.Fatalf("AppendAuditLogTxWithKey: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		_ = st2.Close()
+		t.Fatalf("Commit: %v", err)
+	}
+	_ = st2.Close()
+
+	// Missing --hmac-key-env fails on hmac-v2 entry.
+	if out, err := execute(t, "audit", "--db", dbPath, "--verify"); err == nil || !strings.Contains(out, `"valid":false`) {
+		t.Fatalf("expected non-zero and valid=false without HMAC key, got err=%v out=%s", err, out)
+	}
+	t.Setenv("CKS_AUDIT_HMAC_KEY", "wrong-key")
+	if out, err := execute(t, "audit", "--db", dbPath, "--verify", "--hmac-key-env", "CKS_AUDIT_HMAC_KEY"); err == nil || !strings.Contains(out, `"valid":false`) {
+		t.Fatalf("expected non-zero and valid=false with wrong HMAC key, got err=%v out=%s", err, out)
+	}
+	t.Setenv("CKS_AUDIT_HMAC_KEY", hmacKey)
+	hmacOut, err := execute(t, "audit", "--db", dbPath, "--verify", "--hmac-key-env", "CKS_AUDIT_HMAC_KEY")
+	if err != nil || !strings.Contains(hmacOut, `"valid":true`) || !strings.Contains(hmacOut, `"entries":3`) || !strings.Contains(hmacOut, spi.AuditHMACPrefix) {
+		t.Fatalf("expected valid hmac-v2 verification, got err=%v out=%s", err, hmacOut)
+	}
+
+	// 3. Offline tamper detection exits non-zero with valid=false.
+	stTamper, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open for tamper: %v", err)
+	}
+	if _, err := stTamper.DB().Exec(`DROP TRIGGER IF EXISTS trg_decision_audit_no_update`); err != nil {
+		_ = stTamper.Close()
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if _, err := stTamper.DB().Exec(`UPDATE decision_audit_log SET actor = 'forged-actor' WHERE audit_id = 1`); err != nil {
+		_ = stTamper.Close()
+		t.Fatalf("tamper audit row: %v", err)
+	}
+	_ = stTamper.Close()
+
+	tamperOut, err := execute(t, "audit", "--db", dbPath, "--verify", "--hmac-key-env", "CKS_AUDIT_HMAC_KEY")
+	if err == nil || !strings.Contains(tamperOut, `"valid":false`) {
+		t.Fatalf("expected tamper failure and valid=false, got err=%v out=%s", err, tamperOut)
+	}
+}
+
+func TestKnowledgeCLI_ApproverValidationAndMinSoak_RRB29(t *testing.T) {
+	ctx := context.Background()
+	dbPath, symID := setupTempGovernanceDB(t)
+
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	br := vector.NewBridge(st, vector.NewLocalHashEmbedder(256))
+	gov, err := knowledge.NewGovernanceEngine(st, br, knowledge.GovernanceOptions{})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewGovernanceEngine: %v", err)
+	}
+	staged, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
+		Title:     "CLI validation & soak decision",
+		BodyText:  "Approver validation and soak enforcement test.",
+		SymbolIDs: []string{symID},
+		Proposer:  "agent-cli-sec",
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("StageDecision: %v", err)
+	}
+	_ = st.Close()
+
+	badApprovers := []string{
+		"   ",
+		"lead\nadmin",
+		"lead\u202eadmin",
+		strings.Repeat("x", governance.MaxActorIdentityLen+1),
+		"anti_poisoning_gate",
+		"ext:plugin@123456",
+		"mcp-session-abc",
+		"session-abc",
+	}
+	for _, bad := range badApprovers {
+		if _, err := executeGov(t, "approve", staged.DecisionID, "--db", dbPath, "--approver", bad); err == nil {
+			t.Fatalf("expected approve to reject bad approver %q", bad)
+		}
+		if _, err := executeGov(t, "reject", staged.DecisionID, "--db", dbPath, "--reviewer", bad); err == nil {
+			t.Fatalf("expected reject to reject bad reviewer %q", bad)
+		}
+	}
+
+	// Enforce CKS_GOVERNANCE_MIN_SOAK_SECONDS via env var.
+	t.Setenv(governance.MinSoakSecondsEnvVar, "3600")
+	if _, err := executeGov(t, "approve", staged.DecisionID, "--db", dbPath, "--approver", "lead-eng"); err == nil || !strings.Contains(err.Error(), "soak") {
+		t.Fatalf("expected soak time error with CKS_GOVERNANCE_MIN_SOAK_SECONDS=3600, got %v", err)
+	}
+
+	// Invalid env value fails closed.
+	t.Setenv(governance.MinSoakSecondsEnvVar, "invalid")
+	if _, err := executeGov(t, "approve", staged.DecisionID, "--db", dbPath, "--approver", "lead-eng"); err == nil {
+		t.Fatal("expected error for invalid CKS_GOVERNANCE_MIN_SOAK_SECONDS")
+	}
+
+	// Default 0 allows immediate CLI approval with valid human approver.
+	t.Setenv(governance.MinSoakSecondsEnvVar, "0")
+	out, err := executeGov(t, "approve", staged.DecisionID, "--db", dbPath, "--approver", "lead-eng", "--note", "ok")
+	if err != nil || !strings.Contains(out, `"status":"approved"`) {
+		t.Fatalf("expected clean approval with MinSoakSeconds=0, got err=%v out=%s", err, out)
 	}
 }
