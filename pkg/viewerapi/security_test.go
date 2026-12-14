@@ -1,7 +1,10 @@
 package viewerapi
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -15,6 +18,10 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
+	"github.com/0xmhha/knowledge-system/pkg/store/memory"
 )
 
 func assertSecurityHeaders(t *testing.T, resp *http.Response, label string) {
@@ -472,4 +479,182 @@ func TestNewProxyHandler_TransportTimeoutsAndStalledUpstream(t *testing.T) {
 		t.Fatalf("stalled upstream status = %d, want 502 (body=%q)", resp.StatusCode, string(body))
 	}
 	assertSecurityHeaders(t, resp, "stalled upstream 502")
+}
+
+func TestViewerAPI_PostBoundsAndFlowBFSCaps(t *testing.T) {
+	mem := memory.New()
+	defer func() { _ = mem.Close() }()
+
+	vg, err := mem.BeginViewGen(0, "bfs-cap", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const totalNodes = 560
+	syms := make([]model.Symbol, totalNodes)
+	for i := 0; i < totalNodes; i++ {
+		syms[i] = model.Symbol{
+			SymPK:         int64(i + 1),
+			ViewGen:       vg,
+			SymbolID:      fmt.Sprintf("go:m:f.go#S%03d", i),
+			Language:      "go",
+			Kind:          "callable",
+			Name:          fmt.Sprintf("S%03d", i),
+			SimpleName:    fmt.Sprintf("S%03d", i),
+			QualifiedName: fmt.Sprintf("m.S%03d", i),
+			Layer:         model.LayerProduction,
+		}
+	}
+	if err := mem.InsertSymbols(syms); err != nil {
+		t.Fatal(err)
+	}
+	edges := make([]model.Edge, 0, totalNodes-1)
+	for i := 1; i < totalNodes; i++ {
+		// Connect 0 -> 1..20 -> ... chaining so depth reaches >= 10 and >500 nodes reachable.
+		parentPK := int64(1)
+		if i > 60 {
+			parentPK = int64((i-1)/4 + 1)
+		}
+		edges = append(edges, model.Edge{
+			ViewGen:    vg,
+			SrcPK:      parentPK,
+			DstPK:      int64(i + 1),
+			KindID:     model.EdgeCalls,
+			Line:       i,
+			Count:      1,
+			Provenance: model.TierCompilerVerified,
+		})
+	}
+	if err := mem.InsertEdges(edges); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.PublishViewGen(vg); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := New(Config{Graph: mem.Graph()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// 1. Oversized IDs array (> 256) returns 400 Bad Request across v2 and legacy POST endpoints.
+	tooMany := make([]string, maxPostIDs+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("id-%d", i)
+	}
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/api/v2/graph/nodes", map[string]any{"ids": tooMany}},
+		{"/api/nodes-by-ids", map[string]any{"ids": tooMany}},
+		{"/api/v2/graph/edges", map[string]any{"node_ids": tooMany}},
+		{"/api/v2/graph/edges", map[string]any{"ids": tooMany}},
+		{"/api/edges", map[string]any{"node_ids": tooMany}},
+	} {
+		rec := doViewerReq(t, srv, http.MethodPost, tc.path, tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s with %d IDs = %d, want 400 (body=%s)", tc.path, len(tooMany), rec.Code, rec.Body.String())
+		}
+	}
+
+	// Boundary: exactly 256 IDs is accepted (200 OK).
+	exactMax := tooMany[:maxPostIDs]
+	recOK := doViewerReq(t, srv, http.MethodPost, "/api/v2/graph/nodes", map[string]any{"ids": exactMax})
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("POST /api/v2/graph/nodes with %d IDs = %d, want 200", len(exactMax), recOK.Code)
+	}
+
+	// 2. Oversized POST JSON body (> 1 MiB) returns 413 Request Entity Too Large.
+	bigPayload := `{"ids":["` + strings.Repeat("a", maxRequestBodyBytes+1024) + `"]}`
+	reqBig := httptest.NewRequest(http.MethodPost, "/api/v2/graph/nodes", strings.NewReader(bigPayload))
+	reqBig.Host = "127.0.0.1:8080"
+	reqBig.Header.Set("Content-Type", "application/json")
+	recBig := httptest.NewRecorder()
+	srv.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized JSON body status = %d, want 413 (body=%s)", recBig.Code, recBig.Body.String())
+	}
+
+	// Chunked oversized JSON body (ContentLength = -1) also returns 413.
+	reqChunked := httptest.NewRequest(http.MethodPost, "/api/v2/graph/nodes", bytes.NewReader([]byte(bigPayload)))
+	reqChunked.Host = "127.0.0.1:8080"
+	reqChunked.ContentLength = -1
+	reqChunked.Header.Set("Content-Type", "application/json")
+	recChunked := httptest.NewRecorder()
+	srv.ServeHTTP(recChunked, reqChunked)
+	if recChunked.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked oversized JSON body status = %d, want 413", recChunked.Code)
+	}
+
+	// 3. Flow BFS depth is clamped <= 8 and visited nodes capped <= 500.
+	recFlow := doViewerReq(t, srv, http.MethodGet, "/api/v2/graph/flow?seed=m.S000&depth=99", nil)
+	if recFlow.Code != http.StatusOK {
+		t.Fatalf("flow status = %d, body=%s", recFlow.Code, recFlow.Body.String())
+	}
+	var flowResp struct {
+		Depth int            `json:"depth"`
+		Nodes []graphNodeDTO `json:"nodes"`
+	}
+	if err := json.Unmarshal(recFlow.Body.Bytes(), &flowResp); err != nil {
+		t.Fatal(err)
+	}
+	if flowResp.Depth != maxFlowBFSDepth {
+		t.Fatalf("flow depth = %d, want %d", flowResp.Depth, maxFlowBFSDepth)
+	}
+	if len(flowResp.Nodes) > maxFlowBFSNodes || len(flowResp.Nodes) == 0 {
+		t.Fatalf("flow nodes len = %d, want in [1, %d]", len(flowResp.Nodes), maxFlowBFSNodes)
+	}
+}
+
+func TestViewerAPI_OptInBearerTokenAuth(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "viewer.token")
+	tok, err := httpguard.LoadOrCreateTokenFile(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateTokenFile: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(tokenPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("token file mode = %04o, want 0600", info.Mode().Perm())
+		}
+	}
+
+	srv, err := New(Config{AuthToken: tok})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// Missing token -> 401.
+	recMissing := doViewerReq(t, srv, http.MethodGet, "/api/v2/manifest", nil)
+	if recMissing.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", recMissing.Code)
+	}
+	if got := recMissing.Header().Get("WWW-Authenticate"); got != "Bearer" {
+		t.Fatalf("WWW-Authenticate = %q, want Bearer", got)
+	}
+
+	// Wrong token -> 401.
+	reqWrong := httptest.NewRequest(http.MethodGet, "/api/v2/manifest", nil)
+	reqWrong.Host = "127.0.0.1:8080"
+	reqWrong.Header.Set("Authorization", "Bearer wrong-token")
+	recWrong := httptest.NewRecorder()
+	srv.ServeHTTP(recWrong, reqWrong)
+	if recWrong.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token status = %d, want 401", recWrong.Code)
+	}
+
+	// Valid Bearer token -> 200.
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/v2/manifest", nil)
+	reqOK.Host = "127.0.0.1:8080"
+	reqOK.Header.Set("Authorization", "Bearer "+tok)
+	recOK := httptest.NewRecorder()
+	srv.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("valid token status = %d, want 200", recOK.Code)
+	}
 }

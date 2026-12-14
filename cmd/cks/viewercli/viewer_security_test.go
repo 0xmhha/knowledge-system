@@ -7,8 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
 	"github.com/0xmhha/knowledge-system/pkg/viewerapi"
@@ -149,5 +153,75 @@ func TestViewerHandler_HostOriginAndSecurityHeaders(t *testing.T) {
 		if got := respOK.Header.Get("Referrer-Policy"); got != "no-referrer" {
 			t.Fatalf("GET %s Referrer-Policy = %q, want no-referrer", path, got)
 		}
+	}
+}
+
+func TestViewerCLI_HTTPTimeoutsAndAuthTokenFile(t *testing.T) {
+	srv := newViewerHTTPServer(http.NewServeMux())
+	if srv.ReadHeaderTimeout != 5*time.Second {
+		t.Fatalf("ReadHeaderTimeout = %v, want 5s", srv.ReadHeaderTimeout)
+	}
+	if srv.ReadTimeout != 30*time.Second {
+		t.Fatalf("ReadTimeout = %v, want 30s", srv.ReadTimeout)
+	}
+	if srv.IdleTimeout != 120*time.Second {
+		t.Fatalf("IdleTimeout = %v, want 120s", srv.IdleTimeout)
+	}
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer backend.Close()
+
+	tokFile := filepath.Join(t.TempDir(), "viewercli.token")
+	h, cleanup, _, err := buildViewerHandler(viewerConfig{
+		apiURL:        backend.URL,
+		authTokenFile: tokFile,
+	})
+	if err != nil {
+		t.Fatalf("buildViewerHandler: %v", err)
+	}
+	defer cleanup()
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(tokFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("token file mode = %04o, want 0600", info.Mode().Perm())
+		}
+	}
+	tokBytes, err := os.ReadFile(tokFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.TrimSpace(string(tokBytes))
+
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	reqNoAuth, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/manifest", nil)
+	reqNoAuth.Host = "127.0.0.1:8080"
+	respNoAuth, err := http.DefaultClient.Do(reqNoAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respNoAuth.Body.Close()
+	if respNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing auth status = %d, want 401", respNoAuth.StatusCode)
+	}
+
+	reqOK, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/manifest", nil)
+	reqOK.Host = "127.0.0.1:8080"
+	reqOK.Header.Set("Authorization", "Bearer "+tok)
+	respOK, err := http.DefaultClient.Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("valid auth status = %d, want 200", respOK.StatusCode)
 	}
 }

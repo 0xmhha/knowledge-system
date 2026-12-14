@@ -52,11 +52,15 @@ func runDaemon(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("resolve own binary: %w", err)
 	}
+	absRunDir, err := filepath.Abs(*runDir)
+	if err != nil {
+		return fmt.Errorf("resolve run-dir %q: %w", *runDir, err)
+	}
 	// The supervised instance is this binary's `mcp` subcommand. Whatever
 	// address this level resolved is handed down whole, so the address the
 	// supervisor records — the one `status`, `reload` and the printed URL all
 	// use — is provably the address the child binds.
-	sup := &supervisor{RunDir: *runDir, Binary: self, Args: func(name, config, addr string) []string {
+	sup := &supervisor{RunDir: absRunDir, Binary: self, Args: func(name, config, addr string) []string {
 		a := []string{"mcp", "--config", config, "--name", name}
 		if addr != "" {
 			a = append(a, "--http-addr", addr)
@@ -76,30 +80,7 @@ func runDaemon(args []string, stdout io.Writer) error {
 
 	switch sub {
 	case "up":
-		reg, err := loadDaemonRegistry(*registry)
-		if err != nil {
-			return err
-		}
-		if err := applyUpOverrides(reg, *port, *addr, *lan); err != nil {
-			return err
-		}
-		started, err := sup.Up(reg, nil)
-		for _, st := range started {
-			url := advertiseHostPort(st.Addr)
-			state := "running"
-			if *wait && st.Running {
-				if waitReady(st.Addr, *waitTimeout, 500*time.Millisecond) {
-					state = "ready"
-				} else {
-					state = fmt.Sprintf("running but NOT serviceable after %s", *waitTimeout)
-				}
-			}
-			_, _ = fmt.Fprintf(stdout, "[%s] %s (pid %d) — http://%s/mcp\n", st.Name, state, st.PID, url)
-			if notice := loopbackNotice(st.Addr, *registry); notice != "" {
-				_, _ = fmt.Fprintf(stdout, "    %s\n", notice)
-			}
-		}
-		return err
+		return runDaemonUp(sup, *registry, *port, *addr, *lan, *wait, *waitTimeout, stdout)
 	case "down":
 		reg, err := loadDaemonRegistry(*registry)
 		if err != nil {
@@ -115,33 +96,12 @@ func runDaemon(args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		return runReload(sup, reg, *name, *runDir, stdout)
+		return runReload(sup, reg, *name, absRunDir, stdout)
 	case "start", "restart":
 		if err := needName(); err != nil {
 			return err
 		}
-		if *config == "" {
-			return fmt.Errorf("daemon %s: --config is required", sub)
-		}
-		fn := sup.Start
-		if sub == "restart" {
-			fn = sup.Restart
-		}
-		bind := *addr
-		if *port != "" {
-			cfg, err := loadConfig(*config)
-			if err != nil {
-				return fmt.Errorf("daemon %s: --port: load config: %w", sub, err)
-			}
-			if bind, err = addrForPort(cfg.Listen.HTTPAddr, *port); err != nil {
-				return fmt.Errorf("daemon %s: %w", sub, err)
-			}
-		}
-		inst, err := fn(*name, *config, bind)
-		if err != nil {
-			return err
-		}
-		printInstance(stdout, inst, false)
+		return runDaemonStartOrRestart(sup, sub, *name, *config, *addr, *port, stdout)
 	case "stop":
 		if err := needName(); err != nil {
 			return err
@@ -171,6 +131,59 @@ func runDaemon(args []string, stdout io.Writer) error {
 	default:
 		return fmt.Errorf("daemon: unknown subcommand %q (want start|stop|restart|status|list)", sub)
 	}
+	return nil
+}
+
+func runDaemonUp(sup *supervisor, registry, port, addr string, lan, wait bool, waitTimeout time.Duration, stdout io.Writer) error {
+	reg, err := loadDaemonRegistry(registry)
+	if err != nil {
+		return err
+	}
+	if err := applyUpOverrides(reg, port, addr, lan); err != nil {
+		return err
+	}
+	started, err := sup.Up(reg, nil)
+	for _, st := range started {
+		url := advertiseHostPort(st.Addr)
+		state := "running"
+		if wait && st.Running {
+			if waitReady(st.Addr, waitTimeout, 500*time.Millisecond) {
+				state = "ready"
+			} else {
+				state = fmt.Sprintf("running but NOT serviceable after %s", waitTimeout)
+			}
+		}
+		_, _ = fmt.Fprintf(stdout, "[%s] %s (pid %d) — http://%s/mcp\n", st.Name, state, st.PID, url)
+		if notice := loopbackNotice(st.Addr, registry); notice != "" {
+			_, _ = fmt.Fprintf(stdout, "    %s\n", notice)
+		}
+	}
+	return err
+}
+
+func runDaemonStartOrRestart(sup *supervisor, sub, name, config, addr, port string, stdout io.Writer) error {
+	if config == "" {
+		return fmt.Errorf("daemon %s: --config is required", sub)
+	}
+	fn := sup.Start
+	if sub == "restart" {
+		fn = sup.Restart
+	}
+	bind := addr
+	if port != "" {
+		cfg, err := loadConfig(config)
+		if err != nil {
+			return fmt.Errorf("daemon %s: --port: load config: %w", sub, err)
+		}
+		if bind, err = addrForPort(cfg.Listen.HTTPAddr, port); err != nil {
+			return fmt.Errorf("daemon %s: %w", sub, err)
+		}
+	}
+	inst, err := fn(name, config, bind)
+	if err != nil {
+		return err
+	}
+	printInstance(stdout, inst, false)
 	return nil
 }
 

@@ -34,6 +34,7 @@ type viewerOptions struct {
 	open           bool
 	staticDir      string
 	allowRemoteAPI bool
+	authTokenFile  string
 }
 
 func main() {
@@ -59,6 +60,7 @@ func parseFlags(args []string, stderr io.Writer) viewerOptions {
 	fs.BoolVar(&opts.open, "open", false, "open browser on start")
 	fs.StringVar(&opts.staticDir, "static-dir", os.Getenv("CKS_DEV_VIEWER_DIR"), "override embedded static assets directory")
 	fs.BoolVar(&opts.allowRemoteAPI, "allow-remote-api", false, "allow --api-url to target non-loopback hosts (unsafe on untrusted networks)")
+	fs.StringVar(&opts.authTokenFile, "auth-token-file", "", "optional path to 0600 bearer-token file protecting HTTP endpoints")
 	_ = fs.Parse(args)
 	return opts
 }
@@ -82,10 +84,7 @@ func run(ctx context.Context, opts viewerOptions, stderr io.Writer) error {
 		go openBrowser("http://" + actualAddr)
 	}
 
-	srv := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+	srv := newViewerHTTPServer(handler)
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -103,6 +102,15 @@ func run(ctx context.Context, opts viewerOptions, stderr io.Writer) error {
 	return nil
 }
 
+func newViewerHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
 func buildHandler(opts viewerOptions) (http.Handler, func(), string, error) {
 	dbArg := strings.TrimSpace(opts.dbPath)
 	graphArg := strings.TrimSpace(opts.graphPath)
@@ -118,6 +126,15 @@ func buildHandler(opts viewerOptions) (http.Handler, func(), string, error) {
 		return nil, func() {}, "", errors.New("exactly one of --db/--graph or --api-url is required")
 	}
 
+	var authToken string
+	if tokPath := strings.TrimSpace(opts.authTokenFile); tokPath != "" {
+		tok, err := httpguard.LoadOrCreateTokenFile(tokPath)
+		if err != nil {
+			return nil, func() {}, "", fmt.Errorf("--auth-token-file: %w", err)
+		}
+		authToken = tok
+	}
+
 	if apiArg != "" {
 		baseURL, err := httpguard.ValidateLoopbackURL(apiArg, opts.allowRemoteAPI)
 		if err != nil {
@@ -126,7 +143,7 @@ func buildHandler(opts viewerOptions) (http.Handler, func(), string, error) {
 			}
 			return nil, func() {}, "", fmt.Errorf("--api-url: %w", err)
 		}
-		h, err := viewerapi.NewProxyHandler(baseURL, opts.staticDir)
+		h, err := viewerapi.NewProxyHandlerWithAuth(baseURL, opts.staticDir, authToken)
 		if err != nil {
 			return nil, func() {}, "", err
 		}
@@ -157,6 +174,7 @@ func buildHandler(opts viewerOptions) (http.Handler, func(), string, error) {
 		QueryEmbedder: queryEmbedder,
 		StaticDir:     opts.staticDir,
 		DBLabel:       filepath.Base(resolvedDB),
+		AuthToken:     authToken,
 	})
 	if err != nil {
 		_ = st.Close()

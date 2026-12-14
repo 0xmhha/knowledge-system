@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -993,5 +994,109 @@ func TestServeV2_LegacyV1YAMLAutoCompat(t *testing.T) {
 	err = v2Cmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "does not locate a graph_v2.db") {
 		t.Fatalf("expected explicit --engine=v2 error, got %v", err)
+	}
+}
+
+func TestServeV2_AuthTokenFileFlag(t *testing.T) {
+	t.Parallel()
+	dbPath := buildHybridGoRepoDB(t)
+	tokFile := filepath.Join(t.TempDir(), "mcp-auth.token")
+
+	// 1. Flag defaults to empty so default localhost UX is preserved.
+	if got, err := NewCmd("auth-test").Flags().GetString("auth-token-file"); err != nil || got != "" {
+		t.Fatalf("default --auth-token-file = %q, err=%v; want empty", got, err)
+	}
+
+	// 2. Rejects --auth-token-file in stdio mode without HTTP transport.
+	stdioCmd := NewCmd("auth-test")
+	stdioCmd.SetArgs([]string{"--db=" + dbPath, "--auth-token-file=" + tokFile})
+	if err := stdioCmd.Execute(); err == nil || !strings.Contains(err.Error(), "HTTP transport") {
+		t.Fatalf("expected HTTP transport requirement error, got %v", err)
+	}
+
+	// 3. HTTP mode enforces bearer token and creates 0600 token file.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := NewCmd("auth-http")
+	cmd.SetArgs([]string{"--db=" + dbPath, "--http-addr=" + addr, "--auth-token-file=" + tokFile})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.ExecuteContext(ctx)
+	}()
+
+	httpClient := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, gerr := httpClient.Get("http://" + addr + "/healthz")
+		if gerr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusUnauthorized {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		cancel()
+		t.Fatalf("auth-protected MCP HTTP server did not start on %s", addr)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(tokFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("token file perm = %04o, want 0600", info.Mode().Perm())
+		}
+	}
+	rawTok, err := os.ReadFile(tokFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.TrimSpace(string(rawTok))
+
+	// Wrong token -> 401.
+	reqBad, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/healthz", nil)
+	reqBad.Header.Set("Authorization", "Bearer wrong")
+	respBad, err := httpClient.Do(reqBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token status = %d, want 401", respBad.StatusCode)
+	}
+
+	// Valid Bearer token -> 200.
+	reqOK, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/healthz", nil)
+	reqOK.Header.Set("Authorization", "Bearer "+tok)
+	respOK, err := httpClient.Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("valid token status = %d, want 200", respOK.StatusCode)
+	}
+
+	cancel()
+	select {
+	case srvErr := <-errCh:
+		if srvErr != nil {
+			t.Fatalf("server exited with error: %v", srvErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("server did not shut down within 5s")
 	}
 }

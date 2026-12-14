@@ -3,6 +3,7 @@ package ollama
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
 )
 
 func TestResolveMaxInput_RegistryAware(t *testing.T) {
@@ -430,5 +433,65 @@ func TestOpen_VerifyTTL_EliminatesPerEmbedTagsCalls(t *testing.T) {
 
 	if _, err := a.Embed(ctx, []string{"after ttl expiry"}); err == nil || !strings.Contains(err.Error(), "model_changed") {
 		t.Fatalf("expected model_changed after VerifyTTL expiry, got %v", err)
+	}
+}
+
+func TestValidateEndpointURL_AndOpenLoopbackPolicy(t *testing.T) {
+	t.Setenv(httpguard.AllowRemoteEndpointEnv, "")
+
+	for _, u := range []string{
+		"http://127.0.0.1:11434",
+		"http://localhost:11434",
+		"http://[::1]:11434",
+	} {
+		if err := ValidateEndpointURL(u, false); err != nil {
+			t.Fatalf("ValidateEndpointURL(%q, false) unexpected error: %v", u, err)
+		}
+	}
+
+	for _, bad := range []string{
+		"http://evil.example:11434",
+		"http://169.254.169.254",
+		"http://169.254.169.254/latest/meta-data/",
+	} {
+		if err := ValidateEndpointURL(bad, false); !errors.Is(err, httpguard.ErrNonLoopbackURL) {
+			t.Fatalf("ValidateEndpointURL(%q, false) = %v, want ErrNonLoopbackURL", bad, err)
+		}
+		if _, err := Open(Options{Endpoint: bad, ModelName: "qwen3-embedding:0.6b"}); !errors.Is(err, httpguard.ErrNonLoopbackURL) {
+			t.Fatalf("Open(%q) = %v, want ErrNonLoopbackURL", bad, err)
+		}
+		if err := ValidateEndpointURL(bad, true); err != nil {
+			t.Fatalf("ValidateEndpointURL(%q, true) unexpected error: %v", bad, err)
+		}
+	}
+
+	for _, invalidScheme := range []string{
+		"file:///etc/passwd",
+		"ftp://127.0.0.1:11434",
+		"http://user:pass@127.0.0.1:11434",
+	} {
+		if err := ValidateEndpointURL(invalidScheme, true); err == nil {
+			t.Fatalf("ValidateEndpointURL(%q, true) should reject invalid scheme/userinfo", invalidScheme)
+		}
+	}
+
+	// CKV_ALLOW_REMOTE_ENDPOINT=1 opt-in permits remote URLs.
+	t.Setenv(httpguard.AllowRemoteEndpointEnv, "1")
+	if err := ValidateEndpointURL("http://evil.example:11434", false); err != nil {
+		t.Fatalf("ValidateEndpointURL with %s=1 unexpected error: %v", httpguard.AllowRemoteEndpointEnv, err)
+	}
+}
+
+func TestOpen_BlocksRedirectSSRFToMetadataIP(t *testing.T) {
+	t.Setenv(httpguard.AllowRemoteEndpointEnv, "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	_, err := Open(Options{Endpoint: srv.URL, ModelName: "bge-m3", Timeout: time.Second})
+	if !errors.Is(err, httpguard.ErrNonLoopbackURL) {
+		t.Fatalf("Open redirect SSRF = %v, want ErrNonLoopbackURL", err)
 	}
 }

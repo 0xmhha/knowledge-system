@@ -6,9 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
@@ -83,5 +86,94 @@ func TestCKSViewer_ServesReadOnlySQLiteInProcess(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"nodes":1`) {
 			t.Fatalf("manifest = %d %s", resp.StatusCode, string(body))
 		}
+	}
+}
+
+func TestCKSViewer_HTTPServerTimeoutsAndAuthTokenFile(t *testing.T) {
+	srv := newViewerHTTPServer(http.NewServeMux())
+	if srv.ReadHeaderTimeout != 5*time.Second {
+		t.Fatalf("ReadHeaderTimeout = %v, want 5s", srv.ReadHeaderTimeout)
+	}
+	if srv.ReadTimeout != 30*time.Second {
+		t.Fatalf("ReadTimeout = %v, want 30s", srv.ReadTimeout)
+	}
+	if srv.IdleTimeout != 120*time.Second {
+		t.Fatalf("IdleTimeout = %v, want 120s", srv.IdleTimeout)
+	}
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "knowledge.db")
+	st, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	tokFile := filepath.Join(dir, "viewer.token")
+	opts := parseFlags([]string{"--db", dbPath, "--auth-token-file", tokFile}, io.Discard)
+	if opts.authTokenFile != tokFile {
+		t.Fatalf("parsed authTokenFile = %q, want %q", opts.authTokenFile, tokFile)
+	}
+
+	h, cleanup, _, err := buildHandler(opts)
+	if err != nil {
+		t.Fatalf("buildHandler with auth-token-file: %v", err)
+	}
+	defer cleanup()
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(tokFile)
+		if err != nil {
+			t.Fatalf("stat token file: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("token file perm = %04o, want 0600", info.Mode().Perm())
+		}
+	}
+	tokBytes, err := os.ReadFile(tokFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.TrimSpace(string(tokBytes))
+
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	reqNoAuth, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v2/manifest", nil)
+	reqNoAuth.Host = "127.0.0.1:8080"
+	respNoAuth, err := http.DefaultClient.Do(reqNoAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respNoAuth.Body.Close()
+	if respNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing auth status = %d, want 401", respNoAuth.StatusCode)
+	}
+
+	reqBadAuth, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v2/manifest", nil)
+	reqBadAuth.Host = "127.0.0.1:8080"
+	reqBadAuth.Header.Set("Authorization", "Bearer wrong")
+	respBadAuth, err := http.DefaultClient.Do(reqBadAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respBadAuth.Body.Close()
+	if respBadAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong auth status = %d, want 401", respBadAuth.StatusCode)
+	}
+
+	reqOK, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v2/manifest", nil)
+	reqOK.Host = "127.0.0.1:8080"
+	reqOK.Header.Set("Authorization", "Bearer "+tok)
+	respOK, err := http.DefaultClient.Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("valid auth status = %d, want 200", respOK.StatusCode)
 	}
 }

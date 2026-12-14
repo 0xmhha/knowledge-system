@@ -17,12 +17,15 @@ import (
 )
 
 const (
-	defaultHTTPAddr          = "127.0.0.1:0"
-	defaultEndpointPath      = "/mcp"
-	defaultReadHeaderTimeout = 10 * time.Second
-	defaultIdleTimeout       = 60 * time.Second
-	defaultShutdownTimeout   = 5 * time.Second
-	defaultMaxHTTPBodyBytes  = 16 << 20
+	defaultHTTPAddr             = "127.0.0.1:0"
+	defaultEndpointPath         = "/mcp"
+	defaultReadHeaderTimeout    = 10 * time.Second
+	defaultReadTimeout          = 30 * time.Second
+	defaultIdleTimeout          = 120 * time.Second
+	defaultShutdownTimeout      = 5 * time.Second
+	defaultMaxHTTPBodyBytes     = 16 << 20
+	defaultMaxHeaderBytes       = 1 << 20
+	defaultMaxConcurrentStreams = 64
 )
 
 // ServeStdio serves srv over the provided stdin/stdout streams until ctx is
@@ -50,11 +53,15 @@ func ServeStdio(ctx context.Context, srv *mcpgoServer.MCPServer, in io.Reader, o
 
 // HTTPConfig configures the loopback-only Streamable HTTP/SSE MCP listener.
 type HTTPConfig struct {
-	Addr              string
-	EndpointPath      string
-	ReadHeaderTimeout time.Duration
-	ShutdownTimeout   time.Duration
-	AllowedOrigins    []string
+	Addr                 string
+	EndpointPath         string
+	ReadHeaderTimeout    time.Duration
+	ReadTimeout          time.Duration
+	IdleTimeout          time.Duration
+	ShutdownTimeout      time.Duration
+	MaxConcurrentStreams int
+	AllowedOrigins       []string
+	AuthToken            string
 }
 
 // HTTPServer manages a running loopback Streamable HTTP/SSE MCP server.
@@ -158,6 +165,14 @@ func StartHTTP(ctx context.Context, srv *mcpgoServer.MCPServer, cfg HTTPConfig) 
 	if readHdrTimeout <= 0 {
 		readHdrTimeout = defaultReadHeaderTimeout
 	}
+	readTimeout := cfg.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultReadTimeout
+	}
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+	}
 	shutdownTimeout := cfg.ShutdownTimeout
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = defaultShutdownTimeout
@@ -169,37 +184,16 @@ func StartHTTP(ctx context.Context, srv *mcpgoServer.MCPServer, cfg HTTPConfig) 
 	}
 
 	streamSrv := mcpgoServer.NewStreamableHTTPServer(srv, mcpgoServer.WithEndpointPath(endpointPath))
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-	mux.Handle(endpointPath, streamSrv)
-	if endpointPath != "/" {
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/" {
-				http.NotFound(w, r)
-				return
-			}
-			streamSrv.ServeHTTP(w, r)
-		})
-	}
-
-	var innerHandler http.Handler = mux
-	innerHandler = maxBytesMiddleware(innerHandler, defaultMaxHTTPBodyBytes)
-	if len(cfg.AllowedOrigins) > 0 {
-		innerHandler = allowedOriginsMiddleware(innerHandler, cfg.AllowedOrigins)
-	}
-	guardedHandler := httpguard.WrapLocalServer(innerHandler)
+	guardedHandler := buildGuardedHTTPHandler(streamSrv, endpointPath, cfg)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	httpSrv := &http.Server{
 		Addr:              ln.Addr().String(),
 		Handler:           guardedHandler,
 		ReadHeaderTimeout: readHdrTimeout,
-		IdleTimeout:       defaultIdleTimeout,
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    defaultMaxHeaderBytes,
 		BaseContext: func(net.Listener) context.Context {
 			return runCtx
 		},
@@ -285,6 +279,60 @@ func maxBytesMiddleware(next http.Handler, maxBytes int64) http.Handler {
 		}
 		if next != nil {
 			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+func buildGuardedHTTPHandler(streamSrv http.Handler, endpointPath string, cfg HTTPConfig) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.Handle(endpointPath, streamSrv)
+	if endpointPath != "/" {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/" {
+				http.NotFound(w, r)
+				return
+			}
+			streamSrv.ServeHTTP(w, r)
+		})
+	}
+
+	maxConcurrent := cfg.MaxConcurrentStreams
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultMaxConcurrentStreams
+	}
+
+	var innerHandler http.Handler = mux
+	innerHandler = maxBytesMiddleware(innerHandler, defaultMaxHTTPBodyBytes)
+	innerHandler = concurrencyLimitMiddleware(innerHandler, maxConcurrent)
+	if len(cfg.AllowedOrigins) > 0 {
+		innerHandler = allowedOriginsMiddleware(innerHandler, cfg.AllowedOrigins)
+	}
+	if cfg.AuthToken != "" {
+		innerHandler = httpguard.BearerTokenAuth(cfg.AuthToken)(innerHandler)
+	}
+	return httpguard.WrapLocalServer(innerHandler)
+}
+
+func concurrencyLimitMiddleware(next http.Handler, maxConcurrent int) http.Handler {
+	if maxConcurrent <= 0 {
+		return next
+	}
+	sem := make(chan struct{}, maxConcurrent)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			if next != nil {
+				next.ServeHTTP(w, r)
+			}
+		default:
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "too many concurrent requests", http.StatusTooManyRequests)
 		}
 	})
 }

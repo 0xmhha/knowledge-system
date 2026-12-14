@@ -3,9 +3,13 @@ package httpguard
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -308,5 +312,168 @@ func TestContentSecurityPolicyWithScriptHashes(t *testing.T) {
 	}
 	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
 		t.Fatalf("X-Frame-Options = %q, want DENY", got)
+	}
+}
+
+func TestBearerTokenAuth(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	// Empty token is a NO-OP pass-through preserving zero-config localhost UX.
+	noop := BearerTokenAuth("")(okHandler)
+	recNoop := httptest.NewRecorder()
+	noop.ServeHTTP(recNoop, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil))
+	if recNoop.Code != http.StatusOK {
+		t.Fatalf("empty token status = %d, want 200", recNoop.Code)
+	}
+
+	const secret = "super-secret-bearer-token"
+	protected := WrapLocalServer(BearerTokenAuth(secret)(okHandler))
+
+	// Missing Authorization header -> 401 + WWW-Authenticate: Bearer + security headers.
+	reqMissing := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v2/manifest", nil)
+	reqMissing.Host = "127.0.0.1:8080"
+	recMissing := httptest.NewRecorder()
+	protected.ServeHTTP(recMissing, reqMissing)
+	if recMissing.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", recMissing.Code)
+	}
+	if got := recMissing.Header().Get("WWW-Authenticate"); got != "Bearer" {
+		t.Fatalf("missing token WWW-Authenticate = %q, want Bearer", got)
+	}
+	assertSecurityHeaders(t, recMissing.Result())
+
+	// Wrong token / malformed schemes / duplicate Authorization headers -> 401.
+	badAuthHeaders := [][]string{
+		{"Bearer wrong-token"},
+		{"Basic " + secret},
+		{"Bearer "},
+		{"Bearer " + secret + " extra"},
+		{"Bearer " + secret, "Bearer " + secret},
+	}
+	for _, vals := range badAuthHeaders {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v2/manifest", nil)
+		req.Host = "127.0.0.1:8080"
+		for _, v := range vals {
+			req.Header.Add("Authorization", v)
+		}
+		rec := httptest.NewRecorder()
+		protected.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("Authorization=%v status = %d, want 401", vals, rec.Code)
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+			t.Fatalf("Authorization=%v WWW-Authenticate = %q, want Bearer", vals, got)
+		}
+	}
+
+	// Valid Bearer token -> 200.
+	reqOK := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v2/manifest", nil)
+	reqOK.Host = "127.0.0.1:8080"
+	reqOK.Header.Set("Authorization", "Bearer "+secret)
+	recOK := httptest.NewRecorder()
+	protected.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("valid token status = %d, want 200", recOK.Code)
+	}
+}
+
+func TestLoadOrCreateTokenFile(t *testing.T) {
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "nested", "viewer.token")
+
+	// 1. Creates new file with 32 random hex-encoded bytes and 0600 permissions.
+	tok1, err := LoadOrCreateTokenFile(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateTokenFile(create): %v", err)
+	}
+	decoded, err := hex.DecodeString(tok1)
+	if err != nil || len(decoded) != 32 {
+		t.Fatalf("token = %q (len=%d, err=%v), want 32-byte hex string", tok1, len(decoded), err)
+	}
+	info, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatalf("stat token file: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("created token file mode = %04o, want 0600", info.Mode().Perm())
+	}
+
+	// 2. Subsequent call reads the exact same token.
+	tok2, err := LoadOrCreateTokenFile(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateTokenFile(read): %v", err)
+	}
+	if tok2 != tok1 {
+		t.Fatalf("read token = %q, want %q", tok2, tok1)
+	}
+
+	// 3. Rejects insecure permissions (e.g., 0644) on read.
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(tokenPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadOrCreateTokenFile(tokenPath); err == nil {
+			t.Fatal("expected error reading 0644 token file")
+		}
+		// Rejects symlinks.
+		symPath := filepath.Join(dir, "symlink.token")
+		if err := os.Chmod(tokenPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(tokenPath, symPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadOrCreateTokenFile(symPath); err == nil {
+			t.Fatal("expected error reading symlink token file")
+		}
+	}
+
+	// 4. Rejects empty path and empty file contents.
+	if _, err := LoadOrCreateTokenFile("  "); err == nil {
+		t.Fatal("expected error for empty path")
+	}
+	emptyPath := filepath.Join(dir, "empty.token")
+	if err := os.WriteFile(emptyPath, []byte("  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateTokenFile(emptyPath); err == nil {
+		t.Fatal("expected error for empty token file")
+	}
+}
+
+func TestValidateEndpointURL(t *testing.T) {
+	t.Setenv(AllowRemoteEndpointEnv, "")
+
+	for _, u := range []string{
+		"http://127.0.0.1:11434",
+		"http://localhost:11434",
+		"http://[::1]:11434",
+	} {
+		if err := ValidateEndpointURL(u, false); err != nil {
+			t.Fatalf("ValidateEndpointURL(%q, false) unexpected error: %v", u, err)
+		}
+	}
+
+	for _, bad := range []string{
+		"http://evil.example:11434",
+		"http://169.254.169.254",
+	} {
+		if err := ValidateEndpointURL(bad, false); !errors.Is(err, ErrNonLoopbackURL) {
+			t.Fatalf("ValidateEndpointURL(%q, false) = %v, want ErrNonLoopbackURL", bad, err)
+		}
+		if err := ValidateEndpointURL(bad, true); err != nil {
+			t.Fatalf("ValidateEndpointURL(%q, true) unexpected error: %v", bad, err)
+		}
+	}
+
+	t.Setenv(AllowRemoteEndpointEnv, "1")
+	if err := ValidateEndpointURL("http://evil.example:11434", false); err != nil {
+		t.Fatalf("ValidateEndpointURL with %s=1 unexpected error: %v", AllowRemoteEndpointEnv, err)
+	}
+	if err := ValidateEndpointURL("file:///etc/passwd", false); err == nil {
+		t.Fatal("file:// scheme must still be rejected even with env opt-in")
 	}
 }
