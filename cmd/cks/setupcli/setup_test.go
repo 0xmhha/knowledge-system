@@ -30,6 +30,11 @@ func TestRollbackHelpShowsForwardedSetupFlags(t *testing.T) {
 	}
 }
 
+// gitOutput is a test helper wrapping gitOutputContext with a background context.
+func gitOutput(dir string, args ...string) (string, error) {
+	return gitOutputContext(context.Background(), dir, args...)
+}
+
 // gitRepo creates a committed single-file git repository and returns its
 // path and HEAD commit hash.
 func gitRepo(t *testing.T) (dir, head string) {
@@ -61,9 +66,10 @@ func gitRepo(t *testing.T) (dir, head string) {
 
 func TestResolveAutoVersion(t *testing.T) {
 	src, head := gitRepo(t)
+	ctx := context.Background()
 
 	// Without a filelist config the name is the commit prefix alone.
-	v, err := resolveAutoVersion("", src, "", "")
+	v, err := resolveAutoVersionContext(ctx, "", src, "", "")
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -79,7 +85,7 @@ func TestResolveAutoVersion(t *testing.T) {
 	}
 	sum := sha256.Sum256(body)
 	want := head[:8] + "-" + hex.EncodeToString(sum[:])[:8]
-	if v, err = resolveAutoVersion("", src, cfg, ""); err != nil {
+	if v, err = resolveAutoVersionContext(ctx, "", src, cfg, ""); err != nil {
 		t.Fatalf("resolve with config: %v", err)
 	}
 	if v != want {
@@ -91,7 +97,7 @@ func TestResolveAutoVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	corpusHash := sha256.Sum256(corpusManifest)
-	if v, err = resolveAutoVersion("", src, "", corpus); err != nil || v != head[:8]+"-s"+hex.EncodeToString(corpusHash[:])[:8] {
+	if v, err = resolveAutoVersionContext(ctx, "", src, "", corpus); err != nil || v != head[:8]+"-s"+hex.EncodeToString(corpusHash[:])[:8] {
 		t.Fatalf("semantic corpus omitted from version identity: %q, %v", v, err)
 	}
 
@@ -100,7 +106,7 @@ func TestResolveAutoVersion(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(out, want), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveAutoVersion(out, src, cfg, ""); err == nil || !strings.Contains(err.Error(), "already exists") {
+	if _, err := resolveAutoVersionContext(ctx, out, src, cfg, ""); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Errorf("existing version dir not refused: %v", err)
 	}
 
@@ -109,7 +115,7 @@ func TestResolveAutoVersion(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "untracked.go"), []byte("package fixture\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveAutoVersion("", src, "", ""); err == nil || !strings.Contains(err.Error(), "tracked or untracked") {
+	if _, err := resolveAutoVersionContext(ctx, "", src, "", ""); err == nil || !strings.Contains(err.Error(), "tracked or untracked") {
 		t.Errorf("untracked indexable source was accepted: %v", err)
 	}
 	if err := runSetup([]string{"--src", src, "--out", t.TempDir(), "--version", "named"}); err == nil || !strings.Contains(err.Error(), "dirty") {
@@ -121,15 +127,15 @@ func TestResolveAutoVersion(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveAutoVersion("", src, "", ""); err == nil || !strings.Contains(err.Error(), "dirty") {
+	if _, err := resolveAutoVersionContext(ctx, "", src, "", ""); err == nil || !strings.Contains(err.Error(), "dirty") {
 		t.Errorf("dirty tracked tree not refused: %v", err)
 	}
 
 	// A non-repo src fails closed.
-	if _, err := resolveAutoVersion("", t.TempDir(), "", ""); err == nil {
+	if _, err := resolveAutoVersionContext(ctx, "", t.TempDir(), "", ""); err == nil {
 		t.Error("non-git src not refused")
 	}
-	if _, err := resolveAutoVersion("", "", "", ""); err == nil {
+	if _, err := resolveAutoVersionContext(ctx, "", "", "", ""); err == nil {
 		t.Error("empty src not refused")
 	}
 }
@@ -154,7 +160,7 @@ func TestResolveAutoVersionRejectsGitIgnoredIndexableSource(t *testing.T) {
 	if err != nil || status != "" {
 		t.Fatalf("ignored fixture not clean in Git: %q, %v", status, err)
 	}
-	if _, err := resolveAutoVersion("", src, "", ""); err == nil || !strings.Contains(err.Error(), "Git-ignored") {
+	if _, err := resolveAutoVersionContext(context.Background(), "", src, "", ""); err == nil || !strings.Contains(err.Error(), "Git-ignored") {
 		t.Fatalf("Git-ignored Go source accepted under commit version: %v", err)
 	}
 }
@@ -398,5 +404,128 @@ func TestSetupCLI_RelativeSrcBlocksPlantedGitAfterChdir(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("planted git executed when canonicalized --src was guarded")
+	}
+}
+
+func TestSetupRefusesLegacyV1DatasetWithRebuildGuidance(t *testing.T) {
+	src, _ := gitRepo(t)
+
+	writeV1Manifests := func(dir string) {
+		t.Helper()
+		for _, sub := range []string{"graph", "vector"} {
+			if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, sub, "manifest.json"), []byte(`{"src_commit":"abc"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 1. Flat legacy v1 dataset directory (no graph_v2.db / v2-manifest.json) is refused
+	// with actionable rebuild guidance for both unversioned and --version builds.
+	flatV1 := t.TempDir()
+	writeV1Manifests(flatV1)
+	for _, args := range [][]string{
+		{"--src", src, "--out", flatV1, "--embedder", "hash"},
+		{"--src", src, "--out", flatV1, "--version", "v2", "--embedder", "hash"},
+	} {
+		err := runSetup(args)
+		if err == nil {
+			t.Fatalf("runSetup(%v) succeeded on flat legacy v1 dataset, want refusal", args)
+		}
+		for _, want := range []string{"requires_v2", "graph_v2.db", "v2-manifest.json", "v1 dataset digests are retired", "fresh --out", "cks setup"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("runSetup(%v) error %q missing %q", args, err.Error(), want)
+			}
+		}
+	}
+
+	// 2. Blue-green legacy v1 dataset root (current -> v1) is refused for unversioned setup.
+	bgV1 := t.TempDir()
+	writeV1Manifests(filepath.Join(bgV1, "v1"))
+	if err := os.Symlink("v1", filepath.Join(bgV1, "current")); err != nil {
+		t.Fatal(err)
+	}
+	err := runSetup([]string{"--src", src, "--out", bgV1, "--embedder", "hash"})
+	if err == nil {
+		t.Fatal("unversioned runSetup succeeded on legacy v1 current target, want refusal")
+	}
+	for _, want := range []string{"requires_v2", "v1 dataset digests are retired", "fresh --out", "cks setup"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("blue-green legacy unversioned error %q missing %q", err.Error(), want)
+		}
+	}
+
+	// 3. Explicit --engine v1 also includes rebuild guidance.
+	err = runSetup([]string{"--engine", "v1", "--src", src, "--out", t.TempDir(), "--embedder", "hash"})
+	if err == nil || !strings.Contains(err.Error(), "fresh --out") || !strings.Contains(err.Error(), "v1 dataset digests are retired") {
+		t.Fatalf("--engine v1 error %q missing rebuild guidance", err)
+	}
+
+	// 4. False-positive controls: a v2 directory, a fresh --out directory, and
+	// --rollback / --version against a blue-green root must not trigger v1 refusal.
+	v2Dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(v2Dir, setup.V2DBFilename), []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkLegacyV1DatasetTarget(v2Dir, "", ""); err != nil {
+		t.Fatalf("v2 directory wrongly refused as legacy v1: %v", err)
+	}
+	if err := checkLegacyV1DatasetTarget(bgV1, "v2", ""); err != nil {
+		t.Fatalf("blue-green --version v2 wrongly refused: %v", err)
+	}
+	if err := checkLegacyV1DatasetTarget(bgV1, "", "v1"); err != nil {
+		t.Fatalf("blue-green --rollback v1 wrongly refused: %v", err)
+	}
+}
+
+func TestSetupGraphBinHelpAndV2Planning(t *testing.T) {
+	fs, _ := newSetupFlagSet()
+	flag := fs.Lookup("graph-bin")
+	if flag == nil {
+		t.Fatal("missing --graph-bin flag")
+	}
+	for _, want := range []string{"engine-ckg", "digest", "backward-compatible", "dataset IDs", "not executed"} {
+		if !strings.Contains(flag.Usage, want) {
+			t.Fatalf("--graph-bin usage %q missing %q", flag.Usage, want)
+		}
+	}
+	if !strings.Contains(fs.FlagUsages(), "--graph-bin") || !strings.Contains(fs.FlagUsages(), "engine-ckg") {
+		t.Fatalf("FlagUsages missing --graph-bin engine-ckg documentation:\n%s", fs.FlagUsages())
+	}
+
+	// Changing --graph-bin must not break or alter v2 build planning steps.
+	src := t.TempDir()
+	out := filepath.Join(t.TempDir(), "v2-ds")
+	p1, err := parseSetupCLIOptions([]string{"--src", src, "--out", out, "--cks-bin", "/bin/cks", "--graph-bin", "/opt/bin/ckg-a"})
+	if err != nil {
+		t.Fatalf("parseSetupCLIOptions #1: %v", err)
+	}
+	p2, err := parseSetupCLIOptions([]string{"--src", src, "--out", out, "--cks-bin", "/bin/cks", "--graph-bin", "/nonexistent/ckg-b"})
+	if err != nil {
+		t.Fatalf("parseSetupCLIOptions #2: %v", err)
+	}
+	plan1, err := setup.BuildPlan(p1.opts)
+	if err != nil {
+		t.Fatalf("BuildPlan #1: %v", err)
+	}
+	plan2, err := setup.BuildPlan(p2.opts)
+	if err != nil {
+		t.Fatalf("BuildPlan #2: %v", err)
+	}
+	if len(plan1.Steps) != len(plan2.Steps) || len(plan1.Steps) == 0 {
+		t.Fatalf("plan step counts differ: %d vs %d", len(plan1.Steps), len(plan2.Steps))
+	}
+	for i := range plan1.Steps {
+		if plan1.Steps[i].ID != plan2.Steps[i].ID {
+			t.Fatalf("step[%d].ID = %q vs %q", i, plan1.Steps[i].ID, plan2.Steps[i].ID)
+		}
+		if strings.Join(plan1.Steps[i].Cmd, " ") != strings.Join(plan2.Steps[i].Cmd, " ") {
+			t.Fatalf("step[%d].Cmd changed with --graph-bin: %v vs %v", i, plan1.Steps[i].Cmd, plan2.Steps[i].Cmd)
+		}
+		if strings.Contains(strings.Join(plan1.Steps[i].Cmd, " "), "ckg-a") {
+			t.Fatalf("v2 plan executed --graph-bin: %v", plan1.Steps[i].Cmd)
+		}
 	}
 }

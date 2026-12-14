@@ -554,3 +554,67 @@ func TestBuildCLI_PrivateDBDirectoryAndFilePermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildCLI_PartialIndexing_SurfacesSkipsInJSONAndStderr(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX 0o000 permission gates are not enforced on Windows or for root")
+	}
+
+	repo := t.TempDir()
+	writeTestFile(t, repo, "go.mod", "module example.com/cliskip\n\ngo 1.25.0\n")
+	writeTestFile(t, repo, "main.go", "package main\n\nfunc CLIOk() {}\nfunc main() { CLIOk() }\n")
+
+	secretGo := filepath.Join(repo, "secret.go")
+	writeTestFile(t, repo, "secret.go", "package main\n\nfunc SecretSkipped() {}\n")
+	if err := os.Chmod(secretGo, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(secretGo, 0o644) })
+
+	restrictedDir := filepath.Join(repo, "restricted")
+	writeTestFile(t, repo, "restricted/hidden.go", "package restricted\n\nfunc RestrictedSkipped() {}\n")
+	if err := os.Chmod(restrictedDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(restrictedDir, 0o755) })
+
+	// 1. JSON output surfaces skipped_files, unreadable_files, and warnings.
+	dbJSON := filepath.Join(t.TempDir(), "json.db")
+	stdout, _, err := runBuildCLI(t, buildcli.NewCmd(),
+		"--mode", "ckg",
+		"--src", repo,
+		"--db", dbJSON,
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("cks build --json partial failed: %v", err)
+	}
+	for _, key := range []string{`"skipped_files"`, `"unreadable_files"`, `"warnings"`} {
+		if !strings.Contains(stdout, key) {
+			t.Fatalf("expected JSON output to contain %s:\n%s", key, stdout)
+		}
+	}
+	var res v2build.Result
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+		t.Fatalf("decode JSON: %v", err)
+	}
+	if res.SkippedFiles < 2 || res.UnreadableFiles < 2 || len(res.Warnings) < 2 {
+		t.Fatalf("unexpected skip counts: skipped=%d unreadable=%d warnings=%v", res.SkippedFiles, res.UnreadableFiles, res.Warnings)
+	}
+
+	// 2. Text stderr summary explicitly surfaces skipped_files, unreadable_files, and warnings.
+	dbText := filepath.Join(t.TempDir(), "text.db")
+	_, stderr, err := runBuildCLI(t, buildcli.NewCmd(),
+		"--mode", "ckg",
+		"--src", repo,
+		"--db", dbText,
+	)
+	if err != nil {
+		t.Fatalf("cks build text partial failed: %v", err)
+	}
+	for _, want := range []string{"skipped_files=", "unreadable_files=", "secret.go", "restricted"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("expected stderr to contain %q, got:\n%s", want, stderr)
+		}
+	}
+}

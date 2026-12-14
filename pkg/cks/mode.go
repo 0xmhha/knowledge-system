@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/0xmhha/knowledge-system/pkg/mcp"
 )
 
 // EngineMode selects the active subsystem surface and lifecycle behavior of an Engine.
@@ -26,32 +28,6 @@ const (
 // ErrModeUnsupported indicates that an operation is disallowed in the Engine's
 // active EngineMode.
 var ErrModeUnsupported = errors.New("cks: operation not supported in current engine mode")
-
-var (
-	hybridMCPTools = []string{
-		"code_locate",
-		"code_context",
-		"code_flow",
-		"code_impact",
-		"code_verify_logic",
-		"code_rationale",
-		"code_workspace",
-	}
-	graphOnlyMCPTools = []string{
-		"code_locate",
-		"code_context",
-		"code_flow",
-		"code_impact",
-		"code_verify_logic",
-		"code_workspace",
-	}
-	vectorOnlyMCPTools = []string{
-		"code_locate",
-		"code_context",
-		"code_rationale",
-		"code_workspace",
-	}
-)
 
 // ParseMode parses a raw mode identifier or alias into a canonical EngineMode.
 // Empty input defaults to ModeHybrid ("cks").
@@ -103,7 +79,7 @@ func (m EngineMode) Capabilities() Capabilities {
 			GraphEnabled:    true,
 			VectorEnabled:   false,
 			NeedsEmbedder:   false,
-			AllowedMCPTools: append([]string(nil), graphOnlyMCPTools...),
+			AllowedMCPTools: mcp.GraphToolNames(),
 		}
 	case ModeVectorOnly:
 		return Capabilities{
@@ -111,7 +87,7 @@ func (m EngineMode) Capabilities() Capabilities {
 			GraphEnabled:    false,
 			VectorEnabled:   true,
 			NeedsEmbedder:   true,
-			AllowedMCPTools: append([]string(nil), vectorOnlyMCPTools...),
+			AllowedMCPTools: mcp.VectorToolNames(),
 		}
 	default:
 		return Capabilities{
@@ -119,7 +95,7 @@ func (m EngineMode) Capabilities() Capabilities {
 			GraphEnabled:    true,
 			VectorEnabled:   true,
 			NeedsEmbedder:   true,
-			AllowedMCPTools: append([]string(nil), hybridMCPTools...),
+			AllowedMCPTools: mcp.CoreToolNames(),
 		}
 	}
 }

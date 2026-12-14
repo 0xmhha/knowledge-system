@@ -188,6 +188,11 @@ max_git_commits: 150
 	if _, err := LoadConfig(v1Path); !errors.Is(err, ErrEngineRemoved) {
 		t.Fatalf("engine v1 in config = %v; want ErrEngineRemoved", err)
 	}
+	for _, want := range []string{"fresh --out", "v1 dataset digests are retired", "cks setup"} {
+		if !strings.Contains(ErrEngineRemoved.Error(), want) {
+			t.Fatalf("ErrEngineRemoved %q missing rebuild guidance %q", ErrEngineRemoved.Error(), want)
+		}
+	}
 	badCommits := filepath.Join(dir, "bad-commits.yaml")
 	if err := os.WriteFile(badCommits, []byte("engine: v2\nmax_git_commits: -1\n"), 0o600); err != nil {
 		t.Fatal(err)

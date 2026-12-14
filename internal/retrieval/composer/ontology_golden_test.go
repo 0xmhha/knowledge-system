@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"slices"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
@@ -103,22 +102,6 @@ func goldenOntologyPack(symFee, symHealth string) *ontology.Pack {
 	return pack
 }
 
-// scoreScale sets the precision of match scores in a digest: twelve decimal
-// places. The fused locate score can differ in its last bit between arm64,
-// where the compiler fuses multiply-add, and amd64 (0.91 against
-// 0.9100000000000001). Rounding keeps the ranking signal and drops that bit,
-// so one digest holds on every architecture.
-const scoreScale = 1e12
-
-// stableMatches returns a copy of ms with each score rounded to scoreScale.
-func stableMatches(ms []composer.LocateMatch) []composer.LocateMatch {
-	out := slices.Clone(ms)
-	for i := range out {
-		out[i].Score = math.Round(out[i].Score*scoreScale) / scoreScale
-	}
-	return out
-}
-
 func digestOf(t *testing.T, parts ...any) string {
 	t.Helper()
 	h := sha256.New()
@@ -142,10 +125,9 @@ func digestOf(t *testing.T, parts ...any) string {
 // ontology hits the composer produced before anchor ranking moved into
 // pkg/ontology.RankAnchors. A digest change means the MCP wire output changed;
 // re-record the digests only when that ranking change is intentional, because
-// the cks-vs-grep benchmark compares these bytes. Match scores are hashed
-// after stableMatches; three locate digests were re-recorded when that
-// rounding was added, from the same output that matched the earlier
-// unrounded digests.
+// the cks-vs-grep benchmark compares these bytes. Raw LocateMatch.Score values
+// are hashed directly without test-side rounding, proving cross-arch arm64/amd64
+// determinism at the source.
 func TestComposer_OntologyGoldenBytes(t *testing.T) {
 	ctx := context.Background()
 	st, br, symFee, symHealth := setupOntologyComposerFixture(t)
@@ -189,11 +171,47 @@ func TestComposer_OntologyGoldenBytes(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Locate: %v", err)
 				}
-				got = digestOf(t, res.CKX1, stableMatches(res.Matches), res.OntologyHits)
+				got = digestOf(t, res.CKX1, res.Matches, res.OntologyHits)
 			}
 			if got != tc.digest {
 				t.Fatalf("digest = %s, want %s", got, tc.digest)
 			}
 		})
+	}
+}
+
+func TestComposer_LocateScoreCrossArchDeterministicAndWeights(t *testing.T) {
+	ctx := context.Background()
+	st, br, symFee, symHealth := setupOntologyComposerFixture(t)
+	if _, err := ontology.MergePackWithOptions(ctx, st, goldenOntologyPack(symFee, symHealth), ontology.PackLoadOptions{TrustPack: true}); err != nil {
+		t.Fatalf("MergePackWithOptions: %v", err)
+	}
+	eng, err := composer.NewEngine(st, br, composer.Options{DefaultBudgetTokens: 2048})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	res, err := eng.Locate(ctx, composer.LocateRequest{Query: "ValidateTxFee", Kind: "exact"})
+	if err != nil {
+		t.Fatalf("Locate(exact): %v", err)
+	}
+	if len(res.Matches) == 0 {
+		t.Fatalf("expected at least 1 match")
+	}
+	// Exact IEEE-754 representation of 0.91 (must hold on both arm64 and amd64 without test rounding).
+	const want091Bits uint64 = 0x3fed1eb851eb851f
+	if gotBits := math.Float64bits(res.Matches[0].Score); gotBits != want091Bits {
+		t.Fatalf("exact locate Score bits = %#x (%.20g), want %#x (0.91)", gotBits, res.Matches[0].Score, want091Bits)
+	}
+
+	if composer.ConfidenceHighThreshold != 0.70 || composer.ConfidenceMediumThreshold != 0.35 {
+		t.Fatalf("unexpected confidence thresholds: high=%v medium=%v", composer.ConfidenceHighThreshold, composer.ConfidenceMediumThreshold)
+	}
+	w := composer.DefaultScoringWeights
+	if w.ConfidenceHigh != composer.ConfidenceHighThreshold || w.ConfidenceMedium != composer.ConfidenceMediumThreshold {
+		t.Fatalf("DefaultScoringWeights confidence mismatch: %+v", w)
+	}
+	if w.ExactAlpha != 0.85 || w.NLAlpha != 0.30 || w.MultiHopAlpha != 0.55 || w.CorePPRWeight != 0.35 {
+		t.Fatalf("unexpected DefaultScoringWeights values: %+v", w)
 	}
 }

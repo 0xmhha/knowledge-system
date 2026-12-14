@@ -29,4 +29,15 @@ bin/cks reindex --v2 --src /abs/source --db /abs/dataset-v2/graph_v2.db
 bin/cks mcp --engine v2 --dataset /abs/dataset-v2 --embedder auto
 ```
 
+## Migrating from Legacy v1 Datasets
+
+Legacy v1 datasets (separate `graph` and `vector` directories without `graph_v2.db` and `v2-manifest.json`) and v1 dataset digests are retired. `cks setup` refuses `--engine v1` and refuses building in place into a legacy v1 `--out` directory; rebuild into a fresh v2 `--out` directory instead:
+
+```sh
+bin/cks setup --src /abs/source --out /abs/dataset-v2 \
+    --embedder ollama --model-name qwen3-embedding:0.6b
+```
+
+Note that `--graph-bin` is retained only so v2 builds hash `ckg` under the `engine-ckg` input digest role for backward-compatible dataset IDs; v2 builds execute only `cks`.
+
 See also the [root quick start](../../README.md), [installation guide](../INSTALLATION.md), and [knowledge-manager v2 lifecycle](../../plugins/knowledge-manager/README.md).

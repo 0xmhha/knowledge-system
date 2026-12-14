@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
@@ -1427,8 +1428,10 @@ func scoreAndSortCandidates(
 		vx := normVec[id]
 		gx := normGraph[id]
 
-		textScore := alpha*lx + (1.0-alpha)*vx
-		score := (1.0-graphWeight)*textScore + graphWeight*gx
+		// Explicit float64(...) conversions prevent ARM64 FMA contraction so fused
+		// scores stay bit-identical across arm64 and amd64.
+		textScore := float64(alpha*lx) + float64((1.0-alpha)*vx)
+		score := float64((1.0-graphWeight)*textScore) + float64(graphWeight*gx)
 
 		var fp, sk string
 		if m, ok := meta[id]; ok {
@@ -1438,7 +1441,7 @@ func scoreAndSortCandidates(
 				score += verifiedBoost
 			}
 			if m.Provenance > 0 {
-				score += provBoost * (float64(m.Provenance) / float64(model.TierCompilerVerified))
+				score += float64(provBoost * (float64(m.Provenance) / float64(model.TierCompilerVerified)))
 			}
 
 			if m.HasNegatedTerm || (!negMatcher.empty() && m.Text != "") {
@@ -1528,7 +1531,7 @@ func applyMMRRerank(candidates []FusedCandidate, lambda float64, maxItems int) [
 					maxSim = sim
 				}
 			}
-			mmr := lambda*cand.Score - (1.0-lambda)*maxSim
+			mmr := float64(lambda*cand.Score) - float64((1.0-lambda)*maxSim)
 			if mmr > bestMMR || (mmr == bestMMR && cand.ID < remaining[bestIdx].ID) {
 				bestMMR = mmr
 				bestIdx = i
@@ -1962,31 +1965,10 @@ func deriveConstraintIdentity(filePath string, blk commentBlock) (chunkID, title
 func detectLanguage(filePath string, symbols []model.Symbol) string {
 	for _, s := range symbols {
 		if s.Language != "" {
-			return s.Language
+			return string(identity.NormalizeLang(s.Language))
 		}
 	}
-	switch strings.ToLower(filepath.Ext(filePath)) {
-	case ".go":
-		return "go"
-	case ".py":
-		return "py"
-	case ".ts", ".tsx":
-		return "ts"
-	case ".js", ".jsx":
-		return "js"
-	case ".rs":
-		return "rs"
-	case ".c", ".h":
-		return "c"
-	case ".cpp", ".cc", ".cxx", ".hpp":
-		return "cpp"
-	case ".java":
-		return "java"
-	case ".sol":
-		return "sol"
-	default:
-		return ""
-	}
+	return string(identity.LangFromExt(filepath.Ext(filePath)))
 }
 
 func mergeUniqueTextLines(existing, addition string) string {

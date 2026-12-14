@@ -75,7 +75,7 @@ imports and plugins.`,
 				return fmt.Errorf("either --db or --out is required")
 			}
 
-			mode, err := resolveMode(cmd, modeFlag, normDefault)
+			mode, err := buildcli.ResolveCommandMode(cmd, modeFlag, normDefault)
 			if err != nil {
 				return err
 			}
@@ -162,16 +162,4 @@ imports and plugins.`,
 	buildcli.RegisterLSPFlag(cmd.Flags(), &lspMode)
 	_ = cmd.MarkFlagRequired("src")
 	return cmd
-}
-
-func resolveMode(cmd *cobra.Command, localValue string, defaultMode cks.EngineMode) (cks.EngineMode, error) {
-	if cmd.Flags().Changed("mode") {
-		return cks.ParseMode(localValue)
-	}
-	for p := cmd.Parent(); p != nil; p = p.Parent() {
-		if pf := p.PersistentFlags().Lookup("mode"); pf != nil && pf.Changed {
-			return cks.ParseMode(pf.Value.String())
-		}
-	}
-	return cks.ParseMode(defaultMode.Normalized().String())
 }

@@ -92,6 +92,8 @@ venv는 저장소 밖에 만든다. `.gitignore`는 현재 검증기 여러 개�
 
 데이터 구축·복구는 [설치 절차](../INSTALLATION.md), [setup](../INSTALLATION.md), [매니저 플러그인](./KNOWLEDGE-MANAGER-PLUGIN.md), [지속 갱신 계약](./KNOWLEDGE-MANAGER-UPDATES.md)을 따른다. baseline은 `bge-m3:latest`, digest `7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab`, 1024차원이다. 모델명만 같은 것으로 승인하지 않는다. 원래 dataset/project ID·pin·설정과 별도 재구축 ID를 구분하고 go-stablenet/go-wemix 검색 결과의 project/source provenance를 검사한다.
 
+- **레거시 v1 dataset 재구축 마이그레이션**: 구 v1 분리 인덱스(`graph` 및 `vector` 디렉터리, `graph_v2.db`·`v2-manifest.json` 없음)와 v1 dataset digest는 은퇴(retired)되었으며, `cks setup`은 `--engine v1` 및 레거시 v1 대상 디렉터리 제자리 덮어쓰기를 거부한다. 기존 v1 dataset을 v2로 옮길 때는 새 `--out` 경로에 `cks setup --src <abs-src> --out <fresh-v2-out> --embedder ollama --model-name qwen3-embedding:0.6b` (또는 `qwen3-embedding:4b --embed-dim 512`)로 재구축한다(`--graph-bin`은 `engine-ckg` 입력 digest 호환용으로만 해시되며 v2 빌드 단계로 실행되지 않는다).
+
 기존 자료의 `/Users/kevin/...`와 `/private/tmp/ks-*`는 당시 실행의 출처 기록이다. 특히 최근 단계89/90의 시험 루트·캐시·바이너리는 검증 후 삭제했다. 그 경로를 live 경로로 사용할 수 없다. retained-origins-v2 DB는 별도 로컬 자원이며 원격 clone으로 복구되지 않는다.
 
 ### 외부 소비자 소스 복원
