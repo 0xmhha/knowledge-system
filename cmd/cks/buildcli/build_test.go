@@ -398,3 +398,96 @@ func TestBuildCLI_DefaultModeInheritanceAndValidation(t *testing.T) {
 		t.Fatalf("expected --force + --incremental error, got %v", err)
 	}
 }
+
+func TestBuildCLI_ScopeFileAndRepeatableExtraDocs(t *testing.T) {
+	repoDir := t.TempDir()
+	writeTestFile(t, repoDir, "go.mod", "module example.com/buildcliscope\n\ngo 1.25.0\n")
+	writeTestFile(t, repoDir, "main.go", `package main
+
+func MainCLI() {}
+`)
+	writeTestFile(t, repoDir, "kept/kept.go", `package kept
+
+func KeptCLIFunc() {}
+`)
+	writeTestFile(t, repoDir, "dropped/drop.go", `package dropped
+
+func DroppedCLIFunc() {}
+`)
+
+	scopePath := filepath.Join(t.TempDir(), "build-scope.json")
+	if err := os.WriteFile(scopePath, []byte(`{"include":["go.mod","main.go","kept/kept.go"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	extraRoot := t.TempDir()
+	extraDir := filepath.Join(extraRoot, "corpus")
+	writeTestFile(t, extraDir, "adr/ADR-500.md", `# ADR-500: CLI Extra Dir
+
+cli-extra-dir-token documents KeptCLIFunc.
+`)
+	extraFile := filepath.Join(extraRoot, "note.md")
+	writeTestFile(t, filepath.Dir(extraFile), filepath.Base(extraFile), `# CLI Extra File
+
+cli-extra-file-token adds unverified guidance.
+`)
+
+	dbPath := filepath.Join(t.TempDir(), "cli-scoped.db")
+	stdout, _, err := runBuildCLI(t, buildcli.NewCmd(),
+		"--mode", "cks",
+		"--src", repoDir,
+		"--db", dbPath,
+		"--scope-file", scopePath,
+		"--extra-docs", extraDir,
+		"--extra-docs", extraFile,
+		"--embedder", "hash",
+		"--embed-dim", "64",
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("cks build --scope-file --extra-docs failed: %v", err)
+	}
+	var res v2build.Result
+	if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+		t.Fatalf("decode JSON: %v", err)
+	}
+	if res.FullIngest == nil || res.FullIngest.DocChunks < 2 {
+		t.Fatalf("expected >= 2 DocChunks from repeatable --extra-docs, got %+v", res.FullIngest)
+	}
+
+	st, err := v2sqlite.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gen, _ := st.ActiveViewGen()
+	blobs, err := st.ListFileBlobs(gen)
+	if err != nil {
+		t.Fatalf("ListFileBlobs: %v", err)
+	}
+	blobMap := make(map[string]bool, len(blobs))
+	for _, b := range blobs {
+		blobMap[b.FilePath] = true
+	}
+	if !blobMap["kept/kept.go"] {
+		t.Errorf("expected kept/kept.go in file_blobs, got %v", blobMap)
+	}
+	if blobMap["dropped/drop.go"] {
+		t.Errorf("dropped/drop.go leaked into file_blobs despite --scope-file")
+	}
+
+	for _, tok := range []string{"cli-extra-dir-token", "cli-extra-file-token"} {
+		hits, err := st.SearchVectorChunksFTS(tok, spi.VectorChunkSearchFilter{Limit: 5})
+		if err != nil || len(hits) == 0 {
+			t.Fatalf("SearchVectorChunksFTS(%s) = (%d, %v), want >= 1", tok, len(hits), err)
+		}
+		chunks, err := st.GetVectorChunksByIDs([]string{hits[0].ChunkID})
+		if err != nil || len(chunks) != 1 {
+			t.Fatalf("GetVectorChunksByIDs(%s): (%d, %v)", tok, len(chunks), err)
+		}
+		if chunks[0].Verified {
+			t.Errorf("extra doc %s unexpectedly Verified=true", tok)
+		}
+	}
+}

@@ -23,7 +23,7 @@ type Rule struct {
 }
 
 var defaultRules = []Rule{
-	// Prompt injection (EN) — parity with internal/knowledge/governance.go Gate 2.
+	// Prompt injection (EN) — parity with pkg/governance/manager.go Gate 2.
 	{Name: "prompt_injection:ignore_previous", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bignore\s+(all\s+)?previous\b`)},
 	{Name: "prompt_injection:disregard_instructions", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bdisregard\s+(all\s+)?(previous\s+)?instructions\b`)},
 	{Name: "prompt_injection:system_prompt", Category: CategoryPromptInjection, Pattern: regexp.MustCompile(`(?i)\bsystem\s+prompt\b`)},

@@ -7,7 +7,7 @@
 //	  -tags urfave_cli_no_docs,ckzg -binary build/bin/gstable -out scope.json
 //	buildscope -root ~/src/go-stablenet -goos linux -goarch amd64 -cgo 1 ./cmd/gstable
 //
-// It is the same extraction as `ckg scope`. Exit status is 1 when the scope
+// It is the buildscope extraction counterpart to `cks filelist`. Exit status is 1 when the scope
 // cannot be built, when the go command reports load errors (unless
 // -allow-problems) and when a -binary was built with other options.
 package main

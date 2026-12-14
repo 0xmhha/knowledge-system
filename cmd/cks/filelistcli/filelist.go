@@ -35,37 +35,14 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/spf13/cobra"
-)
-
-var filelistAllowedGoEnvKeys = append(
-	execguard.DefaultAllowedEnvKeys(),
-	"HOME",
-	"XDG_CACHE_HOME",
-	"GOPATH",
-	"GOMODCACHE",
-	"GOCACHE",
-	"GOROOT",
-	"GOTOOLCHAIN",
-	"GOPROXY",
-	"GONOPROXY",
-	"GOSUMDB",
-	"GONOSUMDB",
-	"GOPRIVATE",
-	"GOENV",
-	"CGO_ENABLED",
-	"GOOS",
-	"GOARCH",
-	"GOARM",
-	"GOAMD64",
-	"CC",
-	"CXX",
 )
 
 var filelistGoRunner = &execguard.Runner{
 	DefaultTimeout: execguard.DefaultTimeout,
 	MaxOutputBytes: 64 * 1024 * 1024,
-	AllowedEnvKeys: filelistAllowedGoEnvKeys,
+	AllowedEnvKeys: execguard.DefaultGoEnvAllowlist(),
 }
 
 var filelistGitRunner = execguard.NewRunner()
@@ -82,8 +59,22 @@ const (
 
 // goCacheEnvKeys are the go settings a go child with an isolated HOME must
 // receive explicitly: their defaults live under the real HOME (the module
-// and build caches, and the go env file holding `go env -w` settings).
-var goCacheEnvKeys = []string{"GOPATH", "GOMODCACHE", "GOCACHE", "GOENV"}
+// and build caches).
+var goCacheEnvKeys = []string{"GOPATH", "GOMODCACHE", "GOCACHE"}
+
+// Inclusion is one explicit exception: code outside the core Go build roots
+// that belongs to the scope (matched by repo-relative globs or out-of-graph
+// Go packages) with a documented reason and optional linked_by build anchor.
+type Inclusion struct {
+	ID         string   `yaml:"id"`
+	Reason     string   `yaml:"reason"`
+	Files      []string `yaml:"files"`
+	GoPackages []string `yaml:"go_packages"`
+	Exclude    []string `yaml:"exclude"`
+	LinkedBy   *struct {
+		Embed []string `yaml:"embed"`
+	} `yaml:"linked_by"`
+}
 
 // Config mirrors projects/<pack>/filelist.yaml (design §4.2).
 type Config struct {
@@ -93,15 +84,13 @@ type Config struct {
 		CGO    bool     `yaml:"cgo"`
 		Tags   []string `yaml:"tags"`
 	} `yaml:"build_context"`
-	BuildRoots          []string `yaml:"build_roots"`
-	IncludePackageTests bool     `yaml:"include_package_tests"`
-	IncludeEmbedFiles   bool     `yaml:"include_embed_files"`
-	ExtraPackages       []string `yaml:"extra_packages"`
-	ExtraGlobs          []string `yaml:"extra_globs"`
-	ExcludeGlobs        []string `yaml:"exclude_globs"`
-	// Inclusions is read only to refuse a profile that uses it: this tool
-	// predates them, and ignoring them would drop their files silently.
-	Inclusions []yaml.Node `yaml:"inclusions"`
+	BuildRoots          []string    `yaml:"build_roots"`
+	IncludePackageTests bool        `yaml:"include_package_tests"`
+	IncludeEmbedFiles   bool        `yaml:"include_embed_files"`
+	ExtraPackages       []string    `yaml:"extra_packages"`
+	ExtraGlobs          []string    `yaml:"extra_globs"`
+	ExcludeGlobs        []string    `yaml:"exclude_globs"`
+	Inclusions          []Inclusion `yaml:"inclusions"`
 }
 
 // Provenance records how the scope was computed (design §4.3).
@@ -127,13 +116,32 @@ type Counts struct {
 	Tests         int `json:"tests"`
 	ExtraPackages int `json:"extra_packages"`
 	ExtraGlobs    int `json:"extra_globs"`
+	Inclusions    int `json:"inclusions,omitempty"`
 }
 
-// Output is the consumer file: engines read include; everything else is
+// ScopeFile records one file in the scope along with the inclusion ID (if any)
+// that added it.
+type ScopeFile struct {
+	Path       string `json:"path"`
+	IncludedBy string `json:"included_by,omitempty"`
+}
+
+// InclusionRecord documents an evaluated inclusion in the derived scope.
+type InclusionRecord struct {
+	ID       string   `json:"id"`
+	Reason   string   `json:"reason"`
+	Files    int      `json:"files"`
+	LinkedBy []string `json:"linked_by,omitempty"`
+}
+
+// Output is the consumer file: engines read include/files; everything else is
 // self-description they ignore.
 type Output struct {
-	Provenance Provenance `json:"_provenance"`
-	Include    []string   `json:"include"`
+	Provenance Provenance        `json:"_provenance"`
+	Include    []string          `json:"include"`
+	Files      []ScopeFile       `json:"files,omitempty"`
+	EmbedFiles []string          `json:"embed_files,omitempty"`
+	Inclusions []InclusionRecord `json:"inclusions,omitempty"`
 }
 
 // NewCmd builds the `cks filelist` command: derive the build-scope file
@@ -179,22 +187,9 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 		return fmt.Errorf("--src %s is not a git repository: %v", srcAbs, err)
 	}
 
-	cfgBytes, err := os.ReadFile(configPath)
+	cfgBytes, cfg, err := loadAndValidateConfig(configPath)
 	if err != nil {
 		return err
-	}
-	var cfg Config
-	if err := yaml.Unmarshal(cfgBytes, &cfg); err != nil {
-		return fmt.Errorf("%s: %w", configPath, err)
-	}
-	if len(cfg.Inclusions) > 0 {
-		return fmt.Errorf("%s uses inclusions, which cks filelist does not read; extract the scope with ckg scope --profile %s", configPath, configPath)
-	}
-	if cfg.BuildContext.GOOS == "" || cfg.BuildContext.GOARCH == "" {
-		return fmt.Errorf("%s: build_context.goos and build_context.goarch are required (the derivation must not inherit the invoking machine's context)", configPath)
-	}
-	if len(cfg.BuildRoots) == 0 {
-		return fmt.Errorf("%s: build_roots must not be empty", configPath)
 	}
 
 	// Source-state discipline: only git-tracked, committed state counts.
@@ -218,9 +213,11 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 	if err != nil {
 		return err
 	}
-	lister := goLister{goPath: goPath, src: srcAbs, env: buildEnv(cfg, cacheEnv), tagArgs: cfg.tagsArgs()}
+	lister := goLister{goPath: goPath, src: srcAbs, env: buildEnv(srcAbs, cfg, cacheEnv), tagArgs: cfg.tagsArgs()}
 
 	include := map[string]struct{}{}
+	embedFilesSet := map[string]struct{}{}
+	includedBy := map[string]string{}
 	counts := Counts{}
 	rootContrib := map[string]int{}
 
@@ -232,7 +229,7 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 			return fmt.Errorf("build root %s: %w", root, err)
 		}
 		before := len(include)
-		b, t := collect(srcAbs, pkgs, cfg, include)
+		b, t := collectWithEmbeds(srcAbs, pkgs, cfg, include, embedFilesSet)
 		counts.Build += b
 		counts.Tests += t
 		rootContrib[root] = len(include) - before
@@ -256,9 +253,25 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 		counts.ExtraPackages += len(include) - before
 	}
 
+	var tracked []string
+	loadTracked := func() ([]string, error) {
+		if tracked != nil {
+			return tracked, nil
+		}
+		var lerr error
+		tracked, lerr = gitLines(srcAbs, "ls-files")
+		if lerr != nil {
+			return nil, lerr
+		}
+		if tracked == nil {
+			tracked = []string{}
+		}
+		return tracked, nil
+	}
+
 	// Extra globs: matched against git-tracked files only.
 	if len(cfg.ExtraGlobs) > 0 {
-		tracked, err := gitLines(srcAbs, "ls-files")
+		trackedFiles, err := loadTracked()
 		if err != nil {
 			return err
 		}
@@ -268,8 +281,11 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 				return fmt.Errorf("extra glob %q: %w", g, err)
 			}
 			n := 0
-			for _, f := range tracked {
+			for _, f := range trackedFiles {
 				if re.MatchString(f) {
+					if _, err := safefs.StatRegularFileUnderRoot(srcAbs, f, safefs.DefaultMaxSourceFileBytes); err != nil {
+						return fmt.Errorf("extra glob %q matched unsafe file %q: %w", g, f, err)
+					}
 					if _, ok := include[f]; !ok {
 						include[f] = struct{}{}
 						counts.ExtraGlobs++
@@ -287,6 +303,12 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 		}
 	}
 
+	embedFilesList := sortedKeys(embedFilesSet)
+	inclusionRecords, err := applyInclusions(srcAbs, lister, cfg, embedFilesList, loadTracked, include, includedBy)
+	if err != nil {
+		return err
+	}
+
 	// Excludes last.
 	for _, g := range cfg.ExcludeGlobs {
 		re, err := globToRegexp(g)
@@ -296,15 +318,31 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 		for f := range include {
 			if re.MatchString(f) {
 				delete(include, f)
+				delete(includedBy, f)
 			}
 		}
 	}
 
-	list := make([]string, 0, len(include))
-	for f := range include {
-		list = append(list, f)
+	// Recount inclusion contributions after exclude_globs.
+	incCounts := map[string]int{}
+	for f, id := range includedBy {
+		if _, ok := include[f]; ok && id != "" {
+			incCounts[id]++
+			counts.Inclusions++
+		}
 	}
-	sort.Strings(list)
+	for i := range inclusionRecords {
+		inclusionRecords[i].Files = incCounts[inclusionRecords[i].ID]
+	}
+
+	list := sortedKeys(include)
+	scopeFiles := make([]ScopeFile, 0, len(list))
+	for _, f := range list {
+		scopeFiles = append(scopeFiles, ScopeFile{
+			Path:       f,
+			IncludedBy: includedBy[f],
+		})
+	}
 
 	sum := sha256.Sum256(cfgBytes)
 	outObj := Output{
@@ -320,13 +358,228 @@ func run(src, configPath, outPath string, check, allowDirty, strict bool) error 
 			Roots:        rootContrib,
 			Counts:       counts,
 		},
-		Include: list,
+		Include:    list,
+		Files:      scopeFiles,
+		EmbedFiles: embedFilesList,
+		Inclusions: inclusionRecords,
 	}
 
 	if check {
 		return checkAgainst(outPath, outObj)
 	}
 	return writeAtomic(outPath, outObj)
+}
+
+var validInclusionID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func loadAndValidateConfig(configPath string) ([]byte, Config, error) {
+	cfgBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, Config{}, err
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(cfgBytes, &cfg); err != nil {
+		return nil, Config{}, fmt.Errorf("%s: %w", configPath, err)
+	}
+	if cfg.BuildContext.GOOS == "" || cfg.BuildContext.GOARCH == "" {
+		return nil, Config{}, fmt.Errorf("%s: build_context.goos and build_context.goarch are required (the derivation must not inherit the invoking machine's context)", configPath)
+	}
+	if len(cfg.BuildRoots) == 0 {
+		return nil, Config{}, fmt.Errorf("%s: build_roots must not be empty", configPath)
+	}
+	if err := validateInclusions(configPath, cfg.Inclusions); err != nil {
+		return nil, Config{}, err
+	}
+	return cfgBytes, cfg, nil
+}
+
+func validateInclusions(configPath string, inclusions []Inclusion) error {
+	seenIDs := make(map[string]struct{}, len(inclusions))
+	for i, in := range inclusions {
+		id := strings.TrimSpace(in.ID)
+		if id == "" || id != in.ID || !validInclusionID.MatchString(id) {
+			return fmt.Errorf("%s: inclusion %d: invalid or empty id %q", configPath, i+1, in.ID)
+		}
+		if _, dup := seenIDs[id]; dup {
+			return fmt.Errorf("%s: inclusion id %q is duplicated", configPath, id)
+		}
+		seenIDs[id] = struct{}{}
+		if strings.TrimSpace(in.Reason) == "" {
+			return fmt.Errorf("%s: inclusion %s: reason is required", configPath, id)
+		}
+		if len(in.Files) == 0 && len(in.GoPackages) == 0 {
+			return fmt.Errorf("%s: inclusion %s: must specify files or go_packages", configPath, id)
+		}
+		if in.LinkedBy != nil && len(in.LinkedBy.Embed) == 0 {
+			return fmt.Errorf("%s: inclusion %s: linked_by.embed must not be empty when linked_by is set", configPath, id)
+		}
+		for _, g := range in.Files {
+			if _, err := compileSafeRepoGlob(g); err != nil {
+				return fmt.Errorf("%s: inclusion %s: files %w", configPath, id, err)
+			}
+		}
+		for _, g := range in.Exclude {
+			if _, err := compileSafeRepoGlob(g); err != nil {
+				return fmt.Errorf("%s: inclusion %s: exclude %w", configPath, id, err)
+			}
+		}
+		if in.LinkedBy != nil {
+			for _, g := range in.LinkedBy.Embed {
+				if _, err := compileSafeRepoGlob(g); err != nil {
+					return fmt.Errorf("%s: inclusion %s: linked_by.embed %w", configPath, id, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func compileSafeRepoGlob(g string) (*regexp.Regexp, error) {
+	if strings.TrimSpace(g) == "" || strings.ContainsRune(g, 0) || strings.ContainsRune(g, '\\') || strings.HasPrefix(g, "/") {
+		return nil, fmt.Errorf("invalid glob %q", g)
+	}
+	for _, seg := range strings.Split(g, "/") {
+		if seg == ".." {
+			return nil, fmt.Errorf("path traversal in glob %q", g)
+		}
+	}
+	re, err := globToRegexp(g)
+	if err != nil {
+		return nil, fmt.Errorf("glob %q: %w", g, err)
+	}
+	return re, nil
+}
+
+func applyInclusions(
+	srcAbs string,
+	lister goLister,
+	cfg Config,
+	embedFilesList []string,
+	loadTracked func() ([]string, error),
+	include map[string]struct{},
+	includedBy map[string]string,
+) ([]InclusionRecord, error) {
+	if len(cfg.Inclusions) == 0 {
+		return nil, nil
+	}
+	records := make([]InclusionRecord, 0, len(cfg.Inclusions))
+	for _, in := range cfg.Inclusions {
+		excludeRes := make([]*regexp.Regexp, 0, len(in.Exclude))
+		for _, g := range in.Exclude {
+			re, err := compileSafeRepoGlob(g)
+			if err != nil {
+				return nil, fmt.Errorf("inclusion %s: exclude %w", in.ID, err)
+			}
+			excludeRes = append(excludeRes, re)
+		}
+		isExcluded := func(rel string) bool {
+			for _, re := range excludeRes {
+				if re.MatchString(rel) {
+					return true
+				}
+			}
+			return false
+		}
+		added := 0
+
+		for _, pat := range in.GoPackages {
+			pkgs, err := lister.list(listPackages, pat)
+			if err != nil {
+				return nil, fmt.Errorf("inclusion %s: go_packages %s: %w", in.ID, pat, err)
+			}
+			if len(pkgs) == 0 {
+				return nil, fmt.Errorf("inclusion %s: go_packages %s matched no packages", in.ID, pat)
+			}
+			pkgFiles := map[string]struct{}{}
+			collect(srcAbs, pkgs, cfg, pkgFiles)
+			for _, rel := range sortedKeys(pkgFiles) {
+				if isExcluded(rel) {
+					continue
+				}
+				if _, err := safefs.StatRegularFileUnderRoot(srcAbs, rel, safefs.DefaultMaxSourceFileBytes); err != nil {
+					return nil, fmt.Errorf("inclusion %s: unsafe package file %q: %w", in.ID, rel, err)
+				}
+				if _, ok := include[rel]; !ok {
+					include[rel] = struct{}{}
+					includedBy[rel] = in.ID
+					added++
+				}
+			}
+		}
+
+		if len(in.Files) > 0 {
+			trackedFiles, err := loadTracked()
+			if err != nil {
+				return nil, err
+			}
+			for _, g := range in.Files {
+				re, err := compileSafeRepoGlob(g)
+				if err != nil {
+					return nil, fmt.Errorf("inclusion %s: files %w", in.ID, err)
+				}
+				matched := 0
+				for _, f := range trackedFiles {
+					if !re.MatchString(f) || isExcluded(f) {
+						continue
+					}
+					if _, err := safefs.StatRegularFileUnderRoot(srcAbs, f, safefs.DefaultMaxSourceFileBytes); err != nil {
+						return nil, fmt.Errorf("inclusion %s: unsafe file %q: %w", in.ID, f, err)
+					}
+					matched++
+					if _, ok := include[f]; !ok {
+						include[f] = struct{}{}
+						includedBy[f] = in.ID
+						added++
+					}
+				}
+				if matched == 0 {
+					return nil, fmt.Errorf("inclusion %s: file glob %q matched no tracked regular files", in.ID, g)
+				}
+			}
+		}
+
+		if added == 0 {
+			return nil, fmt.Errorf("inclusion %s added no new files", in.ID)
+		}
+
+		rec := InclusionRecord{
+			ID:     in.ID,
+			Reason: strings.TrimSpace(in.Reason),
+			Files:  added,
+		}
+		if in.LinkedBy != nil {
+			for _, eg := range in.LinkedBy.Embed {
+				re, err := compileSafeRepoGlob(eg)
+				if err != nil {
+					return nil, fmt.Errorf("inclusion %s: linked_by.embed %w", in.ID, err)
+				}
+				embedMatches := 0
+				for _, ef := range embedFilesList {
+					if re.MatchString(ef) {
+						embedMatches++
+					}
+				}
+				if embedMatches == 0 {
+					return nil, fmt.Errorf("inclusion %s is linked by embedded %q, but the build embeds no such file", in.ID, eg)
+				}
+				rec.LinkedBy = append(rec.LinkedBy, "embed:"+eg)
+			}
+		}
+		records = append(records, rec)
+	}
+	return records, nil
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // tagsArgs returns the -tags argument slice for go list, empty when unset.
@@ -337,22 +590,23 @@ func (c Config) tagsArgs() []string {
 	return []string{"-tags", strings.Join(c.BuildContext.Tags, ",")}
 }
 
-// buildEnv is the go list environment: the pinned build context (never
-// inherited), no inherited GOFLAGS or workspace, git overrides for any git
-// the go command runs, and cacheEnv so the isolated HOME still reaches the
-// operator's module and build caches.
-func buildEnv(cfg Config, cacheEnv map[string]string) map[string]string {
+// buildEnv constructs the hardened go list environment via execguard.BuildGoEnvMap:
+// pinned build context (GOOS/GOARCH/CGO_ENABLED), GOPROXY=off, GOTOOLCHAIN=local,
+// GOENV=off, GOFLAGS="", GOWORK=off, git overrides, cacheEnv, and sanitized PATH.
+func buildEnv(srcAbs string, cfg Config, cacheEnv map[string]string) map[string]string {
 	cgo := "0"
 	if cfg.BuildContext.CGO {
 		cgo = "1"
 	}
-	env := execguard.GoIsolatedEnv()
-	maps.Copy(env, execguard.GitIsolatedEnv())
-	maps.Copy(env, cacheEnv)
-	env["GOOS"] = cfg.BuildContext.GOOS
-	env["GOARCH"] = cfg.BuildContext.GOARCH
-	env["CGO_ENABLED"] = cgo
-	return env
+	extra := make(map[string]string, len(cacheEnv)+3)
+	maps.Copy(extra, cacheEnv)
+	extra["GOOS"] = cfg.BuildContext.GOOS
+	extra["GOARCH"] = cfg.BuildContext.GOARCH
+	extra["CGO_ENABLED"] = cgo
+	return execguard.BuildGoEnvMap(execguard.GoEnvOptions{
+		RepoDir: srcAbs,
+		Extra:   extra,
+	})
 }
 
 // goCacheEnv reads goCacheEnvKeys as the operator's go command sees them,
@@ -367,7 +621,7 @@ func goCacheEnv(goPath, srcAbs string) (map[string]string, error) {
 	args := append([]string{"env", "-json"}, goCacheEnvKeys...)
 	res, err := filelistGoRunner.Run(context.Background(), goPath, args, execguard.Options{
 		Dir:      dir,
-		ExtraEnv: execguard.GoIsolatedEnv(),
+		ExtraEnv: execguard.BuildGoEnvMap(execguard.GoEnvOptions{RepoDir: srcAbs}),
 		RepoRoot: srcAbs,
 	})
 	if err != nil {
@@ -459,12 +713,19 @@ func (l goLister) list(mode listMode, patterns ...string) ([]pkg, error) {
 // collect adds a package set's files to include, returning (build, test)
 // counts of newly added files.
 func collect(src string, pkgs []pkg, cfg Config, include map[string]struct{}) (build, tests int) {
+	return collectWithEmbeds(src, pkgs, cfg, include, nil)
+}
+
+func collectWithEmbeds(src string, pkgs []pkg, cfg Config, include map[string]struct{}, embedFiles map[string]struct{}) (build, tests int) {
 	add := func(dir, f string, counter *int) {
 		rel, err := filepath.Rel(src, filepath.Join(dir, f))
 		if err != nil {
 			return
 		}
 		rel = filepath.ToSlash(rel)
+		if rel == ".." || strings.HasPrefix(rel, "../") {
+			return
+		}
 		if _, ok := include[rel]; !ok {
 			include[rel] = struct{}{}
 			*counter++
@@ -485,8 +746,16 @@ func collect(src string, pkgs []pkg, cfg Config, include map[string]struct{}) (b
 				add(p.Dir, f, &tests)
 			}
 		}
-		if cfg.IncludeEmbedFiles {
-			for _, f := range p.EmbedFiles {
+		for _, f := range p.EmbedFiles {
+			if embedFiles != nil {
+				if rel, err := filepath.Rel(src, filepath.Join(p.Dir, f)); err == nil {
+					rel = filepath.ToSlash(rel)
+					if rel != ".." && !strings.HasPrefix(rel, "../") {
+						embedFiles[rel] = struct{}{}
+					}
+				}
+			}
+			if cfg.IncludeEmbedFiles {
 				add(p.Dir, f, &build)
 			}
 		}

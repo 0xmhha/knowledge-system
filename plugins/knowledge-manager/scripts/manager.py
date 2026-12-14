@@ -115,41 +115,36 @@ def register(args):
     profile = 'profile-' + hashlib.sha256(project.encode()).hexdigest()[:32]
     require(ID.fullmatch(project) and ID.fullmatch(profile), 'project_id_invalid')
     dataset_owner(dataset, project)
-    engine = getattr(args, 'engine', 'v1') or 'v1'
-    require(engine in ('v1', 'v2'), 'engine_invalid')
+    engine = (getattr(args, 'engine', None) or 'v2').strip().lower()
+    if engine == 'v1':
+        raise Failure('engine_removed')
+    require(engine == 'v2', 'engine_invalid')
     embed_dim = getattr(args, 'embed_dim', 0) or 0
     require(type(embed_dim) is int and embed_dim >= 0, 'embedding_invalid')
     ollama_url = getattr(args, 'ollama_url', '') or ''
-    vector_bin_arg = getattr(args, 'vector_bin', None)
-    if not vector_bin_arg and engine == 'v2':
-        vector_bin_arg = args.cks_bin
+    vector_bin_arg = getattr(args, 'vector_bin', None) or args.cks_bin
     require(bool(vector_bin_arg), 'binary_unavailable')
     binaries = {
         'cks': executable(args.cks_bin),
         'graph': executable(args.graph_bin),
         'vector': executable(vector_bin_arg),
     }
-    if engine == 'v2':
-        require(args.embedder in ('ollama', 'hash', 'mock'), 'embedding_invalid')
-        require(args.embedder != 'ollama' or bool(args.model_name), 'embedding_invalid')
-    else:
-        require(args.embedder in ('ollama', 'mock') and args.model_name, 'embedding_invalid')
+    require(args.embedder in ('ollama', 'hash', 'mock'), 'embedding_invalid')
+    require(args.embedder != 'ollama' or bool(args.model_name), 'embedding_invalid')
     token = uuid.uuid4().hex
     # State is a new owned bundle. A failed initialization is diagnosed as
     # incomplete; do not delete/adopt a pre-existing directory on retry.
     state.parent.mkdir(parents=True, exist_ok=True)
     state.mkdir(mode=0o700)
     write_new(state/'owner.json', {'schema_version':1,'project_id':project,'token':token})
-    setup = {'project_id':project,'source_mode':args.source_mode,'src':str(source),'out':str(dataset),
+    setup = {'engine':'v2','project_id':project,'source_mode':args.source_mode,'src':str(source),'out':str(dataset),
              'cks_bin':str(binaries['cks']),'graph_bin':str(binaries['graph']),'vector_bin':str(binaries['vector']),
-             'embedder':('hash' if engine == 'v2' and args.embedder == 'mock' else args.embedder),
+             'embedder':('hash' if args.embedder == 'mock' else args.embedder),
              'model_name':args.model_name,'build_timeout':'1h'}
-    if engine == 'v2':
-        setup['engine'] = 'v2'
-        if embed_dim > 0:
-            setup['embed_dim'] = embed_dim
-        if ollama_url:
-            setup['ollama_url'] = ollama_url
+    if embed_dim > 0:
+        setup['embed_dim'] = embed_dim
+    if ollama_url:
+        setup['ollama_url'] = ollama_url
     config = {'version':1,'name':'cks','listen':{'transport':'stdio','mcp_stdio':True},'logging':{'level':'error','mode':'prod'},'sanitize':{'rules_path':str(state/'sanitization_rules.yaml')},
               'maintenance':{'profiles':[{'id':profile,'project_id':project,'setup_config':str(state/'setup.json'),
                                         'allowed_activation':['hold_for_review','activate_after_gate'],'timeout_seconds':3600}]}}
@@ -167,10 +162,8 @@ def register(args):
     write_new(state/'registration.json',{'registration':payload,'checksum':digest(payload)})
     sync_dir(state)
     sync_dir(state.parent)
-    result = {'schema_version':1,'stage':'registered_not_built','project_id':project,'profile_id':profile,
+    result = {'schema_version':1,'stage':'registered_not_built','engine':'v2','project_id':project,'profile_id':profile,
               'registration_file':str(state/'registration.json'),'dataset_created':False,'source_modified':False,'paid_model_calls':0}
-    if engine == 'v2':
-        result['engine'] = 'v2'
     return result
 
 
@@ -270,7 +263,7 @@ def main():
     for name in ('source','dataset','state-dir','cks-bin','graph-bin'):
         reg.add_argument('--'+name,required=True)
     reg.add_argument('--vector-bin')
-    reg.add_argument('--engine',choices=('v1','v2'),default='v1')
+    reg.add_argument('--engine',default='v2')
     reg.add_argument('--project-id')
     reg.add_argument('--source-mode',choices=('snapshot-only','committed','working-tree'),default='snapshot-only')
     reg.add_argument('--embedder',choices=('ollama','hash','mock'),default='ollama')
@@ -430,9 +423,16 @@ def main():
                     result = {'schema_version':1,'stage':'current_reviewed_input_not_DB_publication','input_project':str(directory/'project'),'receipt':receipt,'workflow':state}
             else:
                 setup_cfg = strict_read(Path(r['state_root'])/'setup.json')
+                raw_engine = setup_cfg.get('engine')
+                if raw_engine is None:
+                    engine = 'v2'
+                elif isinstance(raw_engine, str):
+                    engine = raw_engine.strip().lower() or 'v2'
+                else:
+                    raise Failure('engine_invalid')
                 result = {'schema_version':1,'stage':'registration_verified_not_built','project_id':r['project_id'],'profile_id':r['profile_id'],
                           'draft_collection':True,'review_workflow':True,'managed_reader_broker':True,'scheduling':False,'explicit_foreground_updates':True,'updates_MCP_mode':True,'model_readiness':'not_measured'}
-                if setup_cfg.get('engine') == 'v2':
+                if engine == 'v2':
                     from v2_lifecycle import _resolve_readable_v2_db, v2_connect
                     result['engine'] = 'v2'
                     result['v2_db_exists'] = _resolve_readable_v2_db(r) is not None
@@ -441,8 +441,11 @@ def main():
                             result['connection'] = v2_connect(r)
                         else:
                             result['connection'] = connect(r)
-                elif args.connect:
-                    result['connection'] = connect(r)
+                elif engine == 'v1':
+                    if args.connect:
+                        result['connection'] = connect(r)
+                else:
+                    raise Failure('engine_invalid')
         print(json.dumps(result,ensure_ascii=False))
         return 0
     except Failure as error:
