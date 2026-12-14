@@ -149,8 +149,8 @@ func digestOf(t *testing.T, parts ...any) string {
 func TestComposer_OntologyGoldenBytes(t *testing.T) {
 	ctx := context.Background()
 	st, br, symFee, symHealth := setupOntologyComposerFixture(t)
-	if _, err := ontology.MergePack(st, goldenOntologyPack(symFee, symHealth)); err != nil {
-		t.Fatalf("MergePack: %v", err)
+	if _, err := ontology.MergePackWithOptions(ctx, st, goldenOntologyPack(symFee, symHealth), ontology.PackLoadOptions{TrustPack: true}); err != nil {
+		t.Fatalf("MergePackWithOptions: %v", err)
 	}
 	eng, err := composer.NewEngine(st, br, composer.Options{DefaultBudgetTokens: 2048})
 	if err != nil {

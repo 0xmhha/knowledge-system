@@ -783,9 +783,28 @@ concepts:
 			t.Fatalf("Open with poisoned OntologyPack err = %v, want ErrPackPoisoned", err)
 		}
 
-		// Open with valid Korean+English OntologyPack and expand Korean query.
+		// Open with OntologyPack and TrustOntologyPack=false (safe default): self-declared verified entries downgrade to proposed.
+		untrustedCfg := bk.config(cks.ModeGraphOnly)
+		untrustedCfg.OntologyPack = validPackPath
+		untrustedEng, err := cks.Open(ctx, untrustedCfg)
+		if err != nil {
+			t.Fatalf("Open with untrusted OntologyPack: %v", err)
+		}
+		untrustedExp, err := untrustedEng.ExpandOntology(ctx, "주문 원장 멱등성 보호 구현 위치")
+		if err != nil {
+			_ = untrustedEng.Close()
+			t.Fatalf("ExpandOntology (untrusted): %v", err)
+		}
+		if len(untrustedExp.AnchoredSymbolIDs) != 0 {
+			_ = untrustedEng.Close()
+			t.Fatalf("untrusted OntologyPack surfaced verified anchors without TrustOntologyPack: %v", untrustedExp.AnchoredSymbolIDs)
+		}
+		_ = untrustedEng.Close()
+
+		// Open with valid Korean+English OntologyPack and explicit TrustOntologyPack=true, then expand Korean query.
 		okCfg := bk.config(cks.ModeGraphOnly)
 		okCfg.OntologyPack = validPackPath
+		okCfg.TrustOntologyPack = true
 		eng, err := cks.Open(ctx, okCfg)
 		if err != nil {
 			t.Fatalf("Open with valid OntologyPack: %v", err)

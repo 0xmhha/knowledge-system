@@ -1,6 +1,7 @@
 package facade_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -85,8 +86,8 @@ assertions:
 	if err != nil {
 		t.Fatalf("ParsePackYAML: %v", err)
 	}
-	if _, err := ontology.MergePack(st.Ontology(), pack); err != nil {
-		t.Fatalf("MergePack: %v", err)
+	if _, err := ontology.MergePackWithOptions(context.Background(), st.Ontology(), pack, ontology.PackLoadOptions{TrustPack: true}); err != nil {
+		t.Fatalf("MergePackWithOptions: %v", err)
 	}
 
 	srv := server.NewMCPServer("cks-ontology-facade-test", "2.0.0")

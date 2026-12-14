@@ -1,6 +1,7 @@
 package ontology
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,7 +18,10 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
-const maxPackFileBytes = 16 * 1024 * 1024
+const (
+	maxPackFileBytes = 16 * 1024 * 1024
+	maxMergeWarnings = 100
+)
 
 var (
 	// ErrPackValidation indicates a structural or semantic validation error in a domain pack.
@@ -202,10 +206,43 @@ func ValidatePack(pack *Pack) error {
 	return nil
 }
 
+// LoadPackFileWithOptions reads, validates, and merges a YAML domain ontology
+// pack from path into store using opts. When opts.TrustPack is false (default),
+// self-declared verified entries are downgraded to proposed and pre-existing
+// verified entries in store are never overwritten.
+func LoadPackFileWithOptions(ctx context.Context, store spi.OntologyStore, path string, opts PackLoadOptions) (MergeReport, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return MergeReport{}, err
+		}
+	}
+	pack, err := LoadPackFile(path)
+	if err != nil {
+		return MergeReport{}, err
+	}
+	return MergePackWithOptions(ctx, store, pack, opts)
+}
+
 // MergePack re-validates pack (fail-closed with zero partial writes on error),
-// seeds the 20 immutable core concepts, and upserts the domain pack's concepts,
-// multilingual terms, requirements, evidence spans, and assertions into store.
+// seeds the 20 immutable core concepts, and upserts the domain pack's entries
+// using safe default options (PackLoadOptions{TrustPack: false}): self-declared
+// verified statuses are downgraded to proposed and pre-existing verified entries
+// are protected from overwrite. Call MergePackWithOptions with TrustPack: true
+// for explicitly trusted operator packs.
 func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
+	return MergePackWithOptions(context.Background(), store, pack, PackLoadOptions{})
+}
+
+// MergePackWithOptions re-validates pack (fail-closed with zero partial writes on
+// error), seeds the 20 immutable core concepts, and upserts the domain pack's
+// concepts, multilingual terms, requirements, evidence spans, and assertions into
+// store according to opts.
+func MergePackWithOptions(ctx context.Context, store spi.OntologyStore, pack *Pack, opts PackLoadOptions) (MergeReport, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return MergeReport{}, err
+		}
+	}
 	if store == nil {
 		return MergeReport{}, errors.New("ontology.MergePack: store is required")
 	}
@@ -217,23 +254,47 @@ func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
 		return MergeReport{}, fmt.Errorf("ontology.MergePack: %w", err)
 	}
 
+	prot, err := newPackProtectionIndex(store, pack, opts)
+	if err != nil {
+		return MergeReport{}, fmt.Errorf("ontology.MergePack: inspect existing verified ontology: %w", err)
+	}
+
 	packID := strings.TrimSpace(pack.PackID)
 	packVersion := strings.TrimSpace(pack.Version)
 	rep := MergeReport{
 		PackID:             packID,
 		Version:            packVersion,
 		CoreConceptsSeeded: len(coreConceptKinds),
+		TrustPack:          opts.TrustPack,
 	}
 
 	for _, c := range pack.Concepts {
 		cid := strings.TrimSpace(c.ID)
+		if prot != nil {
+			protected, err := prot.isConceptProtected(cid)
+			if err != nil {
+				return rep, fmt.Errorf("ontology.MergePack: check existing concept %q: %w", cid, err)
+			}
+			if protected {
+				rep.SkippedVerified++
+				appendMergeWarning(&rep, fmt.Sprintf("skipped overwrite of existing verified concept %q", cid))
+				continue
+			}
+		}
+
 		name := firstNonEmpty(c.Name, preferredTermValue(c.Terms), cid)
 		desc := firstNonEmpty(c.Definition, c.Description)
 		attrsJSON, err := marshalConceptAttrs(c)
 		if err != nil {
 			return rep, fmt.Errorf("ontology.MergePack: concept %q attrs: %w", cid, err)
 		}
-		status := defaultStatus(c.Status, StatusProposed)
+		status, downgraded := resolvePackStatus(c.Status, StatusProposed, opts.TrustPack)
+		reviewedBy := strings.TrimSpace(c.ReviewedBy)
+		if downgraded {
+			reviewedBy = ""
+			rep.DowngradedVerified++
+			appendMergeWarning(&rep, fmt.Sprintf("downgraded concept %q status from verified to proposed", cid))
+		}
 
 		if err := store.UpsertConcept(spi.OntologyConcept{
 			ConceptID:   cid,
@@ -244,7 +305,7 @@ func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
 			PackID:      packID,
 			PackVersion: packVersion,
 			Status:      string(status),
-			ReviewedBy:  strings.TrimSpace(c.ReviewedBy),
+			ReviewedBy:  reviewedBy,
 			AttrsJSON:   attrsJSON,
 		}); err != nil {
 			return rep, fmt.Errorf("ontology.MergePack: upsert concept %q: %w", cid, err)
@@ -257,6 +318,17 @@ func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
 			termID := strings.TrimSpace(t.ID)
 			if termID == "" {
 				termID = deterministicTermID(packID, cid, lang, val)
+			}
+			if prot != nil {
+				ownerCID, protected, err := prot.isTermProtected(termID, cid)
+				if err != nil {
+					return rep, fmt.Errorf("ontology.MergePack: check existing term %q: %w", termID, err)
+				}
+				if protected {
+					rep.SkippedVerified++
+					appendMergeWarning(&rep, fmt.Sprintf("skipped term %q owned by existing verified concept %q", termID, ownerCID))
+					continue
+				}
 			}
 			if err := store.UpsertTerm(spi.OntologyTerm{
 				TermID:    termID,
@@ -273,6 +345,11 @@ func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
 
 	for _, r := range pack.Requirements {
 		rid := strings.TrimSpace(r.ID)
+		if prot != nil && prot.isRequirementProtected(rid) {
+			rep.SkippedVerified++
+			appendMergeWarning(&rep, fmt.Sprintf("skipped overwrite of existing verified requirement %q", rid))
+			continue
+		}
 		conceptIDsJSON, err := marshalJSONOrDefault(r.ConceptIDs, "[]")
 		if err != nil {
 			return rep, fmt.Errorf("ontology.MergePack: requirement %q concept_ids: %w", rid, err)
@@ -281,15 +358,22 @@ func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
 		if err != nil {
 			return rep, fmt.Errorf("ontology.MergePack: requirement %q criteria: %w", rid, err)
 		}
+		status, downgraded := resolvePackStatus(r.Status, StatusProposed, opts.TrustPack)
+		reviewedBy := strings.TrimSpace(r.ReviewedBy)
+		if downgraded {
+			reviewedBy = ""
+			rep.DowngradedVerified++
+			appendMergeWarning(&rep, fmt.Sprintf("downgraded requirement %q status from verified to proposed", rid))
+		}
 		if err := store.UpsertRequirement(spi.OntologyRequirement{
 			RequirementID:  rid,
 			PackID:         packID,
 			Title:          strings.TrimSpace(r.Title),
 			Statement:      strings.TrimSpace(r.Statement),
-			Status:         string(defaultStatus(r.Status, StatusProposed)),
+			Status:         string(status),
 			ConceptIDsJSON: conceptIDsJSON,
 			CriteriaJSON:   criteriaJSON,
-			ReviewedBy:     strings.TrimSpace(r.ReviewedBy),
+			ReviewedBy:     reviewedBy,
 		}); err != nil {
 			return rep, fmt.Errorf("ontology.MergePack: upsert requirement %q: %w", rid, err)
 		}
@@ -298,6 +382,17 @@ func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
 
 	for _, sp := range pack.EvidenceSpans {
 		eid := strings.TrimSpace(sp.ID)
+		if prot != nil {
+			protected, err := prot.isEvidenceProtected(eid)
+			if err != nil {
+				return rep, fmt.Errorf("ontology.MergePack: check existing evidence span %q: %w", eid, err)
+			}
+			if protected {
+				rep.SkippedVerified++
+				appendMergeWarning(&rep, fmt.Sprintf("skipped overwrite of evidence span %q used by verified assertion", eid))
+				continue
+			}
+		}
 		if err := store.UpsertEvidenceSpan(spi.OntologyEvidenceSpan{
 			EvidenceID:    eid,
 			Kind:          firstNonEmpty(sp.Kind, "code"),
@@ -325,11 +420,29 @@ func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
 		if objID == "" && symID != "" {
 			objID = symID
 		}
+		if prot != nil {
+			protected, err := prot.isAssertionProtected(aid, symID)
+			if err != nil {
+				return rep, fmt.Errorf("ontology.MergePack: check existing assertion %q: %w", aid, err)
+			}
+			if protected {
+				rep.SkippedVerified++
+				appendMergeWarning(&rep, fmt.Sprintf("skipped overwrite of existing verified assertion %q", aid))
+				continue
+			}
+		}
 		conf := a.Confidence
 		if conf == 0 {
 			conf = 1.0
 		}
 		evID := firstNonEmpty(a.EvidenceID, firstSliceItem(a.EvidenceIDs))
+		status, downgraded := resolvePackStatus(a.Status, StatusProposed, opts.TrustPack)
+		reviewedBy := strings.TrimSpace(a.ReviewedBy)
+		if downgraded {
+			reviewedBy = ""
+			rep.DowngradedVerified++
+			appendMergeWarning(&rep, fmt.Sprintf("downgraded assertion %q status from verified to proposed", aid))
+		}
 		if err := store.UpsertAssertion(spi.OntologyAssertion{
 			AssertionID: aid,
 			ConceptID:   cid,
@@ -340,9 +453,9 @@ func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
 			Provenance:  strings.TrimSpace(a.Provenance),
 			Evidence:    strings.TrimSpace(a.Evidence),
 			EvidenceID:  evID,
-			Status:      string(defaultStatus(a.Status, StatusProposed)),
+			Status:      string(status),
 			DriftStatus: firstNonEmpty(a.DriftStatus, "fresh"),
-			ReviewedBy:  strings.TrimSpace(a.ReviewedBy),
+			ReviewedBy:  reviewedBy,
 		}); err != nil {
 			return rep, fmt.Errorf("ontology.MergePack: upsert assertion %q: %w", aid, err)
 		}
@@ -350,6 +463,173 @@ func MergePack(store spi.OntologyStore, pack *Pack) (MergeReport, error) {
 	}
 
 	return rep, nil
+}
+
+type assertionGetter interface {
+	GetAssertion(assertionID string) (spi.OntologyAssertion, bool, error)
+}
+
+type packProtectionIndex struct {
+	store                spi.OntologyStore
+	getter               assertionGetter
+	termsLoaded          bool
+	termConcept          map[string]string
+	conceptProtected     map[string]bool
+	existingReqs         map[string]spi.OntologyRequirement
+	existingAssertions   map[string]spi.OntologyAssertion
+	protectedEvidenceIDs map[string]struct{}
+}
+
+func newPackProtectionIndex(store spi.OntologyStore, pack *Pack, opts PackLoadOptions) (*packProtectionIndex, error) {
+	if opts.TrustPack {
+		return nil, nil
+	}
+	getter, _ := store.(assertionGetter)
+	idx := &packProtectionIndex{
+		store:            store,
+		getter:           getter,
+		conceptProtected: make(map[string]bool),
+	}
+	if len(pack.Requirements) > 0 {
+		reqs, err := store.ListRequirements("all", defaultResolverLoadLimit)
+		if err != nil {
+			return nil, err
+		}
+		idx.existingReqs = make(map[string]spi.OntologyRequirement, len(reqs))
+		for _, r := range reqs {
+			idx.existingReqs[strings.TrimSpace(r.RequirementID)] = r
+		}
+	}
+	if getter == nil && len(pack.Assertions) > 0 {
+		all, err := store.ListAssertions("all", defaultResolverLoadLimit)
+		if err != nil {
+			return nil, err
+		}
+		idx.existingAssertions = make(map[string]spi.OntologyAssertion, len(all))
+		idx.protectedEvidenceIDs = make(map[string]struct{})
+		for _, a := range all {
+			idx.existingAssertions[strings.TrimSpace(a.AssertionID)] = a
+			if isProtectedOntologyStatus(a.Status) {
+				if evID := strings.TrimSpace(a.EvidenceID); evID != "" {
+					idx.protectedEvidenceIDs[evID] = struct{}{}
+				}
+			}
+		}
+	} else if len(pack.EvidenceSpans) > 0 {
+		idx.protectedEvidenceIDs = make(map[string]struct{})
+		for _, stFilter := range []string{string(StatusVerified), "approved"} {
+			list, err := store.ListAssertions(stFilter, defaultResolverLoadLimit)
+			if err != nil {
+				return nil, err
+			}
+			for _, a := range list {
+				if evID := strings.TrimSpace(a.EvidenceID); evID != "" {
+					idx.protectedEvidenceIDs[evID] = struct{}{}
+				}
+			}
+		}
+	}
+	return idx, nil
+}
+
+func (p *packProtectionIndex) isConceptProtected(cid string) (bool, error) {
+	if cached, ok := p.conceptProtected[cid]; ok {
+		return cached, nil
+	}
+	c, ok, err := p.store.GetConcept(cid)
+	if err != nil {
+		return false, err
+	}
+	prot := ok && isProtectedOntologyStatus(c.Status)
+	p.conceptProtected[cid] = prot
+	return prot, nil
+}
+
+func (p *packProtectionIndex) isTermProtected(termID, targetConceptID string) (string, bool, error) {
+	if !p.termsLoaded {
+		allTerms, err := p.store.ListAllTerms()
+		if err != nil {
+			return "", false, err
+		}
+		p.termConcept = make(map[string]string, len(allTerms))
+		for _, t := range allTerms {
+			p.termConcept[strings.TrimSpace(t.TermID)] = strings.TrimSpace(t.ConceptID)
+		}
+		p.termsLoaded = true
+	}
+	prevCID, ok := p.termConcept[termID]
+	if !ok || prevCID == "" || prevCID == targetConceptID {
+		return "", false, nil
+	}
+	prot, err := p.isConceptProtected(prevCID)
+	if err != nil {
+		return "", false, err
+	}
+	return prevCID, prot, nil
+}
+
+func (p *packProtectionIndex) isRequirementProtected(rid string) bool {
+	if len(p.existingReqs) == 0 {
+		return false
+	}
+	r, ok := p.existingReqs[rid]
+	return ok && isProtectedOntologyStatus(r.Status)
+}
+
+func (p *packProtectionIndex) isEvidenceProtected(eid string) (bool, error) {
+	if _, referenced := p.protectedEvidenceIDs[eid]; !referenced {
+		return false, nil
+	}
+	_, exists, err := p.store.GetEvidenceSpan(eid)
+	return exists, err
+}
+
+func (p *packProtectionIndex) isAssertionProtected(aid, symID string) (bool, error) {
+	if p.getter != nil {
+		a, ok, err := p.getter.GetAssertion(aid)
+		if err != nil {
+			return false, err
+		}
+		return ok && isProtectedOntologyStatus(a.Status), nil
+	}
+	if a, ok := p.existingAssertions[aid]; ok {
+		return isProtectedOntologyStatus(a.Status), nil
+	}
+	if symID != "" {
+		bySym, err := p.store.ListAssertionsForSymbol(symID)
+		if err != nil {
+			return false, err
+		}
+		for _, a := range bySym {
+			if strings.TrimSpace(a.AssertionID) == aid {
+				return isProtectedOntologyStatus(a.Status), nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func isProtectedOntologyStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case string(StatusVerified), "approved":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolvePackStatus(s, dflt Status, trustPack bool) (Status, bool) {
+	parsed := defaultStatus(s, dflt)
+	if parsed == StatusVerified && !trustPack {
+		return StatusProposed, true
+	}
+	return parsed, false
+}
+
+func appendMergeWarning(rep *MergeReport, msg string) {
+	if len(rep.Warnings) < maxMergeWarnings {
+		rep.Warnings = append(rep.Warnings, msg)
+	}
 }
 
 func collectPackStrings(p *Pack) []string {

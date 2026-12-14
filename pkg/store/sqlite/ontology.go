@@ -233,6 +233,23 @@ func (s *Store) UpsertAssertion(a spi.OntologyAssertion) error {
 	return nil
 }
 
+// GetAssertion fetches a single ontology assertion by ID.
+func (s *Store) GetAssertion(assertionID string) (spi.OntologyAssertion, bool, error) {
+	id := strings.TrimSpace(assertionID)
+	if id == "" {
+		return spi.OntologyAssertion{}, false, nil
+	}
+	row := s.db.QueryRow(`SELECT `+ontAssertCols+` FROM ontology_assertions WHERE assertion_id = ? LIMIT 1`, id)
+	a, err := scanOntologyAssertion(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return spi.OntologyAssertion{}, false, nil
+	}
+	if err != nil {
+		return spi.OntologyAssertion{}, false, fmt.Errorf("get ontology assertion %q: %w", id, err)
+	}
+	return a, true, nil
+}
+
 // ListAssertionsForSymbol returns all assertions targeting symbolID.
 func (s *Store) ListAssertionsForSymbol(symbolID string) ([]spi.OntologyAssertion, error) {
 	sid := strings.TrimSpace(symbolID)

@@ -261,8 +261,8 @@ func TestComposer_OntologyKoreanAndEnglishExpansion_TS17_TS28C(t *testing.T) {
 		},
 	}
 
-	if _, err := ontology.MergePack(st, &pack); err != nil {
-		t.Fatalf("MergePack: %v", err)
+	if _, err := ontology.MergePackWithOptions(ctx, st, &pack, ontology.PackLoadOptions{TrustPack: true}); err != nil {
+		t.Fatalf("MergePackWithOptions: %v", err)
 	}
 
 	// Auto-detects spi.OntologyStore from *sqlite.Store when Options.Ontology is omitted.

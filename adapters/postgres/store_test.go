@@ -83,6 +83,9 @@ func TestPortInterfacesCompileAndZeroClose(t *testing.T) {
 	var _ spi.VectorStore = s
 	var _ spi.GovernanceStore = s
 	var _ spi.OntologyStore = s
+	var _ interface {
+		GetAssertion(string) (spi.OntologyAssertion, bool, error)
+	} = s
 	if err := s.Close(); err != nil {
 		t.Fatalf("nil Store.Close() = %v", err)
 	}

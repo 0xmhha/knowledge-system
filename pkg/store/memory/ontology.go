@@ -344,6 +344,20 @@ func (s *Store) UpsertAssertion(a spi.OntologyAssertion) error {
 	return nil
 }
 
+// GetAssertion fetches a single ontology assertion by ID.
+func (s *Store) GetAssertion(assertionID string) (spi.OntologyAssertion, bool, error) {
+	id := strings.TrimSpace(assertionID)
+	if id == "" {
+		return spi.OntologyAssertion{}, false, nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	a, ok := s.ontAssertions[id]
+	return a, ok, nil
+}
+
 // ListAssertionsForSymbol returns all assertions targeting symbolID.
 func (s *Store) ListAssertionsForSymbol(symbolID string) ([]spi.OntologyAssertion, error) {
 	sid := strings.TrimSpace(symbolID)
