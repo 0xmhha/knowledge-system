@@ -2,8 +2,10 @@ package typescript_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/frontend/typescript"
@@ -80,5 +82,52 @@ export function run() { return helper(2); }
 	}
 	if decls < 2 {
 		t.Fatalf("expected >= 2 JS truth decls, got %d", decls)
+	}
+}
+
+func TestTypeScriptNewFrontend_DefaultNeverLaunchesLSPOnPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script marker")
+	}
+	binDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "ts-lsp.started")
+	for _, bin := range []string{"tsgo", "typescript-language-server"} {
+		script := "#!/bin/sh\necho started >> '" + marker + "'\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(binDir, bin), []byte(script), 0o755); err != nil {
+			t.Fatalf("write %s: %v", bin, err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	root := t.TempDir()
+	tsPath := filepath.Join(root, "app.ts")
+	jsPath := filepath.Join(root, "app.js")
+	if err := os.WriteFile(tsPath, []byte("export function f(): number { return 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jsPath, []byte("export function g() { return 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tsFE := typescript.NewFrontend()
+	defer func() { _ = tsFE.Close() }()
+	if _, err := tsFE.EnrichSemantic(context.Background(), spi.BuildScope{
+		Root:  root,
+		Files: []spi.ScopedFile{{Path: "app.ts", AbsPath: tsPath, Language: identity.LangTS, Layer: model.LayerProduction}},
+	}, nil); err != nil {
+		t.Fatalf("TS EnrichSemantic: %v", err)
+	}
+
+	jsFE := typescript.NewJSFrontend()
+	defer func() { _ = jsFE.Close() }()
+	if _, err := jsFE.EnrichSemantic(context.Background(), spi.BuildScope{
+		Root:  root,
+		Files: []spi.ScopedFile{{Path: "app.js", AbsPath: jsPath, Language: identity.LangJS, Layer: model.LayerProduction}},
+	}, nil); err != nil {
+		t.Fatalf("JS EnrichSemantic: %v", err)
+	}
+
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("NewFrontend()/NewJSFrontend() with no options launched fake TS LSP on PATH (marker stat err=%v)", err)
 	}
 }

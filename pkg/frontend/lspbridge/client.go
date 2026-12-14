@@ -109,6 +109,7 @@ type Client struct {
 	closed    atomic.Bool
 	done      chan struct{}
 	procDone  chan error
+	procPID   atomic.Int64
 
 	// launch is fixed at construction and only read afterwards, so readLoop
 	// and Initialize may use it without locking.
@@ -224,12 +225,18 @@ func buildLSPEnv(overrides []string) []string {
 
 // StartProcessClient spawns binary with args in workDir and attaches a JSON-RPC
 // 2.0 LSP Client to its stdin/stdout pipes.
+//
+// Deprecated: StartProcessClient launches binary directly in workDir with the
+// caller's PATH and without per-server hardening profiles or private session
+// directories. For untrusted repositories, use Router with ModeOn (which
+// starts servers via startHardenedSession) instead.
 func StartProcessClient(ctx context.Context, binary string, args []string, workDir string, env []string) (*Client, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	configureLSPProcessGroup(cmd)
+	cmd.WaitDelay = processWaitDelay
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
@@ -251,12 +258,19 @@ func StartProcessClient(ctx context.Context, binary string, args []string, workD
 		return nil, fmt.Errorf("lspbridge: start %s: %w", binary, err)
 	}
 
-	c := newClient(stdin, stdout, cmd, launchConfig{})
+	return newProcessClient(stdin, stdout, cmd, launchConfig{}), nil
+}
+
+func newProcessClient(writer io.WriteCloser, reader io.ReadCloser, cmd *exec.Cmd, launch launchConfig) *Client {
+	c := newClient(writer, reader, cmd, launch)
+	if cmd != nil && cmd.Process != nil {
+		c.procPID.Store(int64(cmd.Process.Pid))
+	}
 	go func() {
 		c.procDone <- cmd.Wait()
 		close(c.procDone)
 	}()
-	return c, nil
+	return c
 }
 
 // NewPipeClient attaches an LSP Client to an existing stdin/stdout pair (useful
@@ -607,12 +621,15 @@ func (c *Client) Shutdown(ctx context.Context) error {
 		if c.reader != nil {
 			_ = c.reader.Close()
 		}
-		if c.cmd != nil && c.cmd.Process != nil {
+		pid := int(c.procPID.Load())
+		if c.cmd != nil && pid > 0 {
 			select {
 			case <-c.procDone:
+				_ = killLSPProcessGroupByPID(pid)
 			case <-time.After(750 * time.Millisecond):
-				_ = killLSPProcessGroup(c.cmd)
+				_ = killLSPProcessGroupByPID(pid)
 				<-c.procDone
+				_ = killLSPProcessGroupByPID(pid)
 			}
 		}
 		<-c.done

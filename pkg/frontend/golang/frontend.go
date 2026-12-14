@@ -3,11 +3,13 @@ package golang
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"log/slog"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -27,13 +29,55 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
+// ErrCodeToolInRepository is the structured error code and slog event emitted
+// when the inherited "go" binary resolves inside the untrusted repository.
+const ErrCodeToolInRepository = "tool_in_repository"
+
+// ErrToolInRepository indicates that go/packages would invoke a "go" binary
+// inside the repository. Errors returned by loadGoPackages match both
+// golang.ErrToolInRepository and execguard.ErrToolInRepository.
+var ErrToolInRepository = errors.New("frontends/golang: " + ErrCodeToolInRepository)
+
+type toolInRepoError struct {
+	cause error
+}
+
+func (e toolInRepoError) Error() string {
+	return fmt.Sprintf("frontends/golang: %s: %v", ErrCodeToolInRepository, e.cause)
+}
+
+func (e toolInRepoError) Unwrap() []error {
+	return []error{ErrToolInRepository, e.cause}
+}
+
+// Option configures a Go Frontend.
+type Option func(*Frontend)
+
+// WithSkipOnUntrustedGo configures EnrichSemantic to log a structured
+// slog.Warn("tool_in_repository", ...) and fall back to AST-only ExtractFast
+// extraction when the inherited "go" binary resolves inside the repository,
+// instead of failing with ErrToolInRepository. Default is false (fail closed).
+func WithSkipOnUntrustedGo(skip bool) Option {
+	return func(f *Frontend) {
+		f.skipOnUntrustedGo = skip
+	}
+}
+
 // Frontend implements spi.LanguageFrontend for Go using go/parser (Tier A)
 // and go/packages + go/types + SSA/VTA + rules.Analyzer (Tier B).
-type Frontend struct{}
+type Frontend struct {
+	skipOnUntrustedGo bool
+}
 
 // NewFrontend returns a Go LanguageFrontend.
-func NewFrontend() *Frontend {
-	return &Frontend{}
+func NewFrontend(opts ...Option) *Frontend {
+	f := &Frontend{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(f)
+		}
+	}
+	return f
 }
 
 // Language returns "go".
@@ -711,16 +755,15 @@ func (*Frontend) Dependencies(ctx context.Context, scope spi.BuildScope) (map[st
 	return deps, nil
 }
 
-// EnrichSemantic runs go/packages + go/types + SSA/VTA (or CHA fallback) +
-// rules.Analyzer to produce compiler-verified SemanticUnit data.
-func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, changedFiles []string) (spi.SemanticUnit, error) {
-	if err := ctx.Err(); err != nil {
-		return spi.SemanticUnit{}, err
-	}
-	if scope.Root == "" {
-		return spi.SemanticUnit{}, fmt.Errorf("frontends/golang: BuildScope.Root is empty")
-	}
+type goEnrichPrep struct {
+	scopedByPath map[string]spi.ScopedFile
+	hasTests     bool
+	dirtySet     map[string]bool
+	dirtyPkgs    map[string]bool
+	patterns     []string
+}
 
+func prepareGoEnrich(scope spi.BuildScope, changedFiles []string) goEnrichPrep {
 	scopedByPath := make(map[string]spi.ScopedFile, len(scope.Files))
 	hasTests := false
 	for _, sf := range scope.Files {
@@ -753,8 +796,91 @@ func (*Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, chang
 		sort.Strings(patterns)
 	}
 
-	pkgs, err := loadGoPackages(ctx, scope, patterns, hasTests)
+	return goEnrichPrep{
+		scopedByPath: scopedByPath,
+		hasTests:     hasTests,
+		dirtySet:     dirtySet,
+		dirtyPkgs:    dirtyPkgs,
+		patterns:     patterns,
+	}
+}
+
+func (f *Frontend) enrichASTFallback(ctx context.Context, scope spi.BuildScope, dirtySet map[string]bool) (spi.SemanticUnit, error) {
+	unit := spi.SemanticUnit{
+		Language: "go",
+		ConfigID: scope.ConfigID,
+	}
+	pkgSet := make(map[string]struct{})
+	symMap := make(map[string]model.Symbol)
+
+	for _, sf := range scope.Files {
+		if sf.Language != "go" {
+			continue
+		}
+		if len(dirtySet) > 0 && !dirtySet[sf.Path] {
+			if sf.Package != "" {
+				pkgSet[sf.Package] = struct{}{}
+			}
+			continue
+		}
+		content, err := readGoScopedContent(scope.Root, sf)
+		if err != nil {
+			continue
+		}
+		fu, err := f.ExtractFast(ctx, sf, content)
+		if err != nil {
+			continue
+		}
+		if fu.Package != "" {
+			pkgSet[fu.Package] = struct{}{}
+		}
+		for _, sym := range fu.Symbols {
+			if _, dup := symMap[sym.SymbolID]; !dup {
+				symMap[sym.SymbolID] = sym
+			}
+		}
+		unit.Edges = append(unit.Edges, fu.Edges...)
+		unit.StmtFacts = append(unit.StmtFacts, fu.StmtFacts...)
+		unit.UnresolvedRefs = append(unit.UnresolvedRefs, fu.UnresolvedRefs...)
+	}
+
+	unit.Symbols = make([]model.Symbol, 0, len(symMap))
+	for _, sym := range symMap {
+		unit.Symbols = append(unit.Symbols, sym)
+	}
+	sortSymbolsDeterministic(unit.Symbols)
+	sortEdgesDeterministic(unit.Edges)
+	for p := range pkgSet {
+		unit.Packages = append(unit.Packages, p)
+	}
+	sort.Strings(unit.Packages)
+	if deps, err := f.Dependencies(ctx, scope); err == nil {
+		unit.Dependencies = deps
+	}
+	return unit, nil
+}
+
+// EnrichSemantic runs go/packages + go/types + SSA/VTA (or CHA fallback) +
+// rules.Analyzer to produce compiler-verified SemanticUnit data.
+func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, changedFiles []string) (spi.SemanticUnit, error) {
+	if err := ctx.Err(); err != nil {
+		return spi.SemanticUnit{}, err
+	}
+	if scope.Root == "" {
+		return spi.SemanticUnit{}, fmt.Errorf("frontends/golang: BuildScope.Root is empty")
+	}
+
+	prep := prepareGoEnrich(scope, changedFiles)
+	scopedByPath := prep.scopedByPath
+	dirtySet := prep.dirtySet
+	dirtyPkgs := prep.dirtyPkgs
+
+	pkgs, err := loadGoPackages(ctx, scope, prep.patterns, prep.hasTests)
 	if err != nil {
+		if f.skipOnUntrustedGo && errors.Is(err, execguard.ErrToolInRepository) {
+			slog.Warn(ErrCodeToolInRepository, "frontend", "golang", "root", scope.Root, "error", err)
+			return f.enrichASTFallback(ctx, scope, dirtySet)
+		}
 		return spi.SemanticUnit{}, err
 	}
 
@@ -3357,9 +3483,9 @@ func loadGoPackages(ctx context.Context, scope spi.BuildScope, patterns []string
 	// it against this process's PATH; refuse when that is a go binary inside
 	// the repository, and keep the tools go starts itself, such as the cgo
 	// compiler, on a PATH without repository entries.
-	guard := execguard.NewRepoGuard(scope.Root)
+	guard := execguard.NewRepoGuard(scope.Root, execguard.UntrustedRoots(ctx)...)
 	if err := guard.CheckInherited(goCommand); err != nil {
-		return nil, fmt.Errorf("frontends/golang: %w", err)
+		return nil, toolInRepoError{cause: err}
 	}
 	env := buildEnvSliceForRepo(scope.Root, &guard, scope.Env)
 	var buildFlags []string

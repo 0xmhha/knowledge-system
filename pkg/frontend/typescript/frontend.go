@@ -61,13 +61,15 @@ type Frontend struct {
 }
 
 // NewFrontend constructs a TypeScript Frontend ("ts") handling .ts, .tsx, .mts,
-// and .cts files, backed by a crash-isolated treesitter.Pool and lazy LRU LSP router.
+// and .cts files, backed by a crash-isolated treesitter.Pool and a disabled LSP
+// router by default; pass WithLSPRouter to opt into an external language server.
 func NewFrontend(opts ...Option) *Frontend {
 	return newFrontend(identity.LangTS, []string{".ts", ".tsx", ".mts", ".cts"}, opts...)
 }
 
 // NewJSFrontend constructs a JavaScript Frontend ("js") handling .js, .jsx,
 // .mjs, and .cjs files, emitting Symbol.Language = "js" and js:-prefixed IDs.
+// LSP enrichment is disabled by default; pass WithLSPRouter to opt in.
 func NewJSFrontend(opts ...Option) *Frontend {
 	return newFrontend(identity.LangJS, []string{".js", ".jsx", ".mjs", ".cjs"}, opts...)
 }
@@ -87,7 +89,7 @@ func newFrontend(lang string, exts []string, opts ...Option) *Frontend {
 		f.ownsPool = true
 	}
 	if f.lspRouter == nil {
-		f.lspRouter = lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions})
+		f.lspRouter = lspbridge.NewDisabledRouter()
 		f.ownsRouter = true
 	}
 	return f

@@ -2,9 +2,11 @@ package python_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/frontend/python"
@@ -52,5 +54,39 @@ def main() -> int:
 	}
 	if len(fu.Symbols) < 2 {
 		t.Fatalf("expected >= 2 Python symbols, got %d", len(fu.Symbols))
+	}
+}
+
+func TestPythonNewFrontend_DefaultNeverLaunchesLSPOnPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script marker")
+	}
+	binDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "py-lsp.started")
+	for _, bin := range []string{"pyright-langserver", "basedpyright-langserver"} {
+		script := "#!/bin/sh\necho started >> '" + marker + "'\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(binDir, bin), []byte(script), 0o755); err != nil {
+			t.Fatalf("write %s: %v", bin, err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	root := t.TempDir()
+	pyPath := filepath.Join(root, "app.py")
+	if err := os.WriteFile(pyPath, []byte("def f():\n    return 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scope := spi.BuildScope{
+		Root:  root,
+		Files: []spi.ScopedFile{{Path: "app.py", AbsPath: pyPath, Language: identity.LangPython, Layer: model.LayerProduction}},
+	}
+
+	fe := python.NewFrontend()
+	defer func() { _ = fe.Close() }()
+	if _, err := fe.EnrichSemantic(context.Background(), scope, nil); err != nil {
+		t.Fatalf("EnrichSemantic: %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("NewFrontend() with no options launched fake Python LSP on PATH (marker stat err=%v)", err)
 	}
 }

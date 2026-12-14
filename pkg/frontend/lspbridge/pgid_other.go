@@ -12,3 +12,13 @@ func killLSPProcessGroup(cmd *exec.Cmd) error {
 	}
 	return cmd.Process.Kill()
 }
+
+func killLSPProcessGroupByPID(_ int) error {
+	return nil
+}
+
+func isLSPProcessAlive(_ int) bool {
+	return false
+}
+
+func forceKillPID(_ int) {}

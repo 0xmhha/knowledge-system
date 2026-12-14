@@ -50,7 +50,8 @@ type Frontend struct {
 	ownsRouter bool
 }
 
-// NewFrontend returns a Python LanguageFrontend.
+// NewFrontend returns a Python LanguageFrontend with LSP enrichment disabled by
+// default; pass WithLSPRouter to opt into an external language server.
 func NewFrontend(opts ...Option) *Frontend {
 	f := &Frontend{}
 	for _, opt := range opts {
@@ -59,7 +60,7 @@ func NewFrontend(opts ...Option) *Frontend {
 		}
 	}
 	if f.lspRouter == nil {
-		f.lspRouter = lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions})
+		f.lspRouter = lspbridge.NewDisabledRouter()
 		f.ownsRouter = true
 	}
 	return f

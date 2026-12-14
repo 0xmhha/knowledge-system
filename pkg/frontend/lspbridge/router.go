@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 const (
@@ -244,34 +246,14 @@ func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error
 		return nil, fmt.Errorf("%w: %s", ErrServerUnavailable, lang)
 	}
 
-	var (
-		chosen  BinaryCommand
-		found   bool
-		lastErr error
-	)
-	for _, cand := range spec.Candidates {
-		if r.factory != nil {
-			if _, err := exec.LookPath(cand.Binary); err == nil {
-				chosen = cand
-				found = true
-				break
-			}
-		}
-	}
-	// If custom factory is injected (e.g. unit tests with virtual server binaries),
-	// fall back to first candidate so tests do not depend on PATH.
-	if !found && len(spec.Candidates) > 0 && isCustomFactory(r.factory) {
-		chosen = spec.Candidates[0]
-		found = true
-	}
-	if !found {
-		return nil, fmt.Errorf("%w: no server binary found for %s", ErrServerUnavailable, normLang)
+	chosen, err := r.selectCandidate(ctx, normLang, absRoot, spec.Candidates)
+	if err != nil {
+		return nil, err
 	}
 
 	client, err := r.factory(ctx, normLang, absRoot, chosen)
 	if err != nil {
-		lastErr = err
-		return nil, lastErr
+		return nil, err
 	}
 
 	var evicted []*Client
@@ -441,6 +423,32 @@ func normalizeRouterLang(lang string) string {
 	default:
 		return strings.ToLower(strings.TrimSpace(lang))
 	}
+}
+
+func (r *Router) selectCandidate(ctx context.Context, normLang, absRoot string, candidates []BinaryCommand) (BinaryCommand, error) {
+	guard := execguard.NewRepoGuard(absRoot, execguard.UntrustedRoots(ctx)...)
+	var inRepoErr error
+	for _, cand := range candidates {
+		if r.factory == nil {
+			continue
+		}
+		resolved, err := guard.ResolveTool(cand.Binary)
+		if err == nil && resolved != "" {
+			return cand, nil
+		}
+		if err != nil && errors.Is(err, execguard.ErrToolInRepository) && inRepoErr == nil {
+			inRepoErr = err
+		}
+	}
+	if inRepoErr != nil {
+		return BinaryCommand{}, fmt.Errorf("%w: no server binary found for %s: %w", ErrServerUnavailable, normLang, inRepoErr)
+	}
+	// If custom factory is injected (e.g. unit tests with virtual server binaries),
+	// fall back to first candidate so tests do not depend on PATH.
+	if len(candidates) > 0 && isCustomFactory(r.factory) {
+		return candidates[0], nil
+	}
+	return BinaryCommand{}, fmt.Errorf("%w: no server binary found for %s", ErrServerUnavailable, normLang)
 }
 
 func isCustomFactory(fn func(context.Context, string, string, BinaryCommand) (*Client, error)) bool {

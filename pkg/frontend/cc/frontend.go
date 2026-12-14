@@ -28,6 +28,7 @@ type Option func(*Frontend)
 func WithEnableLSP(enabled bool) Option {
 	return func(f *Frontend) {
 		f.enableLSP = enabled
+		f.enableLSPSet = true
 	}
 }
 
@@ -44,26 +45,28 @@ func WithLSPRouter(r *lspbridge.Router) Option {
 
 // Frontend implements spi.LanguageFrontend and spi.OnDemandAnalyzer for C or C++.
 type Frontend struct {
-	lang       string
-	enableLSP  bool
-	lspRouter  *lspbridge.Router
-	ownsRouter bool
+	lang         string
+	enableLSP    bool
+	enableLSPSet bool
+	lspRouter    *lspbridge.Router
+	ownsRouter   bool
 }
 
-// NewCFrontend returns a LanguageFrontend for C ("c").
+// NewCFrontend returns a LanguageFrontend for C ("c") with LSP enrichment
+// disabled by default; pass WithLSPRouter or WithEnableLSP(true) to opt in.
 func NewCFrontend(opts ...Option) *Frontend {
 	return newFrontend(identity.LangC, opts...)
 }
 
-// NewCPPFrontend returns a LanguageFrontend for C++ ("cpp").
+// NewCPPFrontend returns a LanguageFrontend for C++ ("cpp") with LSP enrichment
+// disabled by default; pass WithLSPRouter or WithEnableLSP(true) to opt in.
 func NewCPPFrontend(opts ...Option) *Frontend {
 	return newFrontend(identity.LangCPP, opts...)
 }
 
 func newFrontend(lang string, opts ...Option) *Frontend {
 	f := &Frontend{
-		lang:      lang,
-		enableLSP: true,
+		lang: lang,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -71,8 +74,14 @@ func newFrontend(lang string, opts ...Option) *Frontend {
 		}
 	}
 	if f.lspRouter == nil {
-		f.lspRouter = lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions})
+		if f.enableLSP {
+			f.lspRouter = lspbridge.NewRouter(lspbridge.RouterOptions{MaxSessions: lspbridge.DefaultMaxSessions})
+		} else {
+			f.lspRouter = lspbridge.NewDisabledRouter()
+		}
 		f.ownsRouter = true
+	} else if !f.enableLSPSet {
+		f.enableLSP = f.lspRouter.Mode() == lspbridge.ModeOn
 	}
 	return f
 }

@@ -3,8 +3,10 @@ package cc_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/frontend/cc"
@@ -44,5 +46,50 @@ func TestCCPreparseAndFrontends_PurePkg(t *testing.T) {
 	}
 	if len(fu.Symbols) == 0 {
 		t.Fatal("expected C symbols from ExtractFast")
+	}
+}
+
+func TestCCNewFrontend_DefaultNeverLaunchesLSPOnPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script marker")
+	}
+	binDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "clangd.started")
+	script := "#!/bin/sh\necho started >> '" + marker + "'\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "clangd"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write clangd: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	root := t.TempDir()
+	cPath := filepath.Join(root, "calc.c")
+	cppPath := filepath.Join(root, "calc.cpp")
+	if err := os.WriteFile(cPath, []byte("int add(int a, int b) { return a + b; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cppPath, []byte("int sub(int a, int b) { return a - b; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfe := cc.NewCFrontend()
+	defer func() { _ = cfe.Close() }()
+	if _, err := cfe.EnrichSemantic(context.Background(), spi.BuildScope{
+		Root:  root,
+		Files: []spi.ScopedFile{{Path: "calc.c", AbsPath: cPath, Language: identity.LangC, Layer: model.LayerProduction}},
+	}, nil); err != nil {
+		t.Fatalf("C EnrichSemantic: %v", err)
+	}
+
+	cppfe := cc.NewCPPFrontend()
+	defer func() { _ = cppfe.Close() }()
+	if _, err := cppfe.EnrichSemantic(context.Background(), spi.BuildScope{
+		Root:  root,
+		Files: []spi.ScopedFile{{Path: "calc.cpp", AbsPath: cppPath, Language: identity.LangCPP, Layer: model.LayerProduction}},
+	}, nil); err != nil {
+		t.Fatalf("CPP EnrichSemantic: %v", err)
+	}
+
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("NewCFrontend()/NewCPPFrontend() with no options launched fake clangd on PATH (marker stat err=%v)", err)
 	}
 }

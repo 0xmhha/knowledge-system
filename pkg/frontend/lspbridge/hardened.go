@@ -495,7 +495,7 @@ func startHardenedSession(ctx context.Context, root string, spec BinaryCommand) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	guard := execguard.NewRepoGuard(root)
+	guard := execguard.NewRepoGuard(root, execguard.UntrustedRoots(ctx)...)
 	binaryPath, err := resolveServerBinary(spec.Binary, guard)
 	if err != nil {
 		return nil, err
@@ -554,18 +554,18 @@ func startHardenedProcess(binaryPath string, profile hardenedProfile, guard exec
 		_ = stdout.Close()
 		return nil, fmt.Errorf("lspbridge: start %s: %w", binaryPath, err)
 	}
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
 
-	c := newClient(stdin, stdout, cmd, launchConfig{
+	return newProcessClient(stdin, stdout, cmd, launchConfig{
 		initOptions: profile.initOptions,
 		settings:    profile.settings,
 		cleanup: func() {
 			cancelProc()
+			_ = killLSPProcessGroupByPID(pid)
 			dirs.remove()
 		},
-	})
-	go func() {
-		c.procDone <- cmd.Wait()
-		close(c.procDone)
-	}()
-	return c, nil
+	}), nil
 }
