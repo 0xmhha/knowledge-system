@@ -604,14 +604,20 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 
 	type pendingSupersede struct {
 		newChunkID string
+		sourceKind string
 		atUnix     int64
 		rawRef     string
+	}
+	type docSupersedeInfo struct {
+		sourceKind  string
+		quarantined bool
 	}
 	san := sanitizer.Default()
 	chunks := make([]model.VectorChunk, 0, len(docs))
 	var links []model.ChunkSymbolLink
 	var pendingSupersedes []pendingSupersede
 	refIndex := make(map[string]string, len(docs)*3)
+	docInfoByID := make(map[string]docSupersedeInfo, len(docs))
 
 	for _, d := range docs {
 		role := markdownLinkRole(d.sourceKind)
@@ -659,7 +665,9 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 		verified := false
 		authorType := "deterministic"
 		driftStatus := "fresh"
-		if sanRes := san.Scan(d.title + "\n" + d.bodyText); sanRes.Blocked {
+		sanRes := san.Scan(d.title + "\n" + d.bodyText)
+		quarantined := sanRes.Blocked || sanRes.HasControlSpoofing
+		if quarantined {
 			verified = false
 			authorType = string(sanitizer.TrustQuarantinedUntrusted)
 			driftStatus = string(sanitizer.TrustQuarantinedUntrusted)
@@ -683,8 +691,21 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 			DriftStatus:   driftStatus,
 		})
 
+		docInfoByID[d.chunkID] = docSupersedeInfo{
+			sourceKind:  d.sourceKind,
+			quarantined: quarantined,
+		}
+		if quarantined {
+			// RR-B05: quarantined documents MUST NOT register alias targets or emit supersedes edges.
+			continue
+		}
+
 		registerDocRefAliases(refIndex, d.chunkID, d.relPath, d.title)
 
+		if d.sourceKind == "decision" {
+			// RR-B05: deterministic ingestion never emits supersedes edges from decision docs.
+			continue
+		}
 		supAt := d.validFrom
 		if supAt == 0 {
 			supAt = time.Now().UTC().Unix()
@@ -692,6 +713,7 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 		for _, ref := range d.meta.supersedes {
 			pendingSupersedes = append(pendingSupersedes, pendingSupersede{
 				newChunkID: d.chunkID,
+				sourceKind: d.sourceKind,
 				atUnix:     supAt,
 				rawRef:     ref,
 			})
@@ -702,8 +724,17 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 	edgeSeen := make(map[string]struct{})
 	for _, p := range pendingSupersedes {
 		oldID := resolveDocRef(refIndex, p.rawRef)
-		if oldID == "" {
-			oldID = p.rawRef
+		if oldID != "" {
+			oldInfo, ok := docInfoByID[oldID]
+			if !ok || oldInfo.quarantined || oldInfo.sourceKind != p.sourceKind || isProtectedDocSupersedeTarget(oldID, oldInfo.sourceKind) {
+				continue
+			}
+		} else {
+			candidate := strings.TrimSpace(p.rawRef)
+			if !isExplicitSameKindDocTarget(candidate, p.sourceKind) {
+				continue
+			}
+			oldID = candidate
 		}
 		if oldID == "" || oldID == p.newChunkID {
 			continue
@@ -722,6 +753,37 @@ func buildMarkdownKnowledgeFromParsed(docs []parsedMarkdownDoc, symbols []model.
 	}
 
 	return chunks, links, edges
+}
+
+func isProtectedDocSupersedeTarget(chunkID, sourceKind string) bool {
+	lowID := strings.ToLower(strings.TrimSpace(chunkID))
+	lowKind := strings.ToLower(strings.TrimSpace(sourceKind))
+	if lowKind == "decision" || lowKind == "code" || lowKind == "commit" || lowKind == "summary" {
+		return true
+	}
+	for _, prefix := range []string{"decision:", "dec:", "code:", "commit:", "domain:", "system:"} {
+		if strings.HasPrefix(lowID, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExplicitSameKindDocTarget(candidate, newSourceKind string) bool {
+	if candidate == "" || len(candidate) > 256 {
+		return false
+	}
+	lowKind := strings.ToLower(strings.TrimSpace(newSourceKind))
+	if lowKind == "" || isProtectedDocSupersedeTarget(candidate, lowKind) {
+		return false
+	}
+	for i := 0; i < len(candidate); i++ {
+		b := candidate[i]
+		if b <= 0x20 || b == 0x7f {
+			return false
+		}
+	}
+	return strings.HasPrefix(strings.ToLower(candidate), lowKind+":")
 }
 
 type mdMetadata struct {

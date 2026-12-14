@@ -20,6 +20,10 @@ import (
 // FileTrigram aliases spi.FileTrigram.
 type FileTrigram = spi.FileTrigram
 
+// ErrSupersedeBlocked is returned when SupersedeVectorChunk rejects a supersede
+// attempt targeting a protected, quarantined, or cross-corpus chunk.
+var ErrSupersedeBlocked = errors.New("sqlite: supersede blocked by governance/corpus protection")
+
 var bulkIndexNames = []string{
 	"idx_file_blobs_lang_layer",
 	"idx_file_deps_rev",
@@ -905,27 +909,142 @@ func (s *Store) MarkDriftOrphanedBySymbol(symbolID string) (int64, error) {
 }
 
 // SupersedeVectorChunk closes the validity window of oldChunkID at atUnix and
-// marks it superseded by newChunkID.
+// marks it superseded by newChunkID after enforcing governance, quarantine, and
+// corpus-isolation guards.
 func (s *Store) SupersedeVectorChunk(oldChunkID, newChunkID string, atUnix int64) error {
+	oldChunkID = strings.TrimSpace(oldChunkID)
+	newChunkID = strings.TrimSpace(newChunkID)
 	if oldChunkID == "" {
 		return fmt.Errorf("supersede vector_chunk: empty oldChunkID")
 	}
-	res, err := s.db.Exec(`UPDATE vector_chunks
-		SET valid_until = ?, superseded_by = ?, drift_status = 'superseded'
-		WHERE chunk_id = ?`,
-		atUnix, newChunkID, oldChunkID,
-	)
+	if newChunkID == "" || oldChunkID == newChunkID {
+		return fmt.Errorf("supersede vector_chunk %q -> %q invalid: %w: %w", oldChunkID, newChunkID, ErrSupersedeBlocked, sql.ErrNoRows)
+	}
+
+	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("supersede vector_chunk %q -> %q: %w", oldChunkID, newChunkID, err)
+		return fmt.Errorf("begin supersede vector_chunk tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		oldSourceKind   string
+		oldVerified     int
+		oldAuthorType   string
+		oldDriftStatus  string
+		oldValidUntil   sql.NullInt64
+		oldSupersededBy string
+	)
+	err = tx.QueryRow(`SELECT source_kind, verified, author_type, drift_status, valid_until, COALESCE(superseded_by, '')
+		FROM vector_chunks WHERE chunk_id = ?`, oldChunkID).Scan(
+		&oldSourceKind, &oldVerified, &oldAuthorType, &oldDriftStatus, &oldValidUntil, &oldSupersededBy,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("supersede vector_chunk %q: %w", oldChunkID, sql.ErrNoRows)
+	}
+	if err != nil {
+		return fmt.Errorf("load supersede target %q: %w", oldChunkID, err)
+	}
+
+	var (
+		newSourceKind  string
+		newVerified    int
+		newAuthorType  string
+		newDriftStatus string
+	)
+	newErr := tx.QueryRow(`SELECT source_kind, verified, author_type, drift_status
+		FROM vector_chunks WHERE chunk_id = ?`, newChunkID).Scan(
+		&newSourceKind, &newVerified, &newAuthorType, &newDriftStatus,
+	)
+	if newErr != nil && !errors.Is(newErr, sql.ErrNoRows) {
+		return fmt.Errorf("load supersede source %q: %w", newChunkID, newErr)
+	}
+	newExists := newErr == nil
+
+	if oldDriftStatus == "quarantined_untrusted" || oldAuthorType == "quarantined_untrusted" {
+		return fmt.Errorf("supersede vector_chunk %q -> %q (target quarantined): %w: %w", oldChunkID, newChunkID, ErrSupersedeBlocked, sql.ErrNoRows)
+	}
+	if newExists && (newDriftStatus == "quarantined_untrusted" || newAuthorType == "quarantined_untrusted") {
+		return fmt.Errorf("supersede vector_chunk %q -> %q (source quarantined): %w: %w", oldChunkID, newChunkID, ErrSupersedeBlocked, sql.ErrNoRows)
+	}
+	if oldSourceKind == "code" || oldSourceKind == "commit" {
+		return fmt.Errorf("supersede vector_chunk %q -> %q (immutable source_kind %q): %w: %w", oldChunkID, newChunkID, oldSourceKind, ErrSupersedeBlocked, sql.ErrNoRows)
+	}
+	if isDecisionSupersedeChunk(oldChunkID, oldSourceKind) {
+		if !newExists || (newVerified == 0 && newAuthorType != "human_verified") || newSourceKind != "decision" {
+			return fmt.Errorf("supersede vector_chunk %q -> %q (protected decision target): %w: %w", oldChunkID, newChunkID, ErrSupersedeBlocked, sql.ErrNoRows)
+		}
+	}
+
+	isDeterministicSource := newExists && newVerified == 0 && newAuthorType != "human_verified" && newAuthorType != "human"
+	if isDeterministicSource {
+		if oldVerified != 0 || oldAuthorType == "human_verified" || oldAuthorType == "human" {
+			return fmt.Errorf("supersede vector_chunk %q -> %q (protected verified/human target): %w: %w", oldChunkID, newChunkID, ErrSupersedeBlocked, sql.ErrNoRows)
+		}
+		if newSourceKind == "decision" {
+			return fmt.Errorf("supersede vector_chunk %q -> %q (unverified decision source): %w: %w", oldChunkID, newChunkID, ErrSupersedeBlocked, sql.ErrNoRows)
+		}
+		if oldSourceKind != newSourceKind {
+			return fmt.Errorf("supersede vector_chunk %q (%s) -> %q (%s) (cross-corpus): %w: %w", oldChunkID, oldSourceKind, newChunkID, newSourceKind, ErrSupersedeBlocked, sql.ErrNoRows)
+		}
+		if (oldValidUntil.Valid || oldSupersededBy != "") && oldSupersededBy != newChunkID {
+			return fmt.Errorf("supersede vector_chunk %q -> %q (already superseded by %q): %w: %w", oldChunkID, newChunkID, oldSupersededBy, ErrSupersedeBlocked, sql.ErrNoRows)
+		}
+	} else if !newExists {
+		if oldSourceKind == "policy" || strings.HasPrefix(strings.ToLower(oldChunkID), "policy:") {
+			return fmt.Errorf("supersede vector_chunk %q -> %q (protected policy target): %w: %w", oldChunkID, newChunkID, ErrSupersedeBlocked, sql.ErrNoRows)
+		}
+	}
+
+	var (
+		res  sql.Result
+		uerr error
+	)
+	if isDeterministicSource {
+		res, uerr = tx.Exec(`UPDATE vector_chunks
+			SET valid_until = ?, superseded_by = ?, drift_status = 'superseded'
+			WHERE chunk_id = ?
+			  AND verified = 0
+			  AND author_type NOT IN ('human_verified', 'human', 'quarantined_untrusted')
+			  AND source_kind = ?
+			  AND source_kind NOT IN ('decision', 'code', 'commit')
+			  AND LOWER(chunk_id) NOT LIKE 'decision:%'
+			  AND LOWER(chunk_id) NOT LIKE 'dec:%'
+			  AND drift_status <> 'quarantined_untrusted'
+			  AND ((valid_until IS NULL AND (superseded_by IS NULL OR superseded_by = '')) OR superseded_by = ?)`,
+			atUnix, newChunkID, oldChunkID, newSourceKind, newChunkID,
+		)
+	} else {
+		res, uerr = tx.Exec(`UPDATE vector_chunks
+			SET valid_until = ?, superseded_by = ?, drift_status = 'superseded'
+			WHERE chunk_id = ?
+			  AND drift_status <> 'quarantined_untrusted'
+			  AND author_type <> 'quarantined_untrusted'`,
+			atUnix, newChunkID, oldChunkID,
+		)
+	}
+	if uerr != nil {
+		return fmt.Errorf("supersede vector_chunk %q -> %q: %w", oldChunkID, newChunkID, uerr)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("rows affected superseding vector_chunk %q: %w", oldChunkID, err)
 	}
 	if n == 0 {
-		return fmt.Errorf("supersede vector_chunk %q: %w", oldChunkID, sql.ErrNoRows)
+		return fmt.Errorf("supersede vector_chunk %q -> %q: %w: %w", oldChunkID, newChunkID, ErrSupersedeBlocked, sql.ErrNoRows)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit supersede vector_chunk %q: %w", oldChunkID, err)
 	}
 	return nil
+}
+
+func isDecisionSupersedeChunk(chunkID, sourceKind string) bool {
+	if strings.EqualFold(strings.TrimSpace(sourceKind), "decision") {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(chunkID))
+	return strings.HasPrefix(low, "decision:") || strings.HasPrefix(low, "dec:")
 }
 
 // InsertChunkSymbolLinks persists bidirectional N:M chunk<->symbol links.

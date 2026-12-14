@@ -273,11 +273,8 @@ func (s *Store) PromoteDecision(ctx context.Context, decisionID, reviewer, revie
 		}
 	}
 	if old := strings.TrimSpace(promotion.SupersedesChunkID); old != "" {
-		if _, err := tx.Exec(ctx,
-			`UPDATE vector_chunks SET valid_until = $1, superseded_by = $2, drift_status = 'superseded' WHERE chunk_id = $3`,
-			atUnix, chunk.ChunkID, old,
-		); err != nil {
-			return fmt.Errorf("supersede chunk %q: %w", old, err)
+		if err := supersedePromotionTargetTx(ctx, tx, old, chunk.ChunkID, atUnix); err != nil {
+			return err
 		}
 	}
 	if err := insertHashedAuditLogTx(ctx, tx, decisionID, decisionStatusApproved, reviewer, reviewNote, contentSHA256, atUnix); err != nil {
@@ -287,6 +284,68 @@ func (s *Store) PromoteDecision(ctx context.Context, decisionID, reviewer, revie
 		return fmt.Errorf("commit approval: %w", err)
 	}
 	return nil
+}
+
+func supersedePromotionTargetTx(ctx context.Context, tx pgx.Tx, oldChunkID, newChunkID string, atUnix int64) error {
+	if oldChunkID == newChunkID {
+		return fmt.Errorf("supersede chunk %q: cannot supersede self", oldChunkID)
+	}
+	var (
+		sourceKind   string
+		validUntil   *int64
+		supersededBy string
+		authorType   string
+		driftStatus  string
+	)
+	err := tx.QueryRow(ctx,
+		`SELECT source_kind, valid_until, COALESCE(superseded_by, ''), author_type, drift_status
+		 FROM vector_chunks WHERE chunk_id = $1 FOR UPDATE`, oldChunkID,
+	).Scan(&sourceKind, &validUntil, &supersededBy, &authorType, &driftStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect supersedes target %q: %w", oldChunkID, err)
+	}
+	if validUntil != nil || supersededBy != "" || driftStatus == "superseded" {
+		return fmt.Errorf("supersede chunk %q: target is already superseded", oldChunkID)
+	}
+	if driftStatus == "quarantined_untrusted" || authorType == "quarantined_untrusted" {
+		return fmt.Errorf("supersede chunk %q: target is quarantined", oldChunkID)
+	}
+	if isProtectedPromotionSupersedeTarget(oldChunkID, sourceKind) {
+		return fmt.Errorf("supersede chunk %q: target source_kind %q is protected", oldChunkID, sourceKind)
+	}
+	tag, err := tx.Exec(ctx,
+		`UPDATE vector_chunks SET valid_until = $1, superseded_by = $2, drift_status = 'superseded'
+		 WHERE chunk_id = $3
+		   AND valid_until IS NULL
+		   AND (superseded_by IS NULL OR superseded_by = '')
+		   AND drift_status <> 'quarantined_untrusted'
+		   AND author_type <> 'quarantined_untrusted'`,
+		atUnix, newChunkID, oldChunkID,
+	)
+	if err != nil {
+		return fmt.Errorf("supersede chunk %q: %w", oldChunkID, err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("supersede chunk %q: concurrent state change", oldChunkID)
+	}
+	return nil
+}
+
+func isProtectedPromotionSupersedeTarget(chunkID, sourceKind string) bool {
+	switch strings.ToLower(strings.TrimSpace(sourceKind)) {
+	case "policy", "code", "commit", "summary":
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(chunkID))
+	for _, prefix := range []string{"policy:", "code:", "commit:", "system:", "domain:", "quar:"} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // upsertPromotedChunkTx writes chunk exactly as given (no defaulting).

@@ -310,12 +310,8 @@ func (l *Ledger) PromoteDecision(ctx context.Context, decisionID, reviewer, revi
 		}
 	}
 	if old := strings.TrimSpace(promotion.SupersedesChunkID); old != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE vector_chunks
-			SET valid_until = ?, superseded_by = ?, drift_status = 'superseded'
-			WHERE chunk_id = ?`,
-			atUnix, chunk.ChunkID, old,
-		); err != nil {
-			return fmt.Errorf("supersede chunk %q: %w", old, err)
+		if err := supersedePromotionTargetTx(ctx, tx, old, chunk.ChunkID, atUnix); err != nil {
+			return err
 		}
 	}
 
@@ -326,6 +322,72 @@ func (l *Ledger) PromoteDecision(ctx context.Context, decisionID, reviewer, revi
 		return fmt.Errorf("commit approval: %w", err)
 	}
 	return nil
+}
+
+func supersedePromotionTargetTx(ctx context.Context, tx *sql.Tx, oldChunkID, newChunkID string, atUnix int64) error {
+	if oldChunkID == newChunkID {
+		return fmt.Errorf("supersede chunk %q: cannot supersede self", oldChunkID)
+	}
+	var (
+		sourceKind   string
+		validUntil   sql.NullInt64
+		supersededBy string
+		authorType   string
+		driftStatus  string
+	)
+	err := tx.QueryRowContext(ctx, `SELECT source_kind, valid_until, COALESCE(superseded_by, ''), author_type, drift_status
+		FROM vector_chunks WHERE chunk_id = ?`, oldChunkID).Scan(
+		&sourceKind, &validUntil, &supersededBy, &authorType, &driftStatus,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect supersedes target %q: %w", oldChunkID, err)
+	}
+	if validUntil.Valid || supersededBy != "" || driftStatus == "superseded" {
+		return fmt.Errorf("supersede chunk %q: target is already superseded", oldChunkID)
+	}
+	if driftStatus == "quarantined_untrusted" || authorType == "quarantined_untrusted" {
+		return fmt.Errorf("supersede chunk %q: target is quarantined", oldChunkID)
+	}
+	if isProtectedPromotionSupersedeTarget(oldChunkID, sourceKind) {
+		return fmt.Errorf("supersede chunk %q: target source_kind %q is protected", oldChunkID, sourceKind)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE vector_chunks
+		SET valid_until = ?, superseded_by = ?, drift_status = 'superseded'
+		WHERE chunk_id = ?
+		  AND valid_until IS NULL
+		  AND (superseded_by IS NULL OR superseded_by = '')
+		  AND drift_status <> 'quarantined_untrusted'
+		  AND author_type <> 'quarantined_untrusted'`,
+		atUnix, newChunkID, oldChunkID,
+	)
+	if err != nil {
+		return fmt.Errorf("supersede chunk %q: %w", oldChunkID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected superseding chunk %q: %w", oldChunkID, err)
+	}
+	if n != 1 {
+		return fmt.Errorf("supersede chunk %q: concurrent state change", oldChunkID)
+	}
+	return nil
+}
+
+func isProtectedPromotionSupersedeTarget(chunkID, sourceKind string) bool {
+	switch strings.ToLower(strings.TrimSpace(sourceKind)) {
+	case "policy", "code", "commit", "summary":
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(chunkID))
+	for _, prefix := range []string{"policy:", "code:", "commit:", "system:", "domain:", "quar:"} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // RevokeDecision transitions an approved decision to 'revoked' and appends a
