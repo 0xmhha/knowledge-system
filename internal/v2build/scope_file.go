@@ -81,10 +81,10 @@ func normalizeSafeScopeRelPath(raw string) (string, error) {
 	return clean, nil
 }
 
-func applyScopeFileFilter(reg *spi.Registry, absSrc string, scope spi.BuildScope, opts Options) (spi.BuildScope, error) {
+func applyScopeFileFilter(reg *spi.Registry, absSrc string, scope spi.BuildScope, opts Options) (spi.BuildScope, scopeSkipReport, error) {
 	ordered, allowedSet, err := loadScopeFileAllowlist(opts.ScopeFile)
 	if err != nil {
-		return spi.BuildScope{}, err
+		return spi.BuildScope{}, scopeSkipReport{}, err
 	}
 	if strings.TrimSpace(scope.Root) == "" {
 		scope.Root = absSrc
@@ -111,6 +111,7 @@ func applyScopeFileFilter(reg *spi.Registry, absSrc string, scope spi.BuildScope
 		present[norm] = true
 	}
 
+	var rep scopeSkipReport
 	for _, rel := range ordered {
 		if present[rel] {
 			continue
@@ -127,14 +128,19 @@ func applyScopeFileFilter(reg *spi.Registry, absSrc string, scope spi.BuildScope
 			continue
 		}
 		if _, statErr := safefs.StatRegularFileUnderRoot(absSrc, rel, safefs.DefaultMaxSourceFileBytes); statErr != nil {
+			if isPermissionError(statErr) {
+				rep.recordUnreadable(rel, statErr)
+				continue
+			}
 			if errors.Is(statErr, safefs.ErrSymlinkOrNonRegular) || errors.Is(statErr, safefs.ErrPathEscape) || errors.Is(statErr, safefs.ErrFileTooLarge) {
 				slog.Warn("v2build: skipped unsafe or oversized file from scope-file", "path", rel, "error", statErr)
+				rep.recordSkipped(rel, statErr)
 				continue
 			}
 			if errors.Is(statErr, fs.ErrNotExist) {
-				return spi.BuildScope{}, fmt.Errorf("scope-file %q references missing file %q: %w", opts.ScopeFile, rel, statErr)
+				return spi.BuildScope{}, rep, fmt.Errorf("scope-file %q references missing file %q: %w", opts.ScopeFile, rel, statErr)
 			}
-			return spi.BuildScope{}, fmt.Errorf("scope-file %q stat %q: %w", opts.ScopeFile, rel, statErr)
+			return spi.BuildScope{}, rep, fmt.Errorf("scope-file %q stat %q: %w", opts.ScopeFile, rel, statErr)
 		}
 		layer := model.LayerProduction
 		if testpath.IsTest(rel) {
@@ -162,9 +168,11 @@ func applyScopeFileFilter(reg *spi.Registry, absSrc string, scope spi.BuildScope
 		scope.Inclusions = incs
 	}
 
-	scope = filterUnsafeScopedFiles(scope)
+	var filterRep scopeSkipReport
+	scope, filterRep = filterUnsafeScopedFilesWithReport(scope)
+	rep.merge(filterRep)
 	sort.Slice(scope.Files, func(i, j int) bool {
 		return scope.Files[i].Path < scope.Files[j].Path
 	})
-	return scope, nil
+	return scope, rep, nil
 }

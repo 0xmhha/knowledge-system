@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -517,16 +516,7 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 	}
 
 	// Stage 3: Query-Seeded PPR (2-3 hops, production-only).
-	seedWeights := make(map[int64]float64)
-	for i, cand := range recall.ranked {
-		if i >= 8 {
-			break
-		}
-		if sym, ok := vc.byID[cand.ID]; ok && isProdScope(sym.Layer) {
-			seedWeights[sym.SymPK] = cand.Score + 0.05
-		}
-	}
-	pprScores := graph.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, graph.DefaultPPROptions())
+	pprScores := graph.ComputePPR(vc.prodSymbols, vc.prodEdges, buildSeedWeights(vc, recall.ranked, 8), graph.DefaultPPROptions())
 
 	coreSyms, decoyPKs := selectCoreSymbolsWithDecoys(vc, cls, recall, pprScores, maxCore)
 	if len(coreSyms) == 0 {
@@ -549,17 +539,7 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 	cardCore := make([]wire.CoreSymbol, 0, len(coreSyms))
 	bodies := make([]wire.BodyBlock, 0, len(coreSyms))
 	for i, sym := range coreSyms {
-		cardCore = append(cardCore, wire.CoreSymbol{
-			ID:         sym.SymbolID,
-			Kind:       sym.Kind,
-			QName:      canonicalDisplayQName(sym),
-			File:       sym.FilePath,
-			Span:       formatSpan(sym),
-			StartLine:  sym.StartLine,
-			EndLine:    sym.EndLine,
-			Authority:  vc.hitsEffectiveScore(sym),
-			Provenance: sym.Provenance.String(),
-		})
+		cardCore = append(cardCore, toWireCoreSymbol(vc, sym))
 		maxLines := anchoredBodyLineCap(i, budget, 75, 45)
 		if bb, ok := buildAnchoredBody(vc, e.store, sym, maxLines); ok {
 			bodies = append(bodies, bb)
@@ -637,13 +617,14 @@ func calibrateContextConfidence(recall recallBundle) string {
 	if len(recall.ranked) == 0 {
 		return "none"
 	}
-	if len(recall.exactPKs) > 0 || recall.hybridRes.Confidence == "high" || recall.ranked[0].Score >= 0.70 {
+	if len(recall.exactPKs) > 0 || recall.hybridRes.Confidence == "high" {
 		return "high"
 	}
-	if recall.hybridRes.Confidence == "medium" || recall.ranked[0].Score >= 0.35 {
+	conf := confidenceForScore(recall.ranked[0].Score)
+	if conf == "low" && recall.hybridRes.Confidence == "medium" {
 		return "medium"
 	}
-	return "low"
+	return conf
 }
 
 // --- 2. Locate (code_locate) ---
@@ -690,26 +671,7 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 	}
 
 	if shouldAbstain(vc, req.Query, cls, recall, layer) {
-		reason := "ABSTAINED: no matching symbol or pattern in indexed workspace"
-		card := wire.Card{
-			Header: wire.Header{
-				Tool:   "code_locate",
-				Mode:   string(cls.Kind),
-				Layer:  string(layer),
-				Config: vc.configName,
-			},
-			Unknowns: []string{reason},
-			Compact:  compactLocate,
-		}
-		ckx1, finalCard, used := renderBudgetedCard(card, budget)
-		return &LocateResult{
-			CKX1:          ckx1,
-			Card:          finalCard,
-			Abstained:     true,
-			AbstainReason: reason,
-			QueryKind:     cls.Kind,
-			UsedTokens:    used,
-		}, nil
+		return buildAbstainedLocateResult(vc, cls, layer, compactLocate, "ABSTAINED: no matching symbol or pattern in indexed workspace", budget), nil
 	}
 
 	matches := make([]LocateMatch, 0, min(limit, len(recall.ranked)))
@@ -806,22 +768,12 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 			}
 			matches = append(matches, LocateMatch{
 				Symbol:   sym,
-				Score:    c.Score,
+				Score:    roundScore12(c.Score),
 				MatchSrc: srcTag,
 				Line:     sym.StartLine,
 				Snippet:  sym.Signature,
 			})
-			cardCore = append(cardCore, wire.CoreSymbol{
-				ID:         sym.SymbolID,
-				Kind:       sym.Kind,
-				QName:      canonicalDisplayQName(sym),
-				File:       sym.FilePath,
-				Span:       formatSpan(sym),
-				StartLine:  sym.StartLine,
-				EndLine:    sym.EndLine,
-				Authority:  vc.hitsEffectiveScore(sym),
-				Provenance: sym.Provenance.String(),
-			})
+			cardCore = append(cardCore, toWireCoreSymbol(vc, sym))
 			if req.IncludeBody && len(bodies) < 3 {
 				maxLines := anchoredBodyLineCap(len(bodies), budget, 60, 60)
 				if bb, ok := buildAnchoredBody(vc, e.store, sym, maxLines); ok {
@@ -1010,17 +962,7 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 	cardCore := make([]wire.CoreSymbol, 0, len(coreSyms))
 	bodies := make([]wire.BodyBlock, 0, len(coreSyms))
 	for i, sym := range coreSyms {
-		cardCore = append(cardCore, wire.CoreSymbol{
-			ID:         sym.SymbolID,
-			Kind:       sym.Kind,
-			QName:      canonicalDisplayQName(sym),
-			File:       sym.FilePath,
-			Span:       formatSpan(sym),
-			StartLine:  sym.StartLine,
-			EndLine:    sym.EndLine,
-			Authority:  vc.hitsEffectiveScore(sym),
-			Provenance: sym.Provenance.String(),
-		})
+		cardCore = append(cardCore, toWireCoreSymbol(vc, sym))
 		if i < 2 {
 			maxLines := anchoredBodyLineCap(i, budget, 80, 80)
 			if bb, ok := buildAnchoredBody(vc, e.store, sym, maxLines); ok {
@@ -1307,17 +1249,7 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 			Config: vc.configName,
 			Extra:  extra,
 		},
-		Core: []wire.CoreSymbol{{
-			ID:         targetSym.SymbolID,
-			Kind:       targetSym.Kind,
-			QName:      targetQName,
-			File:       targetSym.FilePath,
-			Span:       formatSpan(targetSym),
-			StartLine:  targetSym.StartLine,
-			EndLine:    targetSym.EndLine,
-			Authority:  vc.hitsEffectiveScore(targetSym),
-			Provenance: targetSym.Provenance.String(),
-		}},
+		Core:         []wire.CoreSymbol{toWireCoreSymbol(vc, targetSym)},
 		Relations:    pageRels,
 		RelatedTests: relTests,
 		Unknowns:     collectUnknowns(vc, []model.Symbol{targetSym}, nil),
@@ -1338,20 +1270,10 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 		}
 		finalCard.Header.Extra["more"] = "true"
 		finalCard.Header.Extra["next_offset"] = wantNext
-		if finalCard.Compact {
-			wasTrimmed := finalCard.Header.Extra["truncated"] == "true"
-			ckx1, finalCard, used = renderCompactBudgetedCard(finalCard, budget, end-offset, wasTrimmed)
-		} else {
-			ckx1, finalCard, used = renderBudgetedCard(finalCard, budget)
-		}
+		ckx1, finalCard, used = renderImpactCard(finalCard, budget, end-offset)
 		if len(finalCard.Relations) == 0 {
 			finalCard.Header.Extra["next_offset"] = strconv.Itoa(offset)
-			if finalCard.Compact {
-				wasTrimmed := finalCard.Header.Extra["truncated"] == "true"
-				ckx1, finalCard, used = renderCompactBudgetedCard(finalCard, budget, end-offset, wasTrimmed)
-			} else {
-				ckx1, finalCard, used = renderBudgetedCard(finalCard, budget)
-			}
+			ckx1, finalCard, used = renderImpactCard(finalCard, budget, end-offset)
 			break
 		}
 	}
@@ -1378,17 +1300,7 @@ func (e *Engine) buildAmbiguousImpactResult(vc *viewCache, ambiguous []model.Sym
 	}
 	core := make([]wire.CoreSymbol, 0, n)
 	for _, sym := range ambiguous[:n] {
-		core = append(core, wire.CoreSymbol{
-			ID:         sym.SymbolID,
-			Kind:       sym.Kind,
-			QName:      canonicalDisplayQName(sym),
-			File:       sym.FilePath,
-			Span:       formatSpan(sym),
-			StartLine:  sym.StartLine,
-			EndLine:    sym.EndLine,
-			Authority:  vc.hitsEffectiveScore(sym),
-			Provenance: sym.Provenance.String(),
-		})
+		core = append(core, toWireCoreSymbol(vc, sym))
 	}
 	extra := map[string]string{
 		"ambiguous":  "true",
@@ -1449,16 +1361,7 @@ func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*Veri
 		return abstainedVerifyLogicResult(vc, budget, "ABSTAINED: verification target not found in indexed workspace"), nil
 	}
 
-	seedWeights := make(map[int64]float64)
-	for i, c := range recall.ranked {
-		if i >= 6 {
-			break
-		}
-		if s, ok := vc.byID[c.ID]; ok && isProdScope(s.Layer) {
-			seedWeights[s.SymPK] = c.Score + 0.05
-		}
-	}
-	ppr := graph.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, graph.DefaultPPROptions())
+	ppr := graph.ComputePPR(vc.prodSymbols, vc.prodEdges, buildSeedWeights(vc, recall.ranked, 6), graph.DefaultPPROptions())
 	coreSyms, decoyPKs := selectCoreSymbolsWithDecoys(vc, cls, recall, ppr, 3)
 	if len(coreSyms) == 0 {
 		return abstainedVerifyLogicResult(vc, budget, "ABSTAINED: verification target not found in indexed workspace"), nil
@@ -1516,17 +1419,7 @@ func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*Veri
 	cardCore := make([]wire.CoreSymbol, 0, len(coreSyms))
 	bodies := make([]wire.BodyBlock, 0, len(coreSyms))
 	for i, sym := range coreSyms {
-		cardCore = append(cardCore, wire.CoreSymbol{
-			ID:         sym.SymbolID,
-			Kind:       sym.Kind,
-			QName:      canonicalDisplayQName(sym),
-			File:       sym.FilePath,
-			Span:       formatSpan(sym),
-			StartLine:  sym.StartLine,
-			EndLine:    sym.EndLine,
-			Authority:  vc.hitsEffectiveScore(sym),
-			Provenance: sym.Provenance.String(),
-		})
+		cardCore = append(cardCore, toWireCoreSymbol(vc, sym))
 		if i < 3 {
 			maxLines := anchoredBodyLineCap(i, budget, 80, 80)
 			if bb, ok := buildAnchoredBody(vc, e.store, sym, maxLines); ok {
@@ -1625,17 +1518,7 @@ func (e *Engine) GetRationale(ctx context.Context, req RationaleRequest) (*Ratio
 
 	cardCore := make([]wire.CoreSymbol, 0, len(coreSyms))
 	for _, sym := range coreSyms {
-		cardCore = append(cardCore, wire.CoreSymbol{
-			ID:         sym.SymbolID,
-			Kind:       sym.Kind,
-			QName:      canonicalDisplayQName(sym),
-			File:       sym.FilePath,
-			Span:       formatSpan(sym),
-			StartLine:  sym.StartLine,
-			EndLine:    sym.EndLine,
-			Authority:  vc.hitsEffectiveScore(sym),
-			Provenance: sym.Provenance.String(),
-		})
+		cardCore = append(cardCore, toWireCoreSymbol(vc, sym))
 	}
 
 	card := wire.Card{
@@ -1787,43 +1670,44 @@ type recallModeOpts struct {
 }
 
 func applyModeOverride(cls *router.Classification, mode string) recallModeOpts {
+	w := DefaultScoringWeights
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "", "auto":
 		return recallModeOpts{}
 	case "exact":
 		cls.Kind = router.KindExact
 		cls.IsRegex = false
-		cls.Alpha = 0.85
+		cls.Alpha = w.ExactAlpha
 	case "regex":
 		cls.Kind = router.KindRegex
 		cls.IsRegex = true
-		cls.Alpha = 0.85
+		cls.Alpha = w.ExactAlpha
 	case "fts":
 		cls.Kind = router.KindNL
-		cls.Alpha = 0.85
+		cls.Alpha = w.ExactAlpha
 		return recallModeOpts{SkipExact: true}
 	case "semantic":
 		cls.Kind = router.KindNL
-		cls.Alpha = 0.25
-		return recallModeOpts{SkipExact: true, VectorMin: 0.15}
+		cls.Alpha = w.SemanticAlpha
+		return recallModeOpts{SkipExact: true, VectorMin: w.SemanticVectorMin}
 	case "nl":
 		cls.Kind = router.KindNL
-		cls.Alpha = 0.30
+		cls.Alpha = w.NLAlpha
 	case "multi_hop", "flow", "execution_flow":
 		cls.Kind = router.KindMultiHop
-		cls.Alpha = 0.55
+		cls.Alpha = w.MultiHopAlpha
 	case "root_cause":
 		cls.Kind = router.KindRootCause
 		cls.NeedsSafetyCheck = true
-		cls.Alpha = 0.45
+		cls.Alpha = w.SemanticCategoryAlpha
 	case "security", "security_taint":
 		cls.Kind = router.KindSecurity
 		cls.NeedsSafetyCheck = true
-		cls.Alpha = 0.45
+		cls.Alpha = w.SemanticCategoryAlpha
 	case "rationale":
 		cls.Kind = router.KindRationale
 		cls.NeedsRationale = true
-		cls.Alpha = 0.45
+		cls.Alpha = w.SemanticCategoryAlpha
 	}
 	return recallModeOpts{}
 }
@@ -1886,7 +1770,7 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 		out.regexMatches = rms
 		for _, rm := range rms {
 			if rm.Symbol != nil {
-				addCandidate(*rm.Symbol, 1.0, 0, true)
+				addCandidate(*rm.Symbol, DefaultScoringWeights.RegexExactLexical, 0, true)
 			}
 		}
 		if opts.RegexShortCircuit {
@@ -1929,7 +1813,7 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 		}
 		if ftsHits, err := e.store.SearchSymbolFTS(vc.viewGen, query, layer, 30); err == nil {
 			for _, h := range ftsHits {
-				addCandidate(h.Symbol, 0.45+0.40*h.Score, 0, false)
+				addCandidate(h.Symbol, DefaultScoringWeights.FTSLexicalBase+float64(DefaultScoringWeights.FTSLexicalWeight*h.Score), 0, false)
 			}
 		}
 		if err := scoreTokenOverlap(ctx, vc, e.store, query, cls, layer, addCandidate); err != nil {
@@ -1950,12 +1834,7 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		vecFloor := opts.VectorMin
-		if vecFloor <= 0 && e.bridge.Embedder() != nil {
-			if _, isHash := e.bridge.Embedder().(*vector.LocalHashEmbedder); isHash {
-				vecFloor = 0.22
-			}
-		}
+		vecFloor := resolveLocalHashVectorFloor(e.bridge, opts.VectorMin)
 		hRes, err := e.bridge.SearchHybrid(ctx, query, vector.HybridSearchOptions{
 			TopK:              15,
 			QueryKind:         string(cls.Kind),
@@ -1973,10 +1852,7 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 			if !hRes.Abstained && len(hRes.Hits) > 0 {
 				out.vectorHits = make([]vector.VectorHit, 0, len(hRes.Hits))
 				for _, hh := range hRes.Hits {
-					effScore := math.Max(hh.Score, hh.VectorNorm)
-					if hh.LexicalNorm > 0.5 && effScore < 0.25 {
-						effScore = math.Max(effScore, hh.LexicalNorm*0.5)
-					}
+					effScore := effectiveHybridHitScore(hh)
 					out.vectorHits = append(out.vectorHits, vector.VectorHit{
 						Chunk:           hh.Chunk,
 						Score:           effScore,
@@ -1985,7 +1861,7 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 					})
 					boost := effScore
 					if hh.Chunk.Verified {
-						boost += 0.15
+						boost += DefaultScoringWeights.VerifiedChunkBoost
 					}
 					for _, symID := range hh.LinkedSymbolIDs {
 						if sym, ok := vc.byID[symID]; ok {
@@ -2124,7 +2000,7 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 	// 1. Canonical SymbolID match.
 	if sym, ok := vc.byID[norm]; ok {
 		if layerAllows(sym.Layer, layer) {
-			return []scoredSym{{sym: sym, score: 1.5}}, nil
+			return []scoredSym{{sym: sym, score: DefaultScoringWeights.CanonicalIDExactScore}}, nil
 		}
 	}
 
@@ -2270,30 +2146,28 @@ func lookupSymbolCandidates(vc *viewCache, ident string, layer model.Layer, isEx
 		}
 	}
 
+	w := DefaultScoringWeights
 	parsedQual := parseQualifierQuery(normLookup)
 	out := make([]scoredSym, 0, len(dedup))
 	for _, s := range dedup {
-		sc := 1.0
+		sc := w.ExactBaseScore
 		if qual != "" {
 			if exactQualifierPriorityForParsed(vc, s, parsedQual) >= 2 {
-				sc += 0.55
+				sc += w.ExactQualPriorityBoost
 			} else if qualifierMatches(vc, s, qual) {
-				sc += 0.35
+				sc += w.ExactQualMatchBoost
 			}
 		}
 		if promotedBaseTypePKs[s.SymPK] {
-			// Embedding struct is included alongside the promoted Base.Method (slightly below the method).
-			sc += 0.10
+			sc += w.PromotedBaseTypeBoost
 		} else if directCount == 0 && qual != "" {
-			// Promoted target method found via embedded base type.
-			sc += 0.30
+			sc += w.PromotedTargetBoost
 		}
 		if s.SubKind == "promoted" {
-			// Slightly prefer the declaring method over promoted alias if both present.
-			sc -= 0.05
+			sc -= w.PromotedAliasPenalty
 		}
 		if vc.hasProductionActivity(s.SymPK) {
-			sc += 0.15
+			sc += w.ProdActivityBoost
 		}
 		out = append(out, scoredSym{sym: s, score: sc})
 	}
@@ -2856,10 +2730,11 @@ func scoreTokenOverlap(
 			}
 		}
 		if hits > 0 {
+			w := DefaultScoringWeights
 			cov := float64(hits) / float64(len(tokens))
-			lex := 0.25 + 0.65*cov
+			lex := w.TokenOverlapBase + float64(w.TokenOverlapCovWeight*cov)
 			if hits >= 2 {
-				lex += 0.15
+				lex += w.TokenOverlapMultiHitBonus
 			}
 			addCandidate(sym, lex, 0, false)
 		}
@@ -2912,7 +2787,10 @@ func scoreTokenOverlap(
 				continue
 			}
 			if sym, ok := vc.enclosingSymbol(fid, idx+1, model.LayerProduction); ok {
-				score := 0.20 + 0.35*(float64(lineHits)/float64(len(bodyTokens))) + 0.15*(float64(fileHits)/float64(len(bodyTokens)))
+				w := DefaultScoringWeights
+				score := w.BodyTokenBase +
+					float64(w.BodyTokenLineWeight*(float64(lineHits)/float64(len(bodyTokens)))) +
+					float64(w.BodyTokenFileWeight*(float64(fileHits)/float64(len(bodyTokens))))
 				addCandidate(sym, score, 0, false)
 			}
 		}
@@ -2958,7 +2836,8 @@ func scoreSafetyFindingsChannel(
 				}
 			}
 			if matches > 0 {
-				boost := 0.30 + 0.15*float64(min(matches, 3))
+				w := DefaultScoringWeights
+				boost := w.SafetyFindingBase + float64(w.SafetyFindingMatchWeight*float64(min(matches, 3)))
 				addCandidate(sym, boost, 0, false)
 			}
 		}
@@ -3041,15 +2920,16 @@ func selectCoreSymbolsWithDecoys(vc *viewCache, cls router.Classification, recal
 			continue
 		}
 		seen[sym.SymPK] = true
-		sc := c.Score + 0.35*pprScores[sym.SymPK]
+		w := DefaultScoringWeights
+		sc := c.Score + float64(w.CorePPRWeight*pprScores[sym.SymPK])
 		if recall.exactPKs[sym.SymPK] {
-			sc += 0.35
+			sc += w.CoreExactBoost
 			if vc.hasProductionActivity(sym.SymPK) {
-				sc += 0.15
+				sc += w.CoreExactProdActivityBoost
 			}
 		}
 		if cls.NeedsSafetyCheck && len(vc.findings[sym.SymPK]) > 0 {
-			sc += 0.25
+			sc += w.CoreSafetyFindingBoost
 		}
 		if b := recall.ontologyPKs[sym.SymPK]; b > 0 {
 			sc += b
@@ -3072,7 +2952,7 @@ func selectCoreSymbolsWithDecoys(vc *viewCache, cls router.Classification, recal
 				continue
 			}
 			seen[pk] = true
-			pool = append(pool, scored{sym: sym, score: 0.30 * ppr})
+			pool = append(pool, scored{sym: sym, score: DefaultScoringWeights.CoreNeighborPPRWeight * ppr})
 			poolSyms = append(poolSyms, sym)
 		}
 	}
@@ -3106,6 +2986,40 @@ func selectCoreSymbolsWithDecoys(vc *viewCache, cls router.Classification, recal
 	return out, decoyPKs
 }
 
+type relCand struct {
+	rel      wire.Relation
+	summary  EdgeSummary
+	neighbor model.Symbol
+	priority float64
+}
+
+func newRelCand(
+	vc *viewCache,
+	store *sqlite.Store,
+	dir string,
+	edge model.Edge,
+	srcQ, dstQ string,
+	summarySrc, summaryDst, targetSym, neighbor model.Symbol,
+	priority float64,
+) relCand {
+	prov := formatProvenance(edge)
+	kind := edge.KindID.String()
+	return relCand{
+		rel: wire.Relation{
+			Dir: dir, Edge: kind, Provenance: prov, FromLine: edge.Line,
+			SrcQName: srcQ, TargetQName: dstQ,
+			File: targetSym.FilePath, Span: formatSpan(targetSym),
+			ElidedSummary: buildElidedSummary(vc, store, targetSym, edge.Line),
+		},
+		summary: EdgeSummary{
+			Kind: kind, SrcQName: canonicalDisplayQName(summarySrc),
+			DstQName: canonicalDisplayQName(summaryDst), Line: edge.Line, Provenance: prov,
+		},
+		neighbor: neighbor,
+		priority: priority,
+	}
+}
+
 func collectNeighborhood(
 	vc *viewCache,
 	store *sqlite.Store,
@@ -3119,18 +3033,12 @@ func collectNeighborhood(
 		coreSet[s.SymPK] = true
 	}
 
-	type relCand struct {
-		rel      wire.Relation
-		summary  EdgeSummary
-		neighbor model.Symbol
-		priority float64
-	}
-
 	var cands []relCand
 	var unknownNotes []string
 	seenRel := make(map[string]bool)
 	neighborMap := make(map[int64]model.Symbol)
 	coWriterMap := make(map[int64]model.Symbol)
+	w := DefaultScoringWeights
 
 	for _, core := range coreSyms {
 		coreQ := canonicalDisplayQName(core)
@@ -3174,37 +3082,16 @@ func collectNeighborhood(
 
 			prio := graph.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[dst.SymPK]
 			if safetyOrRootCause && isSafetyConcurrencyEdge(edge.KindID) {
-				prio += 0.45
+				prio += w.RelOutSafetyBoost
 			} else if isSalientRelationEdge(edge.KindID) {
-				prio += 0.25
+				prio += w.RelOutSalientBoost
 			}
 			if edge.KindID == model.EdgeExtends {
-				prio += 0.20
+				prio += w.RelExtendsBoost
 			}
 
 			dstQ := canonicalDisplayQName(dst)
-			cands = append(cands, relCand{
-				rel: wire.Relation{
-					Dir:           "OUT",
-					Edge:          edge.KindID.String(),
-					Provenance:    formatProvenance(edge),
-					FromLine:      edge.Line,
-					SrcQName:      coreQ,
-					TargetQName:   dstQ,
-					File:          dst.FilePath,
-					Span:          formatSpan(dst),
-					ElidedSummary: buildElidedSummary(vc, store, dst, edge.Line),
-				},
-				summary: EdgeSummary{
-					Kind:       edge.KindID.String(),
-					SrcQName:   coreQ,
-					DstQName:   dstQ,
-					Line:       edge.Line,
-					Provenance: formatProvenance(edge),
-				},
-				neighbor: dst,
-				priority: prio,
-			})
+			cands = append(cands, newRelCand(vc, store, "OUT", edge, coreQ, dstQ, core, dst, dst, dst, prio))
 
 			// Shared-field co-writer expansion: when safety/root-cause is active and
 			// a core symbol writes field F, surface sibling production writers of F.
@@ -3233,32 +3120,11 @@ func collectNeighborhood(
 					}
 					seenRel[wKey] = true
 					wQ := canonicalDisplayQName(writer)
-					wPrio := graph.ProvenanceTierWeight(wEdge.Provenance, wEdge.DispatchKind) + pprScores[writer.SymPK] + 0.40
+					wPrio := graph.ProvenanceTierWeight(wEdge.Provenance, wEdge.DispatchKind) + pprScores[writer.SymPK] + w.CoWriterBaseBoost
 					if len(vc.findings[writer.SymPK]) > 0 {
-						wPrio += 0.25
+						wPrio += w.CoWriterFindingBoost
 					}
-					cands = append(cands, relCand{
-						rel: wire.Relation{
-							Dir:           "IN",
-							Edge:          wEdge.KindID.String(),
-							Provenance:    formatProvenance(wEdge),
-							FromLine:      wEdge.Line,
-							SrcQName:      wQ,
-							TargetQName:   fieldQ,
-							File:          writer.FilePath,
-							Span:          formatSpan(writer),
-							ElidedSummary: buildElidedSummary(vc, store, writer, wEdge.Line),
-						},
-						summary: EdgeSummary{
-							Kind:       wEdge.KindID.String(),
-							SrcQName:   wQ,
-							DstQName:   fieldQ,
-							Line:       wEdge.Line,
-							Provenance: formatProvenance(wEdge),
-						},
-						neighbor: writer,
-						priority: wPrio,
-					})
+					cands = append(cands, newRelCand(vc, store, "IN", wEdge, wQ, fieldQ, writer, fieldSym, writer, writer, wPrio))
 				}
 			}
 		}
@@ -3285,35 +3151,14 @@ func collectNeighborhood(
 			seenRel[key] = true
 			neighborMap[src.SymPK] = src
 
-			prio := graph.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[src.SymPK] + 0.15
+			prio := graph.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[src.SymPK] + w.RelInBaseBoost
 			if safetyOrRootCause && isSafetyConcurrencyEdge(edge.KindID) {
-				prio += 0.35
+				prio += w.RelInSafetyBoost
 			} else if isSalientRelationEdge(edge.KindID) && safetyOrRootCause {
-				prio += 0.20
+				prio += w.RelInSalientBoost
 			}
 			srcQ := canonicalDisplayQName(src)
-			cands = append(cands, relCand{
-				rel: wire.Relation{
-					Dir:           "IN",
-					Edge:          edge.KindID.String(),
-					Provenance:    formatProvenance(edge),
-					FromLine:      edge.Line,
-					SrcQName:      srcQ,
-					TargetQName:   coreQ,
-					File:          src.FilePath,
-					Span:          formatSpan(src),
-					ElidedSummary: buildElidedSummary(vc, store, src, edge.Line),
-				},
-				summary: EdgeSummary{
-					Kind:       edge.KindID.String(),
-					SrcQName:   srcQ,
-					DstQName:   coreQ,
-					Line:       edge.Line,
-					Provenance: formatProvenance(edge),
-				},
-				neighbor: src,
-				priority: prio,
-			})
+			cands = append(cands, newRelCand(vc, store, "IN", edge, srcQ, coreQ, src, core, src, src, prio))
 		}
 	}
 
@@ -3708,6 +3553,26 @@ func severityRank(s string) int {
 	}
 }
 
+func renderImpactCard(card wire.Card, budget, totalShown int) (string, wire.Card, int) {
+	if card.Compact {
+		return renderCompactBudgetedCard(card, budget, totalShown, card.Header.Extra["truncated"] == "true")
+	}
+	return renderBudgetedCard(card, budget)
+}
+
+func buildAbstainedLocateResult(vc *viewCache, cls router.Classification, layer model.Layer, compact bool, reason string, budget int) *LocateResult {
+	card := wire.Card{
+		Header:   wire.Header{Tool: "code_locate", Mode: string(cls.Kind), Layer: string(layer), Config: vc.configName},
+		Unknowns: []string{reason},
+		Compact:  compact,
+	}
+	ckx1, finalCard, used := renderBudgetedCard(card, budget)
+	return &LocateResult{
+		CKX1: ckx1, Card: finalCard, Abstained: true, AbstainReason: reason,
+		QueryKind: cls.Kind, UsedTokens: used,
+	}
+}
+
 func abstainedFlowResult(vc *viewCache, budget int, reason string) *FlowResult {
 	card := wire.Card{
 		Header:   wire.Header{Tool: "code_flow", Mode: "flow", Layer: "production", Config: vc.configName},
@@ -3792,7 +3657,7 @@ func (e *Engine) collectConstraintsAndHistory(
 			if vh.Chunk.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) || vh.Chunk.AuthorType == string(sanitizer.TrustQuarantinedUntrusted) {
 				continue
 			}
-			if vh.Score < 0.25 {
+			if vh.Score < DefaultScoringWeights.VectorRationaleMinScore {
 				continue
 			}
 			if beforeUnix > 0 {
@@ -3943,10 +3808,10 @@ func resolveSingleTargetFast(vc *viewCache, rawTarget string) (model.Symbol, boo
 	}
 	for i := range allCands {
 		if hasFileMatch && symMatchesFileQualifiers(allCands[i].sym, fileQuals) {
-			allCands[i].score += 0.60
+			allCands[i].score += DefaultScoringWeights.FastTargetMatchBoost
 		}
 		if hasOverloadMatch && symMatchesOverloadHints(allCands[i].sym, paramHints) {
-			allCands[i].score += 0.60
+			allCands[i].score += DefaultScoringWeights.FastTargetMatchBoost
 		}
 	}
 	sort.Slice(allCands, func(i, j int) bool {
@@ -4184,7 +4049,7 @@ func applyQueryDisambiguation(vc *viewCache, query string, out *recallBundle) {
 					continue
 				}
 				if matchedPKs[sym.SymPK] {
-					c.Score += 0.45
+					c.Score += DefaultScoringWeights.DisambigFileMatchBoost
 					filtered = append(filtered, c)
 					continue
 				}
@@ -4194,7 +4059,7 @@ func applyQueryDisambiguation(vc *viewCache, query string, out *recallBundle) {
 					continue
 				}
 				if !connected[sym.SymPK] {
-					c.Score *= 0.40
+					c.Score *= DefaultScoringWeights.DisambigUnconnectedScale
 				}
 				filtered = append(filtered, c)
 			}
@@ -4227,7 +4092,7 @@ func applyQueryDisambiguation(vc *viewCache, query string, out *recallBundle) {
 					continue
 				}
 				if matchedPKs[sym.SymPK] {
-					c.Score += 0.50
+					c.Score += DefaultScoringWeights.DisambigOverloadMatchBoost
 					filtered = append(filtered, c)
 					continue
 				}
@@ -4707,7 +4572,7 @@ func flowEdgePriority(e model.Edge) int {
 func edgeImpactPriority(e model.Edge) float64 {
 	w := graph.ProvenanceTierWeight(e.Provenance, e.DispatchKind)
 	if isSalientRelationEdge(e.KindID) {
-		w += 0.20
+		w += DefaultScoringWeights.EdgeImpactSalientBoost
 	}
 	return w
 }
@@ -4823,11 +4688,9 @@ func (e *Engine) searchStandaloneVectorChunks(
 
 	var vecFloor float64
 	if kindLow == "semantic" {
-		vecFloor = 0.15
-	} else if emb := e.bridge.Embedder(); emb != nil {
-		if _, isHash := emb.(*vector.LocalHashEmbedder); isHash {
-			vecFloor = 0.22
-		}
+		vecFloor = DefaultScoringWeights.SemanticVectorMin
+	} else {
+		vecFloor = resolveLocalHashVectorFloor(e.bridge, 0)
 	}
 
 	hRes, err := e.bridge.SearchHybrid(ctx, query, vector.HybridSearchOptions{
@@ -4847,13 +4710,9 @@ func (e *Engine) searchStandaloneVectorChunks(
 			if hh.Chunk.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) || hh.Chunk.AuthorType == string(sanitizer.TrustQuarantinedUntrusted) {
 				continue
 			}
-			sc := math.Max(hh.Score, hh.VectorNorm)
-			if hh.LexicalNorm > 0.5 && sc < 0.25 {
-				sc = math.Max(sc, hh.LexicalNorm*0.5)
-			}
 			out = append(out, standaloneVectorHit{
 				chunk:    hh.Chunk,
-				score:    sc,
+				score:    effectiveHybridHitScore(hh),
 				matchSrc: src,
 			})
 		}
@@ -4919,7 +4778,7 @@ func (e *Engine) searchVectorChunksFTSOnly(query string, limit int, asOfUnix int
 		}
 		sc := scoreByID[id]
 		if sc <= 0 {
-			sc = 0.5
+			sc = DefaultScoringWeights.StandaloneFTSScoreFallback
 		}
 		out = append(out, standaloneVectorHit{
 			chunk:    ch,
@@ -5001,26 +4860,7 @@ func (e *Engine) locateStandaloneVector(
 				return nil, fmt.Errorf("compile regex %q: %w", pat, err)
 			}
 		}
-		reason := "ABSTAINED: exact/regex code search unavailable without active graph view_gen"
-		card := wire.Card{
-			Header: wire.Header{
-				Tool:   "code_locate",
-				Mode:   string(cls.Kind),
-				Layer:  string(layer),
-				Config: vc.configName,
-			},
-			Unknowns: []string{reason},
-			Compact:  compactLocate,
-		}
-		ckx1, finalCard, used := renderBudgetedCard(card, budget)
-		return &LocateResult{
-			CKX1:          ckx1,
-			Card:          finalCard,
-			Abstained:     true,
-			AbstainReason: reason,
-			QueryKind:     cls.Kind,
-			UsedTokens:    used,
-		}, nil
+		return buildAbstainedLocateResult(vc, cls, layer, compactLocate, "ABSTAINED: exact/regex code search unavailable without active graph view_gen", budget), nil
 	}
 
 	hits, err := e.searchStandaloneVectorChunks(ctx, req.Query, kindLow, string(cls.Kind), limit, 0, false)
@@ -5028,26 +4868,7 @@ func (e *Engine) locateStandaloneVector(
 		return nil, err
 	}
 	if len(hits) == 0 {
-		reason := "ABSTAINED: no matching document or chunk in indexed workspace"
-		card := wire.Card{
-			Header: wire.Header{
-				Tool:   "code_locate",
-				Mode:   string(cls.Kind),
-				Layer:  string(layer),
-				Config: vc.configName,
-			},
-			Unknowns: []string{reason},
-			Compact:  compactLocate,
-		}
-		ckx1, finalCard, used := renderBudgetedCard(card, budget)
-		return &LocateResult{
-			CKX1:          ckx1,
-			Card:          finalCard,
-			Abstained:     true,
-			AbstainReason: reason,
-			QueryKind:     cls.Kind,
-			UsedTokens:    used,
-		}, nil
+		return buildAbstainedLocateResult(vc, cls, layer, compactLocate, "ABSTAINED: no matching document or chunk in indexed workspace", budget), nil
 	}
 
 	matches := make([]LocateMatch, 0, len(hits))
@@ -5057,22 +4878,12 @@ func (e *Engine) locateStandaloneVector(
 		sym := vectorChunkToSymbol(h.chunk, layer)
 		matches = append(matches, LocateMatch{
 			Symbol:   sym,
-			Score:    h.score,
+			Score:    roundScore12(h.score),
 			MatchSrc: h.matchSrc,
 			Line:     1,
 			Snippet:  sym.DocSummary,
 		})
-		cardCore = append(cardCore, wire.CoreSymbol{
-			ID:         sym.SymbolID,
-			Kind:       sym.Kind,
-			QName:      sym.QualifiedName,
-			File:       sym.FilePath,
-			Span:       "1-1",
-			StartLine:  1,
-			EndLine:    1,
-			Authority:  h.score,
-			Provenance: sym.Provenance.String(),
-		})
+		cardCore = append(cardCore, toStandaloneWireCoreSymbol(sym, h.score))
 		if req.IncludeBody && len(bodies) < 3 && h.chunk.BodyText != "" {
 			bodies = append(bodies, wire.AnchorBody(h.chunk.SourcePath, 1, h.chunk.BodyText))
 		}
@@ -5141,17 +4952,7 @@ func (e *Engine) composeContextStandaloneVector(
 		if i < coreLimit {
 			sym := vectorChunkToSymbol(h.chunk, layer)
 			coreSyms = append(coreSyms, sym)
-			cardCore = append(cardCore, wire.CoreSymbol{
-				ID:         sym.SymbolID,
-				Kind:       sym.Kind,
-				QName:      sym.QualifiedName,
-				File:       sym.FilePath,
-				Span:       "1-1",
-				StartLine:  1,
-				EndLine:    1,
-				Authority:  h.score,
-				Provenance: sym.Provenance.String(),
-			})
+			cardCore = append(cardCore, toStandaloneWireCoreSymbol(sym, h.score))
 			if h.chunk.BodyText != "" {
 				bodies = append(bodies, wire.AnchorBody(h.chunk.SourcePath, 1, h.chunk.BodyText))
 			}
@@ -5172,18 +4973,11 @@ func (e *Engine) composeContextStandaloneVector(
 	}
 	ckx1, finalCard, used := renderBudgetedCard(card, budget)
 
-	conf := "low"
-	if hits[0].score >= 0.70 {
-		conf = "high"
-	} else if hits[0].score >= 0.35 {
-		conf = "medium"
-	}
-
 	return &ContextResult{
 		CKX1:         ckx1,
 		Card:         finalCard,
 		Abstained:    false,
-		Confidence:   conf,
+		Confidence:   confidenceForScore(hits[0].score),
 		QueryKind:    cls.Kind,
 		UsedTokens:   used,
 		BudgetTokens: budget,
@@ -5229,17 +5023,7 @@ func (e *Engine) getRationaleStandaloneVector(
 		if i < 3 {
 			sym := vectorChunkToSymbol(h.chunk, model.LayerProduction)
 			coreSyms = append(coreSyms, sym)
-			cardCore = append(cardCore, wire.CoreSymbol{
-				ID:         sym.SymbolID,
-				Kind:       sym.Kind,
-				QName:      sym.QualifiedName,
-				File:       sym.FilePath,
-				Span:       "1-1",
-				StartLine:  1,
-				EndLine:    1,
-				Authority:  h.score,
-				Provenance: sym.Provenance.String(),
-			})
+			cardCore = append(cardCore, toStandaloneWireCoreSymbol(sym, h.score))
 		}
 	}
 

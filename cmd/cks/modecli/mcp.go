@@ -15,6 +15,7 @@ import (
 	mcpgoServer "github.com/mark3labs/mcp-go/server"
 	"github.com/spf13/cobra"
 
+	"github.com/0xmhha/knowledge-system/cmd/cks/buildcli"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 	"github.com/0xmhha/knowledge-system/internal/mcp/facade"
 	v2composer "github.com/0xmhha/knowledge-system/internal/retrieval/composer"
@@ -143,17 +144,7 @@ func NewV2MCPCmd(version string, defaultMode cks.EngineMode) *cobra.Command {
 // ResolveCommandMode resolves the effective EngineMode from local --mode, an
 // ancestor persistent --mode flag, or defaultMode.
 func ResolveCommandMode(cmd *cobra.Command, localValue string, defaultMode cks.EngineMode) (cks.EngineMode, error) {
-	if cmd != nil && cmd.Flags().Changed("mode") {
-		return cks.ParseMode(localValue)
-	}
-	if cmd != nil {
-		for p := cmd.Parent(); p != nil; p = p.Parent() {
-			if pf := p.PersistentFlags().Lookup("mode"); pf != nil && pf.Changed {
-				return cks.ParseMode(pf.Value.String())
-			}
-		}
-	}
-	return cks.ParseMode(defaultMode.Normalized().String())
+	return buildcli.ResolveCommandMode(cmd, localValue, defaultMode)
 }
 
 // IsModeExplicitlySet reports whether --mode was explicitly supplied on cmd or

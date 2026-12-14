@@ -67,10 +67,11 @@ func TestFrontend_ExtractFast_SpeedAndDisambiguation(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 	perFile := elapsed / time.Duration(len(scope.Files))
-	t.Logf("ExtractFast %d files in %v (%v/file): %d symbols, %d stmt_facts", len(scope.Files), elapsed, perFile, totalSyms, totalFacts)
+	perFileBudget := extractFastPerFileBudget()
+	t.Logf("ExtractFast %d files in %v (%v/file, budget=%v/file): %d symbols, %d stmt_facts", len(scope.Files), elapsed, perFile, perFileBudget, totalSyms, totalFacts)
 
-	if perFile > 10*time.Millisecond {
-		t.Fatalf("ExtractFast average %v/file exceeded 10ms budget", perFile)
+	if perFile > perFileBudget {
+		t.Fatalf("ExtractFast average %v/file exceeded %v budget", perFile, perFileBudget)
 	}
 	if len(initIDs) != 2 || initIDs[0] == initIDs[1] {
 		t.Fatalf("expected 2 distinct disambiguated init() IDs, got %v", initIDs)
@@ -80,6 +81,40 @@ func TestFrontend_ExtractFast_SpeedAndDisambiguation(t *testing.T) {
 	}
 	if totalFacts == 0 {
 		t.Fatalf("expected non-zero StmtFacts from ExtractFast")
+	}
+}
+
+func extractFastPerFileBudget() time.Duration {
+	const base = 10 * time.Millisecond
+	switch {
+	case raceDetectorEnabled && os.Getenv("CI") != "":
+		return base * 10
+	case raceDetectorEnabled || os.Getenv("CI") != "":
+		return base * 5
+	default:
+		return base
+	}
+}
+
+func TestExtractFastPerFileBudget_StrictLocalAndCIHeadroom(t *testing.T) {
+	t.Setenv("CI", "")
+	gotLocal := extractFastPerFileBudget()
+	if raceDetectorEnabled {
+		if gotLocal != 50*time.Millisecond {
+			t.Fatalf("race local budget = %v, want 50ms", gotLocal)
+		}
+	} else if gotLocal != 10*time.Millisecond {
+		t.Fatalf("non-race local budget = %v, want 10ms", gotLocal)
+	}
+
+	t.Setenv("CI", "true")
+	gotCI := extractFastPerFileBudget()
+	if raceDetectorEnabled {
+		if gotCI != 100*time.Millisecond {
+			t.Fatalf("race CI budget = %v, want 100ms", gotCI)
+		}
+	} else if gotCI != 50*time.Millisecond {
+		t.Fatalf("non-race CI budget = %v, want 50ms", gotCI)
 	}
 }
 

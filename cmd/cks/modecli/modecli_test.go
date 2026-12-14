@@ -20,7 +20,9 @@ import (
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	"github.com/spf13/cobra"
 
+	"github.com/0xmhha/knowledge-system/cmd/cks/buildcli"
 	"github.com/0xmhha/knowledge-system/cmd/cks/modecli"
+	"github.com/0xmhha/knowledge-system/cmd/cks/reindexcli"
 	"github.com/0xmhha/knowledge-system/internal/mcp/facade"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
 )
@@ -390,5 +392,102 @@ func TestModeCLI_CKV_EndToEnd_FromGraph_StandaloneDocs_And_HTTP(t *testing.T) {
 	verifyHTTPParity(t, newCKV, docsDB, 4)
 	if _, _, err := runCLI(t, newCKV(), "mcp", "--db", docsDB, "--http-addr", "0.0.0.0:9999"); err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("expected non-loopback error, got %v", err)
+	}
+}
+
+func TestResolveCommandMode_UnifiedParity(t *testing.T) {
+	t.Parallel()
+
+	// 1. Nil cmd fallback across default modes.
+	for _, tc := range []struct {
+		defaultMode cks.EngineMode
+		want        cks.EngineMode
+	}{
+		{defaultMode: "", want: cks.ModeHybrid},
+		{defaultMode: cks.ModeHybrid, want: cks.ModeHybrid},
+		{defaultMode: cks.ModeGraphOnly, want: cks.ModeGraphOnly},
+		{defaultMode: cks.ModeVectorOnly, want: cks.ModeVectorOnly},
+	} {
+		gotBuild, errBuild := buildcli.ResolveCommandMode(nil, "", tc.defaultMode)
+		gotMode, errMode := modecli.ResolveCommandMode(nil, "", tc.defaultMode)
+		if errBuild != nil || errMode != nil || gotBuild != tc.want || gotMode != tc.want {
+			t.Fatalf("nil cmd default=%q: build=(%q,%v) mode=(%q,%v), want %q",
+				tc.defaultMode, gotBuild, errBuild, gotMode, errMode, tc.want)
+		}
+	}
+
+	// 2. Unified flag precedence and validation across mcp, build, and reindex commands.
+	subcommands := []struct {
+		name string
+		make func(cks.EngineMode) *cobra.Command
+	}{
+		{name: "mcp", make: func(m cks.EngineMode) *cobra.Command { return modecli.NewV2MCPCmd("test", m) }},
+		{name: "build", make: buildcli.NewCmdWithDefaultMode},
+		{name: "reindex", make: reindexcli.NewCmdWithDefaultMode},
+	}
+
+	cases := []struct {
+		name        string
+		defaultMode cks.EngineMode
+		setParent   bool
+		parentFlag  string
+		setLocal    bool
+		localFlag   string
+		want        cks.EngineMode
+		wantErr     bool
+	}{
+		{name: "empty_default_to_cks", defaultMode: "", want: cks.ModeHybrid},
+		{name: "default_ckg", defaultMode: cks.ModeGraphOnly, want: cks.ModeGraphOnly},
+		{name: "default_ckv", defaultMode: cks.ModeVectorOnly, want: cks.ModeVectorOnly},
+		{name: "local_empty_to_cks", defaultMode: cks.ModeGraphOnly, setLocal: true, localFlag: "", want: cks.ModeHybrid},
+		{name: "local_cks", defaultMode: cks.ModeGraphOnly, setLocal: true, localFlag: "cks", want: cks.ModeHybrid},
+		{name: "local_ckg", defaultMode: cks.ModeHybrid, setLocal: true, localFlag: "ckg", want: cks.ModeGraphOnly},
+		{name: "local_ckv", defaultMode: cks.ModeHybrid, setLocal: true, localFlag: "ckv", want: cks.ModeVectorOnly},
+		{name: "local_alias_graph", defaultMode: cks.ModeHybrid, setLocal: true, localFlag: "graph", want: cks.ModeGraphOnly},
+		{name: "parent_empty_to_cks", defaultMode: cks.ModeGraphOnly, setParent: true, parentFlag: "", want: cks.ModeHybrid},
+		{name: "parent_persistent_overrides_default", defaultMode: cks.ModeHybrid, setParent: true, parentFlag: "ckv", want: cks.ModeVectorOnly},
+		{name: "local_overrides_parent_persistent", defaultMode: cks.ModeHybrid, setParent: true, parentFlag: "ckv", setLocal: true, localFlag: "ckg", want: cks.ModeGraphOnly},
+		{name: "local_empty_overrides_parent", defaultMode: cks.ModeGraphOnly, setParent: true, parentFlag: "ckg", setLocal: true, localFlag: "", want: cks.ModeHybrid},
+		{name: "invalid_local_mode", defaultMode: cks.ModeHybrid, setLocal: true, localFlag: "bogus", wantErr: true},
+		{name: "invalid_parent_mode", defaultMode: cks.ModeHybrid, setParent: true, parentFlag: "bogus", wantErr: true},
+	}
+
+	for _, sc := range subcommands {
+		for _, tc := range cases {
+			t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
+				root := &cobra.Command{Use: "root"}
+				root.PersistentFlags().String("mode", tc.defaultMode.Normalized().String(), "")
+				child := sc.make(tc.defaultMode)
+				root.AddCommand(child)
+
+				if tc.setParent {
+					if err := root.PersistentFlags().Set("mode", tc.parentFlag); err != nil {
+						t.Fatalf("set parent mode: %v", err)
+					}
+				}
+				localVal := tc.defaultMode.Normalized().String()
+				if tc.setLocal {
+					if err := child.Flags().Set("mode", tc.localFlag); err != nil {
+						t.Fatalf("set local mode: %v", err)
+					}
+					localVal = tc.localFlag
+				}
+
+				gotBuild, errBuild := buildcli.ResolveCommandMode(child, localVal, tc.defaultMode)
+				gotMode, errMode := modecli.ResolveCommandMode(child, localVal, tc.defaultMode)
+				if tc.wantErr {
+					if errBuild == nil || errMode == nil {
+						t.Fatalf("expected error, got build=(%q,%v) mode=(%q,%v)", gotBuild, errBuild, gotMode, errMode)
+					}
+					return
+				}
+				if errBuild != nil || errMode != nil {
+					t.Fatalf("unexpected error: build=%v mode=%v", errBuild, errMode)
+				}
+				if gotBuild != tc.want || gotMode != tc.want {
+					t.Fatalf("got build=%q mode=%q, want %q", gotBuild, gotMode, tc.want)
+				}
+			})
+		}
 	}
 }

@@ -122,7 +122,7 @@ settings that turn off build scripts, project imports and plugins.`,
 }
 
 func runBuild(cmd *cobra.Command, defaultMode cks.EngineMode, opts buildOptions) error {
-	mode, err := resolveCommandMode(cmd, opts.mode, defaultMode)
+	mode, err := ResolveCommandMode(cmd, opts.mode, defaultMode)
 	if err != nil {
 		return err
 	}
@@ -181,13 +181,17 @@ func runBuild(cmd *cobra.Command, defaultMode cks.EngineMode, opts buildOptions)
 	return nil
 }
 
-func resolveCommandMode(cmd *cobra.Command, localValue string, defaultMode cks.EngineMode) (cks.EngineMode, error) {
-	if cmd.Flags().Changed("mode") {
+// ResolveCommandMode resolves the effective EngineMode from local --mode, an
+// ancestor persistent --mode flag, or defaultMode.
+func ResolveCommandMode(cmd *cobra.Command, localValue string, defaultMode cks.EngineMode) (cks.EngineMode, error) {
+	if cmd != nil && cmd.Flags().Changed("mode") {
 		return cks.ParseMode(localValue)
 	}
-	for p := cmd.Parent(); p != nil; p = p.Parent() {
-		if pf := p.PersistentFlags().Lookup("mode"); pf != nil && pf.Changed {
-			return cks.ParseMode(pf.Value.String())
+	if cmd != nil {
+		for p := cmd.Parent(); p != nil; p = p.Parent() {
+			if pf := p.PersistentFlags().Lookup("mode"); pf != nil && pf.Changed {
+				return cks.ParseMode(pf.Value.String())
+			}
 		}
 	}
 	return cks.ParseMode(defaultMode.Normalized().String())
@@ -327,5 +331,18 @@ func printBuildSummary(w io.Writer, mode cks.EngineMode, res *v2build.Result) {
 			mode, res.ResolvedEmbedder, res.ResolvedModel, res.ResolvedDim,
 			s.BootstrappedFull, s.CodeChunksUpdated, s.CodeChunksDeleted,
 			s.DocChunksUpdated, s.CommitChunksAdded)
+	}
+	if res.SkippedFiles > 0 || res.UnreadableFiles > 0 || len(res.Warnings) > 0 {
+		_, _ = fmt.Fprintf(w,
+			"cks build (%s): partial indexing warnings (skipped_files=%d, unreadable_files=%d, warnings=%d)\n",
+			mode, res.SkippedFiles, res.UnreadableFiles, len(res.Warnings))
+		const maxWarningsShown = 25
+		for i, warn := range res.Warnings {
+			if i >= maxWarningsShown {
+				_, _ = fmt.Fprintf(w, "  warning: ... and %d more warnings\n", len(res.Warnings)-maxWarningsShown)
+				break
+			}
+			_, _ = fmt.Fprintf(w, "  warning: %s\n", warn)
+		}
 	}
 }

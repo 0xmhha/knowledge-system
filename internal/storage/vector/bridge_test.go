@@ -1846,3 +1846,29 @@ func TestSearchHybrid_ScaleInvariantFTS5Abstention(t *testing.T) {
 		t.Fatalf("expected undampened RawMaxLex >= 9.0, got %.4f", hitRes.RawMaxLex)
 	}
 }
+
+func TestFuseHybridWithMeta_CrossArchFMADeterminism(t *testing.T) {
+	alpha := 0.85
+	out := vector.FuseHybridWithMeta(
+		map[string]float64{"sym:a": 1.15},
+		nil,
+		map[string]float64{"sym:a": 0.75},
+		"exact",
+		map[string]vector.CandidateMeta{
+			"sym:a": {FilePath: "pkg/a.go", Provenance: model.TierCompilerVerified},
+		},
+		vector.FusionOptions{
+			OverrideAlpha: &alpha,
+			MaxPerFile:    6,
+		},
+	)
+	if len(out) != 1 {
+		t.Fatalf("expected 1 candidate, got %d", len(out))
+	}
+	// Exact IEEE-754 bit pattern without FMA contraction:
+	// float64((1.0-0.20)*float64(0.85*1.0)) + float64(0.20*1.0) + float64(0.03*1.0) = 0x3fed1eb851eb8520.
+	const wantBits uint64 = 0x3fed1eb851eb8520
+	if gotBits := math.Float64bits(out[0].Score); gotBits != wantBits {
+		t.Fatalf("FuseHybridWithMeta Score bits = %#x (%.20g), want %#x (FMA drift detected)", gotBits, out[0].Score, wantBits)
+	}
+}

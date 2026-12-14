@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -93,7 +94,158 @@ type Result struct {
 	ResolvedEmbedder string                           `json:"embedder,omitempty"`
 	ResolvedModel    string                           `json:"embed_model,omitempty"`
 	ResolvedDim      int                              `json:"embed_dim,omitempty"`
+	SkippedFiles     int                              `json:"skipped_files"`
+	UnreadableFiles  int                              `json:"unreadable_files"`
+	Warnings         []string                         `json:"warnings,omitempty"`
 	Duration         time.Duration                    `json:"duration"`
+}
+
+type scopeSkipReport struct {
+	skippedFiles    int
+	unreadableFiles int
+	warnings        []string
+	seenPaths       map[string]bool
+	seenWarnings    map[string]bool
+}
+
+func (r *scopeSkipReport) markPath(path string) bool {
+	norm := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(path), "./"))
+	if norm == "" || norm == "." {
+		norm = path
+	}
+	if r.seenPaths == nil {
+		r.seenPaths = make(map[string]bool)
+	}
+	if r.seenPaths[norm] {
+		return false
+	}
+	r.seenPaths[norm] = true
+	return true
+}
+
+func (r *scopeSkipReport) addWarning(msg string) {
+	if msg == "" {
+		return
+	}
+	if r.seenWarnings == nil {
+		r.seenWarnings = make(map[string]bool)
+	}
+	if !r.seenWarnings[msg] {
+		r.seenWarnings[msg] = true
+		r.warnings = append(r.warnings, msg)
+	}
+}
+
+func (r *scopeSkipReport) recordUnreadable(path string, err error) {
+	if !r.markPath(path) {
+		return
+	}
+	r.unreadableFiles++
+	r.skippedFiles++
+	slog.Warn("v2build: skipped unreadable path", "path", path, "error", err)
+	r.addWarning(fmt.Sprintf("skipped unreadable %s: %v", path, err))
+}
+
+func (r *scopeSkipReport) recordSkipped(path string, err error) {
+	if !r.markPath(path) {
+		return
+	}
+	r.skippedFiles++
+	slog.Warn("v2build: skipped unsafe or oversized scoped file", "path", path, "error", err)
+	r.addWarning(fmt.Sprintf("skipped %s: %v", path, err))
+}
+
+func (r *scopeSkipReport) merge(other scopeSkipReport) {
+	for p := range other.seenPaths {
+		r.markPath(p)
+	}
+	r.skippedFiles += other.skippedFiles
+	r.unreadableFiles += other.unreadableFiles
+	for _, w := range other.warnings {
+		r.addWarning(w)
+	}
+}
+
+func isPermissionError(err error) bool {
+	return err != nil && (errors.Is(err, fs.ErrPermission) || os.IsPermission(err))
+}
+
+func verifySourceRootReadable(absSrc string) error {
+	if strings.TrimSpace(absSrc) == "" {
+		return fmt.Errorf("source root path is empty")
+	}
+	info, err := os.Stat(absSrc)
+	if err != nil {
+		return fmt.Errorf("stat source root %s: %w", absSrc, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("source root %s is not a directory", absSrc)
+	}
+	f, err := os.Open(absSrc)
+	if err != nil {
+		return fmt.Errorf("read source root %s: %w", absSrc, err)
+	}
+	_, readErr := f.Readdirnames(1)
+	_ = f.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return fmt.Errorf("read source root %s: %w", absSrc, readErr)
+	}
+	return nil
+}
+
+func resolveBuildScope(ctx context.Context, reg *spi.Registry, absSrc string, opts Options) (spi.BuildScope, scopeSkipReport, error) {
+	var (
+		scope   spi.BuildScope
+		skipRep scopeSkipReport
+		err     error
+	)
+	switch {
+	case opts.Scope != nil:
+		scope = *opts.Scope
+	case opts.UseWalkFallback:
+		scope, skipRep, err = walkBuildScopeWithReport(reg, absSrc, opts.Languages)
+		if err != nil {
+			return spi.BuildScope{}, skipRep, err
+		}
+	default:
+		resolver := pkgscope.NewResolver(reg)
+		scope, err = resolver.Resolve(ctx, absSrc, pkgscope.ResolveOptions{
+			Languages: opts.Languages,
+			BuildTags: opts.BuildTags,
+			SkipTests: opts.SkipTests,
+		})
+		if err != nil {
+			if !isPermissionError(err) {
+				return spi.BuildScope{}, skipRep, err
+			}
+			slog.Warn("v2build: scope resolver hit permission error, falling back to partial walk", "root", absSrc, "error", err)
+			scope, skipRep, err = walkBuildScopeWithReport(reg, absSrc, opts.Languages)
+			if err != nil {
+				return spi.BuildScope{}, skipRep, err
+			}
+		}
+	}
+
+	if strings.TrimSpace(opts.ScopeFile) != "" {
+		var sfRep scopeSkipReport
+		scope, sfRep, err = applyScopeFileFilter(reg, absSrc, scope, opts)
+		if err != nil {
+			return spi.BuildScope{}, skipRep, err
+		}
+		skipRep.merge(sfRep)
+	} else {
+		var filterRep scopeSkipReport
+		scope, filterRep = filterUnsafeScopedFilesWithReport(scope)
+		skipRep.merge(filterRep)
+		if opts.Scope == nil && !opts.UseWalkFallback {
+			scanWorkspaceSkips(reg, absSrc, opts.Languages, opts.SkipTests, &skipRep)
+		}
+	}
+
+	if len(scope.Files) == 0 && skipRep.unreadableFiles > 0 {
+		return spi.BuildScope{}, skipRep, fmt.Errorf("no readable source files in %s (%d unreadable, %d skipped)", absSrc, skipRep.unreadableFiles, skipRep.skippedFiles)
+	}
+	return scope, skipRep, nil
 }
 
 // ResolveDBPath resolves the target graph_v2.db file path from DBPath or OutDir.
@@ -162,36 +314,19 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return runVectorOnly(ctx, start, dbPath, absSrc, opts)
 	}
 
+	if err := verifySourceRootReadable(absSrc); err != nil {
+		return nil, err
+	}
+
 	reg, err := NewRegistry(absSrc, RegistryOptions{LSP: opts.LSP})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = reg.Close() }()
 
-	var scope spi.BuildScope
-	if opts.Scope != nil {
-		scope = filterUnsafeScopedFiles(*opts.Scope)
-	} else if opts.UseWalkFallback {
-		scope, err = WalkBuildScope(reg, absSrc, opts.Languages)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		resolver := pkgscope.NewResolver(reg)
-		scope, err = resolver.Resolve(ctx, absSrc, pkgscope.ResolveOptions{
-			Languages: opts.Languages,
-			BuildTags: opts.BuildTags,
-			SkipTests: opts.SkipTests,
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	if strings.TrimSpace(opts.ScopeFile) != "" {
-		scope, err = applyScopeFileFilter(reg, absSrc, scope, opts)
-		if err != nil {
-			return nil, err
-		}
+	scope, skipRep, err := resolveBuildScope(ctx, reg, absSrc, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	v2Store, err := v2sqlite.Open(dbPath)
@@ -236,9 +371,18 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
+	for _, w := range buildRep.Warnings {
+		if skipRep.seenWarnings == nil || !skipRep.seenWarnings[w] {
+			skipRep.skippedFiles++
+		}
+		skipRep.addWarning(w)
+	}
 	res := &Result{
-		DBPath:      dbPath,
-		BuildReport: buildRep,
+		DBPath:          dbPath,
+		BuildReport:     buildRep,
+		SkippedFiles:    skipRep.skippedFiles,
+		UnreadableFiles: skipRep.unreadableFiles,
+		Warnings:        skipRep.warnings,
 	}
 
 	if withKnowledge {
@@ -435,15 +579,27 @@ func runVectorOnly(ctx context.Context, start time.Time, dbPath, absSrc string, 
 		if absSrc == "" {
 			return nil, fmt.Errorf("ckv standalone docs mode requires --src")
 		}
+		if err := verifySourceRootReadable(absSrc); err != nil {
+			return nil, err
+		}
+		var docSkipRep scopeSkipReport
+		scanStandaloneDocSkips(absSrc, &docSkipRep)
 		ingestRep, err := ingestStandaloneDocs(ctx, v2Store, bridge, absSrc)
 		if err != nil {
 			return nil, err
 		}
+		if ingestRep.DocChunks == 0 && docSkipRep.unreadableFiles > 0 {
+			return nil, fmt.Errorf("no readable markdown documents in %s (%d unreadable, %d skipped)", absSrc, docSkipRep.unreadableFiles, docSkipRep.skippedFiles)
+		}
 		res.BuildReport = merge.BuildReport{
-			ViewGen: 0,
-			Route:   "standalone_docs",
+			ViewGen:  0,
+			Route:    "standalone_docs",
+			Warnings: docSkipRep.warnings,
 		}
 		res.FullIngest = ingestRep
+		res.SkippedFiles = docSkipRep.skippedFiles
+		res.UnreadableFiles = docSkipRep.unreadableFiles
+		res.Warnings = docSkipRep.warnings
 	}
 
 	extraStats, err := ingestExtraDocs(ctx, v2Store, bridge, absSrc, res.BuildReport.ViewGen, opts.ExtraDocs)
@@ -585,18 +741,41 @@ func NewEmbedder(backend, modelName string, dim int, ollamaURL string) (vector.E
 
 // WalkBuildScope discovers supported source files under absSrc matching langs.
 func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.BuildScope, error) {
+	scope, _, err := walkBuildScopeWithReport(reg, absSrc, langs)
+	return scope, err
+}
+
+func walkBuildScopeWithReport(reg *spi.Registry, absSrc string, langs []string) (spi.BuildScope, scopeSkipReport, error) {
 	if resolved, err := ResolveAbsRoot(absSrc); err == nil {
 		absSrc = resolved
+	}
+	if err := verifySourceRootReadable(absSrc); err != nil {
+		return spi.BuildScope{}, scopeSkipReport{}, err
 	}
 	langFilter := buildLangFilter(langs)
 	goModPath := readGoModModulePathUnderRoot(absSrc, "go.mod")
 
 	var files []spi.ScopedFile
+	var rep scopeSkipReport
 	err := filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if p == absSrc {
+				return walkErr
+			}
+			rel := relPathOrRaw(absSrc, p)
+			if isPermissionError(walkErr) {
+				if !pkgscope.IsArchiveOrIgnoredPath(rel) {
+					rep.recordUnreadable(rel, walkErr)
+				}
+				return nil
+			}
 			return walkErr
 		}
 		if safefs.IsSymlinkDirEntry(d) {
+			rel := relPathOrRaw(absSrc, p)
+			if !pkgscope.IsArchiveOrIgnoredPath(rel) {
+				rep.recordSkipped(rel, safefs.ErrSymlinkOrNonRegular)
+			}
 			return nil
 		}
 		if d.IsDir() {
@@ -620,7 +799,7 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 		}
 		rel := filepath.ToSlash(relFS)
 		if info, infoErr := d.Info(); infoErr == nil && info.Size() > safefs.DefaultMaxSourceFileBytes {
-			slog.Warn("v2build: skipped oversized source file", "path", rel, "size", info.Size(), "limit", safefs.DefaultMaxSourceFileBytes)
+			rep.recordSkipped(rel, fmt.Errorf("%w (%d > %d)", safefs.ErrFileTooLarge, info.Size(), safefs.DefaultMaxSourceFileBytes))
 			return nil
 		}
 		if pkgscope.IsArchiveOrIgnoredPath(rel) {
@@ -650,7 +829,7 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 		return nil
 	})
 	if err != nil {
-		return spi.BuildScope{}, fmt.Errorf("walk source tree %s: %w", absSrc, err)
+		return spi.BuildScope{}, rep, fmt.Errorf("walk source tree %s: %w", absSrc, err)
 	}
 
 	sort.Slice(files, func(i, j int) bool {
@@ -668,7 +847,103 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 		ConfigID:     "default",
 		TargetTriple: runtime.GOOS + "/" + runtime.GOARCH,
 		Files:        files,
-	}, nil
+	}, rep, nil
+}
+
+func relPathOrRaw(absSrc, p string) string {
+	if rel, err := filepath.Rel(absSrc, p); err == nil {
+		return filepath.ToSlash(rel)
+	}
+	return p
+}
+
+func scanWorkspaceSkips(reg *spi.Registry, absSrc string, langs []string, skipTests bool, rep *scopeSkipReport) {
+	langFilter := buildLangFilter(langs)
+	_ = filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, walkErr error) error {
+		rel := relPathOrRaw(absSrc, p)
+		if walkErr != nil {
+			if p != absSrc && isPermissionError(walkErr) && !pkgscope.IsArchiveOrIgnoredPath(rel) {
+				rep.recordUnreadable(rel, walkErr)
+			}
+			return nil
+		}
+		if safefs.IsSymlinkDirEntry(d) {
+			if !pkgscope.IsArchiveOrIgnoredPath(rel) {
+				rep.recordSkipped(rel, safefs.ErrSymlinkOrNonRegular)
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if p != absSrc && pkgscope.IsArchiveOrIgnoredPath(rel) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !safefs.IsRegularDirEntry(d) || pkgscope.IsArchiveOrIgnoredPath(rel) {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && info.Size() > safefs.DefaultMaxSourceFileBytes {
+			rep.recordSkipped(rel, fmt.Errorf("%w (%d > %d)", safefs.ErrFileTooLarge, info.Size(), safefs.DefaultMaxSourceFileBytes))
+			return nil
+		}
+		fe, ok := reg.FrontendForPath(rel)
+		if !ok {
+			return nil
+		}
+		if langFilter != nil && !langFilter[fe.Language()] {
+			return nil
+		}
+		if skipTests && testpath.IsTest(rel) {
+			return nil
+		}
+		if _, err := safefs.StatRegularFileUnderRoot(absSrc, rel, safefs.DefaultMaxSourceFileBytes); err != nil {
+			if isPermissionError(err) {
+				rep.recordUnreadable(rel, err)
+			} else if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				rep.recordSkipped(rel, err)
+			}
+		}
+		return nil
+	})
+}
+
+func scanStandaloneDocSkips(absSrc string, rep *scopeSkipReport) {
+	_ = filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, walkErr error) error {
+		rel := relPathOrRaw(absSrc, p)
+		if walkErr != nil {
+			if p != absSrc && isPermissionError(walkErr) && !pkgscope.IsArchiveOrIgnoredPath(rel) {
+				rep.recordUnreadable(rel, walkErr)
+			}
+			return nil
+		}
+		if safefs.IsSymlinkDirEntry(d) {
+			if !pkgscope.IsArchiveOrIgnoredPath(rel) {
+				rep.recordSkipped(rel, safefs.ErrSymlinkOrNonRegular)
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if p != absSrc && pkgscope.IsArchiveOrIgnoredPath(rel) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !safefs.IsRegularDirEntry(d) || pkgscope.IsArchiveOrIgnoredPath(rel) {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		if ext != ".md" && ext != ".markdown" {
+			return nil
+		}
+		if _, err := safefs.StatRegularFileUnderRoot(absSrc, rel, safefs.DefaultMaxSourceFileBytes); err != nil {
+			if isPermissionError(err) {
+				rep.recordUnreadable(rel, err)
+			} else if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				rep.recordSkipped(rel, err)
+			}
+		}
+		return nil
+	})
 }
 
 // ResolveAbsRoot resolves root to a canonical absolute path.
@@ -719,9 +994,10 @@ func buildLangFilter(langs []string) map[string]bool {
 	return filter
 }
 
-func filterUnsafeScopedFiles(scope spi.BuildScope) spi.BuildScope {
+func filterUnsafeScopedFilesWithReport(scope spi.BuildScope) (spi.BuildScope, scopeSkipReport) {
+	var rep scopeSkipReport
 	if strings.TrimSpace(scope.Root) == "" || len(scope.Files) == 0 {
-		return scope
+		return scope, rep
 	}
 	filtered := make([]spi.ScopedFile, 0, len(scope.Files))
 	for _, sf := range scope.Files {
@@ -730,15 +1006,19 @@ func filterUnsafeScopedFiles(scope spi.BuildScope) spi.BuildScope {
 			target = filepath.FromSlash(sf.Path)
 		}
 		if _, err := safefs.StatRegularFileUnderRoot(scope.Root, target, safefs.DefaultMaxSourceFileBytes); err != nil {
+			if isPermissionError(err) {
+				rep.recordUnreadable(sf.Path, err)
+				continue
+			}
 			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
-				slog.Warn("v2build: skipped unsafe or oversized scoped file", "path", sf.Path, "error", err)
+				rep.recordSkipped(sf.Path, err)
 				continue
 			}
 		}
 		filtered = append(filtered, sf)
 	}
 	scope.Files = filtered
-	return scope
+	return scope, rep
 }
 
 func readGoModModulePathUnderRoot(root, rel string) string {
