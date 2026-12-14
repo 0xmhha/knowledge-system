@@ -200,7 +200,19 @@ func siblingBin(name string) string {
 	return name
 }
 
-func runSetup(args []string) (result error) {
+type setupCLIOptions struct {
+	opts          setup.Options
+	sourceMode    string
+	vectorBin     string
+	progress      string
+	version       string
+	rollback      string
+	gateTestBin   string
+	gateTestArgs  []string
+	holdForReview bool
+}
+
+func parseSetupCLIOptions(args []string) (setupCLIOptions, error) {
 	var o setup.Options
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	config := fs.String("config", "", "setup config file (e.g. projects/<name>/setup.yaml); explicit flags override its values")
@@ -257,11 +269,11 @@ func runSetup(args []string) (result error) {
 	// root holding version dirs + a `current` symlink.
 	version := fs.String("version", "", "blue-green: build into <out>/<version>, gate it, then atomically promote <out>/current; \"auto\" (reserved) names the version <src-commit8>[-<filelist-config-sha8>]")
 	rollback := fs.String("rollback", "", "blue-green: repoint <out>/current at an existing version and exit (no build)")
-	gateTestBin := fs.String("gate-test-bin", "", "optional test executable; candidate promotes only if it exits 0 on the pinned clean source")
+	gateTestBin := fs.String("gate-test-bin", "", "optional operator-specified test executable run directly in the repository root (no shell); candidate promotes only if it exits 0 on the pinned clean source")
 	gateTestArgs := fs.StringArray("gate-test-arg", nil, "one argument for --gate-test-bin (repeatable, no shell expansion)")
 	holdForReview := fs.Bool("hold-for-review", false, "gate and retain the version without changing current; use for external patch review")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return setupCLIOptions{}, err
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "build-tags" {
@@ -274,83 +286,124 @@ func runSetup(args []string) (result error) {
 		}
 	})
 	if c := o.BuildOptions.CGO; c != "" && c != "0" && c != "1" {
-		return fmt.Errorf("--build-cgo must be 0 or 1")
+		return setupCLIOptions{}, fmt.Errorf("--build-cgo must be 0 or 1")
 	}
 	if *holdForReview && (*version == "" || *rollback != "") {
-		return fmt.Errorf("--hold-for-review requires a new --version build")
+		return setupCLIOptions{}, fmt.Errorf("--hold-for-review requires a new --version build")
 	}
-
 	if *config != "" {
-		base, err := setup.LoadConfig(*config)
-		if err != nil {
-			return err
+		if err := mergeSetupConfig(fs, *config, &o, sourceMode); err != nil {
+			return setupCLIOptions{}, err
 		}
-		// Explicit flags win; unset flags take the config value.
-		set := map[string]bool{}
-		fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
-		merge := func(name string, dst *string, v string) {
-			if !set[name] {
-				*dst = v
-			}
-		}
-		merge("src", &o.Src, base.Src)
-		merge("engine", &o.Engine, base.Engine)
-		merge("project-id", &o.ProjectID, base.ProjectID)
-		if !set["source-mode"] && base.SourceMode != "" {
-			*sourceMode = base.SourceMode
-		}
-		merge("out", &o.Out, base.Out)
-		merge("graph-bin", &o.GraphBin, base.GraphBin)
-		merge("policy-file", &o.PolicyFile, base.PolicyFile)
-		merge("security-pattern-file", &o.SecurityPatternFile, base.SecurityPatternFile)
-		merge("embedder", &o.Embedder, base.Embedder)
-		merge("model-name", &o.ModelName, base.ModelName)
-		merge("ollama-url", &o.OllamaURL, base.OllamaURL)
-		merge("query-prefix-policy", &o.QueryPrefixPolicy, base.QueryPrefixPolicy)
-		merge("vector-build-sources", &o.VectorBuildSources, base.VectorBuildSources)
-		merge("vector-policy", &o.VectorPolicy, base.VectorPolicy)
-		merge("semantic-corpus", &o.SemanticCorpus, base.SemanticCorpus)
-		if !set["document-corpus"] {
-			o.DocumentCorpora = append([]string{}, base.DocumentCorpora...)
-		}
-		merge("filelist", &o.FilelistConfig, base.FilelistConfig)
-		merge("domain-knowledge", &o.DomainKnowledge, base.DomainKnowledge)
-		merge("derived-dir", &o.DerivedDir, base.DerivedDir)
-		merge("code-root", &o.CodeRoot, base.CodeRoot)
-		merge("glossary-file", &o.GlossaryFile, base.GlossaryFile)
-		merge("flow-corpus", &o.FlowCorpus, base.FlowCorpus)
-		merge("cks-bin", &o.CksBin, base.CksBin)
-		if !set["max-capture-files"] {
-			o.MaxCaptureFiles = base.MaxCaptureFiles
-		}
-		if !set["max-capture-file-bytes"] {
-			o.MaxCaptureFileBytes = base.MaxCaptureFileBytes
-		}
-		if !set["max-capture-total-bytes"] {
-			o.MaxCaptureTotalBytes = base.MaxCaptureTotalBytes
-		}
-		if !set["build-timeout"] {
-			o.BuildTimeout = base.BuildTimeout
-		}
-		if !set["min-free-bytes"] {
-			o.MinFreeBytes = base.MinFreeBytes
-		}
-		if !set["embed-dim"] {
-			o.EmbedDim = base.EmbedDim
-		}
-		if !set["max-git-commits"] {
-			o.MaxGitCommits = base.MaxGitCommits
-		}
-		if !set["skip-vector"] {
-			o.SkipVector = base.SkipVector
-		}
+	}
+	if err := o.NormalizeSrc(); err != nil {
+		return setupCLIOptions{}, err
 	}
 	// Reject the removed v1 engine and v1-only build options before any
 	// source capture or output directory is created.
 	if err := o.CheckSupported(); err != nil {
-		return err
+		return setupCLIOptions{}, err
 	}
 	o.Engine = setup.EngineV2
+	return setupCLIOptions{
+		opts:          o,
+		sourceMode:    *sourceMode,
+		vectorBin:     *vectorBin,
+		progress:      *progress,
+		version:       *version,
+		rollback:      *rollback,
+		gateTestBin:   *gateTestBin,
+		gateTestArgs:  *gateTestArgs,
+		holdForReview: *holdForReview,
+	}, nil
+}
+
+func mergeSetupConfig(fs *flag.FlagSet, configPath string, o *setup.Options, sourceMode *string) error {
+	base, err := setup.LoadConfig(configPath)
+	if err != nil {
+		return err
+	}
+	// Explicit flags win; unset flags take the config value.
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	for _, entry := range []struct {
+		name string
+		dst  *string
+		val  string
+	}{
+		{"src", &o.Src, base.Src},
+		{"engine", &o.Engine, base.Engine},
+		{"project-id", &o.ProjectID, base.ProjectID},
+		{"out", &o.Out, base.Out},
+		{"graph-bin", &o.GraphBin, base.GraphBin},
+		{"policy-file", &o.PolicyFile, base.PolicyFile},
+		{"security-pattern-file", &o.SecurityPatternFile, base.SecurityPatternFile},
+		{"embedder", &o.Embedder, base.Embedder},
+		{"model-name", &o.ModelName, base.ModelName},
+		{"ollama-url", &o.OllamaURL, base.OllamaURL},
+		{"query-prefix-policy", &o.QueryPrefixPolicy, base.QueryPrefixPolicy},
+		{"vector-build-sources", &o.VectorBuildSources, base.VectorBuildSources},
+		{"vector-policy", &o.VectorPolicy, base.VectorPolicy},
+		{"semantic-corpus", &o.SemanticCorpus, base.SemanticCorpus},
+		{"filelist", &o.FilelistConfig, base.FilelistConfig},
+		{"domain-knowledge", &o.DomainKnowledge, base.DomainKnowledge},
+		{"derived-dir", &o.DerivedDir, base.DerivedDir},
+		{"code-root", &o.CodeRoot, base.CodeRoot},
+		{"glossary-file", &o.GlossaryFile, base.GlossaryFile},
+		{"flow-corpus", &o.FlowCorpus, base.FlowCorpus},
+		{"cks-bin", &o.CksBin, base.CksBin},
+	} {
+		if !set[entry.name] {
+			*entry.dst = entry.val
+		}
+	}
+	if !set["source-mode"] && base.SourceMode != "" {
+		*sourceMode = base.SourceMode
+	}
+	if !set["document-corpus"] {
+		o.DocumentCorpora = append([]string{}, base.DocumentCorpora...)
+	}
+	if !set["max-capture-files"] {
+		o.MaxCaptureFiles = base.MaxCaptureFiles
+	}
+	if !set["max-capture-file-bytes"] {
+		o.MaxCaptureFileBytes = base.MaxCaptureFileBytes
+	}
+	if !set["max-capture-total-bytes"] {
+		o.MaxCaptureTotalBytes = base.MaxCaptureTotalBytes
+	}
+	if !set["build-timeout"] {
+		o.BuildTimeout = base.BuildTimeout
+	}
+	if !set["min-free-bytes"] {
+		o.MinFreeBytes = base.MinFreeBytes
+	}
+	if !set["embed-dim"] {
+		o.EmbedDim = base.EmbedDim
+	}
+	if !set["max-git-commits"] {
+		o.MaxGitCommits = base.MaxGitCommits
+	}
+	if !set["skip-vector"] {
+		o.SkipVector = base.SkipVector
+	}
+	return nil
+}
+
+func runSetup(args []string) (result error) {
+	parsed, err := parseSetupCLIOptions(args)
+	if err != nil {
+		return err
+	}
+	o := parsed.opts
+	sourceMode := &parsed.sourceMode
+	vectorBin := &parsed.vectorBin
+	progress := &parsed.progress
+	version := &parsed.version
+	rollback := &parsed.rollback
+	gateTestBin := &parsed.gateTestBin
+	gateTestArgs := &parsed.gateTestArgs
+	holdForReview := &parsed.holdForReview
 	if *vectorBin != "" {
 		fmt.Fprintln(os.Stderr, "setup: --vector-bin ignored: the v2 build runs only cks")
 	}

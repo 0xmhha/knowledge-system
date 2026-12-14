@@ -30,7 +30,7 @@ import (
 
 // NewCmd builds the `cks viewer` command group.
 func NewCmd() *cobra.Command {
-	var dbPath, graphPath, apiURL, staticDir string
+	var dbPath, graphPath, apiURL, staticDir, authTokenFile string
 	var port int
 	var open, allowRemoteAPI bool
 
@@ -49,6 +49,7 @@ func NewCmd() *cobra.Command {
 				port:           port,
 				open:           open,
 				allowRemoteAPI: allowRemoteAPI,
+				authTokenFile:  authTokenFile,
 			}, cmd.ErrOrStderr())
 		},
 	}
@@ -60,6 +61,7 @@ func NewCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&open, "open", false, "open browser on start")
 	cmd.Flags().StringVar(&staticDir, "static-dir", os.Getenv("CKS_DEV_VIEWER_DIR"), "override embedded static assets directory")
 	cmd.Flags().BoolVar(&allowRemoteAPI, "allow-remote-api", false, "allow --api-url to target non-loopback hosts (unsafe on untrusted networks)")
+	cmd.Flags().StringVar(&authTokenFile, "auth-token-file", "", "optional path to 0600 bearer-token file protecting HTTP endpoints")
 	cmd.AddCommand(newExportCmd())
 	return cmd
 }
@@ -72,6 +74,7 @@ type viewerConfig struct {
 	port           int
 	open           bool
 	allowRemoteAPI bool
+	authTokenFile  string
 }
 
 func runViewerWithOptions(ctx context.Context, graph, apiURL string, port int, open, allowRemoteAPI bool, stderr io.Writer) error {
@@ -103,10 +106,7 @@ func runViewerWithConfig(ctx context.Context, cfg viewerConfig, stderr io.Writer
 		go openBrowser("http://" + actualAddr)
 	}
 
-	srv := &http.Server{
-		Handler:           h,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+	srv := newViewerHTTPServer(h)
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -124,6 +124,15 @@ func runViewerWithConfig(ctx context.Context, cfg viewerConfig, stderr io.Writer
 	return nil
 }
 
+func newViewerHTTPServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
 func buildViewerHandler(cfg viewerConfig) (http.Handler, func(), string, error) {
 	dbArg := strings.TrimSpace(cfg.dbPath)
 	graphArg := strings.TrimSpace(cfg.graphPath)
@@ -139,6 +148,15 @@ func buildViewerHandler(cfg viewerConfig) (http.Handler, func(), string, error) 
 		return nil, func() {}, "", errors.New("exactly one of --db/--graph or --api-url is required")
 	}
 
+	var authToken string
+	if tokPath := strings.TrimSpace(cfg.authTokenFile); tokPath != "" {
+		tok, err := httpguard.LoadOrCreateTokenFile(tokPath)
+		if err != nil {
+			return nil, func() {}, "", fmt.Errorf("--auth-token-file: %w", err)
+		}
+		authToken = tok
+	}
+
 	if apiArg != "" {
 		baseURL, err := httpguard.ValidateLoopbackURL(apiArg, cfg.allowRemoteAPI)
 		if err != nil {
@@ -147,7 +165,7 @@ func buildViewerHandler(cfg viewerConfig) (http.Handler, func(), string, error) 
 			}
 			return nil, func() {}, "", fmt.Errorf("--api-url: %w", err)
 		}
-		h, err := viewerapi.NewProxyHandler(baseURL, cfg.staticDir)
+		h, err := viewerapi.NewProxyHandlerWithAuth(baseURL, cfg.staticDir, authToken)
 		if err != nil {
 			return nil, func() {}, "", err
 		}
@@ -178,6 +196,7 @@ func buildViewerHandler(cfg viewerConfig) (http.Handler, func(), string, error) 
 		QueryEmbedder: queryEmbedder,
 		StaticDir:     cfg.staticDir,
 		DBLabel:       filepath.Base(resolvedDB),
+		AuthToken:     authToken,
 	})
 	if err != nil {
 		_ = st.Close()

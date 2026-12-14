@@ -134,6 +134,7 @@ func TestPool_ConcurrentBoundingAcrossSixLanguages(t *testing.T) {
 				"GO_WANT_LSP_HELPER=1",
 				"MOCK_PID_DIR=" + pidDir,
 			}
+			//nolint:staticcheck // pool unit test intentionally uses mock helper directly
 			c, err := lspbridge.StartProcessClient(
 				ctx,
 				exe,

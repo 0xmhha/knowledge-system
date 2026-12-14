@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	maxRequestBodyBytes             = 4 << 20 // 4 MiB
+	maxRequestBodyBytes             = 1 << 20 // 1 MiB
 	defaultProxyDialTimeout         = 5 * time.Second
 	defaultProxyTLSHandshakeTimeout = 5 * time.Second
 	defaultProxyRespHeaderTimeout   = 30 * time.Second
@@ -42,6 +42,7 @@ type Config struct {
 	StaticDir     string            // optional: serve static assets safely via os.OpenRoot
 	AssetsFS      fs.FS             // optional: override embedded assets when StaticDir is empty
 	DBLabel       string            // optional: sanitized display label (never raw host path)
+	AuthToken     string            // optional: bearer token required when non-empty
 }
 
 // Options aliases Config for callers preferring Options naming.
@@ -72,7 +73,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.csp = computeStaticCSP(assetFS)
 	s.registerRoutes()
-	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, pathTraversalGuard(s.mux))
+	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, httpguard.BearerTokenAuth(cfg.AuthToken)(pathTraversalGuard(s.mux)))
 	return s, nil
 }
 
@@ -85,7 +86,13 @@ func NewHandler(cfg Config) (http.Handler, error) {
 // /api/*, /data/*, /config, and /query to apiBase (validated as loopback unless
 // explicitly allowed by the caller prior to calling NewProxyHandler).
 func NewProxyHandler(apiBase *url.URL, staticDir string) (http.Handler, error) {
-	return newProxyHandlerWithTransport(apiBase, staticDir, newProxyTransport(defaultProxyRespHeaderTimeout))
+	return NewProxyHandlerWithAuth(apiBase, staticDir, "")
+}
+
+// NewProxyHandlerWithAuth constructs a hardened static-asset proxy handler with
+// optional bearer-token authentication when authToken is non-empty.
+func NewProxyHandlerWithAuth(apiBase *url.URL, staticDir, authToken string) (http.Handler, error) {
+	return newProxyHandlerWithTransportAndAuth(apiBase, staticDir, authToken, newProxyTransport(defaultProxyRespHeaderTimeout))
 }
 
 func newProxyTransport(responseHeaderTimeout time.Duration) *http.Transport {
@@ -106,11 +113,15 @@ func newProxyTransport(responseHeaderTimeout time.Duration) *http.Transport {
 }
 
 func newProxyHandlerWithTransport(apiBase *url.URL, staticDir string, transport http.RoundTripper) (http.Handler, error) {
+	return newProxyHandlerWithTransportAndAuth(apiBase, staticDir, "", transport)
+}
+
+func newProxyHandlerWithTransportAndAuth(apiBase *url.URL, staticDir, authToken string, transport http.RoundTripper) (http.Handler, error) {
 	if apiBase == nil {
 		return nil, errors.New("viewerapi: apiBase is required")
 	}
 	s := &Server{
-		cfg: Config{StaticDir: staticDir},
+		cfg: Config{StaticDir: staticDir, AuthToken: authToken},
 		mux: http.NewServeMux(),
 	}
 	assetFS, err := s.mountStatic()
@@ -133,7 +144,7 @@ func newProxyHandlerWithTransport(apiBase *url.URL, staticDir string, transport 
 	s.mux.Handle("/data/", proxy)
 	s.mux.Handle("/config", proxy)
 	s.mux.Handle("/query", proxy)
-	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, pathTraversalGuard(s.mux))
+	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, httpguard.BearerTokenAuth(authToken)(pathTraversalGuard(s.mux)))
 	return s, nil
 }
 
@@ -288,6 +299,14 @@ func writeClientError(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func decodeLimitedJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil {
+		writeClientError(w, http.StatusBadRequest, "invalid_json", "request body is required")
+		return false
+	}
+	if r.ContentLength > maxRequestBodyBytes {
+		writeClientError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds limit")
+		return false
+	}
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)).Decode(dst)
 	if err == nil {
 		return true

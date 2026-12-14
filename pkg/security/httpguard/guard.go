@@ -1,17 +1,27 @@
 package httpguard
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
 
 const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
+// AllowRemoteEndpointEnv is the explicit opt-in environment variable that
+// permits non-loopback endpoint URLs in ValidateEndpointURL.
+const AllowRemoteEndpointEnv = "CKV_ALLOW_REMOTE_ENDPOINT"
 
 // ErrNonLoopbackURL is returned by ValidateLoopbackURL when a URL targets a
 // non-loopback host while allowRemote is false.
@@ -301,4 +311,124 @@ func ValidateLoopbackURL(rawURL string, allowRemote bool) (*url.URL, error) {
 	}
 
 	return u, nil
+}
+
+// ValidateEndpointURL validates that rawURL uses http or https and targets a
+// loopback host unless allowRemote is true or CKV_ALLOW_REMOTE_ENDPOINT=1.
+func ValidateEndpointURL(rawURL string, allowRemote bool) error {
+	effectiveAllow := allowRemote || strings.TrimSpace(os.Getenv(AllowRemoteEndpointEnv)) == "1"
+	_, err := ValidateLoopbackURL(strings.TrimSpace(rawURL), effectiveAllow)
+	return err
+}
+
+// BearerTokenAuth returns HTTP middleware enforcing "Authorization: Bearer <token>"
+// using constant-time comparison. When token is empty it returns a pass-through
+// middleware so default zero-config loopback operation stays unchanged.
+func BearerTokenAuth(token string) func(http.Handler) http.Handler {
+	if token == "" {
+		return func(next http.Handler) http.Handler {
+			return next
+		}
+	}
+	expected := []byte(token)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !hasValidBearerToken(r.Header, expected) {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if next != nil {
+				next.ServeHTTP(w, r)
+			}
+		})
+	}
+}
+
+func hasValidBearerToken(h http.Header, expected []byte) bool {
+	vals := h.Values("Authorization")
+	if len(vals) != 1 {
+		return false
+	}
+	const prefix = "Bearer "
+	auth := vals[0]
+	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return false
+	}
+	provided := auth[len(prefix):]
+	if provided == "" || strings.ContainsAny(provided, " \t\r\n") {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), expected) == 1
+}
+
+// LoadOrCreateTokenFile reads a bearer token from path or creates it with 32
+// random bytes (hex-encoded) and strict 0600 permissions if absent. Existing
+// files must be regular files (non-symlinks) with strict 0600 permissions.
+func LoadOrCreateTokenFile(path string) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "", errors.New("httpguard: empty token file path")
+	}
+	clean := filepath.Clean(trimmed)
+
+	info, err := os.Lstat(clean)
+	if err == nil {
+		return readValidatedTokenFile(clean, info)
+	}
+	if !os.IsNotExist(err) {
+		return "", fmt.Errorf("httpguard: stat token file: %w", err)
+	}
+	return createTokenFile(clean)
+}
+
+func readValidatedTokenFile(clean string, info os.FileInfo) (string, error) {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("httpguard: token file must not be a symlink")
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("httpguard: token file must be a regular file")
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		return "", fmt.Errorf("httpguard: token file %s has insecure permissions %04o (want 0600)", filepath.Base(clean), info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(clean)
+	if err != nil {
+		return "", fmt.Errorf("httpguard: read token file: %w", err)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+		return "", errors.New("httpguard: token file contains empty or invalid token")
+	}
+	return token, nil
+}
+
+func createTokenFile(clean string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(clean), 0o700); err != nil {
+		return "", fmt.Errorf("httpguard: create token directory: %w", err)
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("httpguard: generate random token: %w", err)
+	}
+	token := hex.EncodeToString(raw[:])
+
+	f, err := os.OpenFile(clean, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("httpguard: create token file: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		if chErr := f.Chmod(0o600); chErr != nil {
+			_ = f.Close()
+			return "", fmt.Errorf("httpguard: chmod token file: %w", chErr)
+		}
+	}
+	if _, wErr := f.WriteString(token + "\n"); wErr != nil {
+		_ = f.Close()
+		return "", fmt.Errorf("httpguard: write token file: %w", wErr)
+	}
+	if cErr := f.Close(); cErr != nil {
+		return "", fmt.Errorf("httpguard: close token file: %w", cErr)
+	}
+	return token, nil
 }

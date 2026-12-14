@@ -7,10 +7,12 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -588,5 +590,241 @@ func TestClient_SendsLaunchSettings(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg, []any{map[string]any{"checkOnSave": false}}) {
 		t.Fatalf("workspace/configuration reply = %#v", cfg)
+	}
+}
+
+func TestHardenedGrandchildHelperProcess(t *testing.T) {
+	var isLeader, isGrandchild, isStub bool
+	var pidFile string
+	for _, arg := range os.Args {
+		switch {
+		case arg == "--hardened-grandchild-helper":
+			isLeader = true
+		case arg == "--hardened-grandchild-sleep":
+			isGrandchild = true
+		case arg == "--hardened-lsp-stub":
+			isStub = true
+		case strings.HasPrefix(arg, "--pid-file="):
+			pidFile = strings.TrimPrefix(arg, "--pid-file=")
+		}
+	}
+	if isGrandchild {
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
+	}
+	if !isLeader && !isStub {
+		return
+	}
+
+	if isLeader {
+		selfExe, err := os.Executable()
+		if err != nil {
+			os.Exit(2)
+		}
+		grand := exec.Command(selfExe, "-test.run=^TestHardenedGrandchildHelperProcess$", "--", "--hardened-grandchild-sleep")
+		if err := grand.Start(); err != nil {
+			os.Exit(2)
+		}
+		if pidFile != "" {
+			tmp := pidFile + ".tmp"
+			if err := os.WriteFile(tmp, []byte(strconv.Itoa(grand.Process.Pid)+"\n"), 0o600); err != nil {
+				os.Exit(2)
+			}
+			if err := os.Rename(tmp, pidFile); err != nil {
+				os.Exit(2)
+			}
+		}
+	}
+
+	br := bufio.NewReader(os.Stdin)
+	for {
+		payload, err := ReadFrame(br)
+		if err != nil {
+			os.Exit(0)
+		}
+		var msg rpcMessage
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			raw, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(msg.ID),
+				"result":  map[string]any{"capabilities": map[string]any{}},
+			})
+			if _, err := os.Stdout.Write(EncodeFrame(raw)); err != nil {
+				os.Exit(0)
+			}
+		case "shutdown":
+			raw, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(msg.ID),
+				"result":  nil,
+			})
+			_, _ = os.Stdout.Write(EncodeFrame(raw))
+			if isLeader {
+				// Exit immediately (<750ms) while grandchild sleeps in the same PGID.
+				os.Exit(0)
+			}
+		case "exit":
+			os.Exit(0)
+		}
+	}
+}
+
+func TestHardenedShutdown_KillsGrandchildEvenWhenLeaderExitsImmediately(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix process groups not applicable on Windows")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	repo := t.TempDir()
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client, err := startHardenedSession(ctx, repo, BinaryCommand{
+		Binary: exe,
+		Args: []string{
+			"-test.run=^TestHardenedGrandchildHelperProcess$",
+			"--",
+			"--hardened-grandchild-helper",
+			"--pid-file=" + pidFile,
+		},
+	})
+	if err != nil {
+		t.Fatalf("startHardenedSession: %v", err)
+	}
+
+	var grandchildPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, readErr := os.ReadFile(pidFile); readErr == nil {
+			if p, convErr := strconv.Atoi(strings.TrimSpace(string(data))); convErr == nil && p > 0 {
+				grandchildPID = p
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if grandchildPID <= 0 {
+		_ = client.Close()
+		t.Fatalf("timed out waiting for grandchild PID file %s", pidFile)
+	}
+	t.Cleanup(func() { forceKillPID(grandchildPID) })
+
+	if !isLSPProcessAlive(grandchildPID) {
+		_ = client.Close()
+		t.Fatalf("expected grandchild PID %d to be alive before Shutdown", grandchildPID)
+	}
+
+	if err := client.Shutdown(ctx); err != nil {
+		t.Fatalf("Client.Shutdown: %v", err)
+	}
+
+	reapDeadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(reapDeadline) {
+		if !isLSPProcessAlive(grandchildPID) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("grandchild PID %d survived Client.Shutdown() after leader exited immediately", grandchildPID)
+}
+
+func writeStubLSPServer(t *testing.T, path, marker, exe string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	script := "#!/bin/sh\necho started >> '" + marker + "'\nexec '" + exe + "' -test.run=^TestHardenedGrandchildHelperProcess$ -- --hardened-lsp-stub\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub %s: %v", path, err)
+	}
+}
+
+func TestRouter_SkipsRepoCandidateAndFallsThrough(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script wrappers")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	base := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
+
+	repo := filepath.Join(base, "repo")
+	repoBin := filepath.Join(repo, "node_modules", ".bin")
+	if err := os.MkdirAll(repoBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extraUntrusted := filepath.Join(base, "extra-untrusted")
+	extraBin := filepath.Join(extraUntrusted, "bin")
+	if err := os.MkdirAll(extraBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	trustedPrefix := filepath.Join(base, "trusted")
+	trustedBin := filepath.Join(trustedPrefix, "bin")
+	tslsCLI := filepath.Join(trustedPrefix, "lib", "node_modules", "typescript-language-server", "lib", "cli.mjs")
+	bundledTS := filepath.Join(trustedPrefix, "lib", "node_modules", "typescript", "lib", "tsserver.js")
+	if err := os.MkdirAll(filepath.Dir(bundledTS), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(trustedBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundledTS, []byte("// stub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cand1TSMarker := filepath.Join(base, "tsgo-in-repo.started")
+	cand2TSMarker := filepath.Join(base, "tsls-trusted.started")
+	writeMarkerServer(t, repoBin, "tsgo", cand1TSMarker)
+	writeStubLSPServer(t, tslsCLI, cand2TSMarker, exe)
+	if err := os.Symlink(tslsCLI, filepath.Join(trustedBin, "typescript-language-server")); err != nil {
+		t.Fatal(err)
+	}
+
+	cand1PyMarker := filepath.Join(base, "pyright-untrusted.started")
+	cand2PyMarker := filepath.Join(base, "basedpyright-trusted.started")
+	writeMarkerServer(t, extraBin, "pyright-langserver", cand1PyMarker)
+	writeStubLSPServer(t, filepath.Join(trustedBin, "basedpyright-langserver"), cand2PyMarker, exe)
+
+	sep := string(os.PathListSeparator)
+	t.Setenv("PATH", repoBin+sep+extraBin+sep+trustedBin)
+
+	ctx := execguard.WithUntrustedRoots(context.Background(), extraUntrusted)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	r := NewRouter(RouterOptions{MaxSessions: 4})
+	defer func() { _ = r.Close() }()
+
+	if _, err := r.Session(ctx, "ts", repo); err != nil {
+		t.Fatalf("Session(ts) with repo-local candidate #1 and trusted candidate #2 failed: %v", err)
+	}
+	if _, statErr := os.Stat(cand1TSMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("in-repo candidate #1 (tsgo) executed (stat err=%v)", statErr)
+	}
+	if _, statErr := os.Stat(cand2TSMarker); statErr != nil {
+		t.Fatalf("trusted candidate #2 (typescript-language-server) did not launch: %v", statErr)
+	}
+
+	if _, err := r.Session(ctx, "py", repo); err != nil {
+		t.Fatalf("Session(py) with untrusted-root candidate #1 and trusted candidate #2 failed: %v", err)
+	}
+	if _, statErr := os.Stat(cand1PyMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("untrusted-root candidate #1 (pyright-langserver) executed (stat err=%v)", statErr)
+	}
+	if _, statErr := os.Stat(cand2PyMarker); statErr != nil {
+		t.Fatalf("trusted candidate #2 (basedpyright-langserver) did not launch: %v", statErr)
 	}
 }

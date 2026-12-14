@@ -6,8 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard/execguardtest"
 )
 
 func gateGit(t *testing.T, root string, args ...string) string {
@@ -88,5 +92,78 @@ func TestCandidateTestGateRecordsPassFailureAndSourceIdentity(t *testing.T) {
 	}
 	if err := runTestGate(context.Background(), candidate("dirty"), repo, []string{"go", "version"}); err == nil {
 		t.Fatal("dirty source passed")
+	}
+}
+
+func TestCandidateTestGate_BlocksPlantedGoAndSanitizesChildPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("planted shell scripts are POSIX")
+	}
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go binary not available")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not available")
+	}
+
+	repo := t.TempDir()
+	gateGit(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package sample\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	markerDir := t.TempDir()
+	plantInRepo := func(name string) string {
+		marker := filepath.Join(markerDir, name+".fired")
+		p := filepath.Join(repo, "tools", name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n: > "+marker+"\necho planted "+name+"\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return marker
+	}
+	goMarker := plantInRepo("go")
+	gitMarker := plantInRepo("git")
+	gateGit(t, repo, "add", ".")
+	gateGit(t, repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+	commit := gateGit(t, repo, "rev-parse", "HEAD")
+
+	hostilePATH := strings.Join([]string{
+		".",
+		filepath.Join(repo, "tools"),
+		filepath.Dir(realGo),
+		filepath.Dir(realGit),
+	}, string(os.PathListSeparator))
+	t.Setenv("PATH", hostilePATH)
+
+	// Unhardened control: bare "go" resolves to repo/tools/go.
+	resolved, lookErr := exec.LookPath("go")
+	if lookErr != nil || resolved != filepath.Join(repo, "tools", "go") {
+		t.Fatalf("control LookPath(go) = (%q, %v), want %q", resolved, lookErr, filepath.Join(repo, "tools", "go"))
+	}
+
+	candidateDir := filepath.Join(t.TempDir(), "cand-bare-go")
+	writeManifest(t, filepath.Join(candidateDir, "graph"), map[string]any{"src_commit": commit, "graph_digest": strings.Repeat("b", 64)})
+
+	if err := runTestGate(context.Background(), candidateDir, repo, []string{"go", "version"}); err != nil {
+		t.Fatalf("runTestGate(go version): %v", err)
+	}
+	if _, err := os.Stat(goMarker); !os.IsNotExist(err) {
+		t.Fatal("testgate executed planted repo go binary")
+	}
+
+	// Explicit script invoking bare "git" and validating child PATH must not hit repo/tools/git.
+	tools := execguardtest.NewTools(t)
+	checkScript := tools.Trusted("check-path.sh", "git --version >/dev/null\nprintf '%s\n' \"$PATH\"\n")
+	candidateChild := filepath.Join(t.TempDir(), "cand-child-path")
+	writeManifest(t, filepath.Join(candidateChild, "graph"), map[string]any{"src_commit": commit, "graph_digest": strings.Repeat("c", 64)})
+	if err := runTestGate(execguard.WithUntrustedRoots(context.Background(), repo), candidateChild, repo, []string{checkScript}); err != nil {
+		t.Fatalf("runTestGate(check-path.sh): %v", err)
+	}
+	if _, err := os.Stat(gitMarker); !os.IsNotExist(err) {
+		t.Fatal("testgate child PATH resolved planted repo git binary")
 	}
 }

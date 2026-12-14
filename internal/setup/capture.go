@@ -94,11 +94,7 @@ func CaptureSourceContext(ctx context.Context, o CaptureOptions) (CapturedSource
 		(o.SourceMode == "snapshot-only" && o.SourceCommit != "") {
 		return CapturedSource{}, fmt.Errorf("capture source commit does not match mode")
 	}
-	root, err := filepath.Abs(o.Root)
-	if err != nil {
-		return CapturedSource{}, err
-	}
-	root, err = filepath.EvalSymlinks(root)
+	root, err := resolveRealPath(o.Root)
 	if err != nil {
 		return CapturedSource{}, err
 	}
@@ -148,8 +144,7 @@ func CaptureSourceContext(ctx context.Context, o CaptureOptions) (CapturedSource
 	if err := os.MkdirAll(blobDir, 0o700); err != nil {
 		return CapturedSource{}, err
 	}
-	result := CapturedSource{BlobDir: blobDir, Root: root, OriginRoots: map[string]string{},
-		Identity: SourceIdentity{SourceMode: o.SourceMode, FileModePolicy: fileModePolicyV1}}
+	result := CapturedSource{BlobDir: blobDir, Root: root, OriginRoots: map[string]string{}, Identity: SourceIdentity{SourceMode: o.SourceMode, FileModePolicy: fileModePolicyV1}}
 	for _, origin := range origins {
 		result.OriginRoots[origin.ID] = origin.Root
 	}
@@ -164,15 +159,13 @@ func CaptureSourceContext(ctx context.Context, o CaptureOptions) (CapturedSource
 		}
 		sum := sha256.Sum256(buf)
 		digest := hex.EncodeToString(sum[:])
-		blob := filepath.Join(blobDir, digest)
 		if err := checkOutputSpace(ctx, out, int64(len(buf)), o.MinFreeBytes); err != nil {
 			return err
 		}
-		if err := writeCapturedBlob(blob, buf); err != nil {
+		if err := writeCapturedBlob(filepath.Join(blobDir, digest), buf); err != nil {
 			return err
 		}
-		result.Files = append(result.Files, CapturedFile{OriginID: originID, Path: rel,
-			Kind: "regular", SHA256: digest, Size: int64(len(buf)), Executable: executable})
+		result.Files = append(result.Files, CapturedFile{OriginID: originID, Path: rel, Kind: "regular", SHA256: digest, Size: int64(len(buf)), Executable: executable})
 		total += int64(len(buf))
 		return nil
 	}
@@ -230,13 +223,11 @@ func CaptureSourceContext(ctx context.Context, o CaptureOptions) (CapturedSource
 	}
 	files := make([]sourceFile, 0, len(result.Files))
 	for _, f := range result.Files {
-		files = append(files, sourceFile{OriginID: f.OriginID, Path: f.Path,
-			Kind: f.Kind, Size: f.Size, SHA256: f.SHA256, Executable: f.Executable})
+		files = append(files, sourceFile{OriginID: f.OriginID, Path: f.Path, Kind: f.Kind, Size: f.Size, SHA256: f.SHA256, Executable: f.Executable})
 	}
 	manifest := fileManifestDigestForPolicy(files, fileModePolicyV1)
-	result.Identity = SourceIdentity{ProjectID: o.ProjectID, SourceMode: o.SourceMode,
-		SourceCommit: o.SourceCommit, FileManifestDigest: manifest,
-		CapturePolicyDigest: capturePolicyDigest(o.SourceMode), GitRecoveryDigest: recoveryAfter,
+	result.Identity = SourceIdentity{ProjectID: o.ProjectID, SourceMode: o.SourceMode, SourceCommit: o.SourceCommit,
+		FileManifestDigest: manifest, CapturePolicyDigest: capturePolicyDigest(o.SourceMode), GitRecoveryDigest: recoveryAfter,
 		FileModePolicy: fileModePolicyV1, GitlinkDigest: gitlinkDigest(result.Gitlinks)}
 	if o.SourceMode != "snapshot-only" {
 		result.Identity.GitArchivePolicy = gitArchivePolicyV1
@@ -510,6 +501,18 @@ func validateCapturedPaths(paths []string) error {
 	return nil
 }
 
+func (c CapturedSource) withUntrustedRoots(ctx context.Context) context.Context {
+	roots := make([]string, 0, 1+len(c.OriginRoots))
+	if c.Root != "" {
+		roots = append(roots, c.Root)
+	}
+	roots = appendSortedMapValues(roots, c.OriginRoots)
+	if len(roots) == 0 && c.BlobDir != "" {
+		roots = retainedVersionSrcRoots(filepath.Dir(filepath.Dir(c.BlobDir)))
+	}
+	return execguard.WithUntrustedRoots(ctx, roots...)
+}
+
 // MaterializeBuildTree creates a disposable copy from retained blobs. New
 // Git captures restore their sealed bundle into an independent repository;
 // older v2/v3 captures retain their historical shared-worktree behavior.
@@ -518,29 +521,37 @@ func (c CapturedSource) MaterializeBuildTree(path string) (func() error, error) 
 }
 
 func (c CapturedSource) MaterializeBuildTreeContext(ctx context.Context, path string) (func() error, error) {
+	_, cleanup, err := c.MaterializeBuildTreeGuardedContext(ctx, path)
+	return cleanup, err
+}
+
+// MaterializeBuildTreeGuardedContext is MaterializeBuildTreeContext returning
+// the context fortified with the original source root and retained origin roots.
+func (c CapturedSource) MaterializeBuildTreeGuardedContext(ctx context.Context, path string) (context.Context, func() error, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
+	ctx = c.withUntrustedRoots(ctx)
 	if c.Identity.SnapshotID == "" || (c.Identity.GitArchivePolicy == "" && c.Root == "") {
-		return nil, fmt.Errorf("materialize requires a captured source")
+		return ctx, nil, fmt.Errorf("materialize requires a captured source")
 	}
 	if _, err := os.Lstat(path); err == nil {
-		return nil, fmt.Errorf("build root already exists: %s", path)
+		return ctx, nil, fmt.Errorf("build root already exists: %s", path)
 	} else if !os.IsNotExist(err) {
-		return nil, err
+		return ctx, nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	cleanup := func() error { return os.RemoveAll(path) }
 	if c.Identity.SourceMode == "working-tree" || c.Identity.SourceMode == "committed" {
 		if c.Identity.GitArchivePolicy != "" {
 			if err := c.materializeGitHistoryContext(ctx, path); err != nil {
-				return cleanup, err
+				return ctx, cleanup, err
 			}
 		} else {
 			if head, err := captureHeadContext(ctx, c.Root); err != nil || head != c.Identity.SourceCommit {
-				return nil, fmt.Errorf("working-tree base commit changed before materialization: %v", err)
+				return ctx, nil, fmt.Errorf("working-tree base commit changed before materialization: %v", err)
 			}
 			// Add without a checkout, then check out from inside the new
 			// worktree: its configuration context (includeIf "gitdir:")
@@ -548,10 +559,11 @@ func (c CapturedSource) MaterializeBuildTreeContext(ctx context.Context, path st
 			// filter drivers to neutralize in the context that runs them.
 			add := setupGitCommandContext(ctx, c.Root, []string{"worktree", "add", "--no-checkout", "--detach", path, c.Identity.SourceCommit})
 			if out, err := add.CombinedOutput(); err != nil {
-				return nil, fmt.Errorf("create temporary Git worktree: %w: %s", err, out)
+				return ctx, nil, fmt.Errorf("create temporary Git worktree: %w: %s", err, out)
 			}
+			untrusted := execguard.UntrustedRoots(ctx)
 			cleanup = func() error {
-				res, err := setupGitRunner.RunGit(context.Background(), c.Root, []string{"worktree", "remove", "--force", path}, execguard.Options{})
+				res, err := setupGitRunner.RunGit(execguard.WithUntrustedRoots(context.Background(), untrusted...), c.Root, []string{"worktree", "remove", "--force", path}, execguard.Options{})
 				if err != nil {
 					out := append(append([]byte(nil), res.Stdout...), res.Stderr...)
 					return fmt.Errorf("remove temporary worktree: %w: %s", err, out)
@@ -560,34 +572,33 @@ func (c CapturedSource) MaterializeBuildTreeContext(ctx context.Context, path st
 			}
 			checkout := setupGitCopyCommandContext(ctx, c.Root, path, []string{"reset", "--hard", "--quiet"})
 			if out, err := checkout.CombinedOutput(); err != nil {
-				return cleanup, fmt.Errorf("check out temporary Git worktree: %w: %s", err, out)
+				return ctx, cleanup, fmt.Errorf("check out temporary Git worktree: %w: %s", err, out)
 			}
 		}
 		if c.Identity.SourceMode == "committed" {
 			// HEAD already pins both bytes and Git executable bits. The caller
 			// verifies every retained byte against this independent checkout.
 			if err := c.VerifyBlobsContext(ctx); err != nil {
-				return cleanup, err
+				return ctx, cleanup, err
 			}
-			return cleanup, nil
+			return ctx, cleanup, nil
 		}
 		entries, err := os.ReadDir(path)
 		if err != nil {
-			return cleanup, err
+			return ctx, cleanup, err
 		}
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
-				return cleanup, err
+				return ctx, cleanup, err
 			}
-			if entry.Name() == ".git" {
-				continue
-			}
-			if err := os.RemoveAll(filepath.Join(path, entry.Name())); err != nil {
-				return cleanup, err
+			if entry.Name() != ".git" {
+				if err := os.RemoveAll(filepath.Join(path, entry.Name())); err != nil {
+					return ctx, cleanup, err
+				}
 			}
 		}
 	} else if err := os.Mkdir(path, 0o700); err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	for _, f := range c.Files {
 		if f.OriginID != "repo" {
@@ -595,21 +606,17 @@ func (c CapturedSource) MaterializeBuildTreeContext(ctx context.Context, path st
 		}
 		buf, err := c.ReadBlobContext(ctx, f.SHA256)
 		if err != nil {
-			return cleanup, err
-		}
-		file := filepath.Join(path, filepath.FromSlash(f.Path))
-		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
-			return cleanup, err
+			return ctx, cleanup, err
 		}
 		mode := os.FileMode(0o600)
 		if c.Identity.FileModePolicy == fileModePolicyV1 && f.Executable {
 			mode = 0o700
 		}
-		if err := os.WriteFile(file, buf, mode); err != nil {
-			return cleanup, err
+		if err := writeMaterializedFile(filepath.Join(path, filepath.FromSlash(f.Path)), buf, mode); err != nil {
+			return ctx, cleanup, err
 		}
 	}
-	return cleanup, nil
+	return ctx, cleanup, nil
 }
 
 func capturePathsContext(ctx context.Context, root string, maxFiles int) ([]string, error) {
@@ -693,11 +700,7 @@ func prepareCaptureOrigins(inputs []CaptureOrigin, out string) ([]CaptureOrigin,
 			return nil, fmt.Errorf("invalid or duplicate external source origin %q", input.ID)
 		}
 		seen[input.ID] = true
-		root, err := filepath.Abs(input.Root)
-		if err != nil {
-			return nil, err
-		}
-		root, err = filepath.EvalSymlinks(root)
+		root, err := resolveRealPath(input.Root)
 		if err != nil {
 			return nil, err
 		}
@@ -920,8 +923,7 @@ func VerifyRetainedSourceContext(ctx context.Context, versionDir string, expecte
 		}
 		prevOrigin, prevPath = f.OriginID, f.Path
 		pathsByOrigin[f.OriginID] = append(pathsByOrigin[f.OriginID], f.Path)
-		entries = append(entries, sourceFile{OriginID: f.OriginID, Path: f.Path,
-			Kind: f.Kind, Size: f.Size, SHA256: f.SHA256, Executable: f.Executable})
+		entries = append(entries, sourceFile{OriginID: f.OriginID, Path: f.Path, Kind: f.Kind, Size: f.Size, SHA256: f.SHA256, Executable: f.Executable})
 	}
 	for _, paths := range pathsByOrigin {
 		if err := validateCapturedPaths(paths); err != nil {
@@ -1033,6 +1035,14 @@ func SensitiveCapturePath(rel string) bool {
 }
 
 func sensitiveCapturePath(rel string) bool { return SensitiveCapturePath(rel) }
+
+func resolveRealPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
 
 func resolvedCapturePath(path string) (string, error) {
 	var suffix []string

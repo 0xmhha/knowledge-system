@@ -3,6 +3,8 @@ package storetest
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
@@ -202,5 +204,58 @@ func assertChunkActive(t *testing.T, v spi.VectorStore, chunkID string) {
 	rows, err := v.GetVectorChunksByIDs([]string{chunkID})
 	if err != nil || len(rows) != 1 || rows[0].SupersededBy != "" || rows[0].ValidUntil != nil || rows[0].DriftStatus != "fresh" {
 		t.Fatalf("chunk %q not active: (%+v, %v)", chunkID, rows, err)
+	}
+}
+
+// RunConcurrentAuditChainContract verifies that concurrent StageDecision
+// writers serialize audit log appends cleanly without forking the hash chain.
+func RunConcurrentAuditChainContract(t *testing.T, newStore func(t *testing.T) StoreBundle) {
+	t.Helper()
+	b := openBundle(t, newStore)
+	gov := b.Governance
+	ctx := context.Background()
+
+	const workers = 12
+	const opsPerWorker = 3
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*opsPerWorker)
+	start := make(chan struct{})
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			<-start
+			for j := 0; j < opsPerWorker; j++ {
+				id := fmt.Sprintf("dec-conc-%02d-%02d", worker, j)
+				err := gov.StageDecision(ctx, spi.GovernanceProposal{
+					DecisionID:    id,
+					Title:         "Concurrent decision " + id,
+					BodyText:      "Body " + id,
+					Proposer:      fmt.Sprintf("worker-%d", worker),
+					ContentSHA256: "sha-" + id,
+					CreatedAt:     1700001000 + int64(worker*10+j),
+				}, spi.GovernanceAuditNote{Action: "staged", Reason: "concurrent"}, nil)
+				if err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent StageDecision error: %v", err)
+	}
+	if err := gov.VerifyAuditChain(); err != nil {
+		t.Fatalf("VerifyAuditChain after concurrent writes failed: %v", err)
+	}
+	entries, err := gov.ListAuditLog("", 1000)
+	if err != nil {
+		t.Fatalf("ListAuditLog: %v", err)
+	}
+	if len(entries) < workers*opsPerWorker {
+		t.Fatalf("expected at least %d audit entries, got %d", workers*opsPerWorker, len(entries))
 	}
 }

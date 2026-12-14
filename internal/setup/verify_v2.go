@@ -136,12 +136,7 @@ func ResolveV2EmbeddingIdentity(ctx context.Context, o Options) (json.RawMessage
 			Engine   string `json:"engine"`
 			Model    string `json:"model"`
 			Provider string `json:"provider"`
-		}{
-			Dim:      dim,
-			Engine:   "v2",
-			Model:    fmt.Sprintf("local-hash-%d", dim),
-			Provider: "hash",
-		})
+		}{Dim: dim, Engine: "v2", Model: fmt.Sprintf("local-hash-%d", dim), Provider: "hash"})
 		return raw, err
 	case "ollama":
 		model := strings.TrimSpace(o.ModelName)
@@ -158,13 +153,7 @@ func ResolveV2EmbeddingIdentity(ctx context.Context, o Options) (json.RawMessage
 			Model       string `json:"model"`
 			ModelDigest string `json:"model_digest"`
 			Provider    string `json:"provider"`
-		}{
-			Dim:         o.EmbedDim,
-			Engine:      "v2",
-			Model:       selectedName,
-			ModelDigest: selectedDigest,
-			Provider:    "ollama",
-		})
+		}{Dim: o.EmbedDim, Engine: "v2", Model: selectedName, ModelDigest: selectedDigest, Provider: "ollama"})
 		return raw, err
 	default:
 		return nil, fmt.Errorf("setup: unsupported v2 embedder %q", backend)
@@ -266,13 +255,8 @@ func VerifyAndWriteV2Manifest(ctx context.Context, o Options, emit func(Event)) 
 		if err != nil {
 			return V2Manifest{}, err
 		}
-		if o.DatasetID != "" || backend == "hash" {
-			embIdentity, err = ResolveV2EmbeddingIdentity(ctx, o)
-			if err != nil {
-				return V2Manifest{}, err
-			}
-		} else if backend == "ollama" {
-			// Best-effort digest capture for unpinned Ollama runs; fail loud if Ollama dropped.
+		// Best-effort digest capture for unpinned Ollama runs; fail loud if Ollama dropped.
+		if o.DatasetID != "" || backend == "hash" || backend == "ollama" {
 			embIdentity, err = ResolveV2EmbeddingIdentity(ctx, o)
 			if err != nil {
 				return V2Manifest{}, err
@@ -291,54 +275,35 @@ func VerifyAndWriteV2Manifest(ctx context.Context, o Options, emit func(Event)) 
 
 	embedModel := stats.EmbedModel
 	if embedModel == "" && withKnowledge {
+		embedModel = strings.TrimSpace(o.ModelName)
 		if backend == "hash" {
 			dim := o.EmbedDim
 			if dim <= 0 {
 				dim = DefaultV2HashDim
 			}
 			embedModel = fmt.Sprintf("local-hash-%d", dim)
-		} else if strings.TrimSpace(o.ModelName) != "" {
-			embedModel = strings.TrimSpace(o.ModelName)
-		} else {
+		} else if embedModel == "" {
 			embedModel = DefaultV2OllamaModel
 		}
 	}
 	embedDim := stats.EmbedDim
 	if embedDim == 0 && withKnowledge {
-		if o.EmbedDim > 0 {
-			embedDim = o.EmbedDim
-		} else if backend == "hash" {
+		embedDim = o.EmbedDim
+		if embedDim <= 0 && backend == "hash" {
 			embedDim = DefaultV2HashDim
 		}
 	}
 
 	m := V2Manifest{
-		SchemaVersion:       "2.0",
-		Engine:              "v2",
-		DBFile:              V2DBFilename,
-		DBSHA256:            dbSHA,
-		ProjectID:           o.ProjectID,
-		SnapshotID:          o.SnapshotID,
-		DatasetID:           o.DatasetID,
-		FileManifestDigest:  o.FileManifestDigest,
-		CapturePolicyDigest: o.CapturePolicyDigest,
-		SourceMode:          o.SourceMode,
-		SrcRoot:             srcRoot,
-		SrcCommit:           srcCommit,
-		ViewGen:             stats.ViewGen,
-		Files:               stats.Files,
-		Symbols:             stats.Symbols,
-		Edges:               stats.Edges,
-		VectorChunks:        stats.VectorChunks,
-		ChunkSymbolLinks:    stats.ChunkSymbolLinks,
-		ChangeRequests:      stats.ChangeRequests,
-		SafetyFindings:      stats.SafetyFindings,
-		WithKnowledge:       withKnowledge,
-		Embedder:            backend,
-		EmbedModel:          embedModel,
-		EmbedDim:            embedDim,
-		EmbeddingIdentity:   embIdentity,
-		BuiltAt:             time.Now().UTC().Format(time.RFC3339),
+		SchemaVersion: "2.0", Engine: "v2", DBFile: V2DBFilename, DBSHA256: dbSHA,
+		ProjectID: o.ProjectID, SnapshotID: o.SnapshotID, DatasetID: o.DatasetID,
+		FileManifestDigest: o.FileManifestDigest, CapturePolicyDigest: o.CapturePolicyDigest,
+		SourceMode: o.SourceMode, SrcRoot: srcRoot, SrcCommit: srcCommit, ViewGen: stats.ViewGen,
+		Files: stats.Files, Symbols: stats.Symbols, Edges: stats.Edges, VectorChunks: stats.VectorChunks,
+		ChunkSymbolLinks: stats.ChunkSymbolLinks, ChangeRequests: stats.ChangeRequests,
+		SafetyFindings: stats.SafetyFindings, WithKnowledge: withKnowledge, Embedder: backend,
+		EmbedModel: embedModel, EmbedDim: embedDim, EmbeddingIdentity: embIdentity,
+		BuiltAt: time.Now().UTC().Format(time.RFC3339),
 	}
 
 	manifestPath := filepath.Join(o.Out, V2ManifestFilename)
@@ -346,14 +311,10 @@ func VerifyAndWriteV2Manifest(ctx context.Context, o Options, emit func(Event)) 
 		return V2Manifest{}, fmt.Errorf("verify-v2: write %s: %w", V2ManifestFilename, err)
 	}
 	if emit != nil {
-		emit(Event{
-			Time: time.Now().UTC(),
-			Step: "verify-v2",
-			Type: "output",
+		emit(Event{Time: time.Now().UTC(), Step: "verify-v2", Type: "output",
 			Message: fmt.Sprintf("view_gen=%d files=%d symbols=%d edges=%d vector_chunks=%d links=%d crs=%d embed=%s(%s,%dd)",
 				m.ViewGen, m.Files, m.Symbols, m.Edges, m.VectorChunks, m.ChunkSymbolLinks,
-				m.ChangeRequests, m.Embedder, m.EmbedModel, m.EmbedDim),
-		})
+				m.ChangeRequests, m.Embedder, m.EmbedModel, m.EmbedDim)})
 	}
 	return m, nil
 }
@@ -398,26 +359,26 @@ func inspectV2SQLite(ctx context.Context, dbPath string) (v2SQLiteStats, error) 
 		}
 		return v2SQLiteStats{}, fmt.Errorf("query view_generations: %w", err)
 	}
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM file_blobs WHERE view_gen = ?`, s.ViewGen).Scan(&s.Files); err != nil {
-		return v2SQLiteStats{}, fmt.Errorf("count file_blobs: %w", err)
-	}
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM symbols WHERE view_gen = ?`, s.ViewGen).Scan(&s.Symbols); err != nil {
-		return v2SQLiteStats{}, fmt.Errorf("count symbols: %w", err)
-	}
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM edges WHERE view_gen = ?`, s.ViewGen).Scan(&s.Edges); err != nil {
-		return v2SQLiteStats{}, fmt.Errorf("count edges: %w", err)
-	}
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vector_chunks`).Scan(&s.VectorChunks); err != nil {
-		return v2SQLiteStats{}, fmt.Errorf("count vector_chunks: %w", err)
-	}
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunk_symbol_links`).Scan(&s.ChunkSymbolLinks); err != nil {
-		return v2SQLiteStats{}, fmt.Errorf("count chunk_symbol_links: %w", err)
-	}
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM change_requests`).Scan(&s.ChangeRequests); err != nil {
-		return v2SQLiteStats{}, fmt.Errorf("count change_requests: %w", err)
-	}
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM safety_findings WHERE view_gen = ?`, s.ViewGen).Scan(&s.SafetyFindings); err != nil {
-		return v2SQLiteStats{}, fmt.Errorf("count safety_findings: %w", err)
+	for _, c := range []struct {
+		query, name string
+		dst         *int
+		scoped      bool
+	}{
+		{`SELECT COUNT(*) FROM file_blobs WHERE view_gen = ?`, "file_blobs", &s.Files, true},
+		{`SELECT COUNT(*) FROM symbols WHERE view_gen = ?`, "symbols", &s.Symbols, true},
+		{`SELECT COUNT(*) FROM edges WHERE view_gen = ?`, "edges", &s.Edges, true},
+		{`SELECT COUNT(*) FROM vector_chunks`, "vector_chunks", &s.VectorChunks, false},
+		{`SELECT COUNT(*) FROM chunk_symbol_links`, "chunk_symbol_links", &s.ChunkSymbolLinks, false},
+		{`SELECT COUNT(*) FROM change_requests`, "change_requests", &s.ChangeRequests, false},
+		{`SELECT COUNT(*) FROM safety_findings WHERE view_gen = ?`, "safety_findings", &s.SafetyFindings, true},
+	} {
+		var args []any
+		if c.scoped {
+			args = []any{s.ViewGen}
+		}
+		if err := db.QueryRowContext(ctx, c.query, args...).Scan(c.dst); err != nil {
+			return v2SQLiteStats{}, fmt.Errorf("count %s: %w", c.name, err)
+		}
 	}
 	if s.VectorChunks > 0 {
 		var model string
@@ -461,11 +422,9 @@ func VerifyV2EngineInputs(versionDir string, captured CapturedSource) error {
 			files[f.Path] = f.SHA256
 		}
 	}
-	dbPath := filepath.Join(versionDir, V2DBFilename)
-	u := url.URL{Scheme: "file", Path: dbPath}
-	db, err := sql.Open("sqlite", u.String()+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
+	db, err := openV2ReadOnly(filepath.Join(versionDir, V2DBFilename))
 	if err != nil {
-		return fmt.Errorf("reconcile v2 inputs: open graph_v2.db: %w", err)
+		return fmt.Errorf("reconcile v2 inputs: %w", err)
 	}
 	defer func() { _ = db.Close() }()
 
@@ -645,13 +604,9 @@ func gateV2(ctx context.Context, dataset, version string, o GateOptions, emit fu
 		}
 	}
 	if emit != nil {
-		emit(Event{
-			Time: time.Now().UTC(),
-			Step: "reindex-gate",
-			Type: "output",
+		emit(Event{Time: time.Now().UTC(), Step: "reindex-gate", Type: "output",
 			Message: fmt.Sprintf("v2 gate passed: view_gen=%d files=%d symbols=%d edges=%d vector_chunks=%d links=%d",
-				stats.ViewGen, stats.Files, stats.Symbols, stats.Edges, stats.VectorChunks, stats.ChunkSymbolLinks),
-		})
+				stats.ViewGen, stats.Files, stats.Symbols, stats.Edges, stats.VectorChunks, stats.ChunkSymbolLinks)})
 	}
 	return nil
 }

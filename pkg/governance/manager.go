@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +59,7 @@ const (
 	sessionPrincipalBytes   = 6
 	decisionIDNonceBytes    = 4
 	maxSupersedesChunkIDLen = 256
+	maxBlockedScanLimit     = 10000
 )
 
 // ErrInvalidSupersedesTarget indicates supersedes_chunk_id is malformed,
@@ -97,8 +100,18 @@ func NewManager(gov spi.GovernanceStore, graph spi.GraphReader, vec spi.VectorSt
 	if opts.MaxTotalPending <= 0 {
 		opts.MaxTotalPending = MaxTotalPending
 	}
+	if opts.MaxBlockedPerPrincipal <= 0 {
+		opts.MaxBlockedPerPrincipal = MaxBlockedPerPrincipal
+	}
 	if opts.MinSoakSeconds < 0 {
 		opts.MinSoakSeconds = 0
+	}
+	if opts.MinSoakSeconds == 0 {
+		envSoak, err := MinSoakSecondsFromEnv()
+		if err != nil {
+			return nil, err
+		}
+		opts.MinSoakSeconds = envSoak
 	}
 	if opts.NowFn == nil {
 		opts.NowFn = func() int64 { return time.Now().UTC().Unix() }
@@ -322,11 +335,14 @@ func (m *Manager) Approve(ctx context.Context, decisionID, approver, reviewNote 
 		return nil, err
 	}
 	decisionID = strings.TrimSpace(decisionID)
-	approver = strings.TrimSpace(approver)
-	reviewNote = strings.TrimSpace(reviewNote)
-	if decisionID == "" || approver == "" {
+	if decisionID == "" {
 		return nil, fmt.Errorf("%w: decision_id and approver are required", ErrInvalidInput)
 	}
+	approver, err := ValidateActorIdentity(approver, "approver")
+	if err != nil {
+		return nil, err
+	}
+	reviewNote = strings.TrimSpace(reviewNote)
 
 	pd, err := m.loadDecision(decisionID)
 	if err != nil {
@@ -423,16 +439,19 @@ func (m *Manager) Approve(ctx context.Context, decisionID, approver, reviewNote 
 // Reject marks a pending decision as rejected and appends a hash-chained audit entry.
 func (m *Manager) Reject(decisionID, reviewer, reason string) error {
 	decisionID = strings.TrimSpace(decisionID)
-	reviewer = strings.TrimSpace(reviewer)
-	reason = strings.TrimSpace(reason)
-	if decisionID == "" || reviewer == "" {
+	if decisionID == "" {
 		return fmt.Errorf("%w: decision_id and reviewer are required", ErrInvalidInput)
 	}
+	cleanReviewer, err := ValidateActorIdentity(reviewer, "reviewer")
+	if err != nil {
+		return err
+	}
+	reason = strings.TrimSpace(reason)
 	now := m.opts.NowFn()
 
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	return m.gov.RejectPendingDecision(decisionID, reviewer, reason, now)
+	return m.gov.RejectPendingDecision(decisionID, cleanReviewer, reason, now)
 }
 
 // Revoke moves an approved decision to 'revoked' and appends a 'revoked' audit
@@ -440,11 +459,14 @@ func (m *Manager) Reject(decisionID, reviewer, reason string) error {
 // promoted chunk with its FTS row and links and restores the chunks it superseded.
 func (m *Manager) Revoke(decisionID, actor, reason string) error {
 	decisionID = strings.TrimSpace(decisionID)
-	actor = strings.TrimSpace(actor)
-	reason = strings.TrimSpace(reason)
-	if decisionID == "" || actor == "" {
+	if decisionID == "" {
 		return fmt.Errorf("%w: decision_id and actor are required", ErrInvalidInput)
 	}
+	cleanActor, err := ValidateActorIdentity(actor, "actor")
+	if err != nil {
+		return err
+	}
+	reason = strings.TrimSpace(reason)
 	demoteChunkID := ""
 	if m.vec != nil {
 		demoteChunkID = decisionChunkIDPrefix + decisionID
@@ -453,12 +475,24 @@ func (m *Manager) Revoke(decisionID, actor, reason string) error {
 
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	return m.gov.RevokeDecision(context.Background(), decisionID, actor, reason, now, demoteChunkID)
+	return m.gov.RevokeDecision(context.Background(), decisionID, cleanActor, reason, now, demoteChunkID)
 }
 
 // VerifyAuditChain verifies the cryptographic SHA-256 hash chain over decision_audit_log.
 func (m *Manager) VerifyAuditChain() error {
 	return m.gov.VerifyAuditChain()
+}
+
+// VerifyAuditChainWithKey verifies the decision_audit_log hash chain using key
+// for hmac-v2 entries while remaining backward-compatible with legacy/v1 rows.
+func (m *Manager) VerifyAuditChainWithKey(key []byte) error {
+	if kv, ok := m.gov.(interface{ VerifyAuditChainWithKey([]byte) error }); ok {
+		return kv.VerifyAuditChainWithKey(key)
+	}
+	if len(key) == 0 {
+		return m.gov.VerifyAuditChain()
+	}
+	return errors.New("governance: configured store does not support HMAC key audit verification")
 }
 
 // ListAuditLog returns immutable decision_audit_log entries (optionally filtered by decisionID).
@@ -705,7 +739,8 @@ func isProtectedGovernanceSupersedeTarget(chunkID, sourceKind string) bool {
 }
 
 // recordBlockedPoisoning stores a redacted 'rejected' row and its
-// 'blocked_poisoning' audit entry for a payload Gate 2 blocked.
+// 'blocked_poisoning' audit entry for a payload Gate 2 blocked, enforcing a
+// per-principal cap and hashing any secret/poisoning-matching metadata fields.
 func (m *Manager) recordBlockedPoisoning(
 	ctx context.Context,
 	symbolIDs []string,
@@ -716,14 +751,25 @@ func (m *Manager) recordBlockedPoisoning(
 	if err != nil {
 		return err
 	}
-	symJSON, err := json.Marshal(symbolIDs)
+	redactedSyms := m.redactBlockedSlice(symbolIDs)
+	symJSON, err := json.Marshal(redactedSyms)
 	if err != nil {
 		return fmt.Errorf("marshal symbol_ids: %w", err)
 	}
+	safeSourcePath := m.redactBlockedValue(sourcePath)
+	safeCommitSHA := m.redactBlockedValue(commitSHA)
 	reviewedAt := now
 
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
+
+	blockedCount, err := m.countBlockedForPrincipalLocked(principal)
+	if err != nil {
+		return err
+	}
+	if blockedCount >= m.opts.MaxBlockedPerPrincipal {
+		return nil
+	}
 
 	// The block record is evidence of an attack: write it even if the caller
 	// has already given up on the request.
@@ -734,8 +780,8 @@ func (m *Manager) recordBlockedPoisoning(
 		RationaleSlot:        blockedRationaleSlot,
 		SymbolIDsJSON:        string(symJSON),
 		SupersedesChunkID:    supersedesID,
-		SourcePath:           sourcePath,
-		CommitSHA:            commitSHA,
+		SourcePath:           safeSourcePath,
+		CommitSHA:            safeCommitSHA,
 		Proposer:             principal,
 		Status:               statusRejected,
 		ConflictWarningsJSON: emptyJSONArray,
@@ -745,6 +791,97 @@ func (m *Manager) recordBlockedPoisoning(
 		Reviewer:             blockedReviewer,
 		ReviewNote:           blockedReviewNotePrefix + rule,
 	}, spi.GovernanceAuditNote{Action: auditActionBlockedPoisoning, Reason: auditReasonBlockedPrefix + rule}, nil)
+}
+
+func (m *Manager) countBlockedForPrincipalLocked(principal string) (int, error) {
+	rows, err := m.gov.ListPendingDecisions(statusRejected, maxBlockedScanLimit)
+	if err != nil {
+		return 0, fmt.Errorf("count blocked poisoning rows: %w", err)
+	}
+	count := 0
+	for _, row := range rows {
+		if row.Proposer == principal && row.Reviewer == blockedReviewer {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (m *Manager) redactBlockedValue(val string) string {
+	if val == "" {
+		return ""
+	}
+	res := m.san.Scan(val)
+	if res.Blocked || res.HasControlSpoofing {
+		sum := sha256.Sum256([]byte(val))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return val
+}
+
+func (m *Manager) redactBlockedSlice(vals []string) []string {
+	if len(vals) == 0 {
+		return nil
+	}
+	out := make([]string, len(vals))
+	for i, v := range vals {
+		out[i] = m.redactBlockedValue(v)
+	}
+	return out
+}
+
+// MinSoakSecondsFromEnv parses CKS_GOVERNANCE_MIN_SOAK_SECONDS when set,
+// returning 0 when unset/blank and an error for invalid or negative values.
+func MinSoakSecondsFromEnv() (int64, error) {
+	raw, ok := os.LookupEnv(MinSoakSecondsEnvVar)
+	if !ok {
+		return 0, nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	val, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("%w: invalid %s=%q (must be a non-negative integer)", ErrInvalidInput, MinSoakSecondsEnvVar, raw)
+	}
+	return val, nil
+}
+
+// ValidateActorIdentity validates an authoritative human reviewer, approver, or
+// revoke actor identity, rejecting blank/whitespace-only values, control or
+// spoofing characters, overlong strings, and reserved internal/session prefixes.
+func ValidateActorIdentity(actor, field string) (string, error) {
+	if field == "" {
+		field = "actor"
+	}
+	trimmed := strings.TrimSpace(actor)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: %s is required and must not be blank", ErrInvalidInput, field)
+	}
+	if len(trimmed) > MaxActorIdentityLen {
+		return "", fmt.Errorf("%w: %s exceeds maximum length (%d > %d)", ErrInvalidInput, field, len(trimmed), MaxActorIdentityLen)
+	}
+	for _, r := range actor {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("%w: %s must not contain control characters", ErrInvalidInput, field)
+		}
+	}
+	if norm, spoofing := sanitizer.Normalize(trimmed); spoofing || strings.TrimSpace(norm) == "" {
+		return "", fmt.Errorf("%w: %s contains disallowed invisible or spoofing characters", ErrInvalidInput, field)
+	}
+	low := strings.ToLower(trimmed)
+	for _, reserved := range []string{"anti_poisoning_gate", "untrusted_extension", "drift-detector", "rpcplugin"} {
+		if low == reserved {
+			return "", fmt.Errorf("%w: %s %q is a reserved internal principal", ErrInvalidInput, field, trimmed)
+		}
+	}
+	for _, prefix := range []string{"ext:", "mcp-session-", "session-"} {
+		if strings.HasPrefix(low, prefix) {
+			return "", fmt.Errorf("%w: %s %q uses reserved principal prefix %q", ErrInvalidInput, field, trimmed, prefix)
+		}
+	}
+	return trimmed, nil
 }
 
 // appendAudit writes one standalone audit entry, even if ctx is already done.

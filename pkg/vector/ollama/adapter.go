@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
 )
 
 // DefaultEndpoint is the default Ollama API base URL.
@@ -52,6 +54,7 @@ const (
 // Adapter implements Embedder and QueryEmbedder via Ollama's /api/embed API.
 type Adapter struct {
 	endpoint       string
+	allowRemote    bool
 	modelName      string
 	modelDigest    string
 	dim            int
@@ -79,6 +82,9 @@ type Options struct {
 	ObserveHTTP HTTPObserver
 	// Endpoint is the Ollama API base URL (default: http://localhost:11434).
 	Endpoint string
+	// AllowRemote permits non-loopback Endpoint URLs (also enabled when
+	// CKV_ALLOW_REMOTE_ENDPOINT=1).
+	AllowRemote bool
 	// ModelName is the Ollama model tag (e.g. "qwen3-embedding:0.6b").
 	ModelName string
 	// Timeout bounds per-request HTTP calls (default: DefaultTimeout).
@@ -94,15 +100,24 @@ type Options struct {
 	ChunkBudgetBytes int
 }
 
+// ValidateEndpointURL validates that rawURL uses http or https and targets a
+// loopback host unless allowRemote is true or CKV_ALLOW_REMOTE_ENDPOINT=1.
+func ValidateEndpointURL(rawURL string, allowRemote bool) error {
+	return httpguard.ValidateEndpointURL(rawURL, allowRemote)
+}
+
 // Open pins an exact model tag and SHA-256 digest via /api/tags, then probes
 // /api/embed to discover the native dimension and validate MRL TargetDim.
 func Open(opts Options) (*Adapter, error) {
-	endpoint := opts.Endpoint
+	endpoint := strings.TrimSpace(opts.Endpoint)
 	if endpoint == "" {
-		endpoint = os.Getenv("CKV_OLLAMA_ENDPOINT")
+		endpoint = strings.TrimSpace(os.Getenv("CKV_OLLAMA_ENDPOINT"))
 	}
 	if endpoint == "" {
 		endpoint = DefaultEndpoint
+	}
+	if err := ValidateEndpointURL(endpoint, opts.AllowRemote); err != nil {
+		return nil, fmt.Errorf("ollama: invalid endpoint: %w", err)
 	}
 	if opts.ModelName == "" {
 		return nil, fmt.Errorf("ollama: model name is required (--model-name)")
@@ -144,14 +159,23 @@ func Open(opts Options) (*Adapter, error) {
 	}
 	a := &Adapter{
 		endpoint:       strings.TrimRight(endpoint, "/"),
+		allowRemote:    opts.AllowRemote,
 		modelName:      opts.ModelName,
 		queryInstruct:  queryInstruct,
 		maxInput:       resolveMaxInput(opts.ModelName),
 		chunkBudget:    chunkBudget,
 		runtimeOptions: resolveRuntimeOptions(opts.ModelName),
-		client:         &http.Client{Timeout: timeout},
-		verifyTTL:      opts.VerifyTTL,
-		now:            time.Now,
+		client: &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("ollama: stopped after 10 redirects")
+				}
+				return ValidateEndpointURL(req.URL.String(), opts.AllowRemote)
+			},
+		},
+		verifyTTL: opts.VerifyTTL,
+		now:       time.Now,
 	}
 	if opts.ObserveHTTP != nil {
 		a.client.Transport = &observedTransport{base: http.DefaultTransport, observe: opts.ObserveHTTP}
@@ -338,6 +362,9 @@ func (a *Adapter) Embed(ctx context.Context, batch []string) ([][]float32, error
 	if len(batch) == 0 {
 		return nil, nil
 	}
+	if err := ValidateEndpointURL(a.endpoint, a.allowRemote); err != nil {
+		return nil, fmt.Errorf("ollama: invalid endpoint: %w", err)
+	}
 	if a.modelDigest != "" {
 		if err := a.verifyIdentityForEmbed(ctx); err != nil {
 			return nil, err
@@ -489,6 +516,9 @@ type embedResponse struct {
 var digestPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 func (a *Adapter) resolveModel(ctx context.Context) (string, string, error) {
+	if err := ValidateEndpointURL(a.endpoint, a.allowRemote); err != nil {
+		return "", "", fmt.Errorf("invalid endpoint: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.endpoint+"/api/tags", nil)
 	if err != nil {
 		return "", "", err

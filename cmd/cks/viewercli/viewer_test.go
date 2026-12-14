@@ -97,7 +97,7 @@ func TestViewerCLI_FlagValidation(t *testing.T) {
 		t.Fatal("expected error when conflicting --db and --graph are both set")
 	}
 
-	for _, name := range []string{"db", "graph", "api-url", "port", "open", "static-dir", "allow-remote-api"} {
+	for _, name := range []string{"db", "graph", "api-url", "port", "open", "static-dir", "allow-remote-api", "auth-token-file"} {
 		if NewCmd().Flags().Lookup(name) == nil {
 			t.Fatalf("expected flag --%s on viewer command", name)
 		}

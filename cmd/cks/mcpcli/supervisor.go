@@ -1,12 +1,15 @@
 package mcpcli
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,9 +65,52 @@ type reloadOptions struct {
 	Interval time.Duration
 }
 
-func (s *supervisor) pidfile(name string) string  { return filepath.Join(s.RunDir, name+".pid") }
-func (s *supervisor) logfile(name string) string  { return filepath.Join(s.RunDir, name+".log") }
-func (s *supervisor) addrfile(name string) string { return filepath.Join(s.RunDir, name+".addr") }
+func validateInstanceName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("daemon: invalid instance name %q", name)
+	}
+	return nil
+}
+
+func (s *supervisor) resolveRunDir() (string, error) {
+	raw := strings.TrimSpace(s.RunDir)
+	if raw == "" {
+		return "", errors.New("daemon: run-dir is required")
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("daemon: resolve run-dir %q: %w", raw, err)
+	}
+	return abs, nil
+}
+
+func (s *supervisor) ensureRunDir() (string, error) {
+	abs, err := s.resolveRunDir()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return "", fmt.Errorf("daemon: prepare run dir: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(abs, 0o700); err != nil {
+			return "", fmt.Errorf("daemon: chmod run dir: %w", err)
+		}
+	}
+	return abs, nil
+}
+
+func (s *supervisor) runPath(name, ext string) string {
+	dir := s.RunDir
+	if abs, err := s.resolveRunDir(); err == nil {
+		dir = abs
+	}
+	return filepath.Join(dir, name+ext)
+}
+
+func (s *supervisor) pidfile(name string) string  { return s.runPath(name, ".pid") }
+func (s *supervisor) logfile(name string) string  { return s.runPath(name, ".log") }
+func (s *supervisor) addrfile(name string) string { return s.runPath(name, ".addr") }
 
 func (s *supervisor) readAddr(name string) string {
 	b, err := os.ReadFile(s.addrfile(name))
@@ -85,13 +131,62 @@ func (s *supervisor) argv(name, config, addr string) []string {
 	return a
 }
 
-func (s *supervisor) readPID(name string) int {
+type pidRecord struct {
+	PID    int
+	Binary string
+	Name   string
+}
+
+func formatPIDRecord(pid int, binary, name string) string {
+	var b strings.Builder
+	b.WriteString(strconv.Itoa(pid))
+	b.WriteByte('\n')
+	if bin := strings.TrimSpace(binary); bin != "" {
+		b.WriteString("binary=")
+		b.WriteString(bin)
+		b.WriteByte('\n')
+	}
+	if inst := strings.TrimSpace(name); inst != "" {
+		b.WriteString("name=")
+		b.WriteString(inst)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func parsePIDRecord(raw string) pidRecord {
+	var rec pidRecord
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	if len(lines) == 0 {
+		return rec
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil || pid <= 0 {
+		return rec
+	}
+	rec.PID = pid
+	for _, line := range lines[1:] {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "binary="):
+			rec.Binary = strings.TrimSpace(strings.TrimPrefix(line, "binary="))
+		case strings.HasPrefix(line, "name="):
+			rec.Name = strings.TrimSpace(strings.TrimPrefix(line, "name="))
+		}
+	}
+	return rec
+}
+
+func (s *supervisor) readPIDRecord(name string) pidRecord {
 	b, err := os.ReadFile(s.pidfile(name))
 	if err != nil {
-		return 0
+		return pidRecord{}
 	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return pid
+	return parsePIDRecord(string(b))
+}
+
+func (s *supervisor) readPID(name string) int {
+	return s.readPIDRecord(name).PID
 }
 
 func processAlive(pid int) bool {
@@ -106,16 +201,92 @@ func (s *supervisor) running(name string) (int, bool) {
 	return pid, processAlive(pid)
 }
 
+func processCommandLine(pid int) (string, error) {
+	if pid <= 0 {
+		return "", errors.New("invalid pid")
+	}
+	if runtime.GOOS == "linux" {
+		if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil && len(raw) > 0 {
+			cmd := strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))
+			if cmd != "" {
+				return cmd, nil
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	if err != nil {
+		return "", fmt.Errorf("ps pid %d: %w", pid, err)
+	}
+	cmd := strings.TrimSpace(string(out))
+	if cmd == "" {
+		return "", fmt.Errorf("empty command line for pid %d", pid)
+	}
+	return cmd, nil
+}
+
+func matchesExpectedBinary(cmdline, recordBinary, supervisorBinary string) bool {
+	cmdline = strings.TrimSpace(cmdline)
+	if cmdline == "" {
+		return false
+	}
+	for _, candidate := range []string{supervisorBinary, recordBinary} {
+		cand := strings.TrimSpace(candidate)
+		if cand == "" || !isAllowedBinaryName(filepath.Base(cand), supervisorBinary) {
+			continue
+		}
+		if cmdline == cand || strings.HasPrefix(cmdline, cand+" ") || strings.HasPrefix(cmdline, cand+"\t") {
+			return true
+		}
+	}
+	fields := strings.Fields(cmdline)
+	if len(fields) == 0 {
+		return false
+	}
+	base := strings.TrimPrefix(filepath.Base(fields[0]), "-")
+	return isAllowedBinaryName(base, supervisorBinary)
+}
+
+func isAllowedBinaryName(base, supervisorBinary string) bool {
+	switch base {
+	case "cks", "cks-mcp", "system-mcp":
+		return true
+	}
+	if sup := strings.TrimSpace(supervisorBinary); sup != "" {
+		return base == filepath.Base(sup)
+	}
+	return false
+}
+
+func (s *supervisor) verifyProcessIdentity(pid int, rec pidRecord) error {
+	cmdline, err := processCommandLine(pid)
+	if err != nil {
+		return fmt.Errorf("daemon: refusing to signal pid %d: cannot verify process identity: %w", pid, err)
+	}
+	if !matchesExpectedBinary(cmdline, rec.Binary, s.Binary) {
+		return fmt.Errorf("daemon: refusing to signal pid %d: process %q is not a managed cks binary", pid, cmdline)
+	}
+	return nil
+}
+
 func (s *supervisor) Start(name, config, addr string) (supervisedInstance, error) {
-	if pid, up := s.running(name); up {
-		return supervisedInstance{Name: name, PID: pid, Running: true, Addr: s.readAddr(name)}, nil
+	if err := validateInstanceName(name); err != nil {
+		return supervisedInstance{}, err
 	}
-	if err := os.MkdirAll(s.RunDir, 0o755); err != nil {
-		return supervisedInstance{}, fmt.Errorf("daemon: prepare run dir: %w", err)
+	rec := s.readPIDRecord(name)
+	if rec.PID > 0 && processAlive(rec.PID) && s.verifyProcessIdentity(rec.PID, rec) == nil {
+		return supervisedInstance{Name: name, PID: rec.PID, Running: true, Addr: s.readAddr(name)}, nil
 	}
-	logf, err := os.OpenFile(s.logfile(name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if _, err := s.ensureRunDir(); err != nil {
+		return supervisedInstance{}, err
+	}
+	logf, err := os.OpenFile(s.logfile(name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return supervisedInstance{}, fmt.Errorf("daemon: open log: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		_ = logf.Chmod(0o600)
 	}
 	defer func() { _ = logf.Close() }()
 
@@ -129,11 +300,11 @@ func (s *supervisor) Start(name, config, addr string) (supervisedInstance, error
 		return supervisedInstance{}, fmt.Errorf("daemon: start %s: %w", name, err)
 	}
 	pid := cmd.Process.Pid
-	if err := os.WriteFile(s.pidfile(name), []byte(strconv.Itoa(pid)), 0o644); err != nil {
+	if err := writePrivateFile(s.pidfile(name), []byte(formatPIDRecord(pid, s.Binary, name))); err != nil {
 		return supervisedInstance{}, fmt.Errorf("daemon: write pidfile: %w", err)
 	}
 	if addr != "" {
-		_ = os.WriteFile(s.addrfile(name), []byte(addr), 0o644)
+		_ = writePrivateFile(s.addrfile(name), []byte(addr))
 	}
 
 	grace := s.StartGrace
@@ -150,28 +321,55 @@ func (s *supervisor) Start(name, config, addr string) (supervisedInstance, error
 	return supervisedInstance{Name: name, PID: pid, Running: true, Addr: addr}, nil
 }
 
-func crashedDuringStartup(pid int) bool {
+func writePrivateFile(path string, data []byte) error {
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		return os.Chmod(path, 0o600)
+	}
+	return nil
+}
+
+func reapIfChild(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
 	var ws syscall.WaitStatus
 	wpid, err := syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
 	return err == nil && wpid == pid
 }
 
+func crashedDuringStartup(pid int) bool {
+	return reapIfChild(pid)
+}
+
 func (s *supervisor) Stop(name string) error {
-	pid, up := s.running(name)
-	if !up {
+	if err := validateInstanceName(name); err != nil {
+		return err
+	}
+	rec := s.readPIDRecord(name)
+	if rec.PID <= 0 || reapIfChild(rec.PID) || !processAlive(rec.PID) {
 		_ = os.Remove(s.pidfile(name))
 		_ = os.Remove(s.addrfile(name))
 		return nil
 	}
-	_ = syscall.Kill(pid, syscall.SIGTERM)
+	if err := s.verifyProcessIdentity(rec.PID, rec); err != nil {
+		return err
+	}
+	_ = syscall.Kill(rec.PID, syscall.SIGTERM)
 	for i := 0; i < 50; i++ {
-		if !processAlive(pid) {
+		if reapIfChild(rec.PID) || !processAlive(rec.PID) {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if processAlive(pid) {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+	if !reapIfChild(rec.PID) && processAlive(rec.PID) {
+		if err := s.verifyProcessIdentity(rec.PID, rec); err != nil {
+			return err
+		}
+		_ = syscall.Kill(rec.PID, syscall.SIGKILL)
+		_ = reapIfChild(rec.PID)
 	}
 	_ = os.Remove(s.pidfile(name))
 	_ = os.Remove(s.addrfile(name))
@@ -191,7 +389,11 @@ func (s *supervisor) Status(name string) supervisedInstance {
 }
 
 func (s *supervisor) List() ([]supervisedInstance, error) {
-	entries, err := filepath.Glob(filepath.Join(s.RunDir, "*.pid"))
+	dir, err := s.resolveRunDir()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := filepath.Glob(filepath.Join(dir, "*.pid"))
 	if err != nil {
 		return nil, err
 	}
@@ -317,10 +519,11 @@ func (s *supervisor) configFor(r *daemonRegistry, e daemonRegistryEntry, addr st
 		GraphBinary:  r.GraphBinary,
 		VectorBinary: r.VectorBinary,
 	})
-	if err := os.MkdirAll(s.RunDir, 0o755); err != nil {
+	runDir, err := s.ensureRunDir()
+	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(s.RunDir, e.Name+".yaml")
+	path := filepath.Join(runDir, e.Name+".yaml")
 	if err := saveConfig(path, cfg); err != nil {
 		return "", fmt.Errorf("instance %q: write config: %w", e.Name, err)
 	}

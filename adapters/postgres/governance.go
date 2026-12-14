@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,9 +40,9 @@ func (s *Store) ProposeDecision(proposal spi.GovernanceProposal) error {
 // against concurrent stagers, reads the pending-queue counts, and aborts with
 // admit's error unchanged.
 func (s *Store) StageDecision(ctx context.Context, proposal spi.GovernanceProposal, note spi.GovernanceAuditNote, admit spi.StageAdmission) error {
-	p, err := normalizeProposal(proposal)
+	p, err := spi.NormalizeProposal(proposal)
 	if err != nil {
-		return err
+		return fmt.Errorf("postgres.StageDecision: %w", err)
 	}
 	action := strings.TrimSpace(note.Action)
 	if action == "" {
@@ -91,38 +92,6 @@ func (s *Store) StageDecision(ctx context.Context, proposal spi.GovernancePropos
 		return fmt.Errorf("commit staged decision %q: %w", p.DecisionID, err)
 	}
 	return nil
-}
-
-func normalizeProposal(proposal spi.GovernanceProposal) (spi.GovernanceProposal, error) {
-	p := proposal
-	p.DecisionID = strings.TrimSpace(p.DecisionID)
-	if p.DecisionID == "" {
-		return p, errors.New("postgres.StageDecision: decision_id is required")
-	}
-	p.Title = strings.TrimSpace(p.Title)
-	p.BodyText = strings.TrimSpace(p.BodyText)
-	if p.Title == "" && p.BodyText == "" {
-		return p, errors.New("postgres.StageDecision: title or body_text is required")
-	}
-	if p.BodyText == "" {
-		p.BodyText = p.Title
-	}
-	p.Status = strings.ToLower(strings.TrimSpace(p.Status))
-	if p.Status == "" {
-		p.Status = decisionStatusPending
-	}
-	p.SymbolIDsJSON = strings.TrimSpace(p.SymbolIDsJSON)
-	if p.SymbolIDsJSON == "" {
-		p.SymbolIDsJSON = "[]"
-	}
-	p.ConflictWarningsJSON = strings.TrimSpace(p.ConflictWarningsJSON)
-	if p.ConflictWarningsJSON == "" {
-		p.ConflictWarningsJSON = "[]"
-	}
-	if p.CreatedAt <= 0 {
-		p.CreatedAt = time.Now().UTC().Unix()
-	}
-	return p, nil
 }
 
 // GetPendingDecision fetches a single pending_decisions record by decisionID.
@@ -523,41 +492,51 @@ func (s *Store) ListAuditLog(decisionID string, limit int) ([]spi.GovernanceAudi
 // VerifyAuditChain walks decision_audit_log in insertion order and verifies the
 // SHA-256 hash chain (prev_hash, payload_sha256, entry_hash).
 func (s *Store) VerifyAuditChain() error {
+	return s.VerifyAuditChainWithKey(nil)
+}
+
+// VerifyAuditChainWithKey verifies the audit log hash chain, validating hmac-v2
+// entries using key while preserving backward compatibility for legacy and v1 rows.
+func (s *Store) VerifyAuditChainWithKey(key []byte) error {
+	_, err := s.AuditChainStatus(key)
+	return err
+}
+
+// AuditChainStatus verifies decision_audit_log and returns entry count and head hash.
+func (s *Store) AuditChainStatus(key []byte) (spi.AuditChainVerification, error) {
 	rows, err := s.pool.Query(s.ctx,
 		`SELECT audit_id, decision_id, action, actor, reason, content_sha256, created_at, prev_hash, entry_hash, payload_sha256
 		 FROM decision_audit_log ORDER BY audit_id ASC`,
 	)
 	if err != nil {
-		return err
+		return spi.AuditChainVerification{}, err
 	}
 	defer rows.Close()
 
-	expectedPrev := spi.AuditGenesisHash
-	seenHashed := false
+	var entries []spi.GovernanceAuditEntry
 	for rows.Next() {
 		var e spi.GovernanceAuditEntry
 		if err := rows.Scan(&e.AuditID, &e.DecisionID, &e.Action, &e.Actor, &e.Reason, &e.ContentSHA256, &e.CreatedAt, &e.PrevHash, &e.EntryHash, &e.PayloadSHA256); err != nil {
-			return err
+			return spi.AuditChainVerification{}, err
 		}
-		if !seenHashed && e.EntryHash == "" && e.PrevHash == "" && e.PayloadSHA256 == "" {
-			continue
-		}
-		seenHashed = true
-		if e.PrevHash != expectedPrev {
-			return fmt.Errorf("governance: audit chain broken at audit_id %d: prev_hash %q != expected %q", e.AuditID, e.PrevHash, expectedPrev)
-		}
-		if e.PayloadSHA256 != spi.AuditPayloadSHA256(e.Reason, e.ContentSHA256) {
-			return fmt.Errorf("governance: audit payload tamper detected at audit_id %d", e.AuditID)
-		}
-		if e.EntryHash != spi.AuditEntryHash(e.PrevHash, e.DecisionID, e.Action, e.Actor, e.CreatedAt, e.PayloadSHA256) {
-			return fmt.Errorf("governance: audit entry tamper detected at audit_id %d", e.AuditID)
-		}
-		expectedPrev = e.EntryHash
+		entries = append(entries, e)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return spi.AuditChainVerification{}, err
+	}
+	return spi.VerifyAuditEntries(entries, key)
 }
 
 func insertHashedAuditLogTx(ctx context.Context, tx pgx.Tx, decisionID, action, actor, reason, contentSHA256 string, atUnix int64) error {
+	return insertHashedAuditLogTxWithKey(ctx, tx, nil, decisionID, action, actor, reason, contentSHA256, atUnix)
+}
+
+func insertHashedAuditLogTxWithKey(ctx context.Context, tx pgx.Tx, key []byte, decisionID, action, actor, reason, contentSHA256 string, atUnix int64) error {
+	// Serialize multi-writer audit appends across connections/processes so the
+	// latest entry_hash read below cannot fork under concurrent commits.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('cks_decision_audit_log'))`); err != nil {
+		return fmt.Errorf("acquire decision_audit_log advisory lock: %w", err)
+	}
 	var prevHash string
 	err := tx.QueryRow(ctx, `SELECT entry_hash FROM decision_audit_log ORDER BY audit_id DESC LIMIT 1`).Scan(&prevHash)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && prevHash == "") {
@@ -568,6 +547,9 @@ func insertHashedAuditLogTx(ctx context.Context, tx pgx.Tx, decisionID, action, 
 
 	payloadSHA := spi.AuditPayloadSHA256(reason, contentSHA256)
 	entryHash := spi.AuditEntryHash(prevHash, decisionID, action, actor, atUnix, payloadSHA)
+	if len(key) > 0 {
+		entryHash = spi.AuditEntryHMAC(key, prevHash, decisionID, action, actor, strconv.FormatInt(atUnix, 10), payloadSHA)
+	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO decision_audit_log (decision_id, action, actor, reason, content_sha256, created_at, prev_hash, entry_hash, payload_sha256)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,

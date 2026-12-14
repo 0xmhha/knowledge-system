@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
 	"github.com/0xmhha/knowledge-system/pkg/model"
@@ -210,6 +212,9 @@ func (s *Store) SearchSymbolFTS(viewGen int64, query string, layer model.Layer, 
 		limit = 50
 	}
 	ftsQuery := sanitizeFTSQuery(query)
+	if ftsQuery == "" {
+		return nil, nil
+	}
 	var b strings.Builder
 	args := []any{ftsQuery, viewGen}
 	b.WriteString(`SELECT ` + symbolSelectCols + `, -bm25(symbol_fts) AS raw_score
@@ -283,54 +288,59 @@ func normalizeSymbolHits(hits []SymbolSearchHit) {
 	}
 }
 
+const maxFTSSymbolTokens = 32
+
 func sanitizeFTSQuery(q string) string {
 	q = strings.TrimSpace(q)
-	if strings.Contains(q, "*") {
-		return q
-	}
-	if strings.HasPrefix(q, `"`) && strings.HasSuffix(q, `"`) && len(q) >= 2 {
-		return q
+	if q == "" {
+		return ""
 	}
 	fields := strings.FieldsFunc(q, func(r rune) bool {
-		switch r {
-		case ' ', '\t', '\n', '.', '"', '-', '/', ':', ',', ';',
-			'(', ')', '[', ']', '{', '}', '<', '>':
-			return true
-		}
-		return false
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
 	})
 	if len(fields) == 0 {
-		return q
+		return ""
 	}
-	if len(fields) == 1 {
-		tok := trimFTSToken(fields[0])
-		if len(tok) >= 2 {
-			return tok + "*"
-		}
-		return q
-	}
+	seen := make(map[string]struct{}, len(fields))
 	parts := make([]string, 0, len(fields))
 	for _, f := range fields {
 		tok := trimFTSToken(f)
-		if len(tok) < 2 {
+		if utf8.RuneCountInString(tok) < 2 || !hasFTSAlnum(tok) {
 			continue
 		}
 		lower := strings.ToLower(tok)
 		if lower == "and" || lower == "or" || lower == "not" || lower == "near" {
 			continue
 		}
-		parts = append(parts, tok+"*")
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		escaped := strings.ReplaceAll(tok, `"`, `""`)
+		parts = append(parts, `"`+escaped+`"*`)
+		if len(parts) >= maxFTSSymbolTokens {
+			break
+		}
 	}
 	if len(parts) == 0 {
-		return q
+		return ""
 	}
 	return strings.Join(parts, " OR ")
 }
 
 func trimFTSToken(t string) string {
 	return strings.TrimFunc(t, func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_'
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
 	})
+}
+
+func hasFTSAlnum(t string) bool {
+	for _, r := range t {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetEdgesBySrc fetches outgoing edges from srcPK using idx_edges_src_layer.

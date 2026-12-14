@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
+	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
 )
 
 // DefaultHTTPRerankerTimeout is the per-request timeout used by HTTPReranker
@@ -550,23 +551,31 @@ func isRationaleIntentQuery(query string) bool {
 	return false
 }
 
+// ValidateEndpointURL validates that rawURL uses http or https and targets a
+// loopback host unless allowRemote is true or CKV_ALLOW_REMOTE_ENDPOINT=1.
+func ValidateEndpointURL(rawURL string, allowRemote bool) error {
+	return httpguard.ValidateEndpointURL(rawURL, allowRemote)
+}
+
 // HTTPRerankerOptions configures HTTPReranker.
 type HTTPRerankerOptions struct {
-	Endpoint   string
-	Model      string
-	APIKey     string
-	Timeout    time.Duration
-	HTTPClient *http.Client
+	Endpoint    string
+	Model       string
+	APIKey      string
+	Timeout     time.Duration
+	HTTPClient  *http.Client
+	AllowRemote bool
 }
 
 // HTTPReranker implements Reranker over a standard POST /v1/rerank HTTP API
 // compatible with llama-server --reranking, vLLM, TEI, Cohere, and Jina servers.
 type HTTPReranker struct {
-	endpoint string
-	model    string
-	apiKey   string
-	timeout  time.Duration
-	client   *http.Client
+	endpoint    string
+	model       string
+	apiKey      string
+	timeout     time.Duration
+	client      *http.Client
+	allowRemote bool
 }
 
 var _ Reranker = (*HTTPReranker)(nil)
@@ -583,14 +592,23 @@ func NewHTTPReranker(opts HTTPRerankerOptions) *HTTPReranker {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("http reranker: stopped after 10 redirects")
+				}
+				return ValidateEndpointURL(req.URL.String(), opts.AllowRemote)
+			},
+		}
 	}
 	return &HTTPReranker{
-		endpoint: ep,
-		model:    strings.TrimSpace(opts.Model),
-		apiKey:   strings.TrimSpace(opts.APIKey),
-		timeout:  timeout,
-		client:   client,
+		endpoint:    ep,
+		model:       strings.TrimSpace(opts.Model),
+		apiKey:      strings.TrimSpace(opts.APIKey),
+		timeout:     timeout,
+		client:      client,
+		allowRemote: opts.AllowRemote,
 	}
 }
 
@@ -627,6 +645,9 @@ func (r *HTTPReranker) Rerank(ctx context.Context, query string, candidates []Re
 	}
 	if r.endpoint == "" {
 		return nil, errors.New("http reranker: empty endpoint")
+	}
+	if err := ValidateEndpointURL(r.endpoint, r.allowRemote); err != nil {
+		return nil, fmt.Errorf("http reranker: invalid endpoint: %w", err)
 	}
 	if ctx == nil {
 		ctx = context.Background()

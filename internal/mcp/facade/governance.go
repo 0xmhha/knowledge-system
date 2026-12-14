@@ -3,11 +3,12 @@ package facade
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	mcp "github.com/mark3labs/mcp-go/mcp"
@@ -16,7 +17,11 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
 )
 
-const defaultMaxSessionPending = 20
+const (
+	defaultMaxSessionPending = 20
+	maxTrackedSessions       = 4096
+	maxSessionPrefixRunes    = 24
+)
 
 // Opt-in governance and rationale capture MCP tool names.
 // These tools are registered ONLY when RegisterGovernanceTools is explicitly
@@ -74,18 +79,133 @@ func newMCPSessionPrincipal() string {
 	return "mcp-session-" + hex.EncodeToString(b[:])
 }
 
+type sessionQuota struct {
+	used     int64
+	lastSeen int64
+}
+
+type sessionQuotaTracker struct {
+	mu              sync.Mutex
+	serverPrincipal string
+	maxPerSession   int64
+	maxTracked      int
+	seq             int64
+	sessions        map[string]*sessionQuota
+}
+
+func newSessionQuotaTracker(serverPrincipal string, maxPerSession, maxTracked int) *sessionQuotaTracker {
+	if maxPerSession <= 0 {
+		maxPerSession = defaultMaxSessionPending
+	}
+	if maxTracked <= 0 {
+		maxTracked = maxTrackedSessions
+	}
+	return &sessionQuotaTracker{
+		serverPrincipal: serverPrincipal,
+		maxPerSession:   int64(maxPerSession),
+		maxTracked:      maxTracked,
+		sessions:        make(map[string]*sessionQuota),
+	}
+}
+
+func (t *sessionQuotaTracker) resolvePrincipal(ctx context.Context) string {
+	if sess := server.ClientSessionFromContext(ctx); sess != nil {
+		if sid := strings.TrimSpace(sess.SessionID()); sid != "" {
+			return deriveSessionPrincipal(sid)
+		}
+	}
+	return t.serverPrincipal
+}
+
+func deriveSessionPrincipal(sessionID string) string {
+	sum := sha256.Sum256([]byte(sessionID))
+	hashSuffix := hex.EncodeToString(sum[:6])
+	prefix := sanitizeSessionPrefix(sessionID, maxSessionPrefixRunes)
+	if prefix == "" {
+		return "mcp-session-" + hashSuffix
+	}
+	return "mcp-session-" + prefix + "-" + hashSuffix
+}
+
+func sanitizeSessionPrefix(raw string, maxRunes int) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+			if b.Len() >= maxRunes {
+				break
+			}
+		}
+	}
+	return strings.Trim(b.String(), "._-")
+}
+
+func (t *sessionQuotaTracker) acquire(principal string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.seq++
+	if q, ok := t.sessions[principal]; ok {
+		q.lastSeen = t.seq
+		if q.used >= t.maxPerSession {
+			return false
+		}
+		q.used++
+		return true
+	}
+	if len(t.sessions) >= t.maxTracked {
+		t.evictOneLocked()
+	}
+	t.sessions[principal] = &sessionQuota{used: 1, lastSeen: t.seq}
+	return true
+}
+
+func (t *sessionQuotaTracker) refund(principal string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if q, ok := t.sessions[principal]; ok && q.used > 0 {
+		q.used--
+	}
+}
+
+func (t *sessionQuotaTracker) evictOneLocked() {
+	var (
+		victim      string
+		victimSeq   int64
+		fallback    string
+		fallbackSeq int64
+	)
+	for k, q := range t.sessions {
+		if fallback == "" || q.lastSeen < fallbackSeq {
+			fallback = k
+			fallbackSeq = q.lastSeen
+		}
+		if k == t.serverPrincipal || q.used >= t.maxPerSession {
+			continue
+		}
+		if victim == "" || q.lastSeen < victimSeq {
+			victim = k
+			victimSeq = q.lastSeen
+		}
+	}
+	if victim != "" {
+		delete(t.sessions, victim)
+		return
+	}
+	if fallback != "" {
+		delete(t.sessions, fallback)
+	}
+}
+
 // BuildGovernanceTools constructs the 3 opt-in governance ServerTool entries.
 func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
-	var sessionStaged atomic.Int64
-	sessionPrincipal := newMCPSessionPrincipal()
-
+	quotas := newSessionQuotaTracker(newMCPSessionPrincipal(), defaultMaxSessionPending, maxTrackedSessions)
 	roOpts := []mcp.ToolOption{
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithIdempotentHintAnnotation(true),
 		mcp.WithOpenWorldHintAnnotation(false),
 	}
-
 	writeStageOpts := []mcp.ToolOption{
 		mcp.WithReadOnlyHintAnnotation(false),
 		mcp.WithDestructiveHintAnnotation(false),
@@ -124,170 +244,171 @@ func BuildGovernanceTools(gov *knowledge.GovernanceEngine) []server.ServerTool {
 		{
 			Tool: recordTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				if gov == nil {
-					return mcp.NewToolResultError(GovToolRecordDecision + ": governance engine is not initialized"), nil
-				}
-				ctx, cancel := withToolContext(ctx)
-				defer cancel()
-				if err := ctx.Err(); err != nil {
-					return toolErrorResult(GovToolRecordDecision, err), nil
-				}
-				title, errRes := validateTextArg(GovToolRecordDecision, "title", req.GetString("title", ""), false, maxQueryBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				bodyText, errRes := validateTextArg(GovToolRecordDecision, "body_text", req.GetString("body_text", ""), false, maxGovernanceBodyBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				rationaleSlot, errRes := validateTextArg(GovToolRecordDecision, "rationale_slot", req.GetString("rationale_slot", ""), false, maxShortArgBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				goal, errRes := validateTextArg(GovToolRecordDecision, "goal", req.GetString("goal", ""), false, maxGovernanceBodyBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				constraints, errRes := validateTextArg(GovToolRecordDecision, "constraints", req.GetString("constraints", ""), false, maxGovernanceBodyBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				altRejected, errRes := validateTextArg(GovToolRecordDecision, "alternatives_rejected", req.GetString("alternatives_rejected", ""), false, maxGovernanceBodyBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				rawSupersedes := req.GetString("supersedes_chunk_id", "")
-				if len(rawSupersedes) > maxShortArgBytes {
-					return mcp.NewToolResultError(fmt.Sprintf("%s: supersedes_chunk_id exceeds maximum length (%d > %d bytes)", GovToolRecordDecision, len(rawSupersedes), maxShortArgBytes)), nil
-				}
-				supersedes := rawSupersedes
-				sourcePath, errRes := validateTextArg(GovToolRecordDecision, "source_path", req.GetString("source_path", ""), false, maxQueryBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				commitSHA, errRes := validateTextArg(GovToolRecordDecision, "commit_sha", req.GetString("commit_sha", ""), false, maxShortArgBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				proposer, errRes := validateTextArg(GovToolRecordDecision, "proposer", req.GetString("proposer", ""), false, maxQueryBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				symbolIDs, errRes := validateStringSliceArg(GovToolRecordDecision, req, "symbol_ids")
-				if errRes != nil {
-					return errRes, nil
-				}
-
-				for {
-					cur := sessionStaged.Load()
-					if cur >= defaultMaxSessionPending {
-						return toolErrorResult(GovToolRecordDecision, errors.New("governance: session pending decision rate limit exceeded")), nil
-					}
-					if sessionStaged.CompareAndSwap(cur, cur+1) {
-						break
-					}
-				}
-				res, err := gov.StageDecision(ctx, knowledge.StageDecisionRequest{
-					Title:                title,
-					BodyText:             bodyText,
-					RationaleSlot:        rationaleSlot,
-					Goal:                 goal,
-					Constraints:          constraints,
-					AlternativesRejected: altRejected,
-					SymbolIDs:            symbolIDs,
-					SupersedesChunkID:    supersedes,
-					SourcePath:           sourcePath,
-					CommitSHA:            commitSHA,
-					Principal:            sessionPrincipal,
-					Proposer:             proposer,
-				})
-				if err != nil {
-					sessionStaged.Add(-1)
-					return toolErrorResult(GovToolRecordDecision, err), nil
-				}
-				warnings := res.ConflictWarnings
-				if warnings == nil {
-					warnings = []knowledge.ConflictWarning{}
-				}
-				return marshalJSONResult(recordDecisionResponse{
-					DecisionID:        res.DecisionID,
-					Status:            res.Status,
-					Principal:         res.Principal,
-					Quarantined:       true,
-					ActiveInRetrieval: false,
-					ContentSHA256:     res.ContentSHA256,
-					CreatedAt:         res.CreatedAt,
-					ConflictWarnings:  warnings,
-					Notice:            "Decision is quarantined in pending_decisions pending human approval via PR merge or `cks knowledge approve " + res.DecisionID + "`; it is NOT active in retrieval.",
-				})
+				return handleRecordDecisionTool(ctx, req, gov, quotas)
 			},
 		},
 		{
 			Tool: conflictTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				if gov == nil {
-					return mcp.NewToolResultError(GovToolCheckIntentConflict + ": governance engine is not initialized"), nil
-				}
-				ctx, cancel := withToolContext(ctx)
-				defer cancel()
-				if err := ctx.Err(); err != nil {
-					return toolErrorResult(GovToolCheckIntentConflict, err), nil
-				}
-				symbolIDs, errRes := validateStringSliceArg(GovToolCheckIntentConflict, req, "symbol_ids")
-				if errRes != nil {
-					return errRes, nil
-				}
-				if len(symbolIDs) == 0 {
-					return mcp.NewToolResultError(GovToolCheckIntentConflict + ": symbol_ids is required"), nil
-				}
-				proposed, errRes := validateTextArg(GovToolCheckIntentConflict, "proposed_summary", req.GetString("proposed_summary", ""), false, maxGovernanceBodyBytes)
-				if errRes != nil {
-					return errRes, nil
-				}
-				warnings, err := gov.CheckIntentConflict(ctx, symbolIDs, proposed)
-				if err != nil {
-					return toolErrorResult(GovToolCheckIntentConflict, err), nil
-				}
-				if warnings == nil {
-					warnings = []knowledge.ConflictWarning{}
-				}
-				return marshalJSONResult(checkIntentConflictResponse{
-					SymbolIDs:     symbolIDs,
-					ConflictCount: len(warnings),
-					Warnings:      warnings,
-				})
+				return handleCheckIntentConflictTool(ctx, req, gov)
 			},
 		},
 		{
 			Tool: rationaleTool,
 			Handler: func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				if gov == nil {
-					return mcp.NewToolResultError(GovToolPrepareCommitRationale + ": governance engine is not initialized"), nil
-				}
-				ctx, cancel := withToolContext(ctx)
-				defer cancel()
-				if err := ctx.Err(); err != nil {
-					return toolErrorResult(GovToolPrepareCommitRationale, err), nil
-				}
-				symbolIDs, errRes := validateStringSliceArg(GovToolPrepareCommitRationale, req, "symbol_ids")
-				if errRes != nil {
-					return errRes, nil
-				}
-				changedFiles, errRes := validateStringSliceArg(GovToolPrepareCommitRationale, req, "changed_files")
-				if errRes != nil {
-					return errRes, nil
-				}
-				if len(symbolIDs) == 0 && len(changedFiles) == 0 {
-					return mcp.NewToolResultError(GovToolPrepareCommitRationale + ": symbol_ids or changed_files is required"), nil
-				}
-				brief, err := gov.PrepareCommitRationale(ctx, symbolIDs, changedFiles)
-				if err != nil {
-					return toolErrorResult(GovToolPrepareCommitRationale, err), nil
-				}
-				return marshalJSONResult(brief)
+				return handlePrepareCommitRationaleTool(ctx, req, gov)
 			},
 		},
 	}
+}
+
+func handleRecordDecisionTool(ctx context.Context, req mcp.CallToolRequest, gov *knowledge.GovernanceEngine, quotas *sessionQuotaTracker) (*mcp.CallToolResult, error) {
+	if gov == nil {
+		return mcp.NewToolResultError(GovToolRecordDecision + ": governance engine is not initialized"), nil
+	}
+	ctx, cancel := withToolContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return toolErrorResult(GovToolRecordDecision, err), nil
+	}
+	stageReq, errRes := parseRecordDecisionRequest(req)
+	if errRes != nil {
+		return errRes, nil
+	}
+
+	principal := quotas.resolvePrincipal(ctx)
+	if !quotas.acquire(principal) {
+		return toolErrorResult(GovToolRecordDecision, errors.New("governance: session pending decision rate limit exceeded")), nil
+	}
+	stageReq.Principal = principal
+
+	res, err := gov.StageDecision(ctx, stageReq)
+	if err != nil {
+		// Gate 2 poisoning blocks intentionally consume quota so attackers cannot
+		// spam blocked payloads indefinitely; only refund non-poisoning errors.
+		if !errors.Is(err, knowledge.ErrPoisoningDetected) {
+			quotas.refund(principal)
+		}
+		return toolErrorResult(GovToolRecordDecision, err), nil
+	}
+	warnings := res.ConflictWarnings
+	if warnings == nil {
+		warnings = []knowledge.ConflictWarning{}
+	}
+	return marshalJSONResult(recordDecisionResponse{
+		DecisionID:        res.DecisionID,
+		Status:            res.Status,
+		Principal:         res.Principal,
+		Quarantined:       true,
+		ActiveInRetrieval: false,
+		ContentSHA256:     res.ContentSHA256,
+		CreatedAt:         res.CreatedAt,
+		ConflictWarnings:  warnings,
+		Notice:            "Decision is quarantined in pending_decisions pending human approval via PR merge or `cks knowledge approve " + res.DecisionID + "`; it is NOT active in retrieval.",
+	})
+}
+
+func parseRecordDecisionRequest(req mcp.CallToolRequest) (knowledge.StageDecisionRequest, *mcp.CallToolResult) {
+	var out knowledge.StageDecisionRequest
+	var errRes *mcp.CallToolResult
+
+	if out.Title, errRes = validateTextArg(GovToolRecordDecision, "title", req.GetString("title", ""), false, maxQueryBytes); errRes != nil {
+		return out, errRes
+	}
+	if out.BodyText, errRes = validateTextArg(GovToolRecordDecision, "body_text", req.GetString("body_text", ""), false, maxGovernanceBodyBytes); errRes != nil {
+		return out, errRes
+	}
+	if out.RationaleSlot, errRes = validateTextArg(GovToolRecordDecision, "rationale_slot", req.GetString("rationale_slot", ""), false, maxShortArgBytes); errRes != nil {
+		return out, errRes
+	}
+	if out.Goal, errRes = validateTextArg(GovToolRecordDecision, "goal", req.GetString("goal", ""), false, maxGovernanceBodyBytes); errRes != nil {
+		return out, errRes
+	}
+	if out.Constraints, errRes = validateTextArg(GovToolRecordDecision, "constraints", req.GetString("constraints", ""), false, maxGovernanceBodyBytes); errRes != nil {
+		return out, errRes
+	}
+	if out.AlternativesRejected, errRes = validateTextArg(GovToolRecordDecision, "alternatives_rejected", req.GetString("alternatives_rejected", ""), false, maxGovernanceBodyBytes); errRes != nil {
+		return out, errRes
+	}
+	rawSupersedes := req.GetString("supersedes_chunk_id", "")
+	if len(rawSupersedes) > maxShortArgBytes {
+		return out, mcp.NewToolResultError(fmt.Sprintf("%s: supersedes_chunk_id exceeds maximum length (%d > %d bytes)", GovToolRecordDecision, len(rawSupersedes), maxShortArgBytes))
+	}
+	out.SupersedesChunkID = rawSupersedes
+	if out.SourcePath, errRes = validateTextArg(GovToolRecordDecision, "source_path", req.GetString("source_path", ""), false, maxQueryBytes); errRes != nil {
+		return out, errRes
+	}
+	if out.CommitSHA, errRes = validateTextArg(GovToolRecordDecision, "commit_sha", req.GetString("commit_sha", ""), false, maxShortArgBytes); errRes != nil {
+		return out, errRes
+	}
+	if out.Proposer, errRes = validateTextArg(GovToolRecordDecision, "proposer", req.GetString("proposer", ""), false, maxQueryBytes); errRes != nil {
+		return out, errRes
+	}
+	if out.SymbolIDs, errRes = validateStringSliceArg(GovToolRecordDecision, req, "symbol_ids"); errRes != nil {
+		return out, errRes
+	}
+	return out, nil
+}
+
+func handleCheckIntentConflictTool(ctx context.Context, req mcp.CallToolRequest, gov *knowledge.GovernanceEngine) (*mcp.CallToolResult, error) {
+	if gov == nil {
+		return mcp.NewToolResultError(GovToolCheckIntentConflict + ": governance engine is not initialized"), nil
+	}
+	ctx, cancel := withToolContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return toolErrorResult(GovToolCheckIntentConflict, err), nil
+	}
+	symbolIDs, errRes := validateStringSliceArg(GovToolCheckIntentConflict, req, "symbol_ids")
+	if errRes != nil {
+		return errRes, nil
+	}
+	if len(symbolIDs) == 0 {
+		return mcp.NewToolResultError(GovToolCheckIntentConflict + ": symbol_ids is required"), nil
+	}
+	proposed, errRes := validateTextArg(GovToolCheckIntentConflict, "proposed_summary", req.GetString("proposed_summary", ""), false, maxGovernanceBodyBytes)
+	if errRes != nil {
+		return errRes, nil
+	}
+	warnings, err := gov.CheckIntentConflict(ctx, symbolIDs, proposed)
+	if err != nil {
+		return toolErrorResult(GovToolCheckIntentConflict, err), nil
+	}
+	if warnings == nil {
+		warnings = []knowledge.ConflictWarning{}
+	}
+	return marshalJSONResult(checkIntentConflictResponse{
+		SymbolIDs:     symbolIDs,
+		ConflictCount: len(warnings),
+		Warnings:      warnings,
+	})
+}
+
+func handlePrepareCommitRationaleTool(ctx context.Context, req mcp.CallToolRequest, gov *knowledge.GovernanceEngine) (*mcp.CallToolResult, error) {
+	if gov == nil {
+		return mcp.NewToolResultError(GovToolPrepareCommitRationale + ": governance engine is not initialized"), nil
+	}
+	ctx, cancel := withToolContext(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return toolErrorResult(GovToolPrepareCommitRationale, err), nil
+	}
+	symbolIDs, errRes := validateStringSliceArg(GovToolPrepareCommitRationale, req, "symbol_ids")
+	if errRes != nil {
+		return errRes, nil
+	}
+	changedFiles, errRes := validateStringSliceArg(GovToolPrepareCommitRationale, req, "changed_files")
+	if errRes != nil {
+		return errRes, nil
+	}
+	if len(symbolIDs) == 0 && len(changedFiles) == 0 {
+		return mcp.NewToolResultError(GovToolPrepareCommitRationale + ": symbol_ids or changed_files is required"), nil
+	}
+	brief, err := gov.PrepareCommitRationale(ctx, symbolIDs, changedFiles)
+	if err != nil {
+		return toolErrorResult(GovToolPrepareCommitRationale, err), nil
+	}
+	return marshalJSONResult(brief)
 }
 
 func validateStringSliceArg(toolName string, req mcp.CallToolRequest, key string) ([]string, *mcp.CallToolResult) {

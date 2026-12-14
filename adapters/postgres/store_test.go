@@ -97,7 +97,7 @@ func TestStore_ContractSuite_Postgres_TS04(t *testing.T) {
 		t.Skip("CKS_TEST_POSTGRES_DSN not set; skipping live PostgreSQL contract suite")
 	}
 
-	storetest.RunContractSuite(t, func(t *testing.T) storetest.StoreBundle {
+	newPGStore := func(t *testing.T) storetest.StoreBundle {
 		t.Helper()
 		ctx := context.Background()
 		st, err := postgres.Open(ctx, dsn)
@@ -119,5 +119,10 @@ func TestStore_ContractSuite_Postgres_TS04(t *testing.T) {
 			Ontology:   st.Ontology(),
 			Close:      st.Close,
 		}
+	}
+
+	storetest.RunContractSuite(t, newPGStore)
+	t.Run("ConcurrentAuditChain", func(t *testing.T) {
+		storetest.RunConcurrentAuditChainContract(t, newPGStore)
 	})
 }

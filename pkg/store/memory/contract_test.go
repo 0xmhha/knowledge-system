@@ -7,7 +7,7 @@ import (
 )
 
 func TestStore_ContractSuite_TS04(t *testing.T) {
-	storetest.RunContractSuite(t, func(t *testing.T) storetest.StoreBundle {
+	newMem := func(t *testing.T) storetest.StoreBundle {
 		t.Helper()
 		st := New()
 		return storetest.StoreBundle{
@@ -17,5 +17,9 @@ func TestStore_ContractSuite_TS04(t *testing.T) {
 			Ontology:   st.Ontology(),
 			Close:      st.Close,
 		}
+	}
+	storetest.RunContractSuite(t, newMem)
+	t.Run("ConcurrentAuditChain", func(t *testing.T) {
+		storetest.RunConcurrentAuditChainContract(t, newMem)
 	})
 }

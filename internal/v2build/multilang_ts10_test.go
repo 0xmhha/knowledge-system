@@ -27,16 +27,50 @@ import (
 )
 
 // TestHelperTS12MockLSPProcess acts as a lightweight real subprocess mock LSP
-// server when invoked with GO_WANT_TS12_LSP_HELPER=1 for TS-12 pool tests.
+// server (spawning a sleeping grandchild in the same PGID) for TS-12 pool tests.
 func TestHelperTS12MockLSPProcess(t *testing.T) {
-	if os.Getenv("GO_WANT_TS12_LSP_HELPER") != "1" {
+	var isHelper, isGrandchild bool
+	var pidDir string
+	for _, arg := range os.Args {
+		switch {
+		case arg == "--ts12-lsp-helper":
+			isHelper = true
+		case arg == "--ts12-grandchild-sleep":
+			isGrandchild = true
+		case strings.HasPrefix(arg, "--ts12-pid-dir="):
+			pidDir = strings.TrimPrefix(arg, "--ts12-pid-dir=")
+		case arg == "--version" && isHelper:
+			fmt.Println("ts12-mock-lsp 0.0.0")
+			os.Exit(0)
+		}
+	}
+	if isGrandchild {
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
+	}
+	if !isHelper {
 		return
 	}
 
-	if pidDir := os.Getenv("MOCK_TS12_PID_DIR"); pidDir != "" {
-		pid := os.Getpid()
-		pidFile := filepath.Join(pidDir, fmt.Sprintf("pid-%d.txt", pid))
-		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(pid)+"\n"), 0o644)
+	writePID := func(name string, pid int) {
+		if pidDir == "" || pid <= 0 {
+			return
+		}
+		tmp := filepath.Join(pidDir, name+".tmp")
+		dst := filepath.Join(pidDir, name)
+		if err := os.WriteFile(tmp, []byte(strconv.Itoa(pid)+"\n"), 0o644); err == nil {
+			_ = os.Rename(tmp, dst)
+		}
+	}
+
+	leaderPID := os.Getpid()
+	writePID(fmt.Sprintf("leader-%d.txt", leaderPID), leaderPID)
+
+	if selfExe, err := os.Executable(); err == nil {
+		grand := exec.Command(selfExe, "-test.run=^TestHelperTS12MockLSPProcess$", "--", "--ts12-grandchild-sleep")
+		if err := grand.Start(); err == nil && grand.Process != nil {
+			writePID(fmt.Sprintf("grandchild-%d-%d.txt", leaderPID, grand.Process.Pid), grand.Process.Pid)
+		}
 	}
 
 	br := bufio.NewReader(os.Stdin)
@@ -76,11 +110,14 @@ func TestHelperTS12MockLSPProcess(t *testing.T) {
 				"result":  []any{},
 			}
 		case "shutdown":
-			reply = map[string]any{
+			raw, _ := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
 				"result":  nil,
-			}
+			})
+			_, _ = os.Stdout.Write(lspbridge.EncodeFrame(raw))
+			// Exit immediately (<750ms) so TS-12 exercises unconditional PGID kill of the grandchild.
+			os.Exit(0)
 		case "exit":
 			os.Exit(0)
 		}
@@ -753,9 +790,16 @@ func TestTS12_SharedToolchainPoolBoundingAndZeroOrphans(t *testing.T) {
 	}
 
 	pidDir := t.TempDir()
+	binDir := t.TempDir()
 	root := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(pidDir); err == nil {
+		pidDir = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(binDir); err == nil {
+		binDir = resolved
 	}
 
 	filesByLang := map[string]spi.ScopedFile{
@@ -784,32 +828,49 @@ func TestTS12_SharedToolchainPoolBoundingAndZeroOrphans(t *testing.T) {
 		filesByLang[lang] = sf
 	}
 
+	var specs map[string]lspbridge.ServerSpec
+	if runtime.GOOS != "windows" {
+		for _, serverName := range []string{"tsgo", "pyright-langserver", "rust-analyzer", "clangd", "jdtls"} {
+			script := fmt.Sprintf("#!/bin/sh\nexec %s -test.run=^TestHelperTS12MockLSPProcess$ -- --ts12-lsp-helper --ts12-pid-dir=%s \"$@\"\n",
+				shellQuote(exe), shellQuote(pidDir))
+			if err := os.WriteFile(filepath.Join(binDir, serverName), []byte(script), 0o755); err != nil {
+				t.Fatalf("write staged server %s: %v", serverName, err)
+			}
+		}
+		sep := string(os.PathListSeparator)
+		t.Setenv("PATH", binDir+sep+"/usr/bin"+sep+"/bin")
+	} else {
+		stagedExe := filepath.Join(binDir, "ts12-mock-lsp.exe")
+		rawExe, err := os.ReadFile(exe)
+		if err != nil {
+			t.Fatalf("read executable %s: %v", exe, err)
+		}
+		if err := os.WriteFile(stagedExe, rawExe, 0o755); err != nil {
+			t.Fatalf("stage executable %s: %v", stagedExe, err)
+		}
+		specs = make(map[string]lspbridge.ServerSpec, len(filesByLang))
+		for lang := range filesByLang {
+			specs[lang] = lspbridge.ServerSpec{
+				Language: lang,
+				Candidates: []lspbridge.BinaryCommand{{
+					Binary: stagedExe,
+					Args:   []string{"-test.run=^TestHelperTS12MockLSPProcess$", "--", "--ts12-lsp-helper", "--ts12-pid-dir=" + pidDir},
+				}},
+			}
+		}
+	}
+
+	// Exercise the real production hardened Router (ModeOn -> startHardenedSession)
+	// with no custom ClientFactory override.
 	pool := toolchain.NewPool(toolchain.Options{
 		MaxSessions: 3,
 		IdleTTL:     5 * time.Minute,
-		ClientFactory: func(ctx context.Context, _ string, workRoot string, _ lspbridge.BinaryCommand) (*lspbridge.Client, error) {
-			env := []string{
-				"GO_WANT_TS12_LSP_HELPER=1",
-				"MOCK_TS12_PID_DIR=" + pidDir,
-			}
-			c, err := lspbridge.StartProcessClient(
-				ctx,
-				exe,
-				[]string{"-test.run=^TestHelperTS12MockLSPProcess$"},
-				workRoot,
-				env,
-			)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := c.Initialize(ctx, lspbridge.PathToURI(workRoot)); err != nil {
-				_ = c.Close()
-				return nil, err
-			}
-			return c, nil
-		},
+		Specs:       specs,
 	})
 	defer func() { _ = pool.Close() }()
+	if pool.Router().Mode() != lspbridge.ModeOn {
+		t.Fatalf("pool.Router().Mode() = %v, want ModeOn", pool.Router().Mode())
+	}
 
 	reg, err := v2build.NewRegistry(root, v2build.RegistryOptions{LSP: lspbridge.ModeOn, Pool: pool})
 	if err != nil {
@@ -871,13 +932,28 @@ func TestTS12_SharedToolchainPoolBoundingAndZeroOrphans(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir(pidDir): %v", err)
 	}
-	if len(entries) < 6 {
-		t.Fatalf("expected >= 6 spawned mock LSP processes across languages, got %d", len(entries))
+	var leaderCount, grandchildCount int
+	for _, ent := range entries {
+		switch {
+		case strings.HasPrefix(ent.Name(), "leader-") && strings.HasSuffix(ent.Name(), ".txt"):
+			leaderCount++
+		case strings.HasPrefix(ent.Name(), "grandchild-") && strings.HasSuffix(ent.Name(), ".txt"):
+			grandchildCount++
+		}
+	}
+	if leaderCount < 6 {
+		t.Fatalf("expected >= 6 spawned hardened LSP leader processes across languages, got %d", leaderCount)
+	}
+	if grandchildCount < 6 {
+		t.Fatalf("expected >= 6 spawned grandchild processes across languages, got %d", grandchildCount)
 	}
 
 	liveOrphans := 0
 	if runtime.GOOS != "windows" {
 		for _, ent := range entries {
+			if !strings.HasSuffix(ent.Name(), ".txt") {
+				continue
+			}
 			data, err := os.ReadFile(filepath.Join(pidDir, ent.Name()))
 			if err != nil {
 				t.Fatalf("read pid file %s: %v", ent.Name(), err)
@@ -901,9 +977,9 @@ func TestTS12_SharedToolchainPoolBoundingAndZeroOrphans(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("TS-12: spawned=%d peak_sessions=%d active_after_close=%d live_orphans=%d",
-		len(entries), peak, pool.ActiveSessions(), liveOrphans)
+	t.Logf("TS-12: leaders=%d grandchildren=%d peak_sessions=%d active_after_close=%d live_orphans=%d",
+		leaderCount, grandchildCount, peak, pool.ActiveSessions(), liveOrphans)
 	if liveOrphans != 0 {
-		t.Fatalf("TS-12 leaked %d child LSP processes after reg.Close()", liveOrphans)
+		t.Fatalf("TS-12 leaked %d child/grandchild LSP processes after reg.Close()", liveOrphans)
 	}
 }

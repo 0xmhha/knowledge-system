@@ -148,16 +148,7 @@ func candidateResources(ctx context.Context, out string, captured CapturedSource
 }
 
 func filesystemFreeBytes(path string) (uint64, error) {
-	for {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			break
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			return 0, fmt.Errorf("filesystem unavailable")
-		}
-		path = parent
-	}
+	path = existingResourceDirectory(path)
 	var stat unix.Statfs_t
 	if err := unix.Statfs(path, &stat); err != nil {
 		return 0, err

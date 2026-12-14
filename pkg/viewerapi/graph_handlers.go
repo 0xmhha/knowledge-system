@@ -2,6 +2,7 @@ package viewerapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"path"
 	"sort"
@@ -13,6 +14,20 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/security/redact"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
+
+const (
+	maxPostIDs      = 256
+	maxFlowBFSDepth = 8
+	maxFlowBFSNodes = 500
+)
+
+func validatePostIDs(w http.ResponseWriter, ids []string) bool {
+	if len(ids) > maxPostIDs {
+		writeClientError(w, http.StatusBadRequest, "too_many_ids", fmt.Sprintf("too many IDs (%d > max %d)", len(ids), maxPostIDs))
+		return false
+	}
+	return true
+}
 
 type graphNodeDTO struct {
 	ID            string  `json:"id"`
@@ -407,6 +422,9 @@ func sortSymbolsByMetric(syms []model.Symbol, metric string) {
 
 func (s *Server) handleGraphNodes(w http.ResponseWriter, r *http.Request) {
 	p := parseNodeQueryParams(r)
+	if !validatePostIDs(w, p.ids) {
+		return
+	}
 	viewGen, nodes, err := s.queryGraphNodes(p)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "graph_nodes", err)
@@ -424,6 +442,9 @@ func (s *Server) handleGraphNodesByIDs(w http.ResponseWriter, r *http.Request) {
 		IDs []string `json:"ids"`
 	}
 	if !decodeLimitedJSON(w, r, &body) {
+		return
+	}
+	if !validatePostIDs(w, body.IDs) {
 		return
 	}
 	viewGen, nodes, err := s.queryGraphNodes(nodeQueryParams{ids: body.IDs, limit: len(body.IDs) + 1})
@@ -466,6 +487,9 @@ func (s *Server) handleLegacyNodesByIDs(w http.ResponseWriter, r *http.Request) 
 		IDs []string `json:"ids"`
 	}
 	if !decodeLimitedJSON(w, r, &body) {
+		return
+	}
+	if !validatePostIDs(w, body.IDs) {
 		return
 	}
 	if len(body.IDs) == 0 {
@@ -544,6 +568,9 @@ func (s *Server) handleGraphEdges(w http.ResponseWriter, r *http.Request) {
 		if !decodeLimitedJSON(w, r, &body) {
 			return
 		}
+		if !validatePostIDs(w, body.NodeIDs) || !validatePostIDs(w, body.IDs) {
+			return
+		}
 		ids := body.NodeIDs
 		if len(ids) == 0 {
 			ids = body.IDs
@@ -565,6 +592,9 @@ func (s *Server) handleGraphEdges(w http.ResponseWriter, r *http.Request) {
 	if len(ids) == 0 {
 		ids = parseCSVParam(r.URL.Query().Get("ids"))
 	}
+	if !validatePostIDs(w, ids) {
+		return
+	}
 	viewGen, edges, err := s.queryEdgesForIDs(ids, len(ids) == 0)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "graph_edges", err)
@@ -583,6 +613,9 @@ func (s *Server) handleLegacyEdges(w http.ResponseWriter, r *http.Request) {
 		IDs     []string `json:"ids"`
 	}
 	if !decodeLimitedJSON(w, r, &body) {
+		return
+	}
+	if !validatePostIDs(w, body.NodeIDs) || !validatePostIDs(w, body.IDs) {
 		return
 	}
 	ids := body.NodeIDs
@@ -867,8 +900,8 @@ func (s *Server) handleGraphFlow(w http.ResponseWriter, r *http.Request) {
 	if depth <= 0 {
 		depth = 4
 	}
-	if depth > 8 {
-		depth = 8
+	if depth > maxFlowBFSDepth {
+		depth = maxFlowBFSDepth
 	}
 
 	if s.cfg.Graph == nil {
@@ -950,6 +983,12 @@ func (s *Server) handleGraphFlow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) forwardFlowBFS(ctx context.Context, viewGen int64, seed model.Symbol, maxDepth int) ([]graphNodeDTO, []graphEdgeDTO, error) {
+	if maxDepth <= 0 {
+		maxDepth = 4
+	}
+	if maxDepth > maxFlowBFSDepth {
+		maxDepth = maxFlowBFSDepth
+	}
 	type qItem struct {
 		sym   model.Symbol
 		depth int
@@ -959,7 +998,7 @@ func (s *Server) forwardFlowBFS(ctx context.Context, viewGen int64, seed model.S
 	var edges []graphEdgeDTO
 	queue := []qItem{{sym: seed, depth: 0}}
 
-	for head := 0; head < len(queue); head++ {
+	for head := 0; head < len(queue) && len(visited) < maxFlowBFSNodes; head++ {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
@@ -979,6 +1018,14 @@ func (s *Server) forwardFlowBFS(ctx context.Context, viewGen int64, seed model.S
 			if err != nil || !ok {
 				continue
 			}
+			if !visited[dstSym.SymPK] {
+				if len(visited) >= maxFlowBFSNodes {
+					break
+				}
+				visited[dstSym.SymPK] = true
+				nodes = append(nodes, symbolToDTO(dstSym))
+				queue = append(queue, qItem{sym: dstSym, depth: cur.depth + 1})
+			}
 			edges = append(edges, graphEdgeDTO{
 				Src:          cur.sym.SymbolID,
 				Dst:          dstSym.SymbolID,
@@ -988,11 +1035,6 @@ func (s *Server) forwardFlowBFS(ctx context.Context, viewGen int64, seed model.S
 				Provenance:   e.Provenance.String(),
 				IsCrossLayer: e.IsCrossLayer,
 			})
-			if !visited[dstSym.SymPK] {
-				visited[dstSym.SymPK] = true
-				nodes = append(nodes, symbolToDTO(dstSym))
-				queue = append(queue, qItem{sym: dstSym, depth: cur.depth + 1})
-			}
 		}
 	}
 	if edges == nil {

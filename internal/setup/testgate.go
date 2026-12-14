@@ -6,14 +6,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 type testGateReport struct {
@@ -50,8 +54,9 @@ func (w *gateOutputHash) Write(data []byte) (int, error) {
 	return n, err
 }
 
-// runTestGate records one explicit command against the candidate's committed
-// source. It has no shell, stores no output text, and cannot promote a version.
+// runTestGate executes an operator-specified --gate-test-bin command directly
+// in sourceRoot (no shell), resolving bare binaries outside untrusted roots
+// and scrubbing child PATH with withUntrustedPathDropped.
 func runTestGate(ctx context.Context, candidateDir, sourceRoot string, argv []string, pinned ...SourceIdentity) error {
 	return runTestGateWithOrigins(ctx, candidateDir, sourceRoot, argv, nil, pinned...)
 }
@@ -64,10 +69,12 @@ func runTestGateWithLimits(ctx context.Context, candidateDir, sourceRoot string,
 	if sourceRoot == "" || len(argv) == 0 || argv[0] == "" {
 		return fmt.Errorf("source and test executable are required")
 	}
-	var graph struct {
-		SrcCommit   string `json:"src_commit"`
-		GraphDigest string `json:"graph_digest"`
+	root, err := filepath.Abs(sourceRoot)
+	if err != nil {
+		return err
 	}
+	ctx = execguard.WithUntrustedRoots(ctx, append([]string{root}, originRoots(externalOrigins)...)...)
+	var graph graphManifest
 	manifestPath := filepath.Join(candidateDir, "graph", "manifest.json")
 	if IsV2VersionDir(candidateDir) {
 		manifestPath = filepath.Join(candidateDir, V2ManifestFilename)
@@ -93,21 +100,24 @@ func runTestGateWithLimits(ctx context.Context, candidateDir, sourceRoot string,
 	if !clean {
 		return fmt.Errorf("test gate requires the candidate's unchanged source snapshot")
 	}
-	root, err := filepath.Abs(sourceRoot)
-	if err != nil {
-		return err
+	bin := argv[0]
+	if !strings.ContainsAny(bin, string([]rune{filepath.Separator, '/'})) {
+		roots := execguard.UntrustedRoots(ctx)
+		resolved, err := execguard.NewRepoGuard(roots[0], roots[1:]...).ResolveTool(bin)
+		if err != nil {
+			return fmt.Errorf("test gate resolve %q: %w", bin, err)
+		}
+		bin = resolved
 	}
 	commandJSON, _ := json.Marshal(argv)
 	commandHash := sha256.Sum256(commandJSON)
-	report := testGateReport{SourceCommit: graph.SrcCommit, GraphDigest: graph.GraphDigest,
-		Executable: filepath.Base(argv[0]), CommandSHA256: hex.EncodeToString(commandHash[:]),
-		StartedAt: time.Now().UTC(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH,
-		GoRuntime: runtime.Version(), ExitCode: -1}
+	report := testGateReport{SourceCommit: graph.SrcCommit, GraphDigest: graph.GraphDigest, Executable: filepath.Base(argv[0]), CommandSHA256: hex.EncodeToString(commandHash[:]), StartedAt: time.Now().UTC(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, GoRuntime: runtime.Version(), ExitCode: -1}
 	if len(pinned) == 1 {
 		report.SourceMode, report.SnapshotID = pinned[0].SourceMode, pinned[0].SnapshotID
 	}
 	output := &gateOutputHash{hash: sha256.New()}
-	command := setupCommandContext(ctx, argv[0], argv[1:]...)
+	command := setupCommandContext(ctx, bin, argv[1:]...)
+	command.Env = withUntrustedPathDropped(ctx, command.Environ())
 	command.Dir, command.Stdout, command.Stderr = root, output, output
 	start := time.Now()
 	runErr := command.Run()
@@ -134,11 +144,8 @@ func runTestGateWithLimits(ctx context.Context, candidateDir, sourceRoot string,
 	if err != nil {
 		return fmt.Errorf("create candidate test report: %w", err)
 	}
-	if _, err := file.Write(append(data, '\n')); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
+	_, writeErr := file.Write(append(data, '\n'))
+	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return err
 	}
 	if !report.CommandPassed || !report.SnapshotConsistent {

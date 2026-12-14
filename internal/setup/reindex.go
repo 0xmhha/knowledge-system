@@ -553,11 +553,10 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 	// Every command below may work on a copy of the source (staged tree,
 	// seed or restored repository), whose own guard would trust the
 	// original. Name the original and the external origins once here.
-	ctx = execguard.WithUntrustedRoots(ctx, append([]string{o.Src}, originRoots(o.ExternalOrigins)...)...)
-	gopt.CaptureLimits = o.CaptureLimits()
-	if err := o.CheckSupported(); err != nil {
+	if err := prepareReindexOptions(&o, &gopt); err != nil {
 		return err
 	}
+	ctx = execguard.WithUntrustedRoots(ctx, append([]string{o.Src}, originRoots(o.ExternalOrigins)...)...)
 	if err := checkOutputSpace(ctx, o.Out, 0, o.MinFreeBytes); err != nil {
 		return err
 	}
@@ -641,7 +640,7 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 		}
 		ctx = context.WithValue(ctx, buildScratchKey{}, stageParent)
 		buildRoot := filepath.Join(stageParent, "tree")
-		buildCleanup, err = captured.MaterializeBuildTreeContext(ctx, buildRoot)
+		ctx, buildCleanup, err = captured.MaterializeBuildTreeGuardedContext(ctx, buildRoot)
 		if err != nil {
 			if !trackedBuild {
 				_ = releaseStage()
@@ -768,9 +767,7 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 		} else if !os.IsNotExist(err) {
 			return fmt.Errorf("reindex: inspect current before review hold: %w", err)
 		}
-		if err := writeJSONAtomic(filepath.Join(vo.Out, "review-hold.json"), map[string]string{
-			"project_id": captured.Identity.ProjectID, "dataset_id": gopt.ExpectedDatasetID,
-			"snapshot_id": captured.Identity.SnapshotID, "base_version": base}); err != nil {
+		if err := writeJSONAtomic(filepath.Join(vo.Out, "review-hold.json"), map[string]string{"project_id": captured.Identity.ProjectID, "dataset_id": gopt.ExpectedDatasetID, "snapshot_id": captured.Identity.SnapshotID, "base_version": base}); err != nil {
 			return fmt.Errorf("reindex: record review hold: %w", err)
 		}
 		if err := flushCandidateContext(ctx, vo.Out); err != nil {
@@ -780,8 +777,7 @@ func Reindex(ctx context.Context, o Options, version string, gopt GateOptions, r
 			return err
 		}
 		if emit != nil {
-			emit(Event{Time: time.Now().UTC(), Step: "reindex-review", Type: "done",
-				Message: fmt.Sprintf("validated %s; held for explicit review", version)})
+			emit(Event{Time: time.Now().UTC(), Step: "reindex-review", Type: "done", Message: fmt.Sprintf("validated %s; held for explicit review", version)})
 		}
 		return nil
 	}
@@ -815,4 +811,12 @@ func originRoots(origins []CaptureOrigin) []string {
 		roots = append(roots, origin.Root)
 	}
 	return roots
+}
+
+func prepareReindexOptions(o *Options, gopt *GateOptions) error {
+	if err := o.NormalizeSrc(); err != nil {
+		return err
+	}
+	gopt.CaptureLimits = o.CaptureLimits()
+	return o.CheckSupported()
 }

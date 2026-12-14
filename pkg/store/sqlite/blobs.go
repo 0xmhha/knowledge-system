@@ -18,6 +18,10 @@ const (
 	BlobCodecZlib byte = 1
 
 	blobHeaderLen = 5 // 4-byte magic ("CKB1") + 1-byte codec
+
+	// maxDecompressedBlobBytes bounds zlib decompression (RR-B31) comfortably
+	// above safefs.DefaultMaxSourceFileBytes (16 MiB) while blocking zlib bombs.
+	maxDecompressedBlobBytes int64 = 32 << 20
 )
 
 var (
@@ -25,6 +29,8 @@ var (
 	ErrInvalidBlobHeader = errors.New("sqlite: invalid CKB1 blob header")
 	// ErrUnknownBlobCodec indicates an unsupported CKB1 compression codec byte.
 	ErrUnknownBlobCodec = errors.New("sqlite: unknown CKB1 blob codec")
+	// ErrBlobTooLarge indicates a blob exceeds maxDecompressedBlobBytes.
+	ErrBlobTooLarge = errors.New("sqlite: decompressed blob exceeds maximum size")
 )
 
 // CompressBlob compresses raw file content with zlib and prefixes a CKB1 framing
@@ -62,6 +68,9 @@ func DecompressBlob(blob []byte) ([]byte, error) {
 	payload := blob[blobHeaderLen:]
 	switch codec {
 	case BlobCodecRaw:
+		if int64(len(payload)) > maxDecompressedBlobBytes {
+			return nil, ErrBlobTooLarge
+		}
 		out := make([]byte, len(payload))
 		copy(out, payload)
 		return out, nil
@@ -71,9 +80,12 @@ func DecompressBlob(blob []byte) ([]byte, error) {
 			return nil, fmt.Errorf("open zlib reader: %w", err)
 		}
 		defer func() { _ = zr.Close() }()
-		out, err := io.ReadAll(zr)
+		out, err := io.ReadAll(io.LimitReader(zr, maxDecompressedBlobBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("decompress blob: %w", err)
+		}
+		if int64(len(out)) > maxDecompressedBlobBytes {
+			return nil, ErrBlobTooLarge
 		}
 		return out, nil
 	default:

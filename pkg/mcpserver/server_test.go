@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/pkg/cks"
 	"github.com/0xmhha/knowledge-system/pkg/mcpserver"
+	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
 )
 
 func TestAllowedToolsForMode_And_IsToolAllowed(t *testing.T) {
@@ -466,5 +470,167 @@ func TestStartHTTP_RejectsOversizedBody(t *testing.T) {
 	_ = respChunked.Body.Close()
 	if respChunked.StatusCode != http.StatusRequestEntityTooLarge && respChunked.StatusCode != http.StatusBadRequest {
 		t.Fatalf("oversized chunked body status = %d, want 413 or 400", respChunked.StatusCode)
+	}
+}
+
+func TestStartHTTP_ConcurrencyLimitRejectsExcessStreams(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hs, err := mcpserver.StartHTTP(ctx, newTestMCPServer(), mcpserver.HTTPConfig{
+		Addr:            "127.0.0.1:0",
+		ShutdownTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("StartHTTP: %v", err)
+	}
+	defer func() {
+		shutdownCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer sCancel()
+		if err := hs.Shutdown(shutdownCtx); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+	}()
+
+	const defaultLimit = 64
+	streams := make([]*http.Response, 0, defaultLimit)
+	defer func() {
+		for _, resp := range streams {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	sseClient := &http.Client{
+		Transport: &http.Transport{
+			MaxIdleConnsPerHost: defaultLimit + 8,
+		},
+	}
+
+	// Open 64 concurrent active SSE streams (GET /mcp stays open until closed).
+	for i := 0; i < defaultLimit; i++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, hs.EndpointURL(), nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%d): %v", i, err)
+		}
+		resp, err := sseClient.Do(req)
+		if err != nil {
+			t.Fatalf("open stream %d: %v", i, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			t.Fatalf("stream %d status = %d, want 200", i, resp.StatusCode)
+		}
+		streams = append(streams, resp)
+	}
+
+	// The 65th concurrent request must be rejected with 429 Too Many Requests.
+	shortClient := &http.Client{Timeout: 2 * time.Second}
+	respExcess, err := shortClient.Get("http://" + hs.BoundAddr() + "/healthz")
+	if err != nil {
+		t.Fatalf("GET excess: %v", err)
+	}
+	_ = respExcess.Body.Close()
+	if respExcess.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("excess request status = %d, want 429", respExcess.StatusCode)
+	}
+	if got := respExcess.Header.Get("Retry-After"); got == "" {
+		t.Fatal("expected Retry-After header on 429 response")
+	}
+
+	// Closing one active stream frees a slot so subsequent requests succeed.
+	_ = streams[0].Body.Close()
+	streams = streams[1:]
+
+	var recovered bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		respOK, err := shortClient.Get("http://" + hs.BoundAddr() + "/healthz")
+		if err == nil {
+			_ = respOK.Body.Close()
+			if respOK.StatusCode == http.StatusOK {
+				recovered = true
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !recovered {
+		t.Fatal("server did not free concurrency slot after closing SSE stream")
+	}
+}
+
+func TestStartHTTP_OptInBearerTokenAuth(t *testing.T) {
+	tokFile := filepath.Join(t.TempDir(), "mcp.token")
+	tok, err := httpguard.LoadOrCreateTokenFile(tokFile)
+	if err != nil {
+		t.Fatalf("LoadOrCreateTokenFile: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(tokFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("token file mode = %04o, want 0600", info.Mode().Perm())
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hs, err := mcpserver.StartHTTP(ctx, newTestMCPServer(), mcpserver.HTTPConfig{
+		Addr:            "127.0.0.1:0",
+		ShutdownTimeout: 2 * time.Second,
+		AuthToken:       tok,
+	})
+	if err != nil {
+		t.Fatalf("StartHTTP: %v", err)
+	}
+	defer func() {
+		shutdownCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer sCancel()
+		if err := hs.Shutdown(shutdownCtx); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+	}()
+
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	target := "http://" + hs.BoundAddr() + "/healthz"
+
+	// Missing token -> 401.
+	respMissing, err := httpClient.Get(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respMissing.Body.Close()
+	if respMissing.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", respMissing.StatusCode)
+	}
+	if got := respMissing.Header.Get("WWW-Authenticate"); got != "Bearer" {
+		t.Fatalf("WWW-Authenticate = %q, want Bearer", got)
+	}
+
+	// Wrong token -> 401.
+	reqWrong, _ := http.NewRequest(http.MethodGet, target, nil)
+	reqWrong.Header.Set("Authorization", "Bearer wrong-token")
+	respWrong, err := httpClient.Do(reqWrong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respWrong.Body.Close()
+	if respWrong.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token status = %d, want 401", respWrong.StatusCode)
+	}
+
+	// Valid Bearer token -> 200.
+	reqOK, _ := http.NewRequest(http.MethodGet, target, nil)
+	reqOK.Header.Set("Authorization", "Bearer "+tok)
+	respOK, err := httpClient.Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("valid token status = %d, want 200", respOK.StatusCode)
 	}
 }

@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -164,5 +165,124 @@ func TestSubprocessRunner_DropsUntrustedPath(t *testing.T) {
 	}
 	if !slices.Contains(filepath.SplitList(got), tools.Bin) {
 		t.Errorf("step PATH %q lost the trusted entry %s", got, tools.Bin)
+	}
+}
+
+// TestMaterializeBuildTreeContext_SelfPropagatesUntrustedRoots verifies RR-A7:
+// calling MaterializeBuildTreeContext directly (outside Reindex) blocks a
+// planted git in the original source path and in retained external origin roots
+// during git archive restoration and githistory.RecoveryCommitIDsContext.
+func TestMaterializeBuildTreeContext_SelfPropagatesUntrustedRoots(t *testing.T) {
+	realGit, err := exec.LookPath(gitToolName)
+	if err != nil {
+		t.Skip("git binary not available")
+	}
+	tools := execguardtest.NewTools(t)
+	identityGit(t, tools.Repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(tools.Repo, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	identityGit(t, tools.Repo, "add", ".")
+	identityGit(t, tools.Repo, "-c", "commit.gpgsign=false", "-c", "user.email=t@example.org", "-c", "user.name=Test", "commit", "-qm", "base")
+	head := identityGit(t, tools.Repo, "rev-parse", "HEAD")
+
+	extOrigin := execguardtest.NewTools(t)
+	if err := os.WriteFile(filepath.Join(extOrigin.Repo, "note.md"), []byte("# note\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), isolationTimeout)
+	defer cancel()
+	candidateDir := filepath.Join(t.TempDir(), "candidate")
+	captured, err := CaptureSourceContext(ctx, CaptureOptions{
+		Root:            tools.Repo,
+		Out:             candidateDir,
+		ProjectID:       "p",
+		SourceMode:      "committed",
+		SourceCommit:    head,
+		ExternalOrigins: []CaptureOrigin{{ID: "docs:corpus.0", Root: extOrigin.Repo}},
+	})
+	if err != nil {
+		t.Fatalf("CaptureSourceContext: %v", err)
+	}
+
+	// Plant hostile git binaries in both the original source root and the
+	// external origin root, and put both ahead of realGit on PATH.
+	tools.Plant(gitToolName)
+	extOrigin.Plant(gitToolName)
+	hostilePATH := tools.HostilePath(extOrigin.Repo, filepath.Dir(realGit))
+	t.Setenv(envPathKey, hostilePATH)
+	tools.RequireReachable(gitToolName)
+	extOrigin.ClearMarkers()
+
+	// Call MaterializeBuildTreeContext directly with a bare context (no Reindex).
+	build := filepath.Join(t.TempDir(), "build")
+	guardedCtx, cleanup, err := captured.MaterializeBuildTreeGuardedContext(ctx, build)
+	if err != nil {
+		t.Fatalf("MaterializeBuildTreeGuardedContext: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	if fired := tools.Fired(); len(fired) != 0 {
+		t.Fatalf("planted git in original source ran during MaterializeBuildTreeContext: %v", fired)
+	}
+	if fired := extOrigin.Fired(); len(fired) != 0 {
+		t.Fatalf("planted git in external origin ran during MaterializeBuildTreeContext: %v", fired)
+	}
+
+	// Also exercise the plain MaterializeBuildTreeContext entrypoint directly.
+	build2 := filepath.Join(t.TempDir(), "build2")
+	cleanup2, err := captured.MaterializeBuildTreeContext(context.Background(), build2)
+	if err != nil {
+		t.Fatalf("MaterializeBuildTreeContext: %v", err)
+	}
+	defer func() { _ = cleanup2() }()
+	if fired := tools.Fired(); len(fired) != 0 {
+		t.Fatalf("planted git ran during direct MaterializeBuildTreeContext: %v", fired)
+	}
+
+	// Guarded context returned by MaterializeBuildTreeGuardedContext keeps blocking
+	// the original source's planted git on subsequent repo-copy git commands.
+	if clean, err := testGateSourceCleanContext(guardedCtx, build, head); err != nil || !clean {
+		t.Fatalf("testGateSourceCleanContext(guardedCtx) = (%v, %v), want (true, nil)", clean, err)
+	}
+	if fired := tools.Fired(); len(fired) != 0 {
+		t.Fatalf("planted git ran during post-materialize guarded call: %v", fired)
+	}
+
+	// Verify MaterializeRetainedReadTreeGuardedContext derives src_root from v2-manifest.json
+	// and propagates untrusted roots onto its returned context.
+	embRaw := []byte(`{"provider":"hash"}`)
+	inputDigest := strings.Repeat("i", 64)
+	dsID, err := NewDatasetIdentity(captured.Identity, embRaw, inputDigest)
+	if err != nil {
+		t.Fatalf("NewDatasetIdentity: %v", err)
+	}
+	if err := writeJSONAtomic(filepath.Join(candidateDir, V2ManifestFilename), V2Manifest{
+		SchemaVersion: "2.0", Engine: "v2", DBFile: V2DBFilename, ProjectID: "p",
+		SnapshotID: captured.Identity.SnapshotID, DatasetID: dsID.DatasetID,
+		FileManifestDigest: captured.Identity.FileManifestDigest, CapturePolicyDigest: captured.Identity.CapturePolicyDigest,
+		SourceMode: captured.Identity.SourceMode, SrcRoot: tools.Repo, SrcCommit: head,
+		ViewGen: 1, EmbeddingIdentity: embRaw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublishCandidateIdentityV2(candidateDir, captured.Identity, inputDigest); err != nil {
+		t.Fatalf("PublishCandidateIdentityV2: %v", err)
+	}
+	readTree, readCtx, readCleanup, err := MaterializeRetainedReadTreeGuardedContext(context.Background(), candidateDir)
+	if err != nil {
+		t.Fatalf("MaterializeRetainedReadTreeGuardedContext: %v", err)
+	}
+	defer readCleanup()
+	roots := execguard.UntrustedRoots(readCtx)
+	if !slices.Contains(roots, tools.Repo) || !slices.Contains(roots, readTree) {
+		t.Fatalf("MaterializeRetainedReadTreeGuardedContext roots = %v, want %q and %q", roots, tools.Repo, readTree)
+	}
+	if _, err := githistory.RecoveryCommitIDsContext(readCtx, build, 0); err != nil {
+		t.Fatalf("RecoveryCommitIDsContext(readCtx): %v", err)
+	}
+	if fired := tools.Fired(); len(fired) != 0 {
+		t.Fatalf("planted git ran using MaterializeRetainedReadTreeGuardedContext: %v", fired)
 	}
 }

@@ -1,8 +1,10 @@
 package golang
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -114,4 +116,83 @@ func TestLoadGoPackages_BlocksNonexistentToolchainDownload(t *testing.T) {
 	if got := hits.Load(); got != 0 {
 		t.Fatalf("expected 0 HTTP hits to fake GOPROXY despite toolchain go1.99.99, got %d", got)
 	}
+}
+
+func TestEnrichSemantic_UntrustedGoRefusalAndOptionalASTFallback(t *testing.T) {
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go binary not available")
+	}
+
+	f := execguardtest.NewTools(t)
+	f.Plant("go")
+	for name, content := range map[string]string{
+		"go.mod":  "module example.com/demo\n\ngo 1.24\n",
+		"main.go": "package main\n\nfunc Greet() string { return \"hi\" }\n\nfunc main() { _ = Greet() }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(f.Repo, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", f.HostilePath(filepath.Dir(realGo)))
+	f.RequireReachable("go", "version")
+
+	scope := spi.BuildScope{
+		Root: f.Repo,
+		Files: []spi.ScopedFile{
+			{
+				Path:     "main.go",
+				AbsPath:  filepath.Join(f.Repo, "main.go"),
+				Package:  "example.com/demo",
+				Language: "go",
+			},
+		},
+	}
+
+	t.Run("default_strict_refusal", func(t *testing.T) {
+		for _, fe := range []*Frontend{NewFrontend(), NewFrontend(WithSkipOnUntrustedGo(false))} {
+			_, err := fe.EnrichSemantic(context.Background(), scope, nil)
+			if !errors.Is(err, execguard.ErrToolInRepository) || !errors.Is(err, ErrToolInRepository) {
+				t.Fatalf("EnrichSemantic error = %v, want wrapping execguard.ErrToolInRepository and golang.ErrToolInRepository", err)
+			}
+			if !strings.Contains(err.Error(), ErrCodeToolInRepository) {
+				t.Fatalf("EnrichSemantic error = %q, want structured code %q", err.Error(), ErrCodeToolInRepository)
+			}
+		}
+		if fired := f.Fired(); len(fired) != 0 {
+			t.Fatalf("planted go ran during default refusal: %v", fired)
+		}
+	})
+
+	t.Run("opt_in_skip_falls_back_to_ast_with_warning", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		fe := NewFrontend(WithSkipOnUntrustedGo(true))
+		unit, err := fe.EnrichSemantic(context.Background(), scope, nil)
+		if err != nil {
+			t.Fatalf("EnrichSemantic(WithSkipOnUntrustedGo(true)) error = %v, want AST fallback", err)
+		}
+		if fired := f.Fired(); len(fired) != 0 {
+			t.Fatalf("planted go ran during AST fallback: %v", fired)
+		}
+		logged := logBuf.String()
+		if !strings.Contains(logged, "WARN") || !strings.Contains(logged, ErrCodeToolInRepository) {
+			t.Fatalf("expected structured slog.Warn(%q), got %q", ErrCodeToolInRepository, logged)
+		}
+		var foundGreet bool
+		for _, sym := range unit.Symbols {
+			if sym.SimpleName == "Greet" {
+				foundGreet = true
+				if sym.Provenance != spi.TierASTStructural {
+					t.Fatalf("Greet provenance = %v, want TierASTStructural", sym.Provenance)
+				}
+			}
+		}
+		if !foundGreet {
+			t.Fatalf("AST fallback missing expected symbol Greet; got %+v", unit.Symbols)
+		}
+	})
 }

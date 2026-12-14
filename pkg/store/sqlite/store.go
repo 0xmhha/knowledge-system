@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -137,6 +138,11 @@ func OpenImmutableReadOnly(path string) (*Store, error) {
 }
 
 func openWithMode(path string, mode openMode, label string) (*Store, error) {
+	if mode == openReadWrite {
+		if err := ensurePrivateDBFile(path); err != nil {
+			return nil, fmt.Errorf("open %s at %s: %w", label, path, err)
+		}
+	}
 	dsn, err := buildDSN(path, mode)
 	if err != nil {
 		return nil, fmt.Errorf("open %s at %s: %w", label, path, err)
@@ -155,7 +161,40 @@ func openWithMode(path string, mode openMode, label string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping %s at %s: %w", label, path, err)
 	}
+	if mode == openReadWrite && !isMemorySQLitePath(path) {
+		if abs, absErr := filepath.Abs(path); absErr == nil {
+			tightenDBFilePerms(abs)
+		}
+	}
 	return &Store{db: db, Ledger: decisionlog.New(db, upsertPromotedChunkTx)}, nil
+}
+
+func isMemorySQLitePath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	return trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file::memory:")
+}
+
+func ensurePrivateDBFile(path string) error {
+	if isMemorySQLitePath(path) {
+		return nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(abs, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	closeErr := f.Close()
+	tightenDBFilePerms(abs)
+	return closeErr
+}
+
+func tightenDBFilePerms(abs string) {
+	for _, p := range []string{abs, abs + "-wal", abs + "-shm"} {
+		_ = os.Chmod(p, 0o600)
+	}
 }
 
 func buildDSN(path string, mode openMode) (string, error) {
@@ -172,8 +211,15 @@ func buildDSN(path string, mode openMode) (string, error) {
 	case openImmutableReadOnly:
 		rawQuery = roPragmasImmutable
 	}
-	if path == ":memory:" {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == ":memory:" {
 		return ":memory:?" + rawQuery, nil
+	}
+	if strings.HasPrefix(trimmed, "file::memory:") {
+		if strings.Contains(trimmed, "?") {
+			return trimmed + "&" + rawQuery, nil
+		}
+		return trimmed + "?" + rawQuery, nil
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {

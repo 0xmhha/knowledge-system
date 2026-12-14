@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -488,6 +489,68 @@ cli-extra-file-token adds unverified guidance.
 		}
 		if chunks[0].Verified {
 			t.Errorf("extra doc %s unexpectedly Verified=true", tok)
+		}
+	}
+}
+
+func TestBuildCLI_PrivateDBDirectoryAndFilePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions are not enforced on Windows")
+	}
+
+	repoDir := createFixtureRepo(t)
+	graphDir := filepath.Join(t.TempDir(), "graph-private")
+	graphDB := filepath.Join(graphDir, "graph_v2.db")
+
+	if _, _, err := runBuildCLI(t, buildcli.NewCmd(),
+		"--mode", "ckg",
+		"--src", repoDir,
+		"--db", graphDB,
+	); err != nil {
+		t.Fatalf("seed ckg db: %v", err)
+	}
+
+	for _, check := range []struct {
+		path     string
+		wantPerm os.FileMode
+	}{
+		{graphDir, 0o700},
+		{graphDB, 0o600},
+	} {
+		info, err := os.Stat(check.path)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", check.path, err)
+		}
+		if perm := info.Mode().Perm(); perm&0o077 != 0 || perm != check.wantPerm {
+			t.Errorf("%s mode = %04o, want %04o", check.path, perm, check.wantPerm)
+		}
+	}
+
+	copyDir := filepath.Join(t.TempDir(), "copy-private")
+	copyDB := filepath.Join(copyDir, "projected.db")
+	if _, _, err := runBuildCLI(t, buildcli.NewCmd(),
+		"--mode", "ckv",
+		"--from-graph", graphDB,
+		"--db", copyDB,
+		"--embedder", "hash",
+		"--embed-dim", "64",
+	); err != nil {
+		t.Fatalf("ckv --from-graph copy: %v", err)
+	}
+
+	for _, check := range []struct {
+		path     string
+		wantPerm os.FileMode
+	}{
+		{copyDir, 0o700},
+		{copyDB, 0o600},
+	} {
+		info, err := os.Stat(check.path)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", check.path, err)
+		}
+		if perm := info.Mode().Perm(); perm&0o077 != 0 || perm != check.wantPerm {
+			t.Errorf("%s mode = %04o, want %04o", check.path, perm, check.wantPerm)
 		}
 	}
 }

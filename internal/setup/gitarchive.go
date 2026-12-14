@@ -200,6 +200,7 @@ func (c CapturedSource) verifyGitHistoryContext(ctx context.Context) error {
 }
 
 func (c CapturedSource) materializeGitHistoryContext(ctx context.Context, path string) error {
+	ctx = c.withUntrustedRoots(ctx)
 	if err := c.verifyGitHistoryContext(ctx); err != nil {
 		return err
 	}

@@ -790,7 +790,7 @@ func decodeRow(line string, expectedCols int) ([]string, error) {
 }
 
 func encodeBody(b *strings.Builder, body BodyBlock) {
-	fmt.Fprintf(b, "%s%s:%d-%d%s\n", bodyPrefix, body.File, body.StartLine, body.EndLine, bodySuffix)
+	fmt.Fprintf(b, "%s%s:%d-%d%s\n", bodyPrefix, escapeHeaderVal(body.File), body.StartLine, body.EndLine, bodySuffix)
 	for _, l := range body.Lines {
 		fmt.Fprintf(b, "%d| %s\n", l.Line, l.Text)
 	}
@@ -803,7 +803,7 @@ func parseBodyHeader(line string) (BodyBlock, error) {
 	if colon <= 0 {
 		return BodyBlock{}, fmt.Errorf("ckx1: malformed body header %q", line)
 	}
-	file := inner[:colon]
+	file := unescapeHeaderVal(inner[:colon])
 	span := inner[colon+1:]
 	dash := strings.IndexByte(span, '-')
 	if dash <= 0 {
