@@ -9,10 +9,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/0xmhha/knowledge-system/internal/core/model"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 // NewGovernanceCmd returns the `cks knowledge` command tree with both v1 pack

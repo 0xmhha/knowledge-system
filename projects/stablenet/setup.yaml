@@ -6,34 +6,36 @@
 # Relative paths resolve against this file's directory. Flags given on the
 # command line override these values.
 # policy_file is rendered from the domain entries but stays committed, so a
-# change to an entry shows up as a reviewable diff. The build consumes this
-# copy — the one reviewers approved — and checks it against the entries first.
+# change to an entry shows up as a reviewable diff. Setup checks this copy, the
+# one reviewers approved, against the entries before the build and pins its
+# bytes in the dataset input digest.
 policy_file: policies/graph.yaml
 # vector_policy is NOT derived — it categorizes chunks by code path, a
 # different taxonomy from the entries' subsystems, and is maintained by hand
-# (see validate/vector_policy_test.go).
+# (see validate/vector_policy_test.go). The v2 build does not read it; its
+# bytes are pinned in the dataset input digest.
 vector_policy: policies/vector.yaml
 embedder: ollama
 model_name: bge-m3
 
-# Domain knowledge. The entries are the source. The embedding corpus is
-# rendered into generated/ on every run; the policy and the glossary stay
-# committed and are checked against the entries, so neither can drift behind
-# an entry added or promoted since the generators were last run by hand.
+# Domain knowledge. The entries are the source. A pinned build (with a project
+# ID) renders the embedding corpus into generated/ and retains it with the
+# dataset; the policy and the glossary stay committed and are checked against
+# the entries on every run, so neither can drift behind an entry added or
+# promoted since the generators were last run by hand.
 domain_knowledge: domain-knowledge
 # Also rendered from the entries and also committed: the fused server reads it
 # at query time to bridge a user's wording to the identifiers in the code, so
 # the build only checks that it still matches.
 glossary_file: domain-knowledge/glossary.yaml
-# The flow corpus is hand-authored, so it is consumed straight from the pack.
+# The flow corpus is hand-authored; a pinned build retains it straight from
+# the pack.
 flow_corpus: domain-knowledge/flow-corpus/corpus.jsonl
 # project.yaml's authoritative_docs live in the source checkout, not the pack.
 # A build that cannot resolve them fails rather than shipping a corpus without
 # the project's own documentation.
 code_root: ${CKS_CODE_ROOT}
-# Build profile: the setup plan extracts <out>/build-scope.json from it with
-# `ckg scope` first, and both engine builds read only the files it lists.
-# cks setup --build-goos/--build-goarch/--build-cgo/--build-tags override the
-# profile for a build with other options; --build-binary checks the scope
-# against a built binary.
+# Build profile: the setup plan first records <out>/build-scope.json from it
+# with `cks filelist`. cks setup --build-tags passes this run's build tags to
+# `cks build`.
 filelist: filelist.yaml

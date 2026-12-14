@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func openTestBridge(t *testing.T) (*sqlite.Store, *vector.Bridge) {

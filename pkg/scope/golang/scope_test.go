@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -225,8 +226,9 @@ func TestExtractor_DefaultGOPROXYOffIsolation(t *testing.T) {
 	if sanitized["GOFLAGS"] != "" || sanitized["GOWORK"] != "off" {
 		t.Fatalf("Go isolation overridden: GOFLAGS=%q GOWORK=%q", sanitized["GOFLAGS"], sanitized["GOWORK"])
 	}
-	if sanitized["GIT_CONFIG_NOSYSTEM"] != "1" || sanitized["GIT_CONFIG_COUNT"] != "2" ||
-		sanitized["GIT_CONFIG_KEY_0"] != "core.fsmonitor" || sanitized["GIT_CONFIG_VALUE_0"] != "false" {
-		t.Fatalf("Git isolation overridden: %+v", sanitized)
+	for key, want := range execguard.GitIsolatedEnv() {
+		if got, ok := sanitized[key]; !ok || got != want {
+			t.Fatalf("Git isolation overridden: %s = %q (set=%v), want %q", key, got, ok, want)
+		}
 	}
 }

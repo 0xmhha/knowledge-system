@@ -7,8 +7,10 @@ package knowledge
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,10 +19,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 // SupersedeEdge represents a supersession relation detected between an older
@@ -468,23 +471,37 @@ type parsedMarkdownDoc struct {
 }
 
 func scanMarkdownDocs(root string) []parsedMarkdownDoc {
+	return scanMarkdownDocsWithLimit(root, safefs.DefaultMaxSourceFileBytes)
+}
+
+func scanMarkdownDocsWithLimit(root string, maxBytes int64) []parsedMarkdownDoc {
 	root = strings.TrimSpace(root)
 	if root == "" {
 		return nil
 	}
-	info, err := os.Stat(root)
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil
+	}
+	if resolved, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
+		absRoot = resolved
+	}
+	info, err := os.Stat(absRoot)
 	if err != nil || !info.IsDir() {
 		return nil
 	}
 
 	var mdFiles []string
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+	_ = filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
+		}
 		if d.IsDir() {
-			if p != root {
-				if relFS, rErr := filepath.Rel(root, p); rErr == nil {
+			if p != absRoot {
+				if relFS, rErr := filepath.Rel(absRoot, p); rErr == nil {
 					if pkgscope.IsArchiveOrIgnoredPath(filepath.ToSlash(relFS)) {
 						return filepath.SkipDir
 					}
@@ -494,7 +511,7 @@ func scanMarkdownDocs(root string) []parsedMarkdownDoc {
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
@@ -510,18 +527,21 @@ func scanMarkdownDocs(root string) []parsedMarkdownDoc {
 
 	docs := make([]parsedMarkdownDoc, 0, len(mdFiles))
 	for _, absPath := range mdFiles {
-		raw, err := os.ReadFile(absPath)
-		if err != nil {
-			continue
-		}
-		relFS, err := filepath.Rel(root, absPath)
+		relFS, err := filepath.Rel(absRoot, absPath)
 		if err != nil {
 			continue
 		}
 		relPath := filepath.ToSlash(relFS)
-		fi, _ := os.Stat(absPath)
+		raw, err := safefs.ReadRegularFileUnderRoot(absRoot, relPath, maxBytes)
+		if err != nil {
+			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				slog.Warn("knowledge: skipped unsafe or oversized markdown document", "path", relPath, "error", err)
+			}
+			continue
+		}
+		fi, lerr := os.Lstat(absPath)
 		var modUnix int64
-		if fi != nil {
+		if lerr == nil && fi.Mode().IsRegular() {
 			modUnix = fi.ModTime().UTC().Unix()
 		}
 

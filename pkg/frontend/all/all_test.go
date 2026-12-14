@@ -15,7 +15,6 @@ func TestRegisterAllFrontendsAndLinkers(t *testing.T) {
 	reg := spi.NewRegistry()
 	pool, err := frontendall.RegisterAll(reg, frontendall.Options{
 		WorkspaceRoot: t.TempDir(),
-		EnableLSP:     false,
 	})
 	if err != nil {
 		t.Fatalf("RegisterAll: %v", err)

@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/composer"
-	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/trigram"
 	"github.com/0xmhha/knowledge-system/pkg/wire"
 )
 
@@ -226,7 +226,7 @@ func TestTxPoolReorgReset(t *testing.T) {
 	}
 
 	// Precompute reach_index.
-	reach := score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())
+	reach := graph.ComputeReachIndex(vg, syms, edges, graph.DefaultReachOptions())
 	if err := st.InsertReachEntries(reach); err != nil {
 		t.Fatalf("InsertReachEntries: %v", err)
 	}
@@ -767,7 +767,7 @@ func buildExtendedTestWorkspace(t *testing.T) *composer.Engine {
 	if err := st.InsertEdges(edges); err != nil {
 		t.Fatalf("InsertEdges: %v", err)
 	}
-	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+	if err := st.InsertReachEntries(graph.ComputeReachIndex(vg, syms, edges, graph.DefaultReachOptions())); err != nil {
 		t.Fatalf("InsertReachEntries: %v", err)
 	}
 	if err := st.InsertSafetyFindings([]model.SafetyFinding{
@@ -1367,7 +1367,7 @@ func TestComputeImpact_MultiLinePreservationAndCompactDepth1(t *testing.T) {
 	if err := st.InsertEdges(edges); err != nil {
 		t.Fatalf("InsertEdges: %v", err)
 	}
-	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+	if err := st.InsertReachEntries(graph.ComputeReachIndex(vg, syms, edges, graph.DefaultReachOptions())); err != nil {
 		t.Fatalf("InsertReachEntries: %v", err)
 	}
 	if err := st.RebuildSymbolFTS(vg); err != nil {
@@ -1588,7 +1588,7 @@ func TestLookupAndImpact_SiteForm_AmbiguityAndLocateMetadata(t *testing.T) {
 	if err := st.InsertEdges(edges); err != nil {
 		t.Fatalf("InsertEdges: %v", err)
 	}
-	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+	if err := st.InsertReachEntries(graph.ComputeReachIndex(vg, syms, edges, graph.DefaultReachOptions())); err != nil {
 		t.Fatalf("InsertReachEntries: %v", err)
 	}
 	if err := st.RebuildSymbolFTS(vg); err != nil {
@@ -1796,7 +1796,7 @@ func TestComposer_GeneratedLayerParityAndSelfRecursiveImpact(t *testing.T) {
 	if err := st.InsertEdges(edges); err != nil {
 		t.Fatalf("InsertEdges: %v", err)
 	}
-	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+	if err := st.InsertReachEntries(graph.ComputeReachIndex(vg, syms, edges, graph.DefaultReachOptions())); err != nil {
 		t.Fatalf("InsertReachEntries: %v", err)
 	}
 	if err := st.RebuildSymbolFTS(vg); err != nil {
@@ -1935,7 +1935,7 @@ func TestComposer_DeclaredPkgAttrsJSONQualifierMatching(t *testing.T) {
 	if err := st.InsertEdges(edges); err != nil {
 		t.Fatalf("InsertEdges: %v", err)
 	}
-	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+	if err := st.InsertReachEntries(graph.ComputeReachIndex(vg, syms, edges, graph.DefaultReachOptions())); err != nil {
 		t.Fatalf("InsertReachEntries: %v", err)
 	}
 	if err := st.RebuildSymbolFTS(vg); err != nil {
@@ -2059,7 +2059,7 @@ func TestComputeImpact_BudgetTrimClearsElidedSummaryBeforeDroppingRelations(t *t
 	if err := st.InsertEdges(edges); err != nil {
 		t.Fatalf("InsertEdges: %v", err)
 	}
-	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+	if err := st.InsertReachEntries(graph.ComputeReachIndex(vg, syms, edges, graph.DefaultReachOptions())); err != nil {
 		t.Fatalf("InsertReachEntries: %v", err)
 	}
 	if err := st.RebuildSymbolFTS(vg); err != nil {
@@ -2365,7 +2365,7 @@ func TestComputeImpact_CompactDepth1_PaginationAndBudget(t *testing.T) {
 	if err := st.InsertEdges(edges); err != nil {
 		t.Fatalf("InsertEdges: %v", err)
 	}
-	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, edges, score.DefaultReachOptions())); err != nil {
+	if err := st.InsertReachEntries(graph.ComputeReachIndex(vg, syms, edges, graph.DefaultReachOptions())); err != nil {
 		t.Fatalf("InsertReachEntries: %v", err)
 	}
 	if err := st.RebuildSymbolFTS(vg); err != nil {

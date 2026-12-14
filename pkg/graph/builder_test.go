@@ -1,12 +1,16 @@
 package graph_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +20,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
@@ -1133,4 +1138,154 @@ func mustWriteFile(t *testing.T, p, content string) {
 	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestBuilder_SkipsSymlinksAndOversizedFilesWithWarnings(t *testing.T) {
+	outside := t.TempDir()
+	secretPath := filepath.Join(outside, "secret.go")
+	mustWriteFile(t, secretPath, "package secret\nfunc SecretLeak() { /* secret_token_do_not_leak */ }\n")
+
+	root := t.TempDir()
+	mustWriteFile(t, filepath.Join(root, "ok.go"), "func SafeFunc() {}\n")
+	// 16 MiB + 64 bytes file exceeding safefs.DefaultMaxSourceFileBytes.
+	giantLine := []byte("// oversized generated line padding\n")
+	giantBuf := bytes.Repeat(giantLine, int((safefs.DefaultMaxSourceFileBytes+64)/int64(len(giantLine)))+1)
+	if err := os.WriteFile(filepath.Join(root, "giant.go"), giantBuf, 0o644); err != nil {
+		t.Fatalf("write giant.go: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(secretPath, filepath.Join(root, "leak.go")); err != nil {
+			t.Fatalf("symlink leak.go: %v", err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "escape_dir")); err != nil {
+			t.Fatalf("symlink escape_dir: %v", err)
+		}
+	}
+
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	store := newMockGraphStore()
+	goFE := &mockFrontend{lang: "go", exts: []string{".go"}}
+	b, err := graph.NewBuilder(graph.WithStore(store), graph.WithFrontend(goFE))
+	if err != nil {
+		t.Fatalf("NewBuilder: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	// 1. Default walkBuildScope + DefaultMaxSourceFileBytes skips giant.go with warning and never walks symlinks.
+	rep, delta, err := b.BuildCold(context.Background(), root)
+	if err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+	if rep.FilesTotal != 1 || len(delta.AddedFiles) != 1 || delta.AddedFiles[0] != "ok.go" {
+		t.Fatalf("expected only ok.go indexed, got rep=%+v delta=%+v", rep, delta)
+	}
+	if len(rep.Warnings) == 0 || !strings.Contains(strings.Join(rep.Warnings, "\n"), "giant.go") {
+		t.Fatalf("expected warning for giant.go in rep.Warnings, got %v", rep.Warnings)
+	}
+	if !strings.Contains(logBuf.String(), "giant.go") {
+		t.Fatalf("expected slog warning for giant.go, got %q", logBuf.String())
+	}
+
+	blobs, err := store.ListFileBlobs(rep.ViewGen)
+	if err != nil {
+		t.Fatalf("ListFileBlobs: %v", err)
+	}
+	if len(blobs) != 1 || blobs[0].FilePath != "ok.go" {
+		t.Fatalf("unexpected file_blobs: %+v", blobs)
+	}
+	for _, fb := range blobs {
+		if strings.Contains(string(fb.Content), "secret_token_do_not_leak") {
+			t.Fatalf("secret leaked into file_blobs: %s", fb.FilePath)
+		}
+	}
+
+	// 2. Crafted scopeOverride with symlink + traversal + oversized file must all be refused with warnings.
+	if runtime.GOOS != "windows" {
+		craftedScope := spi.BuildScope{
+			Root: root,
+			Files: []spi.ScopedFile{
+				{Path: "ok.go", AbsPath: filepath.Join(root, "ok.go"), Language: "go"},
+				{Path: "leak.go", AbsPath: filepath.Join(root, "leak.go"), Language: "go"},
+				{Path: "escape_dir/secret.go", AbsPath: filepath.Join(root, "escape_dir", "secret.go"), Language: "go"},
+				{Path: "../secret.go", AbsPath: secretPath, Language: "go"},
+				{Path: "giant.go", AbsPath: filepath.Join(root, "giant.go"), Language: "go"},
+			},
+		}
+		rep2, _, err := b.BuildCold(context.Background(), root, craftedScope)
+		if err != nil {
+			t.Fatalf("BuildCold(craftedScope): %v", err)
+		}
+		if rep2.FilesTotal != 1 || len(rep2.Warnings) != 4 {
+			t.Fatalf("expected 1 safe file and 4 warnings, got FilesTotal=%d warnings=%v", rep2.FilesTotal, rep2.Warnings)
+		}
+		blobs2, err := store.ListFileBlobs(rep2.ViewGen)
+		if err != nil {
+			t.Fatalf("ListFileBlobs(2): %v", err)
+		}
+		if len(blobs2) != 1 || blobs2[0].FilePath != "ok.go" {
+			t.Fatalf("unexpected file_blobs(2): %+v", blobs2)
+		}
+	}
+}
+
+func TestBuilder_SyncIncremental_SkipsNewlyOversizedAndSymlinkedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+
+	outside := t.TempDir()
+	secretPath := filepath.Join(outside, "secret.go")
+	mustWriteFile(t, secretPath, "func SecretLeak() { /* secret_token_do_not_leak */ }\n")
+
+	root := t.TempDir()
+	mustWriteFile(t, filepath.Join(root, "a.go"), "func Alpha() {}\n")
+	mustWriteFile(t, filepath.Join(root, "b.go"), "func Beta() {}\n")
+	mustWriteFile(t, filepath.Join(root, "c.go"), "func Gamma() {}\n")
+	mustWriteFile(t, filepath.Join(root, "d.go"), "func Delta() {}\n")
+
+	store := newMockGraphStore()
+	goFE := &mockFrontend{lang: "go", exts: []string{".go"}}
+	b, err := graph.NewBuilder(
+		graph.WithStore(store),
+		graph.WithFrontend(goFE),
+		graph.WithMaxSourceFileBytes(128),
+		graph.WithChurnThreshold(0.80),
+	)
+	if err != nil {
+		t.Fatalf("NewBuilder: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	if _, _, err := b.BuildCold(context.Background(), root); err != nil {
+		t.Fatalf("BuildCold: %v", err)
+	}
+
+	// Grow b.go beyond 128-byte cap and add a crafted symlink in scopeOverride.
+	mustWriteFile(t, filepath.Join(root, "b.go"), strings.Repeat("// pad\n", 40))
+	if err := os.Symlink(secretPath, filepath.Join(root, "leak.go")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	rep, _, err := b.SyncIncremental(context.Background(), root)
+	if err != nil {
+		t.Fatalf("SyncIncremental: %v", err)
+	}
+	if len(rep.Warnings) == 0 || !strings.Contains(strings.Join(rep.Warnings, "\n"), "b.go") {
+		t.Fatalf("expected warning for oversized b.go, got %v", rep.Warnings)
+	}
+	blobs, err := store.ListFileBlobs(rep.ViewGen)
+	if err != nil {
+		t.Fatalf("ListFileBlobs: %v", err)
+	}
+	for _, fb := range blobs {
+		if fb.FilePath == "b.go" || fb.FilePath == "leak.go" || strings.Contains(string(fb.Content), "secret_token_do_not_leak") {
+			t.Fatalf("forbidden blob %s present after incremental sync", fb.FilePath)
+		}
+	}
+	_ = io.Discard
 }

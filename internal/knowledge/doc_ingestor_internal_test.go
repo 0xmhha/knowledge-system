@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 )
 
 func resolveMarkdownSymbolsBruteForce(explicitRefs []string, text string, idx symbolMentionIndex) []matchedSymbol {

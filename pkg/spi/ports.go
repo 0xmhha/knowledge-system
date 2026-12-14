@@ -2,7 +2,12 @@ package spi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
@@ -386,16 +391,108 @@ type GovernanceAuditEntry struct {
 	PayloadSHA256 string
 }
 
+// AuditGenesisHash is the prev_hash of the first hash-chained audit entry.
+const AuditGenesisHash = "genesis"
+
+var (
+	// ErrDecisionNotFound is wrapped by GovernanceStore lifecycle methods when no
+	// proposal exists for the requested decision_id.
+	ErrDecisionNotFound = errors.New("governance: decision not found")
+	// ErrInvalidTransition is wrapped by GovernanceStore lifecycle methods when a
+	// proposal is not in the status the requested transition starts from.
+	ErrInvalidTransition = errors.New("governance: invalid decision status transition")
+)
+
+// GovernanceAuditNote is the action and reason StageDecision records in the
+// audit entry it writes together with a proposal.
+type GovernanceAuditNote struct {
+	Action string
+	Reason string
+}
+
+// PendingDecisionCounts reports pending-queue counts observed inside the
+// StageDecision write transaction.
+type PendingDecisionCounts struct {
+	// SameContent counts pending proposals whose content_sha256 equals the new proposal's.
+	SameContent int
+	// SameProposer counts pending proposals whose proposer equals the new proposal's.
+	SameProposer int
+	// Total counts all pending proposals.
+	Total int
+}
+
+// StageAdmission decides inside the StageDecision write transaction whether a
+// proposal may be inserted. It must not call back into the store. A non-nil
+// error aborts the stage and is returned to the StageDecision caller unchanged.
+type StageAdmission func(PendingDecisionCounts) error
+
+// DecisionPromotion is the active vector state written when a decision is approved.
+type DecisionPromotion struct {
+	// Chunk is upserted into the active vector index, including its full-text row.
+	Chunk model.VectorChunk
+	// Links anchor Chunk to symbols; a link with the same (chunk, symbol, role) key is replaced.
+	Links []model.ChunkSymbolLink
+	// SupersedesChunkID, when non-empty, names a chunk whose validity window is
+	// closed and which is marked superseded by Chunk. A missing chunk is ignored.
+	SupersedesChunkID string
+}
+
 // GovernanceStore persists quarantined decision proposals and their tamper-evident audit log.
+//
+// Every write appends a hash-chained decision_audit_log entry whose hashes are
+// computed with AuditPayloadSHA256 and AuditEntryHash. Lifecycle methods wrap
+// ErrDecisionNotFound and ErrInvalidTransition so callers can branch with
+// errors.Is. PromoteDecision and RevokeDecision also write the active vector
+// index, so the VectorStore a caller reads must be backed by the same store.
 type GovernanceStore interface {
+	// ProposeDecision inserts proposal with a 'staged' audit entry and no admission checks.
 	ProposeDecision(proposal GovernanceProposal) error
+	// StageDecision inserts proposal and one audit entry (note.Action by
+	// proposal.Proposer with note.Reason) in a single transaction. A non-nil
+	// admit runs inside that transaction before the insert.
+	StageDecision(ctx context.Context, proposal GovernanceProposal, note GovernanceAuditNote, admit StageAdmission) error
 	GetPendingDecision(decisionID string) (GovernanceProposal, bool, error)
 	ListPendingDecisions(status string, limit int) ([]GovernanceProposal, error)
 	ApprovePendingDecision(decisionID, reviewer, reviewNote string, atUnix int64) error
+	// PromoteDecision moves a pending decision to 'approved', writes promotion
+	// into the active vector index, and appends an 'approved' audit entry in a
+	// single transaction.
+	PromoteDecision(ctx context.Context, decisionID, reviewer, reviewNote string, atUnix int64, promotion DecisionPromotion) error
 	RejectPendingDecision(decisionID, reviewer, reason string, atUnix int64) error
+	// RevokeDecision moves an approved decision to 'revoked' and appends a
+	// 'revoked' audit entry in a single transaction. When demoteChunkID is
+	// non-empty the same transaction restores the chunks it superseded and
+	// deletes it together with its full-text row and symbol links.
+	RevokeDecision(ctx context.Context, decisionID, actor, reason string, atUnix int64, demoteChunkID string) error
+	// AppendAuditEvent appends one audit entry from entry's DecisionID, Action,
+	// Actor, Reason, ContentSHA256, and CreatedAt; the store assigns AuditID and
+	// computes the hash fields.
+	AppendAuditEvent(ctx context.Context, entry GovernanceAuditEntry) error
 	ListAuditLog(decisionID string, limit int) ([]GovernanceAuditEntry, error)
 	VerifyAuditChain() error
 	Close() error
+}
+
+type auditPayload struct {
+	Reason        string `json:"reason"`
+	ContentSHA256 string `json:"content_sha256"`
+}
+
+// AuditPayloadSHA256 returns the payload_sha256 of an audit entry: the SHA-256
+// hex digest of the JSON object {"reason":reason,"content_sha256":contentSHA256}.
+func AuditPayloadSHA256(reason, contentSHA256 string) string {
+	// json.Marshal cannot fail for a struct of two strings.
+	detailsJSON, _ := json.Marshal(auditPayload{Reason: reason, ContentSHA256: contentSHA256})
+	sum := sha256.Sum256(detailsJSON)
+	return hex.EncodeToString(sum[:])
+}
+
+// AuditEntryHash returns the entry_hash of an audit entry: the SHA-256 hex
+// digest of prevHash|decisionID|action|actor|atUnix|payloadSHA256.
+func AuditEntryHash(prevHash, decisionID, action, actor string, atUnix int64, payloadSHA256 string) string {
+	raw := prevHash + "|" + decisionID + "|" + action + "|" + actor + "|" + strconv.FormatInt(atUnix, 10) + "|" + payloadSHA256
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 // OntologyConcept represents a domain concept, invariant, or architectural boundary.

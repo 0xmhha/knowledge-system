@@ -16,10 +16,10 @@ import (
 
 	"github.com/0xmhha/knowledge-system/cmd/cks/reindexcli"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
-	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
+	v2sqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func runGitCmd(t *testing.T, dir string, args ...string) {

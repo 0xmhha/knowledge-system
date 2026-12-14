@@ -4,9 +4,49 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/0xmhha/knowledge-system/pkg/ontology"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
+)
+
+// OntologyExpansion selects whether Engine.Locate re-ranks results with
+// verified domain ontology anchors.
+type OntologyExpansion string
+
+const (
+	// OntologyExpansionAuto applies verified ontology expansion in Locate
+	// whenever the ontology store holds domain terms and verified assertions,
+	// matching the `cks mcp` composer. It is the default (zero value).
+	OntologyExpansionAuto OntologyExpansion = ""
+	// OntologyExpansionOff disables automatic expansion in Locate.
+	// Engine.ExpandOntology keeps working for explicit use.
+	OntologyExpansionOff OntologyExpansion = "off"
+)
+
+const ontologyExpansionAutoAlias = "auto"
+
+// parseOntologyExpansion normalizes a configured setting. Empty input and
+// "auto" select OntologyExpansionAuto; "off" selects OntologyExpansionOff.
+func parseOntologyExpansion(raw OntologyExpansion) (OntologyExpansion, error) {
+	switch strings.ToLower(strings.TrimSpace(string(raw))) {
+	case string(OntologyExpansionAuto), ontologyExpansionAutoAlias:
+		return OntologyExpansionAuto, nil
+	case string(OntologyExpansionOff):
+		return OntologyExpansionOff, nil
+	default:
+		return "", fmt.Errorf("cks.Open: unsupported OntologyExpansion %q (supported: auto, off)", raw)
+	}
+}
+
+// ontologyGateState caches whether the ontology store holds domain data, so
+// Locate skips expansion with one atomic load when it does not.
+type ontologyGateState uint32
+
+const (
+	ontologyGateUnchecked ontologyGateState = iota
+	ontologyGateEmpty
+	ontologyGateReady
 )
 
 // OntologyStore returns the configured spi.OntologyStore, if available.
@@ -18,8 +58,8 @@ func (e *Engine) OntologyStore() spi.OntologyStore {
 }
 
 // LoadOntologyPack validates, merges, and invalidates the cached ontology
-// resolver from a YAML domain pack file. It fails closed on Core 20
-// redefinitions or CISO sanitizer findings.
+// resolver and domain-data probe from a YAML domain pack file. It fails closed
+// on Core 20 redefinitions or CISO sanitizer findings.
 func (e *Engine) LoadOntologyPack(path string) (ontology.MergeReport, error) {
 	if e == nil {
 		return ontology.MergeReport{}, errors.New("cks.LoadOntologyPack: nil Engine")
@@ -42,7 +82,9 @@ func (e *Engine) LoadOntologyPack(path string) (ontology.MergeReport, error) {
 	return rep, nil
 }
 
-// RefreshOntology forces a refresh of the cached ontology query resolver.
+// RefreshOntology forces a refresh of the cached ontology query resolver and
+// makes the next Locate re-probe the store for domain data. Call it after
+// changing the ontology store outside the Engine.
 func (e *Engine) RefreshOntology(ctx context.Context) error {
 	if e == nil {
 		return errors.New("cks.RefreshOntology: nil Engine")
@@ -56,11 +98,12 @@ func (e *Engine) RefreshOntology(ctx context.Context) error {
 		return errors.New("cks.RefreshOntology: ontology store not configured")
 	}
 	e.ontologyMu.Lock()
-	res := e.ontologyRes
+	res := e.ontologyRes.Load()
 	if res == nil {
 		res = ontology.NewResolver(e.ontologyStore)
-		e.ontologyRes = res
+		e.ontologyRes.Store(res)
 	}
+	e.ontologyGate.Store(uint32(ontologyGateUnchecked))
 	e.ontologyMu.Unlock()
 	return res.Refresh()
 }
@@ -90,18 +133,94 @@ func (e *Engine) ExpandOntology(ctx context.Context, query string) (ontology.Exp
 func (e *Engine) getOrInitOntologyResolver() (*ontology.Resolver, error) {
 	e.ontologyMu.Lock()
 	defer e.ontologyMu.Unlock()
-	if e.ontologyRes == nil {
-		res := ontology.NewResolver(e.ontologyStore)
-		if err := res.Refresh(); err != nil {
-			return nil, err
-		}
-		e.ontologyRes = res
+	if res := e.ontologyRes.Load(); res != nil {
+		return res, nil
 	}
-	return e.ontologyRes, nil
+	res := ontology.NewResolver(e.ontologyStore)
+	if err := res.Refresh(); err != nil {
+		return nil, err
+	}
+	e.ontologyRes.Store(res)
+	return res, nil
 }
 
 func (e *Engine) invalidateOntologyResolver() {
 	e.ontologyMu.Lock()
-	e.ontologyRes = nil
+	e.ontologyGate.Store(uint32(ontologyGateUnchecked))
+	e.ontologyRes.Store(nil)
 	e.ontologyMu.Unlock()
+}
+
+// ontologyExpansionEnabled reports whether Locate may expand at all. When the
+// store was already probed and found empty it costs one atomic load, which is
+// the zero-overhead fast path.
+func (e *Engine) ontologyExpansionEnabled() bool {
+	if e.ontologyExpansion == OntologyExpansionOff || e.ontologyStore == nil {
+		return false
+	}
+	return ontologyGateState(e.ontologyGate.Load()) != ontologyGateEmpty
+}
+
+// rankOntologyAnchors expands query through verified ontology assertions and
+// ranks the anchored targets with the same ontology.RankAnchors the `cks mcp`
+// composer uses. It returns the zero AnchorRanking when the store holds no
+// domain data.
+func (e *Engine) rankOntologyAnchors(ctx context.Context, query string) (ontology.AnchorRanking, error) {
+	if !e.ontologyExpansionEnabled() || strings.TrimSpace(query) == "" {
+		return ontology.AnchorRanking{}, nil
+	}
+	res := e.readyOntologyResolver()
+	if res == nil {
+		return ontology.AnchorRanking{}, nil
+	}
+	exp, err := res.Expand(ctx, query)
+	if err != nil {
+		return ontology.AnchorRanking{}, fmt.Errorf("cks.Locate: ontology expansion: %w", err)
+	}
+	return ontology.RankAnchors(exp, ontology.RankOptions{
+		MaxHits:  ontology.DefaultMaxAnchorHits,
+		Evidence: ontology.StoreEvidence(e.ontologyStore),
+	}), nil
+}
+
+// readyOntologyResolver returns a warmed resolver when the ontology store holds
+// domain data and nil otherwise. The store is probed at most once per
+// invalidation; a probe or refresh failure counts as "no data" so Locate
+// degrades to its non-ontology ranking, like the `cks mcp` composer.
+func (e *Engine) readyOntologyResolver() *ontology.Resolver {
+	switch ontologyGateState(e.ontologyGate.Load()) {
+	case ontologyGateEmpty:
+		return nil
+	case ontologyGateReady:
+		if res := e.ontologyRes.Load(); res != nil {
+			return res
+		}
+	}
+
+	e.ontologyMu.Lock()
+	defer e.ontologyMu.Unlock()
+	switch ontologyGateState(e.ontologyGate.Load()) {
+	case ontologyGateEmpty:
+		return nil
+	case ontologyGateReady:
+		if res := e.ontologyRes.Load(); res != nil {
+			return res
+		}
+	}
+
+	if ok, err := ontology.HasDomainData(e.ontologyStore); err != nil || !ok {
+		e.ontologyGate.Store(uint32(ontologyGateEmpty))
+		return nil
+	}
+	res := e.ontologyRes.Load()
+	if res == nil {
+		res = ontology.NewResolver(e.ontologyStore)
+		if err := res.Refresh(); err != nil {
+			e.ontologyGate.Store(uint32(ontologyGateEmpty))
+			return nil
+		}
+		e.ontologyRes.Store(res)
+	}
+	e.ontologyGate.Store(uint32(ontologyGateReady))
+	return res
 }

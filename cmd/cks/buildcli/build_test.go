@@ -13,10 +13,10 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/0xmhha/knowledge-system/cmd/cks/buildcli"
-	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
+	v2sqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func writeTestFile(t *testing.T, root, rel, content string) {

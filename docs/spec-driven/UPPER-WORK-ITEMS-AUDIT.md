@@ -85,13 +85,13 @@ ChainBench [internal/testhelper/fault.go](https://github.com/0xmhha/chainbench/b
 
 ### WI-1 — CFG/PDG와 값 흐름
 
-CKG v1 열거형/파서(v2에서는 `internal/core/model`, `internal/frontends/golang`)와 생산 파서 경로를 확인했다. AST 문장·호출·field reads/writes·동시성·분산 관계는 존재하지만, 감사 시점에는 CFG basic block/control successor, SSA/def-use, control/data dependence를 위한 제품 schema·계산 경로를 확보하지 못했었다(v2에서 `internal/analysis/cfg`, `internal/analysis/rules`로 구현됨). 로컬 변수 `cfg`(packages.Config)나 curated flow를 CFG 구현 근거로 사용하지 않는다.
+CKG v1 열거형/파서(v2에서는 `pkg/model`, `pkg/frontend/golang`)와 생산 파서 경로를 확인했다. AST 문장·호출·field reads/writes·동시성·분산 관계는 존재하지만, 감사 시점에는 CFG basic block/control successor, SSA/def-use, control/data dependence를 위한 제품 schema·계산 경로를 확보하지 못했었다(v2에서 `pkg/analysis/cfg`, `pkg/analysis/rules`로 구현됨). 로컬 변수 `cfg`(packages.Config)나 curated flow를 CFG 구현 근거로 사용하지 않는다.
 
 Go 우선인지 다른 언어도 포함하는지, on-demand/full 계산, 포인터·별칭·콜백·외부 호출의 불확실성, interprocedural 범위·캐시·비용 한계, 정확도 반례를 먼저 고정한다. 현재 호출 그래프 시험 성공은 값 흐름 정확도 시험을 대신하지 않는다.
 
 ### WI-2 — 결정론 규칙과 취약점 탐지
 
-v1 policy/security loader(Wave 5에서 `internal/analysis/rules` 및 `configs/sanitization_rules.yaml`로 통합됨)는 수동 YAML의 governs/matches를 resolve한다. 입력 ID·중복·severity·없는 symbol의 기존 시험은 통과했다. 감사 당시에는 자동 source→sink 흐름 탐지·taint propagation·언어별 결정론 룰 엔진은 확인하지 못했었다.
+v1 policy/security loader(Wave 5에서 `pkg/analysis/rules` 및 `configs/sanitization_rules.yaml`로 통합됨)는 수동 YAML의 governs/matches를 resolve한다. 입력 ID·중복·severity·없는 symbol의 기존 시험은 통과했다. 감사 당시에는 자동 source→sink 흐름 탐지·taint propagation·언어별 결정론 룰 엔진은 확인하지 못했었다.
 
 수동 annotation의 `EXTRACTED`는 행 추출 신뢰도이며 취약점이 기계적으로 검증되었다는 뜻이 아니다. 다음 설계는 수동/자동 생성 구분, rule ID/version·source/sink·경로/불확실성·provenance, 양성/음성·오탐/미탐·비용 기준을 포함해야 한다. 위협 평가나 보안 성공 판정으로 확대하지 않는다.
 

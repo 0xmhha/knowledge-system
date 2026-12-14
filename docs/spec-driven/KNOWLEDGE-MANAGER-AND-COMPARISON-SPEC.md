@@ -23,7 +23,7 @@
 
 | 기반 | 현재 코드/계약 | 새로 필요한 부분 |
 |---|---|---|
-| 프로젝트와 인용 좌표 | [V2Coordinates/CitationKeyV2](../../pkg/system/contract/v2.go), v1 semantic Snapshot (`internal/core/model` in v2) | 여러 프로젝트를 묶는 catalog, 모든 join/cache/요청의 scope 확인, 포크/동명 격리 검증 |
+| 프로젝트와 인용 좌표 | [V2Coordinates/CitationKeyV2](../../pkg/system/contract/v2.go), v1 semantic Snapshot (`pkg/model` in v2) | 여러 프로젝트를 묶는 catalog, 모든 join/cache/요청의 scope 확인, 포크/동명 격리 검증 |
 | 버전 DB 구축·전환 | [설치/구축](../INSTALLATION.md), [internal/setup](../../internal/setup) | 매니저가 호출할 도구 계약과 지속 갱신 orchestration |
 | MCP 운영 도구 | [internal/mcp/facade](../../internal/mcp/facade), [plugins/knowledge-manager/scripts/v2_maintenance_bridge.py](../../plugins/knowledge-manager/scripts/v2_maintenance_bridge.py) | version-aware 유지보수 도구 계약 |
 | 지식 초안·검토·출처 | [팩 계약](./DOMAIN-PACK-CONTRACT-V1.md), [internal/knowledge](../../internal/knowledge) | 에이전트의 자동 초안 수집, 변경 탐지, 검토 요청/상태 관리와 provenance |

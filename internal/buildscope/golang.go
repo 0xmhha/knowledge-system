@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -121,20 +120,16 @@ func ExtractGo(ctx context.Context, cfg GoConfig) (*Scope, error) {
 	if len(cfg.EntryPoints) == 0 {
 		return nil, errors.New("buildscope: no entry points")
 	}
-	goBin := cfg.GoBinary
-	if goBin == "" {
-		goBin = "go"
-	}
-	goPath, err := exec.LookPath(goBin)
-	if err != nil {
-		return nil, fmt.Errorf("buildscope: go command not found: %w", err)
-	}
 	root, err := filepath.Abs(cfg.Root)
 	if err != nil {
 		return nil, fmt.Errorf("buildscope: root: %w", err)
 	}
 	if real, err := filepath.EvalSymlinks(root); err == nil {
 		root = real
+	}
+	goPath, err := lookGo(cfg.GoBinary, root)
+	if err != nil {
+		return nil, err
 	}
 	env := goEnv(cfg)
 
@@ -161,7 +156,9 @@ func ExtractGo(ctx context.Context, cfg GoConfig) (*Scope, error) {
 	seenFile := map[string]bool{}
 	var stderrLines []string
 	list := func(deps bool, patterns []string, set string) error {
-		args := []string{"list", "-e", "-json"}
+		// -buildvcs=false: VCS stamping makes go run `git status` in the
+		// untrusted root, which executes its repo-local fsmonitor command.
+		args := []string{"list", "-e", "-json", "-buildvcs=false"}
 		if deps {
 			args = append(args, "-deps")
 		}
@@ -406,9 +403,12 @@ func runStderr(ctx context.Context, bin, dir string, env []string, args ...strin
 		}
 		extra[k] = v
 	}
+	// RepoRoot keeps the tools go starts itself, such as the cgo compiler,
+	// on a PATH without repository entries.
 	res, err := goRunner.Run(ctx, bin, args, execguard.Options{
 		Dir:      dir,
 		ExtraEnv: extra,
+		RepoRoot: dir,
 	})
 	stderrStr := strings.TrimSpace(string(res.Stderr))
 	if err != nil {

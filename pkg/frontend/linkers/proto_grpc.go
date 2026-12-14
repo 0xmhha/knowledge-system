@@ -7,7 +7,6 @@ package linkers
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -763,11 +763,14 @@ func stripProtoLineComment(line string, inBlock *bool) string {
 }
 
 func readLinkerScopedContent(root string, sf spi.ScopedFile) ([]byte, error) {
-	p := sf.AbsPath
-	if p == "" {
-		p = filepath.Join(root, filepath.FromSlash(sf.Path))
+	target := sf.AbsPath
+	if target == "" {
+		target = filepath.FromSlash(sf.Path)
 	}
-	return os.ReadFile(p)
+	if strings.TrimSpace(root) != "" {
+		return safefs.ReadRegularFileUnderRoot(root, target, safefs.DefaultMaxSourceFileBytes)
+	}
+	return safefs.ReadRegularFileBounded(target, safefs.DefaultMaxSourceFileBytes)
 }
 
 func sortModelEdges(edgeMap map[string]model.Edge) []model.Edge {

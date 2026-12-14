@@ -63,22 +63,35 @@ type V2Manifest struct {
 	BuiltAt             string          `json:"built_at"`
 }
 
-// NormalizeEngine validates and normalizes the setup engine selector.
-// Empty defaults to "v1" for backward compatibility.
+// EngineV2 is the unified single-DB engine (<out>/graph_v2.db). It is the
+// only engine setup builds, and the one an empty selector selects.
+const EngineV2 = "v2"
+
+// removedEngineV1 is the separate graph/ + vector/ engine. Its CLI commands
+// no longer exist, so selecting it must fail instead of falling back to v2.
+const removedEngineV1 = "v1"
+
+// ErrEngineRemoved reports an explicit request for the removed v1 engine.
+var ErrEngineRemoved = errors.New("engine_removed: setup engine v1 (separate graph/ and vector/ indexes) was removed; " +
+	"use engine v2, the default, by dropping the engine setting or setting it to v2")
+
+// NormalizeEngine validates and normalizes the setup engine selector. Empty
+// selects v2. An explicit v1 returns ErrEngineRemoved rather than being mapped
+// to v2, so a config written for the old layout is noticed at load time.
 func NormalizeEngine(engine string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "", "v1":
-		return "v1", nil
-	case "v2":
-		return "v2", nil
+	case "", EngineV2:
+		return EngineV2, nil
+	case removedEngineV1:
+		return "", ErrEngineRemoved
 	default:
-		return "", fmt.Errorf("setup: invalid engine %q (supported: v1, v2)", engine)
+		return "", fmt.Errorf("setup: invalid engine %q (supported: %s)", engine, EngineV2)
 	}
 }
 
 // NormalizeV2Embedder normalizes the embedding backend selector for CKS v2.
-// Empty defaults to "ollama"; "mock" aliases "hash" so offline/CI setup flows
-// work identically across v1 and v2.
+// Empty defaults to "ollama"; "mock" aliases "hash" so configs that name the
+// offline test backend keep building.
 func NormalizeV2Embedder(embedder string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(embedder)) {
 	case "", "ollama":
@@ -359,11 +372,20 @@ type v2SQLiteStats struct {
 	EmbedDim         int
 }
 
-func inspectV2SQLite(ctx context.Context, dbPath string) (v2SQLiteStats, error) {
+// openV2ReadOnly opens graph_v2.db so that no gate or inspection can write it.
+func openV2ReadOnly(dbPath string) (*sql.DB, error) {
 	u := url.URL{Scheme: "file", Path: dbPath}
 	db, err := sql.Open("sqlite", u.String()+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
 	if err != nil {
-		return v2SQLiteStats{}, fmt.Errorf("open graph_v2.db: %w", err)
+		return nil, fmt.Errorf("open graph_v2.db: %w", err)
+	}
+	return db, nil
+}
+
+func inspectV2SQLite(ctx context.Context, dbPath string) (v2SQLiteStats, error) {
+	db, err := openV2ReadOnly(dbPath)
+	if err != nil {
+		return v2SQLiteStats{}, err
 	}
 	defer func() { _ = db.Close() }()
 
@@ -570,6 +592,9 @@ func gateV2(ctx context.Context, dataset, version string, o GateOptions, emit fu
 	if stats.ViewGen != m.ViewGen {
 		return fmt.Errorf("gate: graph_v2.db active view_gen (%d) differs from manifest (%d)", stats.ViewGen, m.ViewGen)
 	}
+	if err := checkV2Structure(ctx, filepath.Join(vdir, m.DBFile)); err != nil {
+		return fmt.Errorf("gate: %w", err)
+	}
 	if m.WithKnowledge && stats.VectorChunks <= 0 {
 		return fmt.Errorf("gate: v2 database has %d vector chunks — refusing to promote an empty knowledge index", stats.VectorChunks)
 	}
@@ -627,6 +652,70 @@ func gateV2(ctx context.Context, dataset, version string, o GateOptions, emit fu
 			Message: fmt.Sprintf("v2 gate passed: view_gen=%d files=%d symbols=%d edges=%d vector_chunks=%d links=%d",
 				stats.ViewGen, stats.Files, stats.Symbols, stats.Edges, stats.VectorChunks, stats.ChunkSymbolLinks),
 		})
+	}
+	return nil
+}
+
+// maxStructureFindings bounds how many SQLite findings a failed structural
+// gate quotes; the count is always reported in full.
+const maxStructureFindings = 3
+
+// checkV2Structure is the structural gate of the single-DB engine. It takes
+// the place of the removed `ckg validate`: SQLite's page and index
+// consistency check, then the same referential check the store runs after
+// its migrations, so an edge or link that points at a missing row fails
+// promotion. Both run on a read-only connection.
+func checkV2Structure(ctx context.Context, dbPath string) error {
+	db, err := openV2ReadOnly(dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+
+	quick, err := db.QueryContext(ctx, `PRAGMA quick_check`)
+	if err != nil {
+		return fmt.Errorf("structural check: quick_check: %w", err)
+	}
+	var problems []string
+	for quick.Next() {
+		var line string
+		if err := quick.Scan(&line); err != nil {
+			_ = quick.Close()
+			return fmt.Errorf("structural check: read quick_check: %w", err)
+		}
+		if line != "ok" {
+			problems = append(problems, line)
+		}
+	}
+	if err := errors.Join(quick.Err(), quick.Close()); err != nil {
+		return fmt.Errorf("structural check: quick_check: %w", err)
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("structural check: graph_v2.db failed quick_check (%d findings): %s",
+			len(problems), strings.Join(problems[:min(len(problems), maxStructureFindings)], "; "))
+	}
+
+	fk, err := db.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return fmt.Errorf("structural check: foreign_key_check: %w", err)
+	}
+	var violations []string
+	for fk.Next() {
+		var table, parent string
+		var rowid sql.NullInt64
+		var fkid int
+		if err := fk.Scan(&table, &rowid, &parent, &fkid); err != nil {
+			_ = fk.Close()
+			return fmt.Errorf("structural check: read foreign_key_check: %w", err)
+		}
+		violations = append(violations, table+"->"+parent)
+	}
+	if err := errors.Join(fk.Err(), fk.Close()); err != nil {
+		return fmt.Errorf("structural check: foreign_key_check: %w", err)
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("structural check: graph_v2.db has %d dangling references: %s",
+			len(violations), strings.Join(violations[:min(len(violations), maxStructureFindings)], "; "))
 	}
 	return nil
 }

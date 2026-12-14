@@ -16,11 +16,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/score"
-	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
 
 type viewCache struct {
@@ -42,7 +42,7 @@ type viewCache struct {
 	edgesByDst map[int64][]model.Edge
 	prodOutAdj map[int64][]int64
 
-	hits        score.HITSResult
+	hits        graph.HITSResult
 	reachByPK   map[int64]model.ReachEntry
 	findings    map[int64][]model.SafetyFinding
 	unresolved  map[int64][]model.UnresolvedRef
@@ -231,7 +231,7 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 	}
 
 	// Compute Provenance-Weighted HITS on production graph.
-	vc.hits = score.ComputeHITSWithOptions(vc.allSymbols, vc.edges, score.DefaultHITSOptions())
+	vc.hits = graph.ComputeHITSWithOptions(vc.allSymbols, vc.edges, graph.DefaultHITSOptions())
 
 	// Load precomputed reach_index entries for sub-ms Impact & ALT path search.
 	rRows, err := db.QueryContext(ctx,
@@ -248,11 +248,11 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 			_ = rRows.Close()
 			return nil, fmt.Errorf("scan reach_index: %w", err)
 		}
-		re.D1PKs = score.UnpackPKs(d1)
-		re.D2PKs = score.UnpackPKs(d2)
+		re.D1PKs = graph.UnpackPKs(d1)
+		re.D2PKs = graph.UnpackPKs(d2)
 		re.Truncated = trunc != 0
-		re.LandmarkFwd = score.UnpackLandmarkDists(lmFwd)
-		re.LandmarkRev = score.UnpackLandmarkDists(lmRev)
+		re.LandmarkFwd = graph.UnpackLandmarkDists(lmFwd)
+		re.LandmarkRev = graph.UnpackLandmarkDists(lmRev)
 		vc.reachByPK[re.TargetPK] = re
 	}
 	if err := rRows.Err(); err != nil {
@@ -489,9 +489,21 @@ type RegexMatch struct {
 // matchRegexViaTrigrams uses file_trigrams (lowercased ASCII trigrams, sorted by
 // file_id ASC) to prefilter candidate file_ids, then runs regexp verification on
 // exact lines. Achieves zero false negatives.
-func (vc *viewCache) matchRegexViaTrigrams(store *sqlite.Store, pattern string, layer model.Layer, maxMatches int) ([]RegexMatch, error) {
+func (vc *viewCache) matchRegexViaTrigrams(ctx context.Context, store *sqlite.Store, pattern string, layer model.Layer, maxMatches int) ([]RegexMatch, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(pattern) > maxRegexPatternBytes {
+		return nil, fmt.Errorf("regex pattern exceeds maximum length (%d > %d bytes)", len(pattern), maxRegexPatternBytes)
+	}
 	if maxMatches <= 0 {
 		maxMatches = 100
+	}
+	if maxMatches > maxResultLimit {
+		maxMatches = maxResultLimit
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
@@ -507,20 +519,31 @@ func (vc *viewCache) matchRegexViaTrigrams(store *sqlite.Store, pattern string, 
 		return nil, nil
 	}
 
-	candidateFileIDs, err := vc.prefilterFileIDsFromTrigrams(store, li, pattern, fileIDs)
+	candidateFileIDs, err := vc.prefilterFileIDsFromTrigrams(ctx, store, li, pattern, fileIDs)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		// Fall back safely to full layer scan on trigram syntax fallback.
 		candidateFileIDs = fileIDs
 	}
 
 	var matches []RegexMatch
 	for _, fid := range candidateFileIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		fb, ok, err := vc.getFileBlob(store, fid)
 		if err != nil || !ok {
 			continue
 		}
 		lines := strings.Split(strings.ReplaceAll(string(fb.Content), "\r\n", "\n"), "\n")
 		for idx, lineText := range lines {
+			if idx&0xFF == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			if re.MatchString(lineText) {
 				ln := idx + 1
 				var symPtr *model.Symbol
@@ -544,13 +567,16 @@ func (vc *viewCache) matchRegexViaTrigrams(store *sqlite.Store, pattern string, 
 	return matches, nil
 }
 
-func (vc *viewCache) prefilterFileIDsFromTrigrams(store *sqlite.Store, layerInt int, pattern string, allLayerFileIDs []int64) ([]int64, error) {
+func (vc *viewCache) prefilterFileIDsFromTrigrams(ctx context.Context, store *sqlite.Store, layerInt int, pattern string, allLayerFileIDs []int64) ([]int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	syn, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
 		return allLayerFileIDs, nil
 	}
 	node := extractLowerTrigramAST(syn)
-	docIDs, isAll, err := evalSQLiteTrigramAST(store, vc.viewGen, layerInt, node)
+	docIDs, isAll, err := evalSQLiteTrigramAST(ctx, store, vc.viewGen, layerInt, node)
 	if err != nil || isAll {
 		return allLayerFileIDs, err
 	}
@@ -559,7 +585,7 @@ func (vc *viewCache) prefilterFileIDsFromTrigrams(store *sqlite.Store, layerInt 
 	}
 	out := make([]int64, 0, len(docIDs))
 	for _, docID := range docIDs {
-		if int(docID) < len(allLayerFileIDs) {
+		if uint64(docID) < uint64(len(allLayerFileIDs)) {
 			out = append(out, allLayerFileIDs[docID])
 		}
 	}
@@ -681,7 +707,10 @@ func lowerStringToTriAND(s string) sqlTriNode {
 	return sqlTriNode{kind: sqlTriAnd, sub: subs}
 }
 
-func evalSQLiteTrigramAST(store *sqlite.Store, viewGen int64, layerInt int, n sqlTriNode) ([]uint32, bool, error) {
+func evalSQLiteTrigramAST(ctx context.Context, store *sqlite.Store, viewGen int64, layerInt int, n sqlTriNode) ([]uint32, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	switch n.kind {
 	case sqlTriAll:
 		return nil, true, nil
@@ -694,7 +723,7 @@ func evalSQLiteTrigramAST(store *sqlite.Store, viewGen int64, layerInt int, n sq
 		var acc []uint32
 		hasAcc := false
 		for _, sub := range n.sub {
-			ids, isAll, err := evalSQLiteTrigramAST(store, viewGen, layerInt, sub)
+			ids, isAll, err := evalSQLiteTrigramAST(ctx, store, viewGen, layerInt, sub)
 			if err != nil {
 				return nil, false, err
 			}
@@ -721,7 +750,7 @@ func evalSQLiteTrigramAST(store *sqlite.Store, viewGen int64, layerInt int, n sq
 	case sqlTriOr:
 		var acc []uint32
 		for _, sub := range n.sub {
-			ids, isAll, err := evalSQLiteTrigramAST(store, viewGen, layerInt, sub)
+			ids, isAll, err := evalSQLiteTrigramAST(ctx, store, viewGen, layerInt, sub)
 			if err != nil {
 				return nil, false, err
 			}

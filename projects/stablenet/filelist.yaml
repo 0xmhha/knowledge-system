@@ -1,16 +1,14 @@
 # Build profile of the stablenet knowledge dataset: the options of the build
-# the graph follows and the files outside the Go build that belong to it.
-# The scope is extracted from it before every graph build
-# (docs/graph/CKG-STRUCTURE.md section 1.1):
+# the graph follows and the files outside the Go build that belong to it
+# (docs/graph/CKG-STRUCTURE.md section 1.1). When its config names this file,
+# cks setup first runs
 #
-#   ckg scope --src <go-stablenet checkout> \
-#     --profile projects/stablenet/filelist.yaml --out <dataset>/build-scope.json
-#   ckg build --src <go-stablenet checkout> --scope <dataset>/build-scope.json ...
+#   cks filelist --src <go-stablenet checkout> \
+#     --config projects/stablenet/filelist.yaml --out <dataset>/build-scope.json
 #
-# cks setup runs the same two steps when its config names this file. Options
-# of a build that differs (--goos/--goarch/--cgo/--tags on ckg scope,
-# --build-* on cks setup) override the values below for that run.
-# Changing anything here changes the dataset scope.
+# cks filelist does not read `inclusions` yet and refuses a profile that has
+# them; the removed v1 scope extraction (ckg scope) was their only reader.
+# Changing anything here changes the dataset input digest.
 
 # Deployment target context (R9). go list file sets are build-constraint
 # sensitive; the scope is what ships: linux/amd64, cgo on.

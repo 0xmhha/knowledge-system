@@ -10,6 +10,7 @@ import (
 	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
 	javafe "github.com/0xmhha/knowledge-system/pkg/frontend/java"
 	"github.com/0xmhha/knowledge-system/pkg/frontend/linkers"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/lspbridge"
 	pyfe "github.com/0xmhha/knowledge-system/pkg/frontend/python"
 	rsfe "github.com/0xmhha/knowledge-system/pkg/frontend/rust"
 	"github.com/0xmhha/knowledge-system/pkg/frontend/toolchain"
@@ -26,7 +27,8 @@ type Options struct {
 
 	// ToolchainPool optionally supplies an existing bounded LSP toolchain pool.
 	// When nil, RegisterAll creates a default pool and attaches it to
-	// reg.RegisterCloser.
+	// reg.RegisterCloser. Its router is handed to the frontends only when LSP
+	// is lspbridge.ModeOn.
 	ToolchainPool *toolchain.Pool
 
 	// TSPool optionally supplies an existing Tree-sitter CST pool.
@@ -34,9 +36,14 @@ type Options struct {
 	// reg.RegisterCloser.
 	TSPool *treesitter.Pool
 
-	// EnableLSP controls whether C/C++ enable live clangd LSP enrichment.
-	// All LSP-capable frontends always share the bounded ToolchainPool router.
-	EnableLSP bool
+	// LSP selects whether the TypeScript, JavaScript, Python, Rust, Java, C
+	// and C++ frontends and verifiers may launch installed language servers.
+	// The zero value, lspbridge.ModeOff, gives them a router that never
+	// launches anything, so they stay on their Tier-A/AST path exactly as
+	// when no server is installed. lspbridge.ModeOn shares the bounded
+	// ToolchainPool router, which launches servers through the hardened
+	// launch path.
+	LSP lspbridge.Mode
 }
 
 type closerFunc func() error
@@ -70,7 +77,8 @@ func RegisterAll(reg *spi.Registry, opts Options) (*toolchain.Pool, error) {
 		}))
 	}
 
-	router := pool.Router()
+	router := lspRouter(opts.LSP, pool)
+	ccLSP := ccfe.WithEnableLSP(opts.LSP == lspbridge.ModeOn)
 	frontends := []spi.LanguageFrontend{
 		gofe.NewFrontend(),
 		tsfe.NewFrontend(tsfe.WithLSPRouter(router), tsfe.WithPool(tsPool)),
@@ -78,8 +86,8 @@ func RegisterAll(reg *spi.Registry, opts Options) (*toolchain.Pool, error) {
 		pyfe.NewFrontend(pyfe.WithLSPRouter(router)),
 		rsfe.NewFrontend(rsfe.WithLSPRouter(router)),
 		javafe.NewFrontend(javafe.WithLSPRouter(router)),
-		ccfe.NewCFrontend(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(opts.EnableLSP)),
-		ccfe.NewCPPFrontend(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(opts.EnableLSP)),
+		ccfe.NewCFrontend(ccfe.WithLSPRouter(router), ccLSP),
+		ccfe.NewCPPFrontend(ccfe.WithLSPRouter(router), ccLSP),
 		linkers.NewProtoFrontend(),
 		linkers.NewSolidityFrontend(),
 	}
@@ -97,8 +105,8 @@ func RegisterAll(reg *spi.Registry, opts Options) (*toolchain.Pool, error) {
 		pyfe.NewVerifier(pyfe.WithLSPRouter(router)),
 		rsfe.NewVerifier(rsfe.WithLSPRouter(router)),
 		javafe.NewVerifier(javafe.WithLSPRouter(router)),
-		ccfe.NewCVerifier(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(opts.EnableLSP)),
-		ccfe.NewCPPVerifier(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(opts.EnableLSP)),
+		ccfe.NewCVerifier(ccfe.WithLSPRouter(router), ccLSP),
+		ccfe.NewCPPVerifier(ccfe.WithLSPRouter(router), ccLSP),
 	}
 	for _, v := range verifiers {
 		reg.RegisterVerifier(v)
@@ -109,4 +117,13 @@ func RegisterAll(reg *spi.Registry, opts Options) (*toolchain.Pool, error) {
 	reg.RegisterLinker(linkers.NewCGoFFILinker(linkers.WithCGoWorkspaceRoot(opts.WorkspaceRoot)))
 
 	return pool, nil
+}
+
+// lspRouter returns the pool router for lspbridge.ModeOn and a router that
+// never launches a language server for every other mode.
+func lspRouter(mode lspbridge.Mode, pool *toolchain.Pool) *lspbridge.Router {
+	if mode == lspbridge.ModeOn {
+		return pool.Router()
+	}
+	return lspbridge.NewDisabledRouter()
 }

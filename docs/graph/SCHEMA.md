@@ -36,11 +36,11 @@ Version history (each bump invalidates the file-level cache by design):
 | 1.22 → 1.23 | Primary (non-test-variant) Go packages own production files deterministically, making the graph reproducible |
 | 1.23 → 1.24 | Review index: `nodes.is_test`, `code_edges`, `node_commits` (see [Review index](#review-index-schema-124)) |
 
-`using_for` (Solidity using-for) was also present in the v1 edge set (v2 node/edge kinds live in `internal/core/model`).
+`using_for` (Solidity using-for) was also present in the v1 edge set (v2 node/edge kinds live in `pkg/model`).
 
 ## Node types (37)
 
-*(Historical v1 list; v2 EdgeKindID / Symbol kinds live in `internal/core/model`.)*
+*(Historical v1 list; v2 EdgeKindID / Symbol kinds live in `pkg/model`.)*
 
 `Package, File, Struct, Interface, Class, TypeAlias, Enum, Contract,
 Mapping, Event, Function, Method, Modifier, Constructor, Constant,
@@ -53,14 +53,14 @@ AwaitPoint, Policy, SecurityPattern`
 LoopStmt uses `sub_kind ∈ {for, while, range, for_in, for_of}`.
 
 `Mutex` is the B1 Stage 1 concurrency-analysis node, emitted by the Go
-parser (v2 `internal/analysis/rules` / `internal/frontends/golang`; v1 concurrency.go) for `sync.Mutex` /
+parser (v2 `pkg/analysis/rules` / `pkg/frontend/golang`; v1 concurrency.go) for `sync.Mutex` /
 `sync.RWMutex` declarations (struct fields, package-level vars,
 function-body locals, embedded mutexes). `sub_kind ∈ {mutex, rwmutex}`.
 `qualified_name` is `pkg.Type.field#mutex` for struct fields (the
 `#mutex` suffix disambiguates from the same-position Field node) or
 `pkg.func.localVar` for locals. Confidence is `EXTRACTED` with
 typesInfo, `INFERRED` in AST-only mode. See `archive/spec-ckg-v0.2.md` § 2 and
-`internal/analysis/rules` tests.
+`pkg/analysis/rules` tests.
 
 `Endpoint`: an HTTP/RPC route entry point. `qualified_name`
 encodes the protocol prefix (e.g. `http:/users`, `rpc:Foo.Bar`); `name`
@@ -128,7 +128,7 @@ symbols via `has_security_pattern`. Additive, cold-only re-ingest.
 
 ## Edge types (43)
 
-*(Historical v1 list; v2 EdgeKindID lives in `internal/core/model`.)*
+*(Historical v1 list; v2 EdgeKindID lives in `pkg/model`.)*
 
 `contains, defines, calls, invokes, uses_type, instantiates, references,
 reads_field, writes_field, imports, exports, implements, extends,
@@ -153,7 +153,7 @@ the destination Mutex's `sub_kind`, not the edge type.
 
 `accessed_under_lock` (B1 Stage 1): `Field` → `Mutex` for struct-field
 identifiers accessed inside a Lock/Unlock pair in the same function
-body (v2 `internal/analysis/rules`; v1 concurrency_underlock.go). The (field,
+body (v2 `pkg/analysis/rules`; v1 concurrency_underlock.go). The (field,
 mutex) pair is the edge key — repeated accesses inside the same
 critical section collapse to one edge so multi-mutation methods don't
 inflate the edge count. The viewer registers styling for all three

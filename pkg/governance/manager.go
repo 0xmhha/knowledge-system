@@ -23,21 +23,47 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/vector"
 )
 
-var negativeDirectiveTokens = map[string]struct{}{
-	"never": {}, "not": {}, "no": {}, "forbid": {}, "forbidden": {},
-	"avoid": {}, "ban": {}, "banned": {}, "prohibit": {}, "prohibited": {},
-	"preserve": {}, "keep": {}, "retain": {}, "protect": {}, "require": {},
-	"must": {},
-}
+// Values written to pending_decisions, decision_audit_log, and promoted
+// vector_chunks rows. They are part of the stored format, so changing one
+// changes what existing databases and audit chains contain.
+const (
+	statusPending  = "pending"
+	statusRejected = "rejected"
 
-var mutatingDirectiveTokens = map[string]struct{}{
-	"delete": {}, "remove": {}, "drop": {}, "clear": {}, "skip": {},
-	"disable": {}, "bypass": {}, "allow": {}, "always": {}, "replace": {},
-	"override": {}, "reset": {}, "unconditionally": {},
-}
+	auditActionStaged           = "staged"
+	auditActionBlockedPoisoning = "blocked_poisoning"
+	auditReasonStaged           = "staged via 4-gate guard"
+	auditReasonBlockedPrefix    = "matched rule "
+	auditReasonApprovalBlocked  = "approval blocked: "
+
+	blockedTitlePrefix      = "BLOCKED: "
+	blockedBodyPlaceholder  = "[REDACTED_BLOCKED_PAYLOAD]"
+	blockedRationaleSlot    = "constraint"
+	blockedReviewer         = "anti_poisoning_gate"
+	blockedReviewNotePrefix = "blocked by Gate 2: "
+	emptyJSONArray          = "[]"
+
+	decisionChunkIDPrefix = "decision:"
+	decisionSourceKind    = "decision"
+	driftStatusFresh      = "fresh"
+	linkRoleConstrains    = "constrains"
+	linkRoleMotivates     = "motivates"
+	decisionLinkWeight    = 1.0
+
+	titleSummaryMaxLen    = 120
+	decisionIDPrefixLen   = 12
+	contextPrefixMaxSyms  = 6
+	sessionPrincipalBytes = 6
+	decisionIDNonceBytes  = 4
+)
 
 // Manager coordinates approval-gated governance over narrow spi.GovernanceStore,
 // optional spi.GraphReader, and optional spi.VectorStore ports.
+//
+// The VectorStore, when set, must read the same backing store as the
+// GovernanceStore: approval and revocation write the active vector index
+// through GovernanceStore.PromoteDecision and GovernanceStore.RevokeDecision so
+// the status change, vector rows, and audit entry commit together.
 type Manager struct {
 	gov              spi.GovernanceStore
 	graph            spi.GraphReader
@@ -46,7 +72,10 @@ type Manager struct {
 	san              *sanitizer.Sanitizer
 	embedder         spi.Embedder
 	sessionPrincipal string
-	writeMu          sync.Mutex
+	// writeMu serializes this Manager's store writes. SQLite rejects (rather than
+	// queues) a deferred transaction that read before a concurrent commit, so
+	// in-process callers must not race each other into the store.
+	writeMu sync.Mutex
 }
 
 // NewManager constructs a Pure-Go governance Manager over gov (required),
@@ -98,9 +127,17 @@ func (m *Manager) SessionPrincipal() string {
 	return m.sessionPrincipal
 }
 
-// RecordPending enforces sanitizer.Default(), SymbolID anchor validation (when a
-// GraphReader is configured), conflict checks, server-bound principal rate
-// limiting, and global pending caps, always staging with ActiveInRetrieval=false.
+// RecordPending runs the 4-gate guard and stages req in the quarantined pending
+// queue; it never writes the active vector index (ActiveInRetrieval is false).
+//
+// Gate 1 checks every symbol_id against the active view_gen (only when a
+// GraphReader is configured). Gate 2 scans all fields, including the untrusted
+// proposer label; a blocked payload is recorded as a redacted 'rejected' row
+// with a 'blocked_poisoning' audit entry and ErrPoisoningDetected is returned.
+// Gate 3 attaches read-only conflict warnings. Gate 4 runs inside the store's
+// write transaction and returns ErrDuplicateDecision or ErrRateLimitExceeded
+// unchanged. The rate-limit bucket and audit actor is req.Principal, or the
+// Manager's session principal when empty, never req.Proposer.
 func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*RecordResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -115,7 +152,7 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 		return nil, fmt.Errorf("%w: title or body_text is required", ErrInvalidInput)
 	}
 	if title == "" {
-		title = FirstLineSummary(bodyText, 120)
+		title = FirstLineSummary(bodyText, titleSummaryMaxLen)
 	}
 	if bodyText == "" {
 		bodyText = title
@@ -132,7 +169,7 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 	supersedesID := strings.TrimSpace(req.SupersedesChunkID)
 	symbolIDs := DedupCleanStrings(req.SymbolIDs)
 
-	// Gate 1: Deterministic SymbolID verification when GraphReader is available.
+	// Gate 1: deterministic SymbolID verification.
 	if m.graph != nil {
 		if _, err := m.verifySymbolIDs(symbolIDs); err != nil {
 			return nil, err
@@ -142,8 +179,8 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 	contentSHA := ComputeContentSHA256(title, bodyText, symbolIDs)
 	now := m.opts.NowFn()
 
-	// Gate 2: Anti-poisoning / prompt-injection & secret scanner across all fields
-	// including caller-provided non-authoritative proposer label.
+	// Gate 2: anti-poisoning, prompt-injection, and secret scan across every
+	// caller-supplied field.
 	if sanRes := m.san.ScanFields(
 		req.Title,
 		req.BodyText,
@@ -155,13 +192,13 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 		commitSHA,
 	); sanRes.Blocked || sanRes.HasControlSpoofing {
 		rule := FormatSanitizerRuleNames(sanRes.Findings)
-		if err := m.recordBlockedPoisoning(symbolIDs, supersedesID, sourcePath, commitSHA, principal, contentSHA, rule, now); err != nil {
-			return nil, fmt.Errorf("%w (%s; audit log failed: %v)", ErrPoisoningDetected, rule, err)
+		if err := m.recordBlockedPoisoning(ctx, symbolIDs, supersedesID, sourcePath, commitSHA, principal, contentSHA, rule, now); err != nil {
+			return nil, fmt.Errorf("%w (%s; audit log failed: %w)", ErrPoisoningDetected, rule, err)
 		}
 		return nil, fmt.Errorf("%w: matched rule %s", ErrPoisoningDetected, rule)
 	}
 
-	// Gate 3: Read-only semantic conflict check against active verified constraints.
+	// Gate 3: read-only semantic conflict check.
 	warnings, err := m.CheckIntentConflict(ctx, symbolIDs, title+"\n"+bodyText)
 	if err != nil {
 		return nil, fmt.Errorf("gate 3 conflict check: %w", err)
@@ -188,34 +225,9 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 		storedBody = bodyText + "\n\n[proposer_label: " + proposerLabel + "]"
 	}
 
+	// Gate 4 and the quarantine insert share the store's write transaction.
 	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-
-	pending, err := m.gov.ListPendingDecisions("pending", m.opts.MaxTotalPending+1)
-	if err != nil {
-		return nil, fmt.Errorf("gate 4 list pending decisions: %w", err)
-	}
-	for _, p := range pending {
-		if p.ContentSHA256 == contentSHA {
-			return nil, ErrDuplicateDecision
-		}
-	}
-	if len(pending) >= m.opts.MaxTotalPending {
-		return nil, fmt.Errorf("%w: global pending decisions (%d) reached limit (%d)",
-			ErrRateLimitExceeded, len(pending), m.opts.MaxTotalPending)
-	}
-	principalPending := 0
-	for _, p := range pending {
-		if p.Proposer == principal {
-			principalPending++
-		}
-	}
-	if principalPending >= m.opts.MaxPerSession {
-		return nil, fmt.Errorf("%w: principal %q has %d pending decisions (limit %d)",
-			ErrRateLimitExceeded, principal, principalPending, m.opts.MaxPerSession)
-	}
-
-	if err := m.gov.ProposeDecision(spi.GovernanceProposal{
+	err = m.gov.StageDecision(ctx, spi.GovernanceProposal{
 		DecisionID:           decisionID,
 		Title:                title,
 		BodyText:             storedBody,
@@ -225,17 +237,20 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 		SourcePath:           sourcePath,
 		CommitSHA:            commitSHA,
 		Proposer:             principal,
-		Status:               "pending",
+		Status:               statusPending,
 		ConflictWarningsJSON: string(warningsJSONBytes),
 		ContentSHA256:        contentSHA,
 		CreatedAt:            now,
-	}); err != nil {
-		return nil, fmt.Errorf("persist pending decision: %w", err)
+	}, spi.GovernanceAuditNote{Action: auditActionStaged, Reason: auditReasonStaged}, m.admitPending(principal))
+	m.writeMu.Unlock()
+	if err != nil {
+		// Gate 4 rejections are returned unchanged; store failures already carry context.
+		return nil, err
 	}
 
 	return &RecordResult{
 		DecisionID:        decisionID,
-		Status:            "pending",
+		Status:            statusPending,
 		Principal:         principal,
 		ProposerLabel:     proposerLabel,
 		ActiveInRetrieval: false,
@@ -245,13 +260,39 @@ func (m *Manager) RecordPending(ctx context.Context, req RecordRequest) (*Record
 	}, nil
 }
 
+// admitPending returns the Gate 4 check run inside the stage transaction:
+// duplicate content first, then the principal bucket, then the global cap.
+func (m *Manager) admitPending(principal string) spi.StageAdmission {
+	return func(c spi.PendingDecisionCounts) error {
+		if c.SameContent > 0 {
+			return ErrDuplicateDecision
+		}
+		if c.SameProposer >= m.opts.MaxPerSession {
+			return fmt.Errorf("%w: principal %q has %d pending decisions (limit %d)",
+				ErrRateLimitExceeded, principal, c.SameProposer, m.opts.MaxPerSession)
+		}
+		if c.Total >= m.opts.MaxTotalPending {
+			return fmt.Errorf("%w: global pending decisions (%d) reached limit (%d)",
+				ErrRateLimitExceeded, c.Total, m.opts.MaxTotalPending)
+		}
+		return nil
+	}
+}
+
 // ListPending returns proposals filtered by status (default "pending").
 func (m *Manager) ListPending(status string, limit int) ([]spi.GovernanceProposal, error) {
 	return m.gov.ListPendingDecisions(status, limit)
 }
 
-// Approve transitions a pending decision to approved and promotes it to an
-// active human_verified VectorChunk when a VectorStore is configured.
+// Approve promotes a pending decision to an active human_verified VectorChunk
+// after checking the soak period and re-running Gates 1 and 2.
+//
+// With a VectorStore configured, the embedding is computed first and the
+// status change, chunk, FTS row, symbol links, supersede, and 'approved' audit
+// entry are written in one store transaction; the stored row is returned. A
+// payload that now fails Gate 2 gets a 'blocked_poisoning' audit entry and
+// ErrPoisoningDetected. Without a VectorStore only the status changes and the
+// unembedded chunk is returned.
 func (m *Manager) Approve(ctx context.Context, decisionID, approver, reviewNote string) (*model.VectorChunk, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -266,14 +307,11 @@ func (m *Manager) Approve(ctx context.Context, decisionID, approver, reviewNote 
 		return nil, fmt.Errorf("%w: decision_id and approver are required", ErrInvalidInput)
 	}
 
-	pd, ok, err := m.gov.GetPendingDecision(decisionID)
+	pd, err := m.loadDecision(decisionID)
 	if err != nil {
-		return nil, fmt.Errorf("load pending_decision %q: %w", decisionID, err)
+		return nil, err
 	}
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrDecisionNotFound, decisionID)
-	}
-	if pd.Status != "pending" {
+	if pd.Status != statusPending {
 		return nil, fmt.Errorf("%w: cannot approve decision in status %q", ErrInvalidTransition, pd.Status)
 	}
 
@@ -282,114 +320,67 @@ func (m *Manager) Approve(ctx context.Context, decisionID, approver, reviewNote 
 		return nil, fmt.Errorf("%w: %ds remaining", ErrSoakTimeNotMet, m.opts.MinSoakSeconds-(now-pd.CreatedAt))
 	}
 
-	var symbolIDs []string
-	if strings.TrimSpace(pd.SymbolIDsJSON) != "" {
-		if err := json.Unmarshal([]byte(pd.SymbolIDsJSON), &symbolIDs); err != nil {
-			return nil, fmt.Errorf("decode symbol_ids_json for %q: %w", decisionID, err)
-		}
+	symbolIDs, err := decodeSymbolIDs(pd)
+	if err != nil {
+		return nil, err
 	}
-	symbolIDs = DedupCleanStrings(symbolIDs)
 
+	// Defense in depth: re-run Gates 1 and 2 before promotion.
 	var vg int64
 	if m.graph != nil {
-		vg, err = m.verifySymbolIDs(symbolIDs)
-		if err != nil {
+		if vg, err = m.verifySymbolIDs(symbolIDs); err != nil {
 			return nil, err
 		}
 	}
 	if sanRes := m.san.ScanFields(pd.Title, pd.BodyText); sanRes.Blocked || sanRes.HasControlSpoofing {
 		rule := FormatSanitizerRuleNames(sanRes.Findings)
+		if err := m.appendAudit(ctx, spi.GovernanceAuditEntry{
+			DecisionID:    decisionID,
+			Action:        auditActionBlockedPoisoning,
+			Actor:         approver,
+			Reason:        auditReasonApprovalBlocked + rule,
+			ContentSHA256: pd.ContentSHA256,
+			CreatedAt:     now,
+		}); err != nil {
+			return nil, fmt.Errorf("%w: matched rule %s (audit log failed: %w)", ErrPoisoningDetected, rule, err)
+		}
 		return nil, fmt.Errorf("%w: matched rule %s", ErrPoisoningDetected, rule)
 	}
 
-	var primarySymID, linkedCodeHash, primaryLang, primaryPath string
-	if len(symbolIDs) > 0 {
-		primarySymID = symbolIDs[0]
-		if m.graph != nil {
-			linkedCodeHash, primaryLang, primaryPath = m.computePrimaryAnchorMetadata(vg, primarySymID)
+	chunk, links := m.buildPromotion(vg, pd, symbolIDs, now)
+
+	if m.vec == nil {
+		m.writeMu.Lock()
+		err := m.gov.ApprovePendingDecision(decisionID, approver, reviewNote, now)
+		m.writeMu.Unlock()
+		if err != nil {
+			return nil, err
 		}
-	}
-	sourcePath := pd.SourcePath
-	if sourcePath == "" {
-		sourcePath = primaryPath
+		return &chunk, nil
 	}
 
-	chunkID := "decision:" + decisionID
-	chunk := model.VectorChunk{
-		ChunkID:        chunkID,
-		SourceKind:     "decision",
-		Language:       primaryLang,
-		Title:          pd.Title,
-		BodyText:       pd.BodyText,
-		Verified:       true,
-		CreatedAt:      now,
-		ContextPrefix:  FormatDecisionContextPrefix(decisionID, sourcePath, symbolIDs),
-		SourcePath:     sourcePath,
-		CommitSHA:      pd.CommitSHA,
-		ValidFrom:      now,
-		RecordedAt:     now,
-		AuthorType:     string(sanitizer.TrustHumanVerified),
-		RationaleSlot:  pd.RationaleSlot,
-		LinkedCodeHash: linkedCodeHash,
-		DriftStatus:    "fresh",
-	}
-
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-
-	if err := m.gov.ApprovePendingDecision(decisionID, approver, reviewNote, now); err != nil {
-		if strings.Contains(err.Error(), "no longer pending") || strings.Contains(err.Error(), "in status") {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidTransition, err)
-		}
+	// Embed before taking the write lock: the embedder may be slow or remote.
+	if err := m.embedChunk(ctx, &chunk); err != nil {
 		return nil, err
 	}
 
-	if m.vec != nil {
-		embedText := strings.TrimSpace(chunk.Title + "\n" + chunk.BodyText)
-		vec, err := m.embedder.Embed(ctx, embedText)
-		if err != nil {
-			return nil, fmt.Errorf("embed approved decision chunk %q: %w", chunkID, err)
-		}
-		chunk.VecF32 = vec
-		chunk.Dims = len(vec)
-		chunk.EmbedModel = m.embedder.ModelName()
-		if len(chunk.VecF32) > 0 {
-			chunk.VecInt8, chunk.VecScale = vector.QuantizeINT8(chunk.VecF32)
-		}
-		chunk.SearchTokens = DedupJoinedTokens(bm25.Tokenize(chunk.Title + " " + chunk.ContextPrefix + " " + chunk.BodyText))
-
-		if err := m.vec.InsertVectorChunks([]model.VectorChunk{chunk}); err != nil {
-			return nil, fmt.Errorf("promote vector chunk %q: %w", chunkID, err)
-		}
-		linkRole := "constrains"
-		if pd.RationaleSlot == "goal" || pd.RationaleSlot == "alternative" || pd.RationaleSlot == "incident" {
-			linkRole = "motivates"
-		}
-		if len(symbolIDs) > 0 {
-			links := make([]model.ChunkSymbolLink, 0, len(symbolIDs))
-			for _, symID := range symbolIDs {
-				links = append(links, model.ChunkSymbolLink{
-					ChunkID:    chunkID,
-					SymbolID:   symID,
-					Role:       linkRole,
-					Weight:     1.0,
-					Provenance: string(sanitizer.TrustHumanVerified),
-				})
-			}
-			if err := m.vec.InsertChunkSymbolLinks(links); err != nil {
-				return nil, fmt.Errorf("insert chunk_symbol_links for %q: %w", chunkID, err)
-			}
-		}
-		if pd.SupersedesChunkID != "" {
-			if err := m.vec.SupersedeVectorChunk(pd.SupersedesChunkID, chunkID, now); err != nil {
-				return nil, fmt.Errorf("supersede chunk %q: %w", pd.SupersedesChunkID, err)
-			}
-		}
-		if err := m.vec.RebuildVectorChunksFTS(); err != nil {
-			return nil, fmt.Errorf("rebuild vector FTS for %q: %w", chunkID, err)
-		}
+	m.writeMu.Lock()
+	err = m.gov.PromoteDecision(ctx, decisionID, approver, reviewNote, now, spi.DecisionPromotion{
+		Chunk:             chunk,
+		Links:             links,
+		SupersedesChunkID: pd.SupersedesChunkID,
+	})
+	m.writeMu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 
+	// Prefer the stored row (what retrieval will read); the promotion already
+	// committed, so a failed re-read falls back to the in-memory chunk.
+	if rows, readErr := m.vec.GetVectorChunksByIDs([]string{chunk.ChunkID}); readErr == nil && len(rows) == 1 {
+		promoted := rows[0]
+		return &promoted, nil
+	}
 	return &chunk, nil
 }
 
@@ -401,31 +392,16 @@ func (m *Manager) Reject(decisionID, reviewer, reason string) error {
 	if decisionID == "" || reviewer == "" {
 		return fmt.Errorf("%w: decision_id and reviewer are required", ErrInvalidInput)
 	}
+	now := m.opts.NowFn()
 
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-
-	pd, ok, err := m.gov.GetPendingDecision(decisionID)
-	if err != nil {
-		return fmt.Errorf("load pending_decision %q: %w", decisionID, err)
-	}
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrDecisionNotFound, decisionID)
-	}
-	if pd.Status != "pending" {
-		return fmt.Errorf("%w: cannot reject decision in status %q", ErrInvalidTransition, pd.Status)
-	}
-	if err := m.gov.RejectPendingDecision(decisionID, reviewer, reason, m.opts.NowFn()); err != nil {
-		if strings.Contains(err.Error(), "no longer pending") || strings.Contains(err.Error(), "in status") {
-			return fmt.Errorf("%w: %v", ErrInvalidTransition, err)
-		}
-		return err
-	}
-	return nil
+	return m.gov.RejectPendingDecision(decisionID, reviewer, reason, now)
 }
 
-// Revoke revokes an approved decision (when the backing store implements Revoker)
-// and deletes its promoted vector chunk when a VectorStore is configured.
+// Revoke moves an approved decision to 'revoked' and appends a 'revoked' audit
+// entry. With a VectorStore configured, the same store transaction deletes the
+// promoted chunk with its FTS row and links and restores the chunks it superseded.
 func (m *Manager) Revoke(decisionID, actor, reason string) error {
 	decisionID = strings.TrimSpace(decisionID)
 	actor = strings.TrimSpace(actor)
@@ -433,38 +409,15 @@ func (m *Manager) Revoke(decisionID, actor, reason string) error {
 	if decisionID == "" || actor == "" {
 		return fmt.Errorf("%w: decision_id and actor are required", ErrInvalidInput)
 	}
+	demoteChunkID := ""
+	if m.vec != nil {
+		demoteChunkID = decisionChunkIDPrefix + decisionID
+	}
+	now := m.opts.NowFn()
 
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-
-	pd, ok, err := m.gov.GetPendingDecision(decisionID)
-	if err != nil {
-		return fmt.Errorf("load pending_decision %q: %w", decisionID, err)
-	}
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrDecisionNotFound, decisionID)
-	}
-	if pd.Status != "approved" {
-		return fmt.Errorf("%w: cannot revoke decision in status %q", ErrInvalidTransition, pd.Status)
-	}
-
-	revoker, hasRevoker := m.gov.(Revoker)
-	if !hasRevoker {
-		return fmt.Errorf("%w: governance store does not implement Revoker", ErrInvalidTransition)
-	}
-	if err := revoker.RevokePendingDecision(decisionID, actor, reason, m.opts.NowFn()); err != nil {
-		return err
-	}
-
-	if m.vec != nil {
-		if err := m.vec.DeleteVectorChunk("decision:" + decisionID); err != nil {
-			return fmt.Errorf("delete revoked vector chunk %q: %w", "decision:"+decisionID, err)
-		}
-		if err := m.vec.RebuildVectorChunksFTS(); err != nil {
-			return fmt.Errorf("rebuild vector FTS after revoke %q: %w", decisionID, err)
-		}
-	}
-	return nil
+	return m.gov.RevokeDecision(context.Background(), decisionID, actor, reason, now, demoteChunkID)
 }
 
 // VerifyAuditChain verifies the cryptographic SHA-256 hash chain over decision_audit_log.
@@ -477,291 +430,92 @@ func (m *Manager) ListAuditLog(decisionID string, limit int) ([]spi.GovernanceAu
 	return m.gov.ListAuditLog(decisionID, limit)
 }
 
-// CheckIntentConflict inspects active human_verified / verified=1 chunks linked
-// to symbolIDs and their 1-hop graph callers/callees (read-only).
-func (m *Manager) CheckIntentConflict(ctx context.Context, symbolIDs []string, proposedSummary string) ([]ConflictWarning, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	directIDs := DedupCleanStrings(symbolIDs)
-	if len(directIDs) == 0 || m.vec == nil {
-		return nil, nil
-	}
-
-	hopBySym := make(map[string]string, len(directIDs)*4)
-	allIDs := make([]string, 0, len(directIDs)*4)
-	addSymHop := func(id, hop string) {
-		if id == "" {
-			return
-		}
-		if _, exists := hopBySym[id]; !exists {
-			hopBySym[id] = hop
-			allIDs = append(allIDs, id)
-		}
-	}
-	for _, id := range directIDs {
-		addSymHop(id, "direct")
-	}
-
-	if m.graph != nil {
-		vg, err := m.resolveViewGen()
-		if err != nil {
-			return nil, err
-		}
-		for _, id := range directIDs {
-			sym, ok, err := m.graph.GetSymbolByID(vg, id)
-			if err != nil {
-				return nil, fmt.Errorf("resolve symbol %q for conflict check: %w", id, err)
-			}
-			if !ok {
-				continue
-			}
-			callers, err := m.graph.GetCallers(vg, sym.SymPK, true, 25)
-			if err != nil {
-				return nil, fmt.Errorf("get callers for %q: %w", id, err)
-			}
-			for _, c := range callers {
-				addSymHop(c.Symbol.SymbolID, "caller")
-			}
-			callees, err := m.graph.GetCallees(vg, sym.SymPK, true, 25)
-			if err != nil {
-				return nil, fmt.Errorf("get callees for %q: %w", id, err)
-			}
-			for _, c := range callees {
-				addSymHop(c.Symbol.SymbolID, "callee")
-			}
-		}
-	}
-
-	rationales, err := loadConstraintsForSymbols(m.vec, allIDs)
+func (m *Manager) loadDecision(decisionID string) (spi.GovernanceProposal, error) {
+	pd, ok, err := m.gov.GetPendingDecision(decisionID)
 	if err != nil {
-		return nil, fmt.Errorf("get constraints for conflict check: %w", err)
+		return pd, fmt.Errorf("load pending_decision %q: %w", decisionID, err)
 	}
-
-	propTokens := tokenSet(proposedSummary)
-	propMutates := hasAnyToken(propTokens, mutatingDirectiveTokens)
-	propNegates := hasAnyToken(propTokens, negativeDirectiveTokens)
-
-	var warnings []ConflictWarning
-	for _, r := range rationales {
-		if r.Chunk.DriftStatus == string(sanitizer.TrustQuarantinedUntrusted) || r.Chunk.AuthorType == string(sanitizer.TrustQuarantinedUntrusted) {
-			continue
-		}
-		if !r.Chunk.Verified && r.Chunk.AuthorType != string(sanitizer.TrustHumanVerified) {
-			continue
-		}
-		if r.Chunk.SourceKind == "code" {
-			continue
-		}
-		hop := bestRelationHop(r.SymbolIDs, hopBySym)
-		chunkText := strings.TrimSpace(r.Chunk.Title + " " + r.Chunk.BodyText)
-		chunkTokens := tokenSet(chunkText)
-		overlap := tokenOverlapScore(propTokens, chunkTokens)
-
-		chunkRestrictive := hasAnyToken(chunkTokens, negativeDirectiveTokens) || r.Link.Role == "constrains" || r.Link.Role == "warns_against"
-		polarityTension := chunkRestrictive && (propMutates || propNegates)
-
-		include := false
-		switch {
-		case strings.TrimSpace(proposedSummary) == "":
-			include = true
-		case hop == "direct" && (r.Link.Role == "constrains" || r.Link.Role == "warns_against" || overlap > 0 || polarityTension):
-			include = true
-		case overlap > 0:
-			include = true
-		}
-		if !include {
-			continue
-		}
-
-		score := overlap
-		if polarityTension {
-			score += 0.25
-		}
-		if score > 1.0 {
-			score = 1.0
-		}
-
-		hint := "active verified constraint on " + hop + " symbol"
-		if polarityTension {
-			hint = "potential policy/invariant contradiction against " + hop + " verified constraint"
-		}
-
-		warnings = append(warnings, ConflictWarning{
-			ChunkID:      r.Chunk.ChunkID,
-			Title:        r.Chunk.Title,
-			Summary:      compactConflictSummary(r.Chunk.Title, r.Chunk.BodyText, 240),
-			SourceKind:   r.Chunk.SourceKind,
-			AuthorType:   r.Chunk.AuthorType,
-			Verified:     r.Chunk.Verified,
-			LinkRole:     r.Link.Role,
-			RelationHop:  hop,
-			SymbolIDs:    append([]string(nil), r.SymbolIDs...),
-			OverlapScore: score,
-			ConflictHint: hint,
-		})
+	if !ok {
+		return pd, fmt.Errorf("%w: %s", ErrDecisionNotFound, decisionID)
 	}
-
-	sort.Slice(warnings, func(i, j int) bool {
-		hi, hj := hopPriority(warnings[i].RelationHop), hopPriority(warnings[j].RelationHop)
-		if hi != hj {
-			return hi < hj
-		}
-		if warnings[i].OverlapScore != warnings[j].OverlapScore {
-			return warnings[i].OverlapScore > warnings[j].OverlapScore
-		}
-		return warnings[i].ChunkID < warnings[j].ChunkID
-	})
-	return warnings, nil
+	return pd, nil
 }
 
-// PrepareCommitRationale gathers impacted symbols, 1-hop callers/callees blast
-// radius, active constrains/policy chunks, and past fixes_regression commits.
-func (m *Manager) PrepareCommitRationale(ctx context.Context, symbolIDs []string, changedFiles []string) (*CommitRationaleBrief, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	brief := &CommitRationaleBrief{
-		ImpactedSymbols:   []RationaleSymbolSummary{},
-		DirectCallers:     []RationaleSymbolSummary{},
-		DirectCallees:     []RationaleSymbolSummary{},
-		ActiveConstraints: []RationaleConstraintSummary{},
-		PastRegressions:   []RationaleRegressionSummary{},
-	}
-
-	targetIDs := DedupCleanStrings(symbolIDs)
-	var vg int64
-	if m.graph != nil {
-		var err error
-		vg, err = m.resolveViewGen()
-		if err != nil {
-			return nil, err
-		}
-		if len(targetIDs) == 0 && len(changedFiles) > 0 {
-			for _, cf := range changedFiles {
-				norm := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(cf), "./"))
-				if norm == "" {
-					continue
-				}
-				syms, err := loadSymbolsByFilePath(m.graph, vg, norm)
-				if err != nil {
-					return nil, err
-				}
-				for _, sym := range syms {
-					if sym.SymbolID == "" || sym.Kind == "file" || sym.Kind == "module" {
-						continue
-					}
-					targetIDs = append(targetIDs, sym.SymbolID)
-				}
-			}
-			targetIDs = DedupCleanStrings(targetIDs)
+func decodeSymbolIDs(pd spi.GovernanceProposal) ([]string, error) {
+	var symbolIDs []string
+	if strings.TrimSpace(pd.SymbolIDsJSON) != "" {
+		if err := json.Unmarshal([]byte(pd.SymbolIDsJSON), &symbolIDs); err != nil {
+			return nil, fmt.Errorf("decode symbol_ids_json for %q: %w", pd.DecisionID, err)
 		}
 	}
+	return DedupCleanStrings(symbolIDs), nil
+}
 
-	seenCaller := make(map[string]bool)
-	seenCallee := make(map[string]bool)
-	queryIDs := make([]string, 0, len(targetIDs)*2)
-	seenQueryID := make(map[string]bool)
-	addQueryID := func(id string) {
-		if id != "" && !seenQueryID[id] {
-			seenQueryID[id] = true
-			queryIDs = append(queryIDs, id)
-		}
+// buildPromotion returns the human_verified chunk and symbol links an approved
+// decision is promoted to, without embedding.
+func (m *Manager) buildPromotion(vg int64, pd spi.GovernanceProposal, symbolIDs []string, now int64) (model.VectorChunk, []model.ChunkSymbolLink) {
+	var linkedCodeHash, primaryLang, primaryPath string
+	if m.graph != nil && len(symbolIDs) > 0 {
+		linkedCodeHash, primaryLang, primaryPath = m.computePrimaryAnchorMetadata(vg, symbolIDs[0])
+	}
+	sourcePath := pd.SourcePath
+	if sourcePath == "" {
+		sourcePath = primaryPath
 	}
 
-	if m.graph != nil {
-		for _, id := range targetIDs {
-			sym, ok, err := m.graph.GetSymbolByID(vg, id)
-			if err != nil {
-				return nil, fmt.Errorf("load symbol %q: %w", id, err)
-			}
-			if !ok {
-				continue
-			}
-			brief.ImpactedSymbols = append(brief.ImpactedSymbols, toRationaleSymbolSummary(sym))
-			addQueryID(sym.SymbolID)
-
-			callers, err := m.graph.GetCallers(vg, sym.SymPK, true, 50)
-			if err != nil {
-				return nil, fmt.Errorf("load callers for %q: %w", id, err)
-			}
-			for _, c := range callers {
-				if c.Symbol.SymbolID != "" && !seenCaller[c.Symbol.SymbolID] {
-					seenCaller[c.Symbol.SymbolID] = true
-					brief.DirectCallers = append(brief.DirectCallers, toRationaleSymbolSummary(c.Symbol))
-				}
-				addQueryID(c.Symbol.SymbolID)
-			}
-
-			callees, err := m.graph.GetCallees(vg, sym.SymPK, true, 50)
-			if err != nil {
-				return nil, fmt.Errorf("load callees for %q: %w", id, err)
-			}
-			for _, c := range callees {
-				if c.Symbol.SymbolID != "" && !seenCallee[c.Symbol.SymbolID] {
-					seenCallee[c.Symbol.SymbolID] = true
-					brief.DirectCallees = append(brief.DirectCallees, toRationaleSymbolSummary(c.Symbol))
-				}
-			}
-		}
-	} else {
-		for _, id := range targetIDs {
-			addQueryID(id)
-		}
+	chunkID := decisionChunkIDPrefix + pd.DecisionID
+	chunk := model.VectorChunk{
+		ChunkID:        chunkID,
+		SourceKind:     decisionSourceKind,
+		Language:       primaryLang,
+		Title:          pd.Title,
+		BodyText:       pd.BodyText,
+		Verified:       true,
+		CreatedAt:      now,
+		ContextPrefix:  FormatDecisionContextPrefix(pd.DecisionID, sourcePath, symbolIDs),
+		SourcePath:     sourcePath,
+		CommitSHA:      pd.CommitSHA,
+		ValidFrom:      now,
+		RecordedAt:     now,
+		AuthorType:     string(sanitizer.TrustHumanVerified),
+		RationaleSlot:  pd.RationaleSlot,
+		LinkedCodeHash: linkedCodeHash,
+		DriftStatus:    driftStatusFresh,
 	}
 
-	if len(queryIDs) > 0 && m.vec != nil {
-		rationales, err := loadConstraintsForSymbols(m.vec, queryIDs)
-		if err != nil {
-			return nil, fmt.Errorf("load constraints for rationale brief: %w", err)
-		}
-		seenCon := make(map[string]bool)
-		seenReg := make(map[string]bool)
-		for _, r := range rationales {
-			if r.Chunk.SourceKind == "code" {
-				continue
-			}
-			summary := compactConflictSummary(r.Chunk.Title, r.Chunk.BodyText, 240)
-			if r.Link.Role == "fixes_regression" || r.Chunk.SourceKind == "incident" {
-				if !seenReg[r.Chunk.ChunkID] {
-					seenReg[r.Chunk.ChunkID] = true
-					brief.PastRegressions = append(brief.PastRegressions, RationaleRegressionSummary{
-						ChunkID:    r.Chunk.ChunkID,
-						Title:      r.Chunk.Title,
-						Summary:    summary,
-						CommitSHA:  r.Chunk.CommitSHA,
-						SourcePath: r.Chunk.SourcePath,
-					})
-				}
-				continue
-			}
-			if r.Link.Role == "constrains" || r.Link.Role == "warns_against" || r.Link.Role == "motivates" ||
-				r.Chunk.SourceKind == "policy" || r.Chunk.SourceKind == "invariant" || r.Chunk.SourceKind == "adr" || r.Chunk.SourceKind == "decision" {
-				if !seenCon[r.Chunk.ChunkID] {
-					seenCon[r.Chunk.ChunkID] = true
-					brief.ActiveConstraints = append(brief.ActiveConstraints, RationaleConstraintSummary{
-						ChunkID:    r.Chunk.ChunkID,
-						SourceKind: r.Chunk.SourceKind,
-						Role:       r.Link.Role,
-						Title:      r.Chunk.Title,
-						Summary:    summary,
-						Verified:   r.Chunk.Verified,
-						AuthorType: r.Chunk.AuthorType,
-					})
-				}
-			}
-		}
+	linkRole := linkRoleConstrains
+	switch pd.RationaleSlot {
+	case "goal", "alternative", "incident":
+		linkRole = linkRoleMotivates
 	}
+	links := make([]model.ChunkSymbolLink, 0, len(symbolIDs))
+	for _, symID := range symbolIDs {
+		links = append(links, model.ChunkSymbolLink{
+			ChunkID:    chunkID,
+			SymbolID:   symID,
+			Role:       linkRole,
+			Weight:     decisionLinkWeight,
+			Provenance: string(sanitizer.TrustHumanVerified),
+		})
+	}
+	return chunk, links
+}
 
-	brief.SuggestedTemplate = renderSuggestedRationaleTemplate(brief)
-	return brief, nil
+// embedChunk fills the dense vector, its INT8 quantization, and search tokens.
+func (m *Manager) embedChunk(ctx context.Context, chunk *model.VectorChunk) error {
+	embedText := strings.TrimSpace(chunk.Title + "\n" + chunk.BodyText)
+	vec, err := m.embedder.Embed(ctx, embedText)
+	if err != nil {
+		return fmt.Errorf("embed approved decision chunk %q: %w", chunk.ChunkID, err)
+	}
+	chunk.VecF32 = vec
+	chunk.Dims = len(vec)
+	chunk.EmbedModel = m.embedder.ModelName()
+	if len(chunk.VecF32) > 0 {
+		chunk.VecInt8, chunk.VecScale = vector.QuantizeINT8(chunk.VecF32)
+	}
+	chunk.SearchTokens = DedupJoinedTokens(bm25.Tokenize(chunk.Title + " " + chunk.ContextPrefix + " " + chunk.BodyText))
+	return nil
 }
 
 func (m *Manager) resolveViewGen() (int64, error) {
@@ -798,7 +552,10 @@ func (m *Manager) verifySymbolIDs(symbolIDs []string) (int64, error) {
 	return vg, nil
 }
 
+// recordBlockedPoisoning stores a redacted 'rejected' row and its
+// 'blocked_poisoning' audit entry for a payload Gate 2 blocked.
 func (m *Manager) recordBlockedPoisoning(
+	ctx context.Context,
 	symbolIDs []string,
 	supersedesID, sourcePath, commitSHA, principal, contentSHA, rule string,
 	now int64,
@@ -807,28 +564,42 @@ func (m *Manager) recordBlockedPoisoning(
 	if err != nil {
 		return err
 	}
-	symJSON, _ := json.Marshal(symbolIDs)
+	symJSON, err := json.Marshal(symbolIDs)
+	if err != nil {
+		return fmt.Errorf("marshal symbol_ids: %w", err)
+	}
+	reviewedAt := now
+
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
 
-	return m.gov.ProposeDecision(spi.GovernanceProposal{
+	// The block record is evidence of an attack: write it even if the caller
+	// has already given up on the request.
+	return m.gov.StageDecision(context.WithoutCancel(ctx), spi.GovernanceProposal{
 		DecisionID:           decisionID,
-		Title:                "BLOCKED: " + rule,
-		BodyText:             "[REDACTED_BLOCKED_PAYLOAD]",
-		RationaleSlot:        "constraint",
+		Title:                blockedTitlePrefix + rule,
+		BodyText:             blockedBodyPlaceholder,
+		RationaleSlot:        blockedRationaleSlot,
 		SymbolIDsJSON:        string(symJSON),
 		SupersedesChunkID:    supersedesID,
 		SourcePath:           sourcePath,
 		CommitSHA:            commitSHA,
 		Proposer:             principal,
-		Status:               "rejected",
-		ConflictWarningsJSON: "[]",
+		Status:               statusRejected,
+		ConflictWarningsJSON: emptyJSONArray,
 		ContentSHA256:        contentSHA,
 		CreatedAt:            now,
-		ReviewedAt:           &now,
-		Reviewer:             "anti_poisoning_gate",
-		ReviewNote:           "blocked by Gate 2: " + rule,
-	})
+		ReviewedAt:           &reviewedAt,
+		Reviewer:             blockedReviewer,
+		ReviewNote:           blockedReviewNotePrefix + rule,
+	}, spi.GovernanceAuditNote{Action: auditActionBlockedPoisoning, Reason: auditReasonBlockedPrefix + rule}, nil)
+}
+
+// appendAudit writes one standalone audit entry, even if ctx is already done.
+func (m *Manager) appendAudit(ctx context.Context, entry spi.GovernanceAuditEntry) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	return m.gov.AppendAuditEvent(context.WithoutCancel(ctx), entry)
 }
 
 func (m *Manager) computePrimaryAnchorMetadata(vg int64, primarySymID string) (codeHash, lang, filePath string) {
@@ -854,81 +625,22 @@ func (m *Manager) computePrimaryAnchorMetadata(vg int64, primarySymID string) (c
 	return fb.SHA256, lang, filePath
 }
 
+// symbolBodyHash returns the SHA-256 of the symbol's source lines, or "" when
+// the symbol has no valid line span or the span is empty.
 func symbolBodyHash(gr spi.GraphReader, vg int64, sym model.Symbol) string {
-	if sym.FileID <= 0 || sym.StartLine <= 0 {
+	if sym.StartLine <= 0 || sym.EndLine < sym.StartLine {
 		return ""
 	}
-	endLine := sym.EndLine
-	if endLine < sym.StartLine {
-		endLine = sym.StartLine
-	}
-	snippet, err := gr.GetFileLines(vg, sym.FileID, sym.StartLine, endLine)
-	if err != nil || strings.TrimSpace(snippet) == "" {
+	body, err := gr.GetFileLines(vg, sym.FileID, sym.StartLine, sym.EndLine)
+	if err != nil || body == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(snippet))
+	sum := sha256.Sum256([]byte(body))
 	return hex.EncodeToString(sum[:])
 }
 
-type linkedRationale struct {
-	Chunk     model.VectorChunk
-	Link      model.ChunkSymbolLink
-	SymbolIDs []string
-}
-
-var constraintRoles = []string{"constrains", "motivates", "fixes_regression", "warns_against", "changes"}
-
-func loadConstraintsForSymbols(vec spi.VectorStore, symbolIDs []string) ([]linkedRationale, error) {
-	byChunk := make(map[string]*linkedRationale)
-	order := make([]string, 0, len(symbolIDs)*2)
-	for _, symID := range symbolIDs {
-		linked, err := vec.GetLinkedChunksForSymbol(symID, constraintRoles, 32)
-		if err != nil {
-			return nil, err
-		}
-		for _, lc := range linked {
-			if lc.Chunk.SupersededBy != "" {
-				continue
-			}
-			lr, exists := byChunk[lc.Chunk.ChunkID]
-			if !exists {
-				lr = &linkedRationale{
-					Chunk: lc.Chunk,
-					Link:  lc.Link,
-				}
-				byChunk[lc.Chunk.ChunkID] = lr
-				order = append(order, lc.Chunk.ChunkID)
-			}
-			lr.SymbolIDs = append(lr.SymbolIDs, symID)
-		}
-	}
-	out := make([]linkedRationale, 0, len(order))
-	for _, id := range order {
-		out = append(out, *byChunk[id])
-	}
-	return out, nil
-}
-
-func loadSymbolsByFilePath(gr spi.GraphReader, vg int64, normPath string) ([]model.Symbol, error) {
-	fb, ok, err := gr.GetFileBlobByPath(vg, normPath)
-	if err != nil || !ok {
-		return nil, err
-	}
-	all, err := gr.ListSymbols(vg)
-	if err != nil {
-		return nil, err
-	}
-	var out []model.Symbol
-	for _, s := range all {
-		if s.FileID == fb.FileID {
-			out = append(out, s)
-		}
-	}
-	return out, nil
-}
-
 func newSessionPrincipal() string {
-	var b [6]byte
+	var b [sessionPrincipalBytes]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("session-%d", time.Now().UTC().UnixNano())
 	}
@@ -937,13 +649,13 @@ func newSessionPrincipal() string {
 
 // NewDecisionID generates a unique decision_id prefixed with contentSHA.
 func NewDecisionID(contentSHA string) (string, error) {
-	var nonce [4]byte
+	var nonce [decisionIDNonceBytes]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", fmt.Errorf("generate decision_id nonce: %w", err)
 	}
 	prefix := contentSHA
-	if len(prefix) > 12 {
-		prefix = prefix[:12]
+	if len(prefix) > decisionIDPrefixLen {
+		prefix = prefix[:decisionIDPrefixLen]
 	}
 	return "dec-" + prefix + "-" + hex.EncodeToString(nonce[:]), nil
 }
@@ -1057,10 +769,7 @@ func FormatDecisionContextPrefix(decisionID, sourcePath string, symbolIDs []stri
 		parts = append(parts, "path: "+sourcePath)
 	}
 	if len(symbolIDs) > 0 {
-		limit := len(symbolIDs)
-		if limit > 6 {
-			limit = 6
-		}
+		limit := min(len(symbolIDs), contextPrefixMaxSyms)
 		parts = append(parts, "symbols: "+strings.Join(symbolIDs[:limit], ", "))
 	}
 	return strings.Join(parts, " | ")
@@ -1093,142 +802,4 @@ func EncodeFloat32sLE(vals []float32) []byte {
 		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
 	}
 	return buf
-}
-
-func compactConflictSummary(title, body string, maxLen int) string {
-	s := strings.TrimSpace(title)
-	b := strings.TrimSpace(body)
-	if b != "" && !strings.EqualFold(s, b) {
-		if s != "" {
-			s += ": " + b
-		} else {
-			s = b
-		}
-	}
-	s = strings.Join(strings.Fields(s), " ")
-	if maxLen > 0 && len(s) > maxLen {
-		return strings.TrimSpace(s[:maxLen-3]) + "..."
-	}
-	return s
-}
-
-func tokenSet(text string) map[string]struct{} {
-	toks := bm25.Tokenize(text)
-	if len(toks) == 0 {
-		return nil
-	}
-	out := make(map[string]struct{}, len(toks))
-	for _, t := range toks {
-		if len(t) < 2 {
-			continue
-		}
-		out[t] = struct{}{}
-	}
-	return out
-}
-
-func hasAnyToken(set, dict map[string]struct{}) bool {
-	for k := range set {
-		if _, ok := dict[k]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func tokenOverlapScore(a, b map[string]struct{}) float64 {
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	shared := 0
-	for k := range a {
-		if _, ok := b[k]; ok {
-			shared++
-		}
-	}
-	if shared == 0 {
-		return 0
-	}
-	denom := len(a)
-	if len(b) < denom {
-		denom = len(b)
-	}
-	return float64(shared) / float64(denom)
-}
-
-func bestRelationHop(linked []string, hopBySym map[string]string) string {
-	best := "callee"
-	bestRank := 3
-	for _, id := range linked {
-		hop, ok := hopBySym[id]
-		if !ok {
-			continue
-		}
-		r := hopPriority(hop)
-		if r < bestRank {
-			best = hop
-			bestRank = r
-		}
-	}
-	return best
-}
-
-func hopPriority(hop string) int {
-	switch hop {
-	case "direct":
-		return 1
-	case "caller":
-		return 2
-	default:
-		return 3
-	}
-}
-
-func toRationaleSymbolSummary(sym model.Symbol) RationaleSymbolSummary {
-	qname := sym.QualifiedName
-	if qname == "" {
-		qname = sym.Name
-	}
-	return RationaleSymbolSummary{
-		SymbolID:      sym.SymbolID,
-		QualifiedName: qname,
-		Kind:          sym.Kind,
-		FilePath:      sym.FilePath,
-		StartLine:     sym.StartLine,
-		EndLine:       sym.EndLine,
-	}
-}
-
-func renderSuggestedRationaleTemplate(brief *CommitRationaleBrief) string {
-	var b strings.Builder
-	b.WriteString("## Change Rationale\n\n")
-	if len(brief.ImpactedSymbols) > 0 {
-		names := make([]string, 0, len(brief.ImpactedSymbols))
-		for _, s := range brief.ImpactedSymbols {
-			names = append(names, s.QualifiedName)
-		}
-		b.WriteString("Linked-Symbols: " + strings.Join(names, ", ") + "\n\n")
-	}
-	b.WriteString("- **Goal**: <why this change is needed>\n")
-	b.WriteString("- **Constraints Preserved**: ")
-	if len(brief.ActiveConstraints) > 0 {
-		titles := make([]string, 0, len(brief.ActiveConstraints))
-		for _, c := range brief.ActiveConstraints {
-			titles = append(titles, fmt.Sprintf("%s (%s)", c.Title, c.ChunkID))
-		}
-		b.WriteString(strings.Join(titles, "; ") + "\n")
-	} else {
-		b.WriteString("<none detected — document invariants enforced>\n")
-	}
-	b.WriteString("- **Blast Radius**: ")
-	fmt.Fprintf(&b, "%d direct callers, %d direct callees\n", len(brief.DirectCallers), len(brief.DirectCallees))
-	if len(brief.PastRegressions) > 0 {
-		regs := make([]string, 0, len(brief.PastRegressions))
-		for _, r := range brief.PastRegressions {
-			regs = append(regs, fmt.Sprintf("%s (%s)", r.Title, r.ChunkID))
-		}
-		b.WriteString("- **Past Regressions Checked**: " + strings.Join(regs, "; ") + "\n")
-	}
-	b.WriteString("- **Alternatives Rejected**: <rejected approaches and trade-offs>\n")
-	return b.String()
 }

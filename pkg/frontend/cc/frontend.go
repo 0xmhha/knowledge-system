@@ -17,6 +17,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/frontend/scipbridge"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -254,7 +255,7 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 
 	// Optional Tier-B SCIP overlay if <root>/index.scip exists.
 	scipPath := filepath.Join(scope.Root, "index.scip")
-	if info, err := os.Stat(scipPath); err == nil && !info.IsDir() {
+	if info, err := os.Lstat(scipPath); err == nil && info.Mode().IsRegular() {
 		if scipUnit, err := scipbridge.ImportSCIPFile(scipPath, scope); err == nil {
 			applySCIPOverlay(symSet, &allEdges, scipUnit, changedSet)
 		}
@@ -2850,11 +2851,14 @@ func isHeaderFile(path string) bool {
 }
 
 func readCCScopedContent(root string, sf spi.ScopedFile) ([]byte, error) {
-	p := sf.AbsPath
-	if p == "" {
-		p = filepath.Join(root, filepath.FromSlash(sf.Path))
+	target := sf.AbsPath
+	if target == "" {
+		target = filepath.FromSlash(sf.Path)
 	}
-	return os.ReadFile(p)
+	if strings.TrimSpace(root) != "" {
+		return safefs.ReadRegularFileUnderRoot(root, target, safefs.DefaultMaxSourceFileBytes)
+	}
+	return safefs.ReadRegularFileBounded(target, safefs.DefaultMaxSourceFileBytes)
 }
 
 func copyCCStrMap(m map[string]string) map[string]string {

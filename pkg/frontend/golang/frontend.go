@@ -24,6 +24,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -682,7 +683,7 @@ func (*Frontend) Dependencies(ctx context.Context, scope spi.BuildScope) (map[st
 		if absPath == "" && scope.Root != "" {
 			absPath = filepath.Join(scope.Root, filepath.FromSlash(sf.Path))
 		}
-		if src, err := os.ReadFile(absPath); err == nil {
+		if src, err := readGoScopedContent(scope.Root, sf); err == nil {
 			if af, err := parser.ParseFile(fset, absPath, src, parser.ImportsOnly); err == nil && af != nil {
 				for _, imp := range af.Imports {
 					if imp == nil || imp.Path == nil {
@@ -2877,11 +2878,22 @@ func originObj(obj types.Object) types.Object {
 	return obj
 }
 
+func readGoScopedContent(root string, sf spi.ScopedFile) ([]byte, error) {
+	target := sf.AbsPath
+	if target == "" {
+		target = filepath.FromSlash(sf.Path)
+	}
+	if strings.TrimSpace(root) != "" {
+		return safefs.ReadRegularFileUnderRoot(root, target, safefs.DefaultMaxSourceFileBytes)
+	}
+	return safefs.ReadRegularFileBounded(target, safefs.DefaultMaxSourceFileBytes)
+}
+
 func readGoModModulePath(root string) string {
 	if root == "" {
 		return ""
 	}
-	raw, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	raw, err := safefs.ReadRegularFileUnderRoot(root, "go.mod", safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return ""
 	}
@@ -3380,7 +3392,15 @@ var allowedGoEnvSet = func() map[string]struct{} {
 }()
 
 func loadGoPackages(ctx context.Context, scope spi.BuildScope, patterns []string, tests bool) ([]*packages.Package, error) {
-	env := buildEnvSlice(scope.Env)
+	// go/packages starts "go" by bare name through os/exec, which resolves
+	// it against this process's PATH; refuse when that is a go binary inside
+	// the repository, and keep the tools go starts itself, such as the cgo
+	// compiler, on a PATH without repository entries.
+	guard := execguard.NewRepoGuard(scope.Root)
+	if err := guard.CheckInherited(goCommand); err != nil {
+		return nil, fmt.Errorf("frontends/golang: %w", err)
+	}
+	env := sanitizeEnvPath(buildEnvSlice(scope.Env), guard)
 	var buildFlags []string
 	if len(scope.BuildTags) > 0 {
 		buildFlags = append(buildFlags, "-tags="+strings.Join(scope.BuildTags, ","))
@@ -3409,6 +3429,22 @@ func loadGoPackages(ctx context.Context, scope spi.BuildScope, patterns []string
 		return nil, fmt.Errorf("frontends/golang: packages.Load(%s): %w", scope.Root, err)
 	}
 	return pkgs, nil
+}
+
+// goCommand is the program go/packages runs.
+const goCommand = "go"
+
+// sanitizeEnvPath returns env with its PATH entry passed through
+// guard.SanitizePath.
+func sanitizeEnvPath(env []string, guard execguard.RepoGuard) []string {
+	out := make([]string, len(env))
+	for i, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			kv = "PATH=" + guard.SanitizePath(v)
+		}
+		out[i] = kv
+	}
+	return out
 }
 
 func hasBuildVCSFlag(flags []string) bool {

@@ -11,8 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -22,6 +22,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -94,6 +95,9 @@ func (*Extractor) Detect(root string) bool {
 		if err != nil {
 			return nil
 		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
+		}
 		if d.IsDir() {
 			if shouldSkipDir(d.Name()) {
 				return filepath.SkipDir
@@ -102,6 +106,9 @@ func (*Extractor) Detect(root string) bool {
 			if strings.Count(filepath.ToSlash(rel), "/") > 5 {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		if strings.ToLower(filepath.Ext(d.Name())) == ".java" {
@@ -148,10 +155,16 @@ func (e *Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOpti
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
+		}
 		if d.IsDir() {
 			if shouldSkipDir(d.Name()) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		if strings.ToLower(filepath.Ext(d.Name())) != ".java" {
@@ -185,8 +198,11 @@ func (e *Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOpti
 	var entries []string
 	for _, relSlash := range relPaths {
 		absFile := filepath.Join(absRoot, filepath.FromSlash(relSlash))
-		raw, err := os.ReadFile(absFile)
+		raw, err := safefs.ReadRegularFileUnderRoot(absRoot, relSlash, safefs.DefaultMaxSourceFileBytes)
 		if err != nil {
+			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				slog.Warn("scope/java: skipped unsafe or oversized file", "path", relSlash, "error", err)
+			}
 			continue
 		}
 		if len(raw) == 0 {
@@ -326,7 +342,7 @@ type pomProject struct {
 func readJavaDependencies(absRoot string) []spi.ExternalModule {
 	seen := make(map[string]spi.ExternalModule)
 
-	if raw, err := os.ReadFile(filepath.Join(absRoot, "pom.xml")); err == nil {
+	if raw, err := safefs.ReadRegularFileUnderRoot(absRoot, "pom.xml", safefs.DefaultMaxSourceFileBytes); err == nil {
 		var pom pomProject
 		if xml.Unmarshal(raw, &pom) == nil {
 			for _, d := range pom.Dependencies.List {
@@ -343,7 +359,7 @@ func readJavaDependencies(absRoot string) []spi.ExternalModule {
 	}
 
 	for _, gf := range []string{"build.gradle", "build.gradle.kts"} {
-		if raw, err := os.ReadFile(filepath.Join(absRoot, gf)); err == nil {
+		if raw, err := safefs.ReadRegularFileUnderRoot(absRoot, gf, safefs.DefaultMaxSourceFileBytes); err == nil {
 			for _, m := range gradleDepRe.FindAllStringSubmatch(string(raw), -1) {
 				if len(m) >= 2 {
 					coord := strings.TrimSpace(m[1])
@@ -372,17 +388,16 @@ func readJavaDependencies(absRoot string) []spi.ExternalModule {
 	return out
 }
 
+// detectJavacVersion returns javac's version line. RepoRoot makes execguard
+// skip a javac the repository ships and run the copy outside it, if any.
 func detectJavacVersion(ctx context.Context, absRoot string) string {
-	javacPath, err := exec.LookPath("javac")
-	if err != nil {
-		return "fallback-walker"
-	}
-	res, err := javaRunner.Run(ctx, javacPath, []string{"-version"}, execguard.Options{
+	res, err := javaRunner.Run(ctx, "javac", []string{"-version"}, execguard.Options{
 		Dir:            absRoot,
 		Timeout:        javaVersionTimeout,
 		MaxOutputBytes: javaVersionMaxBytes,
 		IsolatedHome:   true,
 		ExtraEnv:       javaIsolatedEnv(),
+		RepoRoot:       absRoot,
 	})
 	if err != nil || res.Truncated {
 		return "fallback-walker"
@@ -397,12 +412,12 @@ func detectJavacVersion(ctx context.Context, absRoot string) string {
 }
 
 func fileExists(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
+	info, err := os.Lstat(p)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func dirExists(p string) bool {
-	info, err := os.Stat(p)
+	info, err := os.Lstat(p)
 	return err == nil && info.IsDir()
 }
 

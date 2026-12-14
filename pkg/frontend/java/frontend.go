@@ -22,6 +22,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	javascope "github.com/0xmhha/knowledge-system/pkg/scope/java"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -213,7 +214,7 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 	// Optional Tier-B SCIP overlay if <root>/index.scip exists.
 	var scipUnit *spi.SemanticUnit
 	scipPath := filepath.Join(scope.Root, "index.scip")
-	if info, err := os.Stat(scipPath); err == nil && !info.IsDir() {
+	if info, err := os.Lstat(scipPath); err == nil && info.Mode().IsRegular() {
 		if u, err := scipbridge.ImportSCIPFile(scipPath, scope); err == nil {
 			scipUnit = &u
 		}
@@ -2359,10 +2360,14 @@ func containsJavaTypeKeyword(s string) bool {
 }
 
 func readJavaScopedContent(root string, sf spi.ScopedFile) ([]byte, error) {
-	if sf.AbsPath != "" {
-		return os.ReadFile(sf.AbsPath)
+	target := sf.AbsPath
+	if target == "" {
+		target = filepath.FromSlash(sf.Path)
 	}
-	return os.ReadFile(filepath.Join(root, filepath.FromSlash(sf.Path)))
+	if strings.TrimSpace(root) != "" {
+		return safefs.ReadRegularFileUnderRoot(root, target, safefs.DefaultMaxSourceFileBytes)
+	}
+	return safefs.ReadRegularFileBounded(target, safefs.DefaultMaxSourceFileBytes)
 }
 
 func countJavaLines(content []byte) int {

@@ -26,19 +26,29 @@ type guardedCommand struct {
 	Argv             []string `json:"argv"`
 	DeadlineUnixNano int64    `json:"deadline_unix_nano"`
 	MutationLease    bool     `json:"mutation_lease"`
+	// Env replaces the inherited environment when set. Hardened git
+	// commands need it; other steps leave it empty and inherit.
+	Env []string `json:"env,omitempty"`
 }
 
 func setupCommandContext(ctx context.Context, name string, args ...string) *managedCommand {
+	return setupCommandContextEnv(ctx, nil, name, args...)
+}
+
+// setupCommandContextEnv is setupCommandContext with an explicit child
+// environment; a nil env inherits the current process environment.
+func setupCommandContextEnv(ctx context.Context, env []string, name string, args ...string) *managedCommand {
 	guardian, _ := ctx.Value(commandGuardianKey{}).(string)
 	lease, _ := ctx.Value(mutationLeaseKey{}).(*os.File)
 	if guardian == "" {
 		cmd := buildCommandContext(ctx, name, args...)
+		cmd.Env = env
 		if lease != nil {
 			cmd.ExtraFiles = []*os.File{lease}
 		}
 		return &managedCommand{Cmd: cmd}
 	}
-	payload := guardedCommand{SchemaVersion: 1, Argv: append([]string{name}, args...), MutationLease: lease != nil}
+	payload := guardedCommand{SchemaVersion: 1, Argv: append([]string{name}, args...), MutationLease: lease != nil, Env: env}
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		cmd := exec.CommandContext(ctx, guardian)
@@ -178,6 +188,7 @@ func RunGuardedDatasetStep(encoded string) error {
 	}
 	go func() { _, _ = io.Copy(io.Discard, control); cancel() }()
 	cmd := buildCommandContext(ctx, payload.Argv[0], payload.Argv[1:]...)
+	cmd.Env = payload.Env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	var lease *os.File
 	if payload.MutationLease {

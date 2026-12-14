@@ -15,6 +15,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,28 +24,15 @@ import (
 	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
-	ccfe "github.com/0xmhha/knowledge-system/internal/frontends/cc"
-	gofe "github.com/0xmhha/knowledge-system/internal/frontends/golang"
-	javafe "github.com/0xmhha/knowledge-system/internal/frontends/java"
-	"github.com/0xmhha/knowledge-system/internal/frontends/linkers"
-	pyfe "github.com/0xmhha/knowledge-system/internal/frontends/python"
-	rsfe "github.com/0xmhha/knowledge-system/internal/frontends/rust"
-	"github.com/0xmhha/knowledge-system/internal/frontends/treesitter"
-	tsfe "github.com/0xmhha/knowledge-system/internal/frontends/typescript"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
-	ccscope "github.com/0xmhha/knowledge-system/internal/scope/cc"
-	goscope "github.com/0xmhha/knowledge-system/internal/scope/golang"
-	javascope "github.com/0xmhha/knowledge-system/internal/scope/java"
-	pyscope "github.com/0xmhha/knowledge-system/internal/scope/python"
-	rsscope "github.com/0xmhha/knowledge-system/internal/scope/rust"
-	tsscope "github.com/0xmhha/knowledge-system/internal/scope/typescript"
-	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
-	"github.com/0xmhha/knowledge-system/pkg/frontend/toolchain"
+	"github.com/0xmhha/knowledge-system/pkg/frontend/lspbridge"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	v2sqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/system/testpath"
 )
 
@@ -86,6 +74,11 @@ type Options struct {
 	EmbedderExplicit bool
 	EmbedModelSet    bool
 	EmbedDimSet      bool
+
+	// LSP selects whether LSP-capable frontends may launch installed
+	// language servers during the build. The zero value, lspbridge.ModeOff,
+	// launches none; see RegistryOptions.LSP.
+	LSP lspbridge.Mode
 }
 
 // Result summarizes a completed CKS v2 build or incremental reindex.
@@ -167,12 +160,15 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return runVectorOnly(ctx, start, dbPath, absSrc, opts)
 	}
 
-	reg := NewRegistry(absSrc)
+	reg, err := NewRegistry(absSrc, RegistryOptions{LSP: opts.LSP})
+	if err != nil {
+		return nil, err
+	}
 	defer func() { _ = reg.Close() }()
 
 	var scope spi.BuildScope
 	if opts.Scope != nil {
-		scope = *opts.Scope
+		scope = filterUnsafeScopedFiles(*opts.Scope)
 	} else if opts.UseWalkFallback {
 		scope, err = WalkBuildScope(reg, absSrc, opts.Languages)
 		if err != nil {
@@ -547,83 +543,21 @@ func NewEmbedder(backend, modelName string, dim int, ollamaURL string) (vector.E
 	}
 }
 
-type closerFunc func() error
-
-func (f closerFunc) Close() error { return f() }
-
-// NewRegistry registers all available v2 language frontends, on-demand
-// analyzers, scope extractors, and cross-language linkers into a fresh SPI Registry
-// backed by a shared process-wide bounded ToolchainPool. Callers must invoke reg.Close().
-func NewRegistry(root string) *spi.Registry {
-	pool := toolchain.NewPool(toolchain.Options{
-		MaxSessions: toolchain.DefaultMaxSessions,
-		IdleTTL:     toolchain.DefaultIdleTTL,
-	})
-	return NewRegistryWithPool(root, pool)
-}
-
-// NewRegistryWithPool registers all available v2 language frontends, on-demand
-// analyzers, scope extractors, and cross-language linkers into a fresh SPI Registry
-// sharing pool across all LSP-capable frontends. Callers must invoke reg.Close().
-func NewRegistryWithPool(root string, pool *toolchain.Pool) *spi.Registry {
-	reg := spi.NewRegistry()
-	if pool == nil {
-		pool = toolchain.NewPool(toolchain.Options{
-			MaxSessions: toolchain.DefaultMaxSessions,
-			IdleTTL:     toolchain.DefaultIdleTTL,
-		})
-	}
-	reg.RegisterCloser(pool)
-
-	tsPool := treesitter.NewPool(treesitter.DefaultPoolOptions())
-	reg.RegisterCloser(closerFunc(func() error {
-		tsPool.Close()
-		return nil
-	}))
-
-	reg.RegisterScopeExtractor(goscope.NewExtractor())
-	reg.RegisterScopeExtractor(tsscope.NewExtractor())
-	reg.RegisterScopeExtractor(pyscope.NewExtractor())
-	reg.RegisterScopeExtractor(rsscope.NewExtractor())
-	reg.RegisterScopeExtractor(javascope.NewExtractor())
-	reg.RegisterScopeExtractor(ccscope.NewExtractor())
-
-	router := pool.Router()
-	frontends := []spi.LanguageFrontend{
-		gofe.NewFrontend(),
-		tsfe.NewFrontend(tsfe.WithLSPRouter(router), tsfe.WithPool(tsPool)),
-		tsfe.NewJSFrontend(tsfe.WithLSPRouter(router), tsfe.WithPool(tsPool)),
-		pyfe.NewFrontend(pyfe.WithLSPRouter(router)),
-		rsfe.NewFrontend(rsfe.WithLSPRouter(router)),
-		javafe.NewFrontend(javafe.WithLSPRouter(router)),
-		ccfe.NewCFrontend(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(true)),
-		ccfe.NewCPPFrontend(ccfe.WithLSPRouter(router), ccfe.WithEnableLSP(true)),
-		linkers.NewProtoFrontend(),
-		linkers.NewSolidityFrontend(),
-	}
-	for _, fe := range frontends {
-		reg.RegisterFrontend(fe)
-		if oda, ok := fe.(spi.OnDemandAnalyzer); ok {
-			reg.RegisterAnalyzer(oda)
-		}
-	}
-
-	reg.RegisterLinker(linkers.NewProtoGRPCLinker())
-	reg.RegisterLinker(linkers.NewSolidityABILinker())
-	reg.RegisterLinker(linkers.NewCGoFFILinker(linkers.WithCGoWorkspaceRoot(root)))
-
-	return reg
-}
-
 // WalkBuildScope discovers supported source files under absSrc matching langs.
 func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.BuildScope, error) {
+	if resolved, err := ResolveAbsRoot(absSrc); err == nil {
+		absSrc = resolved
+	}
 	langFilter := buildLangFilter(langs)
-	goModPath := readGoModModulePath(filepath.Join(absSrc, "go.mod"))
+	goModPath := readGoModModulePathUnderRoot(absSrc, "go.mod")
 
 	var files []spi.ScopedFile
 	err := filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
 		}
 		if d.IsDir() {
 			if p != absSrc {
@@ -637,7 +571,7 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		relFS, err := filepath.Rel(absSrc, p)
@@ -645,6 +579,10 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 			return err
 		}
 		rel := filepath.ToSlash(relFS)
+		if info, infoErr := d.Info(); infoErr == nil && info.Size() > safefs.DefaultMaxSourceFileBytes {
+			slog.Warn("v2build: skipped oversized source file", "path", rel, "size", info.Size(), "limit", safefs.DefaultMaxSourceFileBytes)
+			return nil
+		}
 		if pkgscope.IsArchiveOrIgnoredPath(rel) {
 			return nil
 		}
@@ -661,7 +599,7 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 		if testpath.IsTest(rel) {
 			layer = model.LayerTest
 		}
-		pkg := inferWalkPackage(lang, p, rel, goModPath)
+		pkg := inferWalkPackage(absSrc, lang, rel, goModPath)
 		files = append(files, spi.ScopedFile{
 			Path:     rel,
 			AbsPath:  p,
@@ -741,11 +679,37 @@ func buildLangFilter(langs []string) map[string]bool {
 	return filter
 }
 
-func readGoModModulePath(goModFile string) string {
-	raw, err := os.ReadFile(goModFile)
+func filterUnsafeScopedFiles(scope spi.BuildScope) spi.BuildScope {
+	if strings.TrimSpace(scope.Root) == "" || len(scope.Files) == 0 {
+		return scope
+	}
+	filtered := make([]spi.ScopedFile, 0, len(scope.Files))
+	for _, sf := range scope.Files {
+		target := sf.AbsPath
+		if target == "" {
+			target = filepath.FromSlash(sf.Path)
+		}
+		if _, err := safefs.StatRegularFileUnderRoot(scope.Root, target, safefs.DefaultMaxSourceFileBytes); err != nil {
+			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				slog.Warn("v2build: skipped unsafe or oversized scoped file", "path", sf.Path, "error", err)
+				continue
+			}
+		}
+		filtered = append(filtered, sf)
+	}
+	scope.Files = filtered
+	return scope
+}
+
+func readGoModModulePathUnderRoot(root, rel string) string {
+	raw, err := safefs.ReadRegularFileUnderRoot(root, rel, safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return ""
 	}
+	return parseGoModModulePath(raw)
+}
+
+func parseGoModModulePath(raw []byte) string {
 	for _, line := range strings.Split(string(raw), "\n") {
 		if idx := strings.Index(line, "//"); idx >= 0 {
 			line = line[:idx]
@@ -758,7 +722,7 @@ func readGoModModulePath(goModFile string) string {
 	return ""
 }
 
-func inferWalkPackage(lang, absFile, relPath, goModPath string) string {
+func inferWalkPackage(absRoot, lang, relPath, goModPath string) string {
 	if lang != "go" || goModPath == "" {
 		return ""
 	}
@@ -769,9 +733,11 @@ func inferWalkPackage(lang, absFile, relPath, goModPath string) string {
 	}
 	if strings.HasSuffix(relPath, "_test.go") {
 		fset := token.NewFileSet()
-		if f, err := parser.ParseFile(fset, absFile, nil, parser.PackageClauseOnly); err == nil && f.Name != nil {
-			if strings.HasSuffix(f.Name.Name, "_test") && !strings.HasSuffix(pkg, "_test") {
-				pkg += "_test"
+		if src, rerr := safefs.ReadRegularFileUnderRoot(absRoot, relPath, safefs.DefaultMaxSourceFileBytes); rerr == nil {
+			if f, err := parser.ParseFile(fset, relPath, src, parser.PackageClauseOnly); err == nil && f.Name != nil {
+				if strings.HasSuffix(f.Name.Name, "_test") && !strings.HasSuffix(pkg, "_test") {
+					pkg += "_test"
+				}
 			}
 		}
 	}
@@ -782,10 +748,7 @@ func srcCommitHash(ctx context.Context, srcRoot string) (string, error) {
 	if strings.TrimSpace(srcRoot) == "" {
 		return "", nil
 	}
-	res, err := gitCommitRunner.Run(ctx, "git", []string{"-C", srcRoot, "rev-parse", "HEAD"}, execguard.Options{
-		ExtraEnv:     execguard.GitIsolatedEnv(),
-		IsolatedHome: true,
-	})
+	res, err := gitCommitRunner.RunGit(ctx, srcRoot, []string{"rev-parse", "HEAD"}, execguard.Options{})
 	if err != nil {
 		return "", err
 	}

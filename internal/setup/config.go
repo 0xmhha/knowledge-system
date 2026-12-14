@@ -16,12 +16,14 @@ import (
 // against the config file's directory so a pack can reference its own data
 // portably.
 type fileConfig struct {
-	Engine               string   `yaml:"engine,omitempty"`
-	ProjectID            string   `yaml:"project_id"`
-	SourceMode           string   `yaml:"source_mode"`
-	Src                  string   `yaml:"src"`
-	Out                  string   `yaml:"out"`
-	GraphBin             string   `yaml:"graph_bin"`
+	Engine     string `yaml:"engine,omitempty"`
+	ProjectID  string `yaml:"project_id"`
+	SourceMode string `yaml:"source_mode"`
+	Src        string `yaml:"src"`
+	Out        string `yaml:"out"`
+	GraphBin   string `yaml:"graph_bin"`
+	// VectorBin named the removed v1 vector engine. Registered configs still
+	// carry it, so strict loading accepts the key; nothing reads the value.
 	VectorBin            string   `yaml:"vector_bin"`
 	PolicyFile           string   `yaml:"policy_file"`
 	SecurityPatternFile  string   `yaml:"security_pattern_file"`
@@ -98,10 +100,7 @@ func loadConfig(path string, strict bool) (Options, error) {
 	}
 	engine, err := NormalizeEngine(fc.Engine)
 	if err != nil {
-		return Options{}, err
-	}
-	if fc.Engine == "" {
-		engine = ""
+		return Options{}, fmt.Errorf("%s: %w", path, err)
 	}
 	if fc.MaxGitCommits < 0 {
 		return Options{}, fmt.Errorf("invalid max_git_commits")
@@ -126,7 +125,6 @@ func loadConfig(path string, strict bool) (Options, error) {
 		Src:                 rel(fc.Src),
 		Out:                 rel(fc.Out),
 		GraphBin:            fc.GraphBin,
-		VectorBin:           fc.VectorBin,
 		PolicyFile:          rel(fc.PolicyFile),
 		SecurityPatternFile: rel(fc.SecurityPatternFile),
 		Embedder:            fc.Embedder,

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -18,6 +17,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 // Profile is a project's build profile: the options its build command uses
@@ -416,7 +417,7 @@ func matchGlob(pat, name []string) bool {
 // main package against the scope's entry points. A mismatch means the scope
 // was extracted with options other than the ones the binary was built with.
 func CheckBinary(ctx context.Context, goBin, binPath string, s *Scope) (CheckedBinary, error) {
-	goPath, err := lookGo(goBin)
+	goPath, err := lookGo(goBin, s.Root)
 	if err != nil {
 		return CheckedBinary{}, err
 	}
@@ -505,11 +506,13 @@ func entryPackages(s *Scope) (map[string]bool, error) {
 	return out, nil
 }
 
-func lookGo(goBin string) (string, error) {
+// lookGo resolves the go command (goBin, default "go") for a run against
+// the repository at root; a go binary inside root is never used.
+func lookGo(goBin, root string) (string, error) {
 	if goBin == "" {
 		goBin = "go"
 	}
-	p, err := exec.LookPath(goBin)
+	p, err := execguard.ResolveTool(goBin, root)
 	if err != nil {
 		return "", fmt.Errorf("buildscope: go command not found: %w", err)
 	}

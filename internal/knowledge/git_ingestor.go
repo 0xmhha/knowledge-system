@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/0xmhha/knowledge-system/internal/core/model"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 )
@@ -27,13 +27,13 @@ const (
 
 var gitRunner = execguard.NewRunner()
 
+// runGitCommand runs git in the untrusted repoRoot. execguard adds
+// --no-textconv, --no-ext-diff and --submodule=short to log, so a
+// repository-selected diff driver cannot run while history is ingested.
 func runGitCommand(ctx context.Context, repoRoot string, args ...string) ([]byte, error) {
-	res, err := gitRunner.Run(ctx, "git", args, execguard.Options{
-		Dir:            repoRoot,
+	res, err := gitRunner.RunGit(ctx, repoRoot, args, execguard.Options{
 		Timeout:        defaultGitCommandTimeout,
 		MaxOutputBytes: maxGitLogOutputBytes,
-		ExtraEnv:       execguard.GitIsolatedEnv(),
-		IsolatedHome:   true,
 	})
 	if err != nil {
 		return res.Stdout, err

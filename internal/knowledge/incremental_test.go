@@ -10,12 +10,12 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
-	gofe "github.com/0xmhha/knowledge-system/internal/frontends/golang"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 type countingEmbedder struct {

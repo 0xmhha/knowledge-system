@@ -152,14 +152,14 @@ func testGateSourceClean(root, expectedCommit string) (bool, error) {
 }
 
 func testGateSourceCleanContext(ctx context.Context, root, expectedCommit string) (bool, error) {
-	head, err := setupCommandContext(ctx, "git", "-C", root, "rev-parse", "HEAD").Output()
+	head, err := setupGitCommandContext(ctx, root, []string{"rev-parse", "HEAD"}).Output()
 	if err != nil {
 		return false, fmt.Errorf("inspect candidate HEAD: %w", err)
 	}
 	if string(bytes.TrimSpace(head)) != expectedCommit {
 		return false, nil
 	}
-	status, err := setupCommandContext(ctx, "git", "-C", root, "status", "--porcelain").Output()
+	status, err := setupGitCommandContext(ctx, root, []string{"status", "--porcelain"}).Output()
 	if err != nil {
 		return false, fmt.Errorf("inspect candidate source: %w", err)
 	}

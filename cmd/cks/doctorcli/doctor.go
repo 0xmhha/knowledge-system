@@ -88,10 +88,7 @@ func Inspect(src, dataset string) (Report, error) {
 	report := Report{SourceRoot: root, Languages: map[string]int{}, Issues: []string{}, Status: "ready"}
 	gitRunner := execguard.NewRunner()
 	git := func(args ...string) (string, error) {
-		res, err := gitRunner.Run(context.Background(), "git", append([]string{"-C", root}, args...), execguard.Options{
-			IsolatedHome: true,
-			ExtraEnv:     execguard.GitIsolatedEnv(),
-		})
+		res, err := gitRunner.RunGit(context.Background(), root, args, execguard.Options{})
 		return strings.TrimSpace(string(res.Stdout)), err
 	}
 	gitRoot, gitErr := git("rev-parse", "--show-toplevel")

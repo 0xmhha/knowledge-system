@@ -42,15 +42,15 @@ sequenceDiagram
 
 | Stage | Code (v1 historical → v2 replacement) | Input | Output |
 |---|---|---|---|
-| Scope | `internal/scope` (replaces v1 cmd/graph/scope.go) | scope JSON | Go build configuration, file filter |
+| Scope | `pkg/scope` (replaces v1 cmd/graph/scope.go) | scope JSON | Go build configuration, file filter |
 | Cache decision | `internal/core/merge` | old manifest, discovery | cold, incremental or short-circuit |
-| Discovery | `internal/scope` (replaces v1 internal/graph/detect) | source root, configuration | files per language |
-| Parse (pass 1) | `internal/frontends/golang` | files, go/packages | nodes, edges, pending refs |
+| Discovery | `pkg/scope` (replaces v1 internal/graph/detect) | source root, configuration | files per language |
+| Parse (pass 1) | `pkg/frontend/golang` | files, go/packages | nodes, edges, pending refs |
 | Resolve (pass 2) | `internal/core/merge` | pending refs | edges between nodes |
-| Post-passes | `internal/frontends/golang` (`implements`, `uses_type`, `instantiates`, ...) | packages, nodes | more edges and nodes |
-| Contract records | `internal/core/model` | Go resolved graph | `Symbol`, `Edge`, `StmtFact` |
+| Post-passes | `pkg/frontend/golang` (`implements`, `uses_type`, `instantiates`, ...) | packages, nodes | more edges and nodes |
+| Contract records | `pkg/model` | Go resolved graph | `Symbol`, `Edge`, `StmtFact` |
 | Validate | `internal/core/verify` | graph | verified graph |
-| Persist | `internal/storage/sqlite` (replaces v1 internal/graph/persist) | graph | `graph_v2.db`, manifest |
+| Persist | `pkg/store/sqlite` (replaces v1 internal/graph/persist) | graph | `graph_v2.db`, manifest |
 | Verify (separate run) | `internal/core/verify` | graph, source, configuration | report |
 
 ## 3. Query flow

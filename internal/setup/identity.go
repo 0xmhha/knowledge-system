@@ -403,19 +403,13 @@ func ConfiguredInputDigest(o Options) (string, error) {
 		sum := sha256.Sum256([]byte(canon))
 		entries = append(entries, inputFile{Role: "build-options", SHA256: hex.EncodeToString(sum[:])})
 	}
-	if o.IsV2() {
-		v2Canon := fmt.Sprintf("engine=v2 max_git_commits=%d", o.MaxGitCommits)
-		sum := sha256.Sum256([]byte(v2Canon))
-		entries = append(entries, inputFile{Role: "engine-v2", SHA256: hex.EncodeToString(sum[:])})
-	}
+	v2Canon := fmt.Sprintf("engine=v2 max_git_commits=%d", o.MaxGitCommits)
+	sum := sha256.Sum256([]byte(v2Canon))
+	entries = append(entries, inputFile{Role: "engine-v2", SHA256: hex.EncodeToString(sum[:])})
+	// The v2 build runs only cks. The ckg companion has been pinned since v2
+	// recipes were introduced, so it stays in the digest for stable dataset IDs.
 	bins := []struct{ role, path string }{
-		{"engine-ckg", o.GraphBin}, {"engine-ckv", o.VectorBin}, {"orchestrator-cks", o.CksBin},
-	}
-	if o.IsV2() {
-		// CKS v2 builds graph+vector inside graph_v2.db via ckg/cks without ckv.
-		bins = []struct{ role, path string }{
-			{"engine-ckg", o.GraphBin}, {"orchestrator-cks", o.CksBin},
-		}
+		{"engine-ckg", o.GraphBin}, {"orchestrator-cks", o.CksBin},
 	}
 	for _, bin := range bins {
 		if bin.path == "" {

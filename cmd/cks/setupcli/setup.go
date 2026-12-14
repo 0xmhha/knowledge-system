@@ -1,16 +1,18 @@
-// knowledge-setup builds a complete knowledge dataset for a source tree in
-// one command: graph index, vector index aligned to it, and an alignment
-// verification gate. It is the typed replacement for the per-project shell
-// scripts that used to encode this sequence.
+// Package setupcli implements `cks setup`: it builds a complete knowledge
+// dataset for a source tree in one command — the unified graph_v2.db (graph,
+// vector knowledge and Git DAG) via `cks build`, then a verification step that
+// stamps v2-manifest.json. It is the typed replacement for the per-project
+// shell scripts that used to encode this sequence. v2 is the only engine; an
+// explicit v1 selection fails at config time.
 //
-//	knowledge-setup --src /path/to/repo --out /path/to/dataset \
+//	cks setup --src /path/to/repo --out /path/to/dataset \
 //	    --embedder ollama --model-name qwen3-embedding:0.6b
 //	# Recommended high-precision tier (MRL 512d):
-//	knowledge-setup --src /path/to/repo --out /path/to/dataset \
+//	cks setup --src /path/to/repo --out /path/to/dataset \
 //	    --embedder ollama --model-name qwen3-embedding:4b --embed-dim 512
 //
-// The graph build is cold every time (it parses every file), so the same
-// command serves both first-time setup and refresh runs.
+// The build is cold every time (it parses every file), so the same command
+// serves both first-time setup and refresh runs.
 //
 // --progress selects the output contract: "text" (default) prints
 // human-readable lines to stderr; "json" emits one JSON event object per
@@ -128,11 +130,7 @@ func gitOutput(dir string, args ...string) (string, error) {
 var setupGitRunner = execguard.NewRunner()
 
 func gitOutputContext(ctx context.Context, dir string, args ...string) (string, error) {
-	res, err := setupGitRunner.Run(ctx, "git", args, execguard.Options{
-		Dir:          dir,
-		IsolatedHome: true,
-		ExtraEnv:     execguard.GitIsolatedEnv(),
-	})
+	res, err := setupGitRunner.RunGit(ctx, dir, args, execguard.Options{})
 	if err != nil {
 		return "", fmt.Errorf("git %s: %v", strings.Join(args, " "), err)
 	}
@@ -140,14 +138,13 @@ func gitOutputContext(ctx context.Context, dir string, args ...string) (string, 
 }
 
 // NewCmd builds the `cks setup` command: the dataset build orchestrator
-// (graph build → aligned vector build → verification), with blue-green
-// versioning. The flag surface predates the command tree and stays on its
+// (unified v2 build → verification), with blue-green versioning. The flag surface predates the command tree and stays on its
 // own FlagSet; DisableFlagParsing hands the raw args through.
 func NewCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:                "setup",
 		Aliases:            []string{"index"},
-		Short:              "Build a knowledge dataset (graph + vector + verification)",
+		Short:              "Build a knowledge dataset (unified graph_v2.db + verification)",
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runSetup(args)
@@ -207,7 +204,7 @@ func runSetup(args []string) (result error) {
 	var o setup.Options
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	config := fs.String("config", "", "setup config file (e.g. projects/<name>/setup.yaml); explicit flags override its values")
-	fs.StringVar(&o.Engine, "engine", "", "dataset engine: v1 (default separate graph+vector) | v2 (unified graph_v2.db)")
+	fs.StringVar(&o.Engine, "engine", "", "dataset engine: v2 (default; unified graph_v2.db). v1 was removed and is rejected")
 	fs.StringVar(&o.ProjectID, "project-id", "", "stable project identity from cks init")
 	sourceMode := fs.String("source-mode", "committed", "source capture: committed | working-tree | snapshot-only (latter two require --version and --project-id)")
 	fs.StringVar(&o.Src, "src", "", "source tree to index (required)")
@@ -217,43 +214,49 @@ func runSetup(args []string) (result error) {
 	fs.DurationVar(&o.BuildTimeout, "build-timeout", 0, "total build deadline, including capture and gates (default: 2h)")
 	fs.Int64Var(&o.MinFreeBytes, "min-free-bytes", 0, "minimum output filesystem free-space reserve")
 	fs.Int64Var(&o.MaxGitHistoryBytes, "max-git-history-bytes", 0, "maximum retained Git history bundle bytes for pinned builds (default: 1 GiB)")
-	fs.StringVar(&o.Out, "out", "", "dataset root; graph index in <out>/graph, vector index in <out>/vector (required)")
-	fs.StringVar(&o.GraphBin, "graph-bin", "", "graph engine CLI (default: ckg beside this binary, else PATH)")
-	fs.StringVar(&o.VectorBin, "vector-bin", "", "vector engine CLI (default: ckv beside this binary, else PATH)")
-	fs.StringVar(&o.PolicyFile, "policy-file", "", "governance policy YAML for graph enrichment")
-	fs.StringVar(&o.SecurityPatternFile, "security-pattern-file", "", "security-pattern YAML for graph enrichment")
-	fs.StringVar(&o.Embedder, "embedder", "", "vector embedding backend (v1: mock, bgeonnx, ollama; v2: ollama, hash, mock)")
+	fs.StringVar(&o.Out, "out", "", "dataset root; the build writes <out>/graph_v2.db, or <out>/<version>/graph_v2.db with --version (required)")
+	fs.StringVar(&o.GraphBin, "graph-bin", "", "ckg companion binary pinned in the dataset input digest; the build runs only cks (default: ckg beside this binary, else PATH)")
+	vectorBin := fs.String("vector-bin", "", "removed with the v1 engine")
+	_ = fs.MarkDeprecated("vector-bin", "the v2 build runs only cks; the value is ignored")
+	fs.StringVar(&o.PolicyFile, "policy-file", "", "governance policy YAML; pinned in the input digest and, with --domain-knowledge, checked against the entries")
+	fs.StringVar(&o.SecurityPatternFile, "security-pattern-file", "", "security-pattern YAML; pinned in the input digest (not read by the v2 build)")
+	fs.StringVar(&o.Embedder, "embedder", "", "embedding backend: ollama (default), hash, or mock (alias of hash)")
 	fs.StringVar(&o.ModelName, "model-name", "", "vector embedding model name")
 	fs.IntVar(&o.EmbedDim, "embed-dim", 0, "vector embedding dimension")
-	fs.StringVar(&o.OllamaURL, "ollama-url", "", "ollama endpoint (exported as CKV_OLLAMA_ENDPOINT)")
+	fs.StringVar(&o.OllamaURL, "ollama-url", "", "ollama endpoint passed to cks build")
 	fs.IntVar(&o.MaxGitCommits, "max-git-commits", 0, "maximum recent git commits to ingest into v2 knowledge DAG (0 = engine default 200)")
-	fs.StringVar(&o.QueryPrefixPolicy, "query-prefix-policy", "", "Ollama query transformation: registry | none")
-	fs.StringVar(&o.VectorBuildSources, "vector-build-sources", "", "JSON with exact Go source paths permitted through CKV's build/ default ignore")
-	fs.StringVar(&o.VectorPolicy, "vector-policy", "", "vector chunk-categorization policy YAML")
-	fs.StringVar(&o.SemanticCorpus, "semantic-corpus", "", "reviewed semantic Markdown corpus directory from cks semantic export-text")
+	fs.StringVar(&o.QueryPrefixPolicy, "query-prefix-policy", "", "removed with the v1 engine")
+	_ = fs.MarkDeprecated("query-prefix-policy", "it was a v1 vector build option; the v2 build ignores it")
+	fs.StringVar(&o.VectorBuildSources, "vector-build-sources", "", "JSON source-path list; pinned in the input digest (not read by the v2 build)")
+	fs.StringVar(&o.VectorPolicy, "vector-policy", "", "vector chunk-categorization policy YAML; pinned in the input digest (not read by the v2 build)")
+	fs.StringVar(&o.SemanticCorpus, "semantic-corpus", "", "reviewed semantic Markdown corpus directory; pinned builds retain it with the dataset")
 	fs.StringArrayVar(&o.DocumentCorpora, "document-corpus", nil, "ordinary Markdown corpus directory to retain and index (repeatable; no semantic approval implied)")
-	fs.StringVar(&o.FilelistConfig, "filelist", "", "build profile (filelist.yaml); extracts <out>/build-scope.json first and both engine builds read only its files")
-	fs.StringVar(&o.BuildOptions.GOOS, "build-goos", "", "GOOS of the build the dataset follows (overrides the profile)")
-	fs.StringVar(&o.BuildOptions.GOARCH, "build-goarch", "", "GOARCH of the build the dataset follows (overrides the profile)")
-	fs.StringVar(&o.BuildOptions.CGO, "build-cgo", "", "CGO_ENABLED of the build the dataset follows, 0 or 1 (overrides the profile)")
-	buildTags := fs.String("build-tags", "", "comma-separated build tags of the build the dataset follows; given, even empty, it replaces the profile's tags")
-	fs.Func("build-binary", "built binary the scope is checked against (repeatable)", func(v string) error {
+	fs.StringVar(&o.FilelistConfig, "filelist", "", "build profile (filelist.yaml); cks filelist records <out>/build-scope.json with the dataset first")
+	fs.StringVar(&o.BuildOptions.GOOS, "build-goos", "", "removed with the v1 scope extraction")
+	fs.StringVar(&o.BuildOptions.GOARCH, "build-goarch", "", "removed with the v1 scope extraction")
+	fs.StringVar(&o.BuildOptions.CGO, "build-cgo", "", "removed with the v1 scope extraction")
+	buildTags := fs.String("build-tags", "", "comma-separated Go build tags passed to cks build (requires --filelist)")
+	fs.Func("build-binary", "removed with the v1 scope extraction", func(v string) error {
 		o.BuildOptions.Binaries = append(o.BuildOptions.Binaries, v)
 		return nil
 	})
-	fs.StringVar(&o.DomainKnowledge, "domain-knowledge", "", "project domain-knowledge dir; re-derives the corpus, governance policy and glossary before the builds")
+	// The build-target flags still parse so that CheckSupported can reject
+	// them with the reason instead of an unknown-flag error.
+	for _, name := range []string{"build-goos", "build-goarch", "build-cgo", "build-binary"} {
+		_ = fs.MarkDeprecated(name, "the v2 build applies --build-tags only; setup rejects this flag")
+	}
+	fs.StringVar(&o.DomainKnowledge, "domain-knowledge", "", "project domain-knowledge dir; checks the committed policy and glossary against its entries, and pinned builds retain its rendered corpus")
 	fs.StringVar(&o.DerivedDir, "derived-dir", "", "where the derived domain artifacts land (default: generated/ beside domain-knowledge)")
 	fs.StringVar(&o.CodeRoot, "code-root", "", "working tree the project's authoritative_docs resolve against")
 	fs.StringVar(&o.GlossaryFile, "glossary-file", "", "committed alias glossary; checked against the domain entries")
-	fs.StringVar(&o.FlowCorpus, "flow-corpus", "", "curated flow-corpus JSONL embedded with the vector index")
-	fs.StringVar(&o.CksBin, "cks-bin", "", "cks CLI for the domain steps (default: this executable)")
-	fs.BoolVar(&o.SkipVector, "skip-vector", false, "build only the graph index")
+	fs.StringVar(&o.FlowCorpus, "flow-corpus", "", "curated flow-corpus JSONL; pinned builds retain its directory with the dataset")
+	fs.StringVar(&o.CksBin, "cks-bin", "", "cks CLI that runs every planned step (default: this executable)")
+	fs.BoolVar(&o.SkipVector, "skip-vector", false, "build only the structural graph (cks build --mode=ckg), no embedder")
 	progress := fs.String("progress", "text", "progress output: text (stderr) or json (one event per line on stdout)")
 	// Blue-green reindex (reindex-migration-design §4/§5). --out is the dataset
 	// root holding version dirs + a `current` symlink.
 	version := fs.String("version", "", "blue-green: build into <out>/<version>, gate it, then atomically promote <out>/current; \"auto\" (reserved) names the version <src-commit8>[-<filelist-config-sha8>]")
 	rollback := fs.String("rollback", "", "blue-green: repoint <out>/current at an existing version and exit (no build)")
-	gateMinCanonical := fs.Float64("gate-min-canonical", 0, "reindex gate: minimum canonical_id coverage (canonical/symbol chunks); 0 disables the check")
 	gateTestBin := fs.String("gate-test-bin", "", "optional test executable; candidate promotes only if it exits 0 on the pinned clean source")
 	gateTestArgs := fs.StringArray("gate-test-arg", nil, "one argument for --gate-test-bin (repeatable, no shell expansion)")
 	holdForReview := fs.Bool("hold-for-review", false, "gate and retain the version without changing current; use for external patch review")
@@ -298,7 +301,6 @@ func runSetup(args []string) (result error) {
 		}
 		merge("out", &o.Out, base.Out)
 		merge("graph-bin", &o.GraphBin, base.GraphBin)
-		merge("vector-bin", &o.VectorBin, base.VectorBin)
 		merge("policy-file", &o.PolicyFile, base.PolicyFile)
 		merge("security-pattern-file", &o.SecurityPatternFile, base.SecurityPatternFile)
 		merge("embedder", &o.Embedder, base.Embedder)
@@ -343,8 +345,14 @@ func runSetup(args []string) (result error) {
 			o.SkipVector = base.SkipVector
 		}
 	}
-	if _, err := setup.NormalizeEngine(o.Engine); err != nil {
+	// Reject the removed v1 engine and v1-only build options before any
+	// source capture or output directory is created.
+	if err := o.CheckSupported(); err != nil {
 		return err
+	}
+	o.Engine = setup.EngineV2
+	if *vectorBin != "" {
+		fmt.Fprintln(os.Stderr, "setup: --vector-bin ignored: the v2 build runs only cks")
 	}
 	if o.MaxGitCommits < 0 {
 		return fmt.Errorf("--max-git-commits must be nonnegative")
@@ -380,16 +388,13 @@ func runSetup(args []string) (result error) {
 		return fmt.Errorf("resource capture limits require a versioned setup")
 	}
 
-	// Self-exec + sibling defaults: the domain and filelist
-	// steps run this very binary; engine binaries resolve beside it first.
+	// Self-exec + sibling defaults: every planned step runs this very binary;
+	// the ckg companion (pinned in the input digest) resolves beside it first.
 	if o.CksBin == "" {
 		o.CksBin = selfExecPath()
 	}
 	if o.GraphBin == "" {
 		o.GraphBin = siblingBin("ckg")
-	}
-	if o.VectorBin == "" {
-		o.VectorBin = siblingBin("ckv")
 	}
 	if *rollback == "" && o.Src != "" {
 		manifestPath := filepath.Join(o.Src, ".cks", "knowledge", "manifest.yaml")
@@ -510,7 +515,7 @@ func runSetup(args []string) (result error) {
 		if *sourceMode != "committed" {
 			gateCommit = ""
 		}
-		gopt := setup.GateOptions{GraphBin: o.GraphBin, Src: o.Src, MinCanonicalRatio: *gateMinCanonical,
+		gopt := setup.GateOptions{Src: o.Src,
 			ExpectedSourceCommit: gateCommit, ExpectedSourceSnapshot: preBuildSnapshot,
 			ExpectedInputDigest: preBuildInputs, ExpectedDatasetID: preBuildDatasetID,
 			ExternalOrigins: o.ExternalOrigins, HoldForReview: *holdForReview}
@@ -537,10 +542,7 @@ func runSetup(args []string) (result error) {
 		var graph struct {
 			SrcCommit string `json:"src_commit"`
 		}
-		manifestPath := filepath.Join(o.Out, "graph", "manifest.json")
-		if o.IsV2() {
-			manifestPath = filepath.Join(o.Out, setup.V2ManifestFilename)
-		}
+		manifestPath := filepath.Join(o.Out, setup.V2ManifestFilename)
 		manifestBytes, err := os.ReadFile(manifestPath)
 		if err != nil {
 			return fmt.Errorf("read built graph source coordinate: %w", err)

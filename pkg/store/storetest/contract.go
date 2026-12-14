@@ -37,6 +37,9 @@ func RunContractSuite(t *testing.T, newStore func(t *testing.T) StoreBundle) {
 	t.Run("GovernanceLifecycleAndAuditChain", func(t *testing.T) {
 		runGovernanceContract(t, newStore)
 	})
+	t.Run("GovernanceAtomicPromotionAndRevocation", func(t *testing.T) {
+		runGovernanceAtomicContract(t, newStore)
+	})
 	t.Run("OntologyLifecycleTermsRequirementsAndDrift", func(t *testing.T) {
 		runOntologyContract(t, newStore)
 	})

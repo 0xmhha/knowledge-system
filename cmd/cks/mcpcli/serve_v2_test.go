@@ -20,15 +20,15 @@ import (
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	"github.com/spf13/cobra"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/mcp/facade"
-	"github.com/0xmhha/knowledge-system/internal/retrieval/trigram"
-	v2sqlite "github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	v2vector "github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/internal/v2build"
 	"github.com/0xmhha/knowledge-system/pkg/cks"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	v2sqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
 
 func buildTempV2DB(t *testing.T, dir string) string {
@@ -87,7 +87,7 @@ func buildTempV2DB(t *testing.T, dir string) string {
 		_ = st.Close()
 		t.Fatalf("InsertSymbols: %v", err)
 	}
-	if err := st.InsertReachEntries(score.ComputeReachIndex(vg, syms, nil, score.DefaultReachOptions())); err != nil {
+	if err := st.InsertReachEntries(graph.ComputeReachIndex(vg, syms, nil, graph.DefaultReachOptions())); err != nil {
 		_ = st.Close()
 		t.Fatalf("InsertReachEntries: %v", err)
 	}

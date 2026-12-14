@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/scope"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/vector"
@@ -230,6 +232,9 @@ func (e *Engine) ingestDocsDir(ctx context.Context, root string) (indexed int, q
 	if err != nil {
 		return 0, 0, fmt.Errorf("cks.Build: resolve docs root %q: %w", root, err)
 	}
+	if resolved, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
+		absRoot = resolved
+	}
 	info, err := os.Stat(absRoot)
 	if err != nil {
 		return 0, 0, fmt.Errorf("cks.Build: stat docs root %q: %w", absRoot, err)
@@ -243,6 +248,9 @@ func (e *Engine) ingestDocsDir(ctx context.Context, root string) (indexed int, q
 		if walkErr != nil {
 			return walkErr
 		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
+		}
 		relFS, relErr := filepath.Rel(absRoot, p)
 		if relErr != nil {
 			return relErr
@@ -254,7 +262,7 @@ func (e *Engine) ingestDocsDir(ctx context.Context, root string) (indexed int, q
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		if scope.IsArchiveOrIgnoredPath(rel) {
@@ -281,15 +289,19 @@ func (e *Engine) ingestDocsDir(ctx context.Context, root string) (indexed int, q
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
 		}
-		raw, rErr := os.ReadFile(fullPath)
-		if rErr != nil {
-			return 0, 0, fmt.Errorf("cks.Build: read doc %q: %w", fullPath, rErr)
-		}
 		relFS, relErr := filepath.Rel(absRoot, fullPath)
 		if relErr != nil {
-			relFS = filepath.Base(fullPath)
+			continue
 		}
 		relPath := filepath.ToSlash(relFS)
+		raw, rErr := safefs.ReadRegularFileUnderRoot(absRoot, relPath, safefs.DefaultMaxSourceFileBytes)
+		if rErr != nil {
+			if errors.Is(rErr, safefs.ErrFileTooLarge) || errors.Is(rErr, safefs.ErrSymlinkOrNonRegular) || errors.Is(rErr, safefs.ErrPathEscape) {
+				slog.Warn("cks.Build: skipped unsafe or oversized doc", "path", relPath, "error", rErr)
+				continue
+			}
+			return 0, 0, fmt.Errorf("cks.Build: read doc %q: %w", fullPath, rErr)
+		}
 		touchedPaths = append(touchedPaths, relPath)
 
 		chunks, docIndexed, docQuarantined := e.prepareDocChunks(relPath, string(raw), nowUnix)

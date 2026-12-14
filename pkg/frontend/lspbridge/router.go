@@ -46,6 +46,11 @@ type RouterOptions struct {
 
 // DefaultServerSpecs returns standard LSP server binary candidates for
 // TypeScript/JavaScript, Python, Rust, C/C++, and Java.
+//
+// Every candidate has a hardened launch profile (see hardenedProfileFor).
+// pylsp is deliberately absent: it auto-enables any installed third-party
+// plugin (mypy, pylint and others), and those load plugins named in the
+// repository's own configuration, which no client setting can switch off.
 func DefaultServerSpecs() map[string]ServerSpec {
 	return map[string]ServerSpec{
 		"ts": {
@@ -67,7 +72,6 @@ func DefaultServerSpecs() map[string]ServerSpec {
 			Candidates: []BinaryCommand{
 				{Binary: "pyright-langserver", Args: []string{"--stdio"}},
 				{Binary: "basedpyright-langserver", Args: []string{"--stdio"}},
-				{Binary: "pylsp", Args: nil},
 			},
 		},
 		"rs": {
@@ -117,6 +121,9 @@ type Router struct {
 	specs       map[string]ServerSpec
 	factory     func(ctx context.Context, lang, root string, cmd BinaryCommand) (*Client, error)
 
+	// disabled is set only by NewDisabledRouter and never changes afterwards.
+	disabled bool
+
 	mu           sync.Mutex
 	sessions     map[sessionKey]*sessionEntry
 	lru          *list.List // front = most recently used, back = least recently used
@@ -148,27 +155,25 @@ func NewRouter(opts RouterOptions) *Router {
 	}
 }
 
+// defaultClientFactory launches cmd through the hardened launch path. The
+// pooled child process lifetime is governed by Router.Close and LRU eviction,
+// not by ctx, which only bounds the initialize handshake.
 func defaultClientFactory(ctx context.Context, _ string, root string, cmd BinaryCommand) (*Client, error) {
-	resolved, err := exec.LookPath(cmd.Binary)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrServerUnavailable, cmd.Binary)
-	}
-	// Govern the pooled child process lifetime by Router.Close() / LRU eviction
-	// rather than the first caller's per-request context.
-	client, err := StartProcessClient(context.Background(), resolved, cmd.Args, root, nil)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := client.Initialize(ctx, PathToURI(root)); err != nil {
-		_ = client.Close()
-		return nil, err
-	}
-	return client, nil
+	return startHardenedSession(ctx, root, cmd)
 }
 
-// Available reports whether an LSP binary for lang is installed on PATH.
+// Mode reports whether r may launch language servers.
+func (r *Router) Mode() Mode {
+	if r == nil || r.disabled {
+		return ModeOff
+	}
+	return ModeOn
+}
+
+// Available reports whether an LSP binary for lang is installed on PATH. It
+// always reports false for a Router built with NewDisabledRouter.
 func (r *Router) Available(lang string) (BinaryCommand, bool) {
-	if r == nil {
+	if r == nil || r.disabled {
 		return BinaryCommand{}, false
 	}
 	norm := normalizeRouterLang(lang)
@@ -191,6 +196,9 @@ func (r *Router) Available(lang string) (BinaryCommand, bool) {
 func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error) {
 	if r == nil {
 		return nil, ErrClientClosed
+	}
+	if r.disabled {
+		return nil, ErrDisabled
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -220,6 +228,9 @@ func (r *Router) Session(ctx context.Context, lang, root string) (*Client, error
 			return c, nil
 		}
 		r.removeLocked(ent)
+		// Close the dead session too, so its process group is reaped and its
+		// private session directories are removed.
+		expired = append(expired, ent.client)
 	}
 
 	spec, ok := r.specs[normLang]

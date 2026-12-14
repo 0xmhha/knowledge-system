@@ -12,17 +12,17 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
-	gofe "github.com/0xmhha/knowledge-system/internal/frontends/golang"
-	javafe "github.com/0xmhha/knowledge-system/internal/frontends/java"
-	pyfe "github.com/0xmhha/knowledge-system/internal/frontends/python"
-	rsfe "github.com/0xmhha/knowledge-system/internal/frontends/rust"
-	tsfe "github.com/0xmhha/knowledge-system/internal/frontends/typescript"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	gofe "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
+	javafe "github.com/0xmhha/knowledge-system/pkg/frontend/java"
+	pyfe "github.com/0xmhha/knowledge-system/pkg/frontend/python"
+	rsfe "github.com/0xmhha/knowledge-system/pkg/frontend/rust"
+	tsfe "github.com/0xmhha/knowledge-system/pkg/frontend/typescript"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 // BuiltWorkspace holds the materialized 5-domain synthetic repository,

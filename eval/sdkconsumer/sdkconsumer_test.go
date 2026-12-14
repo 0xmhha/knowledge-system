@@ -1113,3 +1113,192 @@ edition = "2021"
 		t.Fatalf("enricher.closeCalls = %d, want 1", enricher.closeCalls.Load())
 	}
 }
+
+// ---------------------------------------------------------------------------
+// TS-17: SDK Locate applies verified ontology expansion like `cks mcp`
+// ---------------------------------------------------------------------------
+
+func TestTS17_SDKOntologyAutoExpansion(t *testing.T) {
+	const (
+		ontologySectionHeader = "CKX1 section=ontology fields=concept_id,term,relation,target,evidence"
+		queryKO               = "정산 원장 멱등 기록은 어디서 처리해"
+		queryEN               = "idempotent settlement ledger"
+		queryProposed         = "미검증 결제 재시도"
+	)
+	backends := []struct {
+		name   string
+		config func(t *testing.T) func(exp cks.OntologyExpansion) cks.Config
+	}{
+		{name: "sqlite", config: func(t *testing.T) func(cks.OntologyExpansion) cks.Config {
+			dbPath := filepath.Join(t.TempDir(), "ts17_ontology.db")
+			return func(exp cks.OntologyExpansion) cks.Config {
+				return cks.Config{Mode: cks.ModeHybrid, DBPath: dbPath, EmbedderBackend: "hash", EmbedDim: 64, OntologyExpansion: exp}
+			}
+		}},
+		{name: "memory", config: func(t *testing.T) func(cks.OntologyExpansion) cks.Config {
+			mem := memory.New()
+			return func(exp cks.OntologyExpansion) cks.Config {
+				return cks.Config{
+					Mode: cks.ModeHybrid, GraphStore: mem.Graph(), VectorStore: mem.Vector(),
+					GovernanceStore: mem.Governance(), OntologyStore: mem.Ontology(),
+					EmbedderBackend: "hash", EmbedDim: 64, OntologyExpansion: exp,
+				}
+			}
+		}},
+	}
+
+	for _, bk := range backends {
+		t.Run(bk.name, func(t *testing.T) {
+			ctx := context.Background()
+			srcRoot := t.TempDir()
+			writeProjectFiles(t, srcRoot, map[string]string{
+				"go.mod": "module example.com/paysvc\n\ngo 1.25\n",
+				"pay.go": `package paysvc
+
+// HandlePayment accepts a payment request.
+func HandlePayment(id string) error {
+	if err := ValidateCard(id); err != nil {
+		return err
+	}
+	return SettleLedger(id)
+}
+
+// ValidateCard validates the card token.
+func ValidateCard(id string) error {
+	return nil
+}
+
+// SettleLedger writes the settlement entry exactly once.
+func SettleLedger(id string) error {
+	return nil
+}
+`,
+			})
+			config := bk.config(t)
+			open := func(exp cks.OntologyExpansion) *cks.Engine {
+				eng, err := cks.Open(ctx, config(exp))
+				if err != nil {
+					t.Fatalf("cks.Open(%q): %v", exp, err)
+				}
+				t.Cleanup(func() { _ = eng.Close() })
+				return eng
+			}
+			auto, off := open(cks.OntologyExpansionAuto), open(cks.OntologyExpansionOff)
+			if _, err := auto.Build(ctx, cks.BuildOptions{SrcRoot: srcRoot}); err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+			exact, err := auto.Locate(ctx, cks.LocateRequest{Query: "SettleLedger", Mode: cks.LocateExact})
+			if err != nil || len(exact.Symbols) == 0 {
+				t.Fatalf("LocateExact(SettleLedger): symbols=%d err=%v", len(exact.Symbols), err)
+			}
+			anchored := exact.Symbols[0].SymbolID
+
+			// Without domain ontology data the SDK output is byte-identical to expansion off.
+			for _, q := range []string{queryKO, queryEN, "payment"} {
+				got, err := auto.Locate(ctx, cks.LocateRequest{Query: q})
+				if err != nil {
+					t.Fatalf("Locate(%q): %v", q, err)
+				}
+				want, err := off.Locate(ctx, cks.LocateRequest{Query: q})
+				if err != nil {
+					t.Fatalf("Locate off(%q): %v", q, err)
+				}
+				if got.CKX1 != want.CKX1 || len(got.OntologyHits) != 0 || len(got.Symbols) != len(want.Symbols) {
+					t.Fatalf("empty ontology changed Locate(%q):\ngot:\n%s\nwant:\n%s", q, got.CKX1, want.CKX1)
+				}
+			}
+
+			packPath := filepath.Join(t.TempDir(), "pay-domain.yaml")
+			pack := `pack_id: pay-settlement
+version: "1.0.0"
+concepts:
+  - id: idempotent-settlement
+    name: Idempotent Settlement
+    kind: rule
+    status: verified
+    terms:
+      - lang: ko
+        value: 정산 원장 멱등 기록
+        preferred: true
+      - lang: en
+        value: idempotent settlement ledger
+        preferred: true
+  - id: unreviewed-retry
+    name: Unreviewed Retry
+    kind: process
+    status: proposed
+    terms:
+      - lang: ko
+        value: 미검증 결제 재시도
+        preferred: true
+assertions:
+  - id: as-settle-impl
+    concept_id: idempotent-settlement
+    symbol_id: ` + anchored + `
+    predicate: IMPLEMENTED_BY
+    confidence: 0.97
+    evidence: SettleLedger writes the settlement entry exactly once
+    status: verified
+  - id: as-retry-proposed
+    concept_id: unreviewed-retry
+    symbol_id: ` + anchored + `
+    predicate: IMPLEMENTED_BY
+    confidence: 0.9
+    status: proposed
+`
+			if err := os.WriteFile(packPath, []byte(pack), 0o600); err != nil {
+				t.Fatalf("write pack: %v", err)
+			}
+			if _, err := auto.LoadOntologyPack(packPath); err != nil {
+				t.Fatalf("LoadOntologyPack: %v", err)
+			}
+
+			for _, tc := range []struct {
+				query    string
+				wantTerm string
+			}{
+				{query: queryKO, wantTerm: "ko:정산 원장 멱등 기록"},
+				{query: queryEN, wantTerm: "en:idempotent settlement ledger"},
+			} {
+				res, err := auto.Locate(ctx, cks.LocateRequest{Query: tc.query})
+				if err != nil {
+					t.Fatalf("Locate(%q): %v", tc.query, err)
+				}
+				if len(res.Symbols) == 0 || res.Symbols[0].SymbolID != anchored {
+					t.Fatalf("Locate(%q) Hit@1 want %q, got %+v", tc.query, anchored, res.Symbols)
+				}
+				if len(res.OntologyHits) == 0 {
+					t.Fatalf("Locate(%q): expected OntologyHits", tc.query)
+				}
+				h := res.OntologyHits[0]
+				if h.ConceptID != "idempotent-settlement" || h.Relation != "IMPLEMENTED_BY" || h.Target != anchored || h.Term != tc.wantTerm {
+					t.Fatalf("Locate(%q) OntologyHits[0] = %+v", tc.query, h)
+				}
+				if !strings.Contains(res.CKX1, ontologySectionHeader) || !strings.Contains(res.CKX1, "idempotent-settlement\t") {
+					t.Fatalf("Locate(%q) CKX1 lacks the ontology section:\n%s", tc.query, res.CKX1)
+				}
+			}
+
+			// The Korean-only query has no lexical match, so expansion off finds nothing.
+			base, err := off.Locate(ctx, cks.LocateRequest{Query: queryKO})
+			if err != nil {
+				t.Fatalf("Locate off(%q): %v", queryKO, err)
+			}
+			if len(base.Symbols) > 0 && base.Symbols[0].SymbolID == anchored {
+				t.Fatalf("expansion-off engine already ranks %q first; the test does not exercise expansion", anchored)
+			}
+			if len(base.OntologyHits) != 0 || strings.Contains(base.CKX1, ontologySectionHeader) {
+				t.Fatalf("expansion-off engine emitted ontology output:\n%s", base.CKX1)
+			}
+
+			// A proposed-only assertion never boosts or surfaces.
+			proposed, err := auto.Locate(ctx, cks.LocateRequest{Query: queryProposed})
+			if err != nil {
+				t.Fatalf("Locate(%q): %v", queryProposed, err)
+			}
+			if len(proposed.OntologyHits) != 0 || strings.Contains(proposed.CKX1, ontologySectionHeader) {
+				t.Fatalf("proposed assertion surfaced: %+v", proposed.OntologyHits)
+			}
+		})
+	}
+}

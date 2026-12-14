@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -234,13 +236,20 @@ func (r *Resolver) walkFallbackFiles(
 			return err
 		}
 		rel := normalizeRelSlash(relFS)
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
+		}
 		if d.IsDir() {
 			if p != absRoot && IsArchiveOrIgnoredPath(rel) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if !safefs.IsRegularDirEntry(d) {
+			return nil
+		}
+		if info, infoErr := d.Info(); infoErr == nil && info.Size() > safefs.DefaultMaxSourceFileBytes {
+			slog.Warn("scope: skipped oversized source file", "path", rel, "size", info.Size(), "limit", safefs.DefaultMaxSourceFileBytes)
 			return nil
 		}
 		if IsArchiveOrIgnoredPath(rel) {

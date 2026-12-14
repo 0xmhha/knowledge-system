@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/0xmhha/knowledge-system/internal/setup"
 )
 
 func TestRollbackHelpShowsForwardedSetupFlags(t *testing.T) {
@@ -214,5 +217,45 @@ func TestSetupV2FlagsAndValidation(t *testing.T) {
 	}
 	if err := runSetup([]string{"--config", cfgPath, "--version", "v1", "--skip-vector"}); err == nil || !strings.Contains(err.Error(), "skip_vector_unversioned") {
 		t.Fatalf("expected skip_vector_unversioned for v2 config, got %v", err)
+	}
+}
+
+// TestSetupRejectsRemovedV1EngineBeforeWork pins the fail-fast contract: an
+// explicit v1 selection, from the flag or from setup.yaml, is refused before
+// any source capture or output directory exists, and is never mapped to v2.
+func TestSetupRejectsRemovedV1EngineBeforeWork(t *testing.T) {
+	src := t.TempDir()
+	out := filepath.Join(t.TempDir(), "dataset")
+	cfgDir := t.TempDir()
+	v1Config := filepath.Join(cfgDir, "v1.yaml")
+	v2Config := filepath.Join(cfgDir, "v2.yaml")
+	for path, engine := range map[string]string{v1Config: "v1", v2Config: "v2"} {
+		body := "engine: " + engine + "\nsrc: " + src + "\nout: " + out + "\nembedder: hash\n"
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, args := range map[string][]string{
+		"flag":                {"--engine", "v1", "--src", src, "--out", out, "--embedder", "hash"},
+		"flag versioned":      {"--engine", "V1", "--src", src, "--out", out, "--embedder", "hash", "--version", "g1"},
+		"config":              {"--config", v1Config},
+		"flag over v2 config": {"--config", v2Config, "--engine", "v1"},
+	} {
+		err := runSetup(args)
+		if !errors.Is(err, setup.ErrEngineRemoved) || !strings.Contains(err.Error(), "engine_removed") {
+			t.Fatalf("%s: runSetup = %v, want engine_removed", name, err)
+		}
+	}
+	if _, err := os.Lstat(out); !os.IsNotExist(err) {
+		t.Fatalf("refused setup left %s behind: %v", out, err)
+	}
+	// v1-only build target options are refused the same way.
+	err := runSetup([]string{"--src", src, "--out", out, "--embedder", "hash",
+		"--filelist", filepath.Join(src, "filelist.yaml"), "--build-goos", "linux"})
+	if err == nil || !strings.Contains(err.Error(), "build tags only") {
+		t.Fatalf("--build-goos = %v, want rejection", err)
+	}
+	if _, err := os.Lstat(out); !os.IsNotExist(err) {
+		t.Fatalf("refused setup left %s behind: %v", out, err)
 	}
 }

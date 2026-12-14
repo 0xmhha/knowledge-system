@@ -6,14 +6,15 @@ package python
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -23,6 +24,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -64,13 +66,16 @@ func (*Extractor) Detect(root string) bool {
 		return false
 	}
 	for _, marker := range []string{"pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile"} {
-		if info, err := os.Stat(filepath.Join(root, marker)); err == nil && !info.IsDir() {
+		if fileExists(filepath.Join(root, marker)) {
 			return true
 		}
 	}
 	foundPy := false
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			return nil
+		}
+		if safefs.IsSymlinkDirEntry(d) {
 			return nil
 		}
 		if d.IsDir() {
@@ -81,6 +86,9 @@ func (*Extractor) Detect(root string) bool {
 			if strings.Count(filepath.ToSlash(rel), "/") > 2 {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		if strings.HasSuffix(strings.ToLower(d.Name()), ".py") {
@@ -129,10 +137,16 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
+		}
 		if d.IsDir() {
 			if shouldSkipDir(d.Name()) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
@@ -163,8 +177,11 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	var digestParts []string
 	for _, relSlash := range relPaths {
 		absFile := filepath.Join(absRoot, filepath.FromSlash(relSlash))
-		raw, err := os.ReadFile(absFile)
+		raw, err := safefs.ReadRegularFileUnderRoot(absRoot, relSlash, safefs.DefaultMaxSourceFileBytes)
 		if err != nil {
+			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				slog.Warn("scope/python: skipped unsafe or oversized file", "path", relSlash, "error", err)
+			}
 			continue
 		}
 		// Skip 0-byte marker files (such as empty __init__.py) because they carry
@@ -272,8 +289,8 @@ func detectEntryPoints(files []spi.ScopedFile, explicit []string) []string {
 func readPythonOutsideModules(absRoot string) []spi.ExternalModule {
 	seen := make(map[string]spi.ExternalModule)
 
-	if f, err := os.Open(filepath.Join(absRoot, "requirements.txt")); err == nil {
-		sc := bufio.NewScanner(f)
+	if reqData, err := safefs.ReadRegularFileUnderRoot(absRoot, "requirements.txt", safefs.DefaultMaxSourceFileBytes); err == nil {
+		sc := bufio.NewScanner(bytes.NewReader(reqData))
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
@@ -288,10 +305,9 @@ func readPythonOutsideModules(absRoot string) []spi.ExternalModule {
 				seen[name] = spi.ExternalModule{Name: name, Version: ver}
 			}
 		}
-		_ = f.Close()
 	}
 
-	if data, err := os.ReadFile(filepath.Join(absRoot, "pyproject.toml")); err == nil {
+	if data, err := safefs.ReadRegularFileUnderRoot(absRoot, "pyproject.toml", safefs.DefaultMaxSourceFileBytes); err == nil {
 		inDeps := false
 		for _, rawLine := range strings.Split(string(data), "\n") {
 			line := strings.TrimSpace(rawLine)
@@ -341,18 +357,18 @@ func parseInlineTomlDeps(line string, seen map[string]spi.ExternalModule) {
 	}
 }
 
+// detectPythonVersion returns the version line of the first interpreter
+// that runs. RepoRoot makes execguard skip an interpreter the repository
+// ships and run the copy outside it, if any.
 func detectPythonVersion(ctx context.Context, dir string) string {
 	for _, bin := range []string{"python3", "python"} {
-		p, err := exec.LookPath(bin)
-		if err != nil {
-			continue
-		}
-		res, runErr := pythonRunner.Run(ctx, p, []string{"--version"}, execguard.Options{
+		res, runErr := pythonRunner.Run(ctx, bin, []string{"--version"}, execguard.Options{
 			Dir:            dir,
 			Timeout:        pythonVersionTimeout,
 			MaxOutputBytes: pythonVersionMaxBytes,
 			IsolatedHome:   true,
 			ExtraEnv:       pythonIsolatedEnv(),
+			RepoRoot:       dir,
 		})
 		if runErr == nil && !res.Truncated {
 			if v := strings.TrimSpace(string(res.Stdout)); v != "" {
@@ -367,13 +383,13 @@ func detectPythonVersion(ctx context.Context, dir string) string {
 }
 
 func dirExists(p string) bool {
-	info, err := os.Stat(p)
+	info, err := os.Lstat(p)
 	return err == nil && info.IsDir()
 }
 
 func fileExists(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
+	info, err := os.Lstat(p)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func sha256Hex(b []byte) string {

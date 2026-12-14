@@ -13,7 +13,7 @@ packages with the same package name share node ids (roadmap D11), qualified-name
 `init` functions of one package, a local type binds to a package-level type (roadmap D12), and the incremental path
 dropped the canonical target (roadmap D8). The fixes so far were made language by language and pipeline by pipeline;
 v1 internal/graph/buildpipe ran eight per-language functions (cold and incremental twins) and node ids were made in two
-places (v1 idgen.go in parse and parse/golang; replaced in v2 by `internal/core/identity`).
+places (v1 idgen.go in parse and parse/golang; replaced in v2 by `pkg/identity`).
 
 This design replaces that with one contract: each language frontend resolves its own code with its own compiler
 tools and hands over finished records; the core never resolves names. The design must hold for the languages of D9
@@ -274,11 +274,11 @@ The query engine works on an in-memory adjacency index per layer and configurati
 
 | Today (v1) | After (v2 Pure-Go) |
 |---|---|
-| v1 `Parser` (ParseFile, Resolve) | `Frontend` (`internal/core/spi`) and `Unit`; Resolve by name is removed |
-| `MakeID` in two places | one id function in `internal/core/identity` |
+| v1 `Parser` (ParseFile, Resolve) | `Frontend` (`pkg/spi`) and `Unit`; Resolve by name is removed |
+| `MakeID` in two places | one id function in `pkg/identity` |
 | eight pipeline functions in v1 buildpipe | one path for cold and incremental builds (`internal/core/merge`) |
 | `pending_refs` with names and canonical targets | `Unresolved` records and frontend dependencies |
-| v1 filterlist (`--files-from-main`, directory globs) | `internal/buildscope` + `internal/scope` |
+| v1 filterlist (`--files-from-main`, directory globs) | `internal/buildscope` + `pkg/scope` |
 | v1 graph verifier (Go only) | `internal/core/verify` plus one verifier per language |
 | v1 CKS graph client calls keyed by short names | `internal/retrieval/composer` keyed by symbol id (`pkg/spi`) |
 
@@ -318,7 +318,7 @@ cross-language linker reads.
 
 Increment 1 is done (2026-11-16):
 
-- v1 internal/graph/contract held `Decl`, `Ref`, `Unresolved`, `Unit`, layer, confidence and the common kinds (now unified in `internal/core/model` and `pkg/spi`, replacing v1 pkg/graph/types). `Ref.From` and `Ref.To` are node ids, and `Decl` carries the node id, until the core owns identity in increment 4.
+- v1 internal/graph/contract held `Decl`, `Ref`, `Unresolved`, `Unit`, layer, confidence and the common kinds (now unified in `pkg/model` and `pkg/spi`, replacing v1 pkg/graph/types). `Ref.From` and `Ref.To` are node ids, and `Decl` carries the node id, until the core owns identity in increment 4.
 - `parse/golang.ToUnit` and `FromUnit` turn the Go resolved graph into records and back. A field the records do not
   hold (the Solidity markers, a store id) or a confidence without a contract value fails the build instead of being
   dropped; the check compares the rest of the node with the zero value, so a field added to `types.Node` later is

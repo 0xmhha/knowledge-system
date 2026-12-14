@@ -9,7 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
+	"log/slog"
+	"math"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
@@ -40,6 +42,7 @@ type BuildReport struct {
 	StmtFacts      int
 	ReachEntries   int
 	CrossLangEdges int
+	Warnings       []string
 	Duration       time.Duration
 }
 
@@ -54,6 +57,7 @@ type Builder struct {
 	linkers        []spi.CrossLangLinker
 	policies       []spi.ScopePolicy
 	churnThreshold float64
+	maxFileBytes   int64
 }
 
 // WithStore sets the required spi.GraphStore persistence backend.
@@ -119,10 +123,29 @@ func WithChurnThreshold(ratio float64) Option {
 	}
 }
 
+// WithMaxSourceFileBytes sets the per-file byte limit enforced when reading
+// repository source files into the graph store (defaults to
+// safefs.DefaultMaxSourceFileBytes when n <= 0).
+func WithMaxSourceFileBytes(n int64) Option {
+	return func(b *Builder) {
+		if n > 0 {
+			b.maxFileBytes = n
+		}
+	}
+}
+
+func (b *Builder) maxSourceFileBytes() int64 {
+	if b != nil && b.maxFileBytes > 0 {
+		return b.maxFileBytes
+	}
+	return safefs.DefaultMaxSourceFileBytes
+}
+
 // NewBuilder constructs a Builder and validates that a GraphStore was supplied.
 func NewBuilder(opts ...Option) (*Builder, error) {
 	b := &Builder{
 		churnThreshold: defaultChurnThreshold,
+		maxFileBytes:   safefs.DefaultMaxSourceFileBytes,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -172,7 +195,7 @@ func (b *Builder) BuildCold(ctx context.Context, root string, scopeOverride ...s
 	if err != nil {
 		return BuildReport{}, spi.GraphDelta{}, err
 	}
-	return b.buildColdWithScope(ctx, scope, 0, nil)
+	return b.buildColdWithScope(ctx, scope, 0, nil, nil)
 }
 
 // SyncIncremental diffs current scoped files against the active generation's
@@ -204,7 +227,7 @@ func (b *Builder) SyncIncremental(ctx context.Context, root string, scopeOverrid
 		return BuildReport{}, spi.GraphDelta{}, fmt.Errorf("graph: list file_blobs for gen %d: %w", parentGen, err)
 	}
 	if len(prevBlobs) == 0 {
-		return b.buildColdWithScope(ctx, scope, parentGen, nil)
+		return b.buildColdWithScope(ctx, scope, parentGen, nil, nil)
 	}
 
 	prevByPath := make(map[string]model.FileBlob, len(prevBlobs))
@@ -214,24 +237,32 @@ func (b *Builder) SyncIncremental(ctx context.Context, root string, scopeOverrid
 		prevPathByID[fb.FileID] = fb.FilePath
 	}
 
+	maxBytes := b.maxSourceFileBytes()
+	var warnings []string
+	activeFiles := make([]spi.ScopedFile, 0, len(scope.Files))
 	scopeByPath := make(map[string]spi.ScopedFile, len(scope.Files))
 	diskContents := make(map[string][]byte)
 	var addedFiles, modifiedFiles, deletedFiles []string
 
 	for i := range scope.Files {
-		sf := &scope.Files[i]
-		scopeByPath[sf.Path] = *sf
+		sf := scope.Files[i]
 		sha := sf.SHA256
 		if sha == "" {
-			raw, rErr := readScopedFile(scope.Root, *sf)
+			raw, rErr := readScopedFileBounded(scope.Root, sf, maxBytes)
 			if rErr != nil {
+				if isSkippedSourceError(rErr) {
+					warnings = append(warnings, formatSkipWarning(sf.Path, rErr))
+					slog.Warn("graph: skipped unsafe or oversized source file", "path", sf.Path, "error", rErr)
+					continue
+				}
 				return BuildReport{}, spi.GraphDelta{}, rErr
 			}
 			diskContents[sf.Path] = raw
 			sha = sha256HexBytes(raw)
 			sf.SHA256 = sha
-			scopeByPath[sf.Path] = *sf
 		}
+		activeFiles = append(activeFiles, sf)
+		scopeByPath[sf.Path] = sf
 		prev, exists := prevByPath[sf.Path]
 		if !exists {
 			addedFiles = append(addedFiles, sf.Path)
@@ -241,6 +272,7 @@ func (b *Builder) SyncIncremental(ctx context.Context, root string, scopeOverrid
 			modifiedFiles = append(modifiedFiles, sf.Path)
 		}
 	}
+	scope.Files = activeFiles
 	for p := range prevByPath {
 		if _, exists := scopeByPath[p]; !exists {
 			deletedFiles = append(deletedFiles, p)
@@ -256,6 +288,7 @@ func (b *Builder) SyncIncremental(ctx context.Context, root string, scopeOverrid
 			ParentGen:   parentGen,
 			Incremental: true,
 			FilesTotal:  len(scope.Files),
+			Warnings:    warnings,
 			Duration:    time.Since(start),
 		}
 		delta := spi.GraphDelta{
@@ -278,7 +311,7 @@ func (b *Builder) SyncIncremental(ctx context.Context, root string, scopeOverrid
 		if sErr != nil {
 			return BuildReport{}, spi.GraphDelta{}, fmt.Errorf("graph: list symbols for gen %d: %w", parentGen, sErr)
 		}
-		rep, delta, err := b.buildColdWithScope(ctx, scope, parentGen, diskContents)
+		rep, delta, err := b.buildColdWithScope(ctx, scope, parentGen, diskContents, warnings)
 		if err != nil {
 			return rep, delta, err
 		}
@@ -337,23 +370,39 @@ func (b *Builder) SyncIncremental(ctx context.Context, root string, scopeOverrid
 
 	dirtyContents := make(map[string][]byte, len(dirtyInScope))
 	dirtyBlobs := make([]model.FileBlob, 0, len(dirtyInScope))
+	activeDirty := make([]spi.ScopedFile, 0, len(dirtyInScope))
+	activeDirtyPaths := make([]string, 0, len(dirtyPaths))
+	skippedDirty := make(map[string]bool)
 	for _, sf := range dirtyInScope {
 		raw, ok := diskContents[sf.Path]
 		if !ok {
-			raw, err = readScopedFile(scope.Root, sf)
+			raw, err = readScopedFileBounded(scope.Root, sf, maxBytes)
 			if err != nil {
+				if isSkippedSourceError(err) {
+					warnings = append(warnings, formatSkipWarning(sf.Path, err))
+					slog.Warn("graph: skipped unsafe or oversized source file", "path", sf.Path, "error", err)
+					skippedDirty[sf.Path] = true
+					continue
+				}
 				return BuildReport{}, spi.GraphDelta{}, err
 			}
 		}
+		activeDirty = append(activeDirty, sf)
+		activeDirtyPaths = append(activeDirtyPaths, sf.Path)
 		dirtyContents[sf.Path] = raw
 		dirtyBlobs = append(dirtyBlobs, buildFileBlob(newGen, sf, raw))
 	}
+	if len(skippedDirty) > 0 {
+		scope.Files = filterSkippedScopedFiles(scope.Files, skippedDirty)
+		addedFiles = filterSkippedStrings(addedFiles, skippedDirty)
+		modifiedFiles = filterSkippedStrings(modifiedFiles, skippedDirty)
+	}
 
-	fastByLang, err := b.runExtractFast(ctx, dirtyInScope, dirtyContents)
+	fastByLang, err := b.runExtractFast(ctx, activeDirty, dirtyContents)
 	if err != nil {
 		return BuildReport{}, spi.GraphDelta{}, err
 	}
-	semUnits, _, err := b.runSemanticAndDeps(ctx, scope, dirtyPaths)
+	semUnits, _, err := b.runSemanticAndDeps(ctx, scope, activeDirtyPaths)
 	if err != nil {
 		return BuildReport{}, spi.GraphDelta{}, err
 	}
@@ -379,12 +428,13 @@ func (b *Builder) SyncIncremental(ctx context.Context, root string, scopeOverrid
 		ParentGen:      parentGen,
 		Incremental:    true,
 		FilesTotal:     len(scope.Files),
-		FilesRebuilt:   len(dirtyInScope),
+		FilesRebuilt:   len(activeDirty),
 		Symbols:        len(assembled.symbols),
 		Edges:          len(assembled.edges),
 		StmtFacts:      len(assembled.stmtFacts),
 		ReachEntries:   len(assembled.reach),
 		CrossLangEdges: assembled.crossLangEdges,
+		Warnings:       warnings,
 		Duration:       time.Since(start),
 	}
 	delta := spi.GraphDelta{
@@ -399,7 +449,7 @@ func (b *Builder) SyncIncremental(ctx context.Context, root string, scopeOverrid
 	return rep, delta, nil
 }
 
-func (b *Builder) buildColdWithScope(ctx context.Context, scope spi.BuildScope, parentGen int64, cachedContents map[string][]byte) (BuildReport, spi.GraphDelta, error) {
+func (b *Builder) buildColdWithScope(ctx context.Context, scope spi.BuildScope, parentGen int64, cachedContents map[string][]byte, priorWarnings []string) (BuildReport, spi.GraphDelta, error) {
 	start := time.Now()
 	newGen, err := b.store.BeginViewGen(parentGen, "", false)
 	if err != nil {
@@ -409,15 +459,19 @@ func (b *Builder) buildColdWithScope(ctx context.Context, scope spi.BuildScope, 
 		return BuildReport{}, spi.GraphDelta{}, err
 	}
 
-	fileContents, fileBlobs, err := loadScopeFileBlobs(newGen, scope, cachedContents)
+	fileContents, fileBlobs, activeScope, loadWarnings, err := loadScopeFileBlobsBounded(newGen, scope, cachedContents, b.maxSourceFileBytes())
 	if err != nil {
 		return BuildReport{}, spi.GraphDelta{}, err
 	}
-	fastByLang, err := b.runExtractFast(ctx, scope.Files, fileContents)
+	warnings := make([]string, 0, len(priorWarnings)+len(loadWarnings))
+	warnings = append(warnings, priorWarnings...)
+	warnings = append(warnings, loadWarnings...)
+
+	fastByLang, err := b.runExtractFast(ctx, activeScope.Files, fileContents)
 	if err != nil {
 		return BuildReport{}, spi.GraphDelta{}, err
 	}
-	semUnits, depsMap, err := b.runSemanticAndDeps(ctx, scope, nil)
+	semUnits, depsMap, err := b.runSemanticAndDeps(ctx, activeScope, nil)
 	if err != nil {
 		return BuildReport{}, spi.GraphDelta{}, err
 	}
@@ -434,8 +488,8 @@ func (b *Builder) buildColdWithScope(ctx context.Context, scope spi.BuildScope, 
 		return BuildReport{}, spi.GraphDelta{}, err
 	}
 
-	addedFiles := make([]string, 0, len(scope.Files))
-	for _, sf := range scope.Files {
+	addedFiles := make([]string, 0, len(activeScope.Files))
+	for _, sf := range activeScope.Files {
 		addedFiles = append(addedFiles, sf.Path)
 	}
 	sort.Strings(addedFiles)
@@ -451,13 +505,14 @@ func (b *Builder) buildColdWithScope(ctx context.Context, scope spi.BuildScope, 
 		ViewGen:        newGen,
 		ParentGen:      parentGen,
 		Incremental:    false,
-		FilesTotal:     len(scope.Files),
-		FilesRebuilt:   len(scope.Files),
+		FilesTotal:     len(activeScope.Files),
+		FilesRebuilt:   len(activeScope.Files),
 		Symbols:        len(assembled.symbols),
 		Edges:          len(assembled.edges),
 		StmtFacts:      len(assembled.stmtFacts),
 		ReachEntries:   len(assembled.reach),
 		CrossLangEdges: assembled.crossLangEdges,
+		Warnings:       warnings,
 		Duration:       time.Since(start),
 	}
 	delta := spi.GraphDelta{
@@ -530,13 +585,16 @@ func (b *Builder) walkBuildScope(absRoot string) (spi.BuildScope, error) {
 		if walkErr != nil {
 			return walkErr
 		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
+		}
 		if d.IsDir() {
 			if p != absRoot && shouldSkipWalkDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		relFS, err := filepath.Rel(absRoot, p)
@@ -1565,27 +1623,73 @@ func symbolChanged(a, b model.Symbol) bool {
 		a.Layer != b.Layer
 }
 
-func loadScopeFileBlobs(viewGen int64, scope spi.BuildScope, cached map[string][]byte) (map[string][]byte, []model.FileBlob, error) {
+func loadScopeFileBlobsBounded(viewGen int64, scope spi.BuildScope, cached map[string][]byte, maxBytes int64) (map[string][]byte, []model.FileBlob, spi.BuildScope, []string, error) {
 	contents := make(map[string][]byte, len(scope.Files))
 	blobs := make([]model.FileBlob, 0, len(scope.Files))
+	activeFiles := make([]spi.ScopedFile, 0, len(scope.Files))
+	var warnings []string
+
 	for _, sf := range scope.Files {
 		var raw []byte
 		if cached != nil {
 			if c, ok := cached[sf.Path]; ok {
+				if int64(len(c)) > maxBytes {
+					err := fmt.Errorf("graph: cached %s size %d exceeds limit %d: %w", sf.Path, len(c), maxBytes, safefs.ErrFileTooLarge)
+					warnings = append(warnings, formatSkipWarning(sf.Path, err))
+					slog.Warn("graph: skipped unsafe or oversized source file", "path", sf.Path, "error", err)
+					continue
+				}
 				raw = c
 			}
 		}
 		if raw == nil {
 			var err error
-			raw, err = readScopedFile(scope.Root, sf)
+			raw, err = readScopedFileBounded(scope.Root, sf, maxBytes)
 			if err != nil {
-				return nil, nil, err
+				if isSkippedSourceError(err) {
+					warnings = append(warnings, formatSkipWarning(sf.Path, err))
+					slog.Warn("graph: skipped unsafe or oversized source file", "path", sf.Path, "error", err)
+					continue
+				}
+				return nil, nil, scope, warnings, err
 			}
 		}
+		activeFiles = append(activeFiles, sf)
 		contents[sf.Path] = raw
 		blobs = append(blobs, buildFileBlob(viewGen, sf, raw))
 	}
-	return contents, blobs, nil
+	scope.Files = activeFiles
+	return contents, blobs, scope, warnings, nil
+}
+
+func isSkippedSourceError(err error) bool {
+	return errors.Is(err, safefs.ErrFileTooLarge) ||
+		errors.Is(err, safefs.ErrSymlinkOrNonRegular) ||
+		errors.Is(err, safefs.ErrPathEscape)
+}
+
+func formatSkipWarning(relPath string, err error) string {
+	return fmt.Sprintf("skipped %s: %v", relPath, err)
+}
+
+func filterSkippedScopedFiles(files []spi.ScopedFile, skipped map[string]bool) []spi.ScopedFile {
+	out := make([]spi.ScopedFile, 0, len(files))
+	for _, sf := range files {
+		if !skipped[sf.Path] {
+			out = append(out, sf)
+		}
+	}
+	return out
+}
+
+func filterSkippedStrings(items []string, skipped map[string]bool) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if !skipped[item] {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func buildFileBlob(viewGen int64, sf spi.ScopedFile, raw []byte) model.FileBlob {
@@ -1612,17 +1716,21 @@ func buildFileBlob(viewGen int64, sf spi.ScopedFile, raw []byte) model.FileBlob 
 	}
 }
 
-func readScopedFile(root string, sf spi.ScopedFile) ([]byte, error) {
-	abs := sf.AbsPath
-	if abs == "" && root != "" {
-		abs = filepath.Join(root, filepath.FromSlash(sf.Path))
+func readScopedFileBounded(root string, sf spi.ScopedFile, maxBytes int64) ([]byte, error) {
+	target := sf.AbsPath
+	if target == "" {
+		target = filepath.FromSlash(sf.Path)
 	}
-	if abs == "" {
-		abs = filepath.FromSlash(sf.Path)
+	if strings.TrimSpace(root) != "" {
+		raw, err := safefs.ReadRegularFileUnderRoot(root, target, maxBytes)
+		if err != nil {
+			return nil, fmt.Errorf("graph: read %s: %w", target, err)
+		}
+		return raw, nil
 	}
-	raw, err := os.ReadFile(abs)
+	raw, err := safefs.ReadRegularFileBounded(target, maxBytes)
 	if err != nil {
-		return nil, fmt.Errorf("graph: read %s: %w", abs, err)
+		return nil, fmt.Errorf("graph: read %s: %w", target, err)
 	}
 	return raw, nil
 }
@@ -1644,6 +1752,9 @@ func computeLineOffsets(content []byte) []uint32 {
 	offsets[0] = 0
 	for i, ch := range content {
 		if ch == '\n' && i+1 < len(content) {
+			if int64(i+1) > math.MaxUint32 {
+				break
+			}
 			offsets = append(offsets, uint32(i+1))
 		}
 	}

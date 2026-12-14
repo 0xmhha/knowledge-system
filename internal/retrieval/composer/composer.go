@@ -13,17 +13,17 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/0xmhha/knowledge-system/internal/analysis/rules"
-	"github.com/0xmhha/knowledge-system/internal/core/identity"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/score"
 	"github.com/0xmhha/knowledge-system/internal/retrieval/router"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
+	"github.com/0xmhha/knowledge-system/pkg/analysis/rules"
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/ontology"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/wire"
 )
 
@@ -54,16 +54,133 @@ type Engine struct {
 	ontResolver      *ontology.Resolver
 }
 
+const (
+	maxTraversalDepth    = 8
+	maxBudgetTokens      = 64000
+	maxResultLimit       = 500
+	maxPaginationOffset  = 100000
+	maxQueryBytes        = 8192
+	maxRegexPatternBytes = 1024
+	maxCoreSymbolsCap    = 32
+)
+
+func normalizeContext(ctx context.Context) (context.Context, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ctx, err
+	}
+	return ctx, nil
+}
+
+func normalizeBudget(reqBudget, defBudget int) int {
+	if defBudget <= 0 {
+		defBudget = defaultBudgetTokens
+	}
+	if defBudget > maxBudgetTokens {
+		defBudget = maxBudgetTokens
+	}
+	if reqBudget <= 0 {
+		return defBudget
+	}
+	if reqBudget > maxBudgetTokens {
+		return maxBudgetTokens
+	}
+	return reqBudget
+}
+
+func normalizeDepth(reqDepth, defDepth int) int {
+	if defDepth <= 0 {
+		defDepth = 3
+	}
+	if defDepth > maxTraversalDepth {
+		defDepth = maxTraversalDepth
+	}
+	if reqDepth <= 0 {
+		return defDepth
+	}
+	if reqDepth > maxTraversalDepth {
+		return maxTraversalDepth
+	}
+	return reqDepth
+}
+
+func normalizeLimit(reqLimit, defLimit int) int {
+	if defLimit <= 0 {
+		defLimit = 20
+	}
+	if defLimit > maxResultLimit {
+		defLimit = maxResultLimit
+	}
+	if reqLimit <= 0 {
+		return defLimit
+	}
+	if reqLimit > maxResultLimit {
+		return maxResultLimit
+	}
+	return reqLimit
+}
+
+func validateBoundedString(field, val string, maxBytes int) error {
+	if len(val) > maxBytes*2 {
+		return fmt.Errorf("%s exceeds maximum length (%d bytes)", field, maxBytes)
+	}
+	if trimmed := strings.TrimSpace(val); len(trimmed) > maxBytes {
+		return fmt.Errorf("%s exceeds maximum length (%d > %d bytes)", field, len(trimmed), maxBytes)
+	}
+	return nil
+}
+
+func validateRegexPatternIfActive(cls router.Classification, rawQuery string) error {
+	if !cls.IsRegex {
+		return nil
+	}
+	pat := cls.RegexPattern
+	if pat == "" {
+		pat = strings.TrimSpace(rawQuery)
+	}
+	if len(pat) > maxRegexPatternBytes {
+		return fmt.Errorf("regex pattern exceeds maximum length (%d > %d bytes)", len(pat), maxRegexPatternBytes)
+	}
+	return nil
+}
+
+func computeImpactPagination(totalRels, reqOffset, reqLimit int) (offset, end int) {
+	if totalRels <= 0 {
+		return 0, 0
+	}
+	offset = reqOffset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > maxPaginationOffset {
+		offset = maxPaginationOffset
+	}
+	if offset > totalRels {
+		offset = totalRels
+	}
+	limit := reqLimit
+	if limit < 0 {
+		limit = 0
+	}
+	if limit > maxResultLimit {
+		limit = maxResultLimit
+	}
+	end = totalRels
+	if limit > 0 && limit < end-offset {
+		end = offset + limit
+	}
+	return offset, end
+}
+
 // NewEngine constructs a Composer Engine backed by store and optional vector bridge.
 // Passing bridge == nil disables vector/semantic queries (graph-only offline mode).
 func NewEngine(store *sqlite.Store, bridge *vector.Bridge, opts Options) (*Engine, error) {
 	if store == nil {
 		return nil, fmt.Errorf("composer.NewEngine: nil sqlite store")
 	}
-	budget := opts.DefaultBudgetTokens
-	if budget <= 0 {
-		budget = defaultBudgetTokens
-	}
+	budget := normalizeBudget(opts.DefaultBudgetTokens, defaultBudgetTokens)
 	onto := opts.Ontology
 	if onto == nil {
 		if os, ok := any(store).(spi.OntologyStore); ok {
@@ -88,11 +205,15 @@ func (e *Engine) Bridge() *vector.Bridge { return e.bridge }
 
 // Refresh invalidates and reloads the cached graph/reach index for the active view_gen.
 func (e *Engine) Refresh(ctx context.Context) error {
+	ctx, err := normalizeContext(ctx)
+	if err != nil {
+		return err
+	}
 	e.mu.Lock()
 	e.cache = nil
 	e.mu.Unlock()
 	e.InvalidateOntologyCache()
-	_, err := e.getCache(ctx)
+	_, err = e.getCache(ctx)
 	return err
 }
 
@@ -108,6 +229,10 @@ func (e *Engine) resolveViewGen() (int64, error) {
 }
 
 func (e *Engine) getCache(ctx context.Context) (*viewCache, error) {
+	ctx, err := normalizeContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	vg, err := e.resolveViewGen()
 	if err != nil {
 		return nil, err
@@ -345,14 +470,14 @@ type WorkspaceResult struct {
 
 // ComposeContext executes the 6-stage Single-Turn Senior Engineer Context Pipeline.
 func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*ContextResult, error) {
-	vc, err := e.getCache(ctx)
+	ctx, err := normalizeContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	budget := req.BudgetTokens
-	if budget <= 0 {
-		budget = e.defaultBudgetTokens
+	if err := validateBoundedString("query", req.Query, maxQueryBytes); err != nil {
+		return nil, err
 	}
+	budget := normalizeBudget(req.BudgetTokens, e.defaultBudgetTokens)
 	layer := model.Layer(strings.TrimSpace(req.Layer))
 	if layer == "" {
 		layer = model.LayerProduction
@@ -361,11 +486,22 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 	if maxCore <= 0 {
 		maxCore = 3
 	}
+	if maxCore > maxCoreSymbolsCap {
+		maxCore = maxCoreSymbolsCap
+	}
 
 	cls := router.Classify(req.Query)
 	modeOpts := applyModeOverride(&cls, req.Mode)
+	if err := validateRegexPatternIfActive(cls, req.Query); err != nil {
+		return nil, err
+	}
 	modeOpts.BeforeUnix = req.BeforeUnix
 	modeOpts.IncludeSuperseded = req.IncludeSuperseded
+
+	vc, err := e.getCache(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	if vc.viewGen == 0 {
 		return e.composeContextStandaloneVector(ctx, vc, req, cls, layer, maxCore, budget)
@@ -390,7 +526,7 @@ func (e *Engine) ComposeContext(ctx context.Context, req ContextRequest) (*Conte
 			seedWeights[sym.SymPK] = cand.Score + 0.05
 		}
 	}
-	pprScores := score.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, score.DefaultPPROptions())
+	pprScores := graph.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, graph.DefaultPPROptions())
 
 	coreSyms, decoyPKs := selectCoreSymbolsWithDecoys(vc, cls, recall, pprScores, maxCore)
 	if len(coreSyms) == 0 {
@@ -514,27 +650,31 @@ func calibrateContextConfidence(recall recallBundle) string {
 
 // Locate performs production-first multi-channel symbol & regex search.
 func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, error) {
-	vc, err := e.getCache(ctx)
+	ctx, err := normalizeContext(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateBoundedString("query", req.Query, maxQueryBytes); err != nil {
 		return nil, err
 	}
 	layer := model.Layer(strings.TrimSpace(req.Layer))
 	if layer == "" {
 		layer = model.LayerProduction
 	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 20
-	}
-	budget := req.BudgetTokens
-	if budget <= 0 {
-		budget = e.defaultBudgetTokens
-	}
+	limit := normalizeLimit(req.Limit, 20)
+	budget := normalizeBudget(req.BudgetTokens, e.defaultBudgetTokens)
 
 	cls := router.Classify(req.Query)
 	var modeOpts recallModeOpts
 	if req.Kind != "" && req.Kind != "auto" {
 		modeOpts = applyModeOverride(&cls, req.Kind)
+	}
+	if err := validateRegexPatternIfActive(cls, req.Query); err != nil {
+		return nil, err
+	}
+	vc, err := e.getCache(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if vc.viewGen == 0 {
 		return e.locateStandaloneVector(ctx, vc, req, cls, layer, limit, budget)
@@ -745,24 +885,37 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (*LocateResult, 
 // TraceFlow traces execution/call/dispatch/concurrency flows from req.From
 // (and shortest ALT path to req.To when provided).
 func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, error) {
+	ctx, err := normalizeContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateBoundedString("from", req.From, maxQueryBytes); err != nil {
+		return nil, err
+	}
+	if err := validateBoundedString("to", req.To, maxQueryBytes); err != nil {
+		return nil, err
+	}
+	cls := router.Classify(req.From)
+	if err := validateRegexPatternIfActive(cls, req.From); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.To) != "" {
+		toCls := router.Classify(req.To)
+		if err := validateRegexPatternIfActive(toCls, req.To); err != nil {
+			return nil, err
+		}
+	}
 	vc, err := e.getCache(ctx)
 	if err != nil {
 		return nil, err
 	}
-	budget := req.BudgetTokens
-	if budget <= 0 {
-		budget = e.defaultBudgetTokens
-	}
-	depth := req.Depth
-	if depth <= 0 {
-		depth = 3
-	}
+	budget := normalizeBudget(req.BudgetTokens, e.defaultBudgetTokens)
+	depth := normalizeDepth(req.Depth, 3)
 	dir := strings.ToLower(strings.TrimSpace(req.Direction))
 	if dir == "" {
 		dir = "both"
 	}
 
-	cls := router.Classify(req.From)
 	recall, err := e.recallSeeds(ctx, vc, req.From, cls, model.LayerProduction, recallModeOpts{})
 	if err != nil {
 		return nil, err
@@ -805,7 +958,7 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 				if !ok || toRecall.suppressedPKs[toSym.SymPK] || decoyPKs[toSym.SymPK] {
 					continue
 				}
-				pks, _, found := score.ALTSearchPath(vc.prodOutAdj, vc.reachByPK, coreSyms[0].SymPK, toSym.SymPK, 0)
+				pks, _, found := graph.ALTSearchPath(vc.prodOutAdj, vc.reachByPK, coreSyms[0].SymPK, toSym.SymPK, 0)
 				if found {
 					for i, pk := range pks {
 						if sym, ok := vc.byPK[pk]; ok {
@@ -908,18 +1061,19 @@ func (e *Engine) TraceFlow(ctx context.Context, req FlowRequest) (*FlowResult, e
 
 // ComputeImpact performs a sub-2ms blast-radius lookup via precomputed reach_index.
 func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactResult, error) {
+	ctx, err := normalizeContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateBoundedString("target", req.Target, maxQueryBytes); err != nil {
+		return nil, err
+	}
 	vc, err := e.getCache(ctx)
 	if err != nil {
 		return nil, err
 	}
-	budget := req.BudgetTokens
-	if budget <= 0 {
-		budget = e.defaultBudgetTokens
-	}
-	depth := req.Depth
-	if depth <= 0 {
-		depth = 3
-	}
+	budget := normalizeBudget(req.BudgetTokens, e.defaultBudgetTokens)
+	depth := normalizeDepth(req.Depth, 3)
 
 	targetSym, ambiguousSyms, ok := resolveTargetForImpact(vc, req.Target)
 	if !ok && len(ambiguousSyms) > 0 {
@@ -1122,17 +1276,7 @@ func (e *Engine) ComputeImpact(ctx context.Context, req ImpactRequest) (*ImpactR
 	}
 
 	totalRels := len(relations)
-	offset := req.Offset
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > totalRels {
-		offset = totalRels
-	}
-	end := totalRels
-	if req.Limit > 0 && offset+req.Limit < end {
-		end = offset + req.Limit
-	}
+	offset, end := computeImpactPagination(totalRels, req.Offset, req.Limit)
 	pageRels := relations[offset:end]
 
 	var relTests []wire.RelatedTest
@@ -1279,16 +1423,23 @@ func (e *Engine) buildAmbiguousImpactResult(vc *viewCache, ambiguous []model.Sym
 // VerifyLogic retrieves deterministic safety/liveness/logic/security findings
 // (and optional on-demand rules.Analyzer findings) plus core source & constraints.
 func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*VerifyLogicResult, error) {
+	ctx, err := normalizeContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateBoundedString("query", req.Query, maxQueryBytes); err != nil {
+		return nil, err
+	}
+	cls := router.Classify(req.Query)
+	if err := validateRegexPatternIfActive(cls, req.Query); err != nil {
+		return nil, err
+	}
 	vc, err := e.getCache(ctx)
 	if err != nil {
 		return nil, err
 	}
-	budget := req.BudgetTokens
-	if budget <= 0 {
-		budget = e.defaultBudgetTokens
-	}
+	budget := normalizeBudget(req.BudgetTokens, e.defaultBudgetTokens)
 
-	cls := router.Classify(req.Query)
 	cls.NeedsSafetyCheck = true
 	recall, err := e.recallSeeds(ctx, vc, req.Query, cls, model.LayerProduction, recallModeOpts{})
 	if err != nil {
@@ -1307,7 +1458,7 @@ func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*Veri
 			seedWeights[s.SymPK] = c.Score + 0.05
 		}
 	}
-	ppr := score.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, score.DefaultPPROptions())
+	ppr := graph.ComputePPR(vc.prodSymbols, vc.prodEdges, seedWeights, graph.DefaultPPROptions())
 	coreSyms, decoyPKs := selectCoreSymbolsWithDecoys(vc, cls, recall, ppr, 3)
 	if len(coreSyms) == 0 {
 		return abstainedVerifyLogicResult(vc, budget, "ABSTAINED: verification target not found in indexed workspace"), nil
@@ -1418,16 +1569,23 @@ func (e *Engine) VerifyLogic(ctx context.Context, req VerifyLogicRequest) (*Veri
 // GetRationale resolves bidirectional N:M chunk_symbol_links constraints/policies
 // and 3NF change_requests history for req.Target.
 func (e *Engine) GetRationale(ctx context.Context, req RationaleRequest) (*RationaleResult, error) {
+	ctx, err := normalizeContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateBoundedString("target", req.Target, maxQueryBytes); err != nil {
+		return nil, err
+	}
+	cls := router.Classify(req.Target)
+	if err := validateRegexPatternIfActive(cls, req.Target); err != nil {
+		return nil, err
+	}
 	vc, err := e.getCache(ctx)
 	if err != nil {
 		return nil, err
 	}
-	budget := req.BudgetTokens
-	if budget <= 0 {
-		budget = e.defaultBudgetTokens
-	}
+	budget := normalizeBudget(req.BudgetTokens, e.defaultBudgetTokens)
 
-	cls := router.Classify(req.Target)
 	cls.NeedsRationale = true
 	if vc.viewGen == 0 {
 		return e.getRationaleStandaloneVector(ctx, vc, req, budget)
@@ -1507,6 +1665,10 @@ func (e *Engine) GetRationale(ctx context.Context, req RationaleRequest) (*Ratio
 
 // WorkspaceInfo reports active view_gen, layer counts, index coverage, and freshness.
 func (e *Engine) WorkspaceInfo(ctx context.Context) (*WorkspaceResult, error) {
+	ctx, err := normalizeContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	vc, err := e.getCache(ctx)
 	if err != nil {
 		return nil, err
@@ -1717,7 +1879,7 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 		if pat == "" {
 			pat = strings.TrimSpace(query)
 		}
-		rms, err := vc.matchRegexViaTrigrams(e.store, pat, layer, 100)
+		rms, err := vc.matchRegexViaTrigrams(ctx, e.store, pat, layer, 100)
 		if err != nil {
 			return out, err
 		}
@@ -1730,6 +1892,10 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 		if opts.RegexShortCircuit {
 			return out, nil
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return out, err
 	}
 
 	// Channel B: Tier-0 Exact Symbol Lookup on ExtractedSymbols (+ single-token query).
@@ -1758,21 +1924,32 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 
 	// Channel C: Declaration-Only FTS5 + In-Memory Token & Source-Body Lexical Scoring.
 	if !shortCircuitExact {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		if ftsHits, err := e.store.SearchSymbolFTS(vc.viewGen, query, layer, 30); err == nil {
 			for _, h := range ftsHits {
 				addCandidate(h.Symbol, 0.45+0.40*h.Score, 0, false)
 			}
 		}
-		scoreTokenOverlap(vc, e.store, query, cls, layer, addCandidate)
+		if err := scoreTokenOverlap(ctx, vc, e.store, query, cls, layer, addCandidate); err != nil {
+			return out, err
+		}
 	}
 
 	// Channel D: Safety-Findings-Aware Boost when NeedsSafetyCheck is active.
 	if !shortCircuitExact && cls.NeedsSafetyCheck {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		scoreSafetyFindingsChannel(vc, query, layer, addCandidate)
 	}
 
 	// Channel E: Hybrid Search (Dense INT8+FP32 KNN + FTS5 BM25 + Bi-Temporal/Negation) via Bridge + N:M Linked Symbols.
 	if !shortCircuitExact && e.bridge != nil {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		vecFloor := opts.VectorMin
 		if vecFloor <= 0 && e.bridge.Embedder() != nil {
 			if _, isHash := e.bridge.Embedder().(*vector.LocalHashEmbedder); isHash {
@@ -1788,6 +1965,9 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 			HasExactSymbol:    len(out.exactPKs) > 0,
 			VecAbstainFloor:   vecFloor,
 		})
+		if err != nil && ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		if err == nil {
 			out.hybridRes = hRes
 			if !hRes.Abstained && len(hRes.Hits) > 0 {
@@ -1819,6 +1999,9 @@ func (e *Engine) recallSeeds(ctx context.Context, vc *viewCache, query string, c
 
 	// Channel F: Verified Domain Ontology Expansion (0-overhead fast-path when DB has 0 domain ontology terms/assertions).
 	if !shortCircuitExact {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		if ontRes := e.expandOntologyForQuery(ctx, query); ontRes != nil {
 			for symID, boost := range ontRes.boostBySym {
 				if sym, ok := vc.byID[symID]; ok {
@@ -2645,16 +2828,17 @@ func stripGenericParams(s string) string {
 }
 
 func scoreTokenOverlap(
+	ctx context.Context,
 	vc *viewCache,
 	store *sqlite.Store,
 	query string,
 	cls router.Classification,
 	layer model.Layer,
 	addCandidate func(sym model.Symbol, lex, vec float64, isExact bool),
-) {
+) error {
 	tokens := tokenizeQueryTerms(query)
 	if len(tokens) == 0 {
-		return
+		return nil
 	}
 
 	for _, sym := range vc.allSymbols {
@@ -2685,7 +2869,7 @@ func scoreTokenOverlap(
 	// inside production FileBlobs so body-level identifiers (e.g. `rawPrivKey`,
 	// `checkQuorum`, `decodeHeader`, `SELECT`) resolve cleanly to enclosing symbols.
 	if cls.Kind == router.KindExact || cls.IsRegex {
-		return
+		return nil
 	}
 	var bodyTokens []string
 	for _, tok := range tokens {
@@ -2694,9 +2878,14 @@ func scoreTokenOverlap(
 		}
 	}
 	if len(bodyTokens) == 0 {
-		return
+		return nil
 	}
 	for _, fid := range vc.layerFileIDs[0] {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		fb, ok, err := vc.getFileBlob(store, fid)
 		if err != nil || !ok || len(fb.Content) == 0 {
 			continue
@@ -2728,6 +2917,7 @@ func scoreTokenOverlap(
 			}
 		}
 	}
+	return nil
 }
 
 func scoreSafetyFindingsChannel(
@@ -2982,7 +3172,7 @@ func collectNeighborhood(
 			seenRel[key] = true
 			neighborMap[dst.SymPK] = dst
 
-			prio := score.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[dst.SymPK]
+			prio := graph.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[dst.SymPK]
 			if safetyOrRootCause && isSafetyConcurrencyEdge(edge.KindID) {
 				prio += 0.45
 			} else if isSalientRelationEdge(edge.KindID) {
@@ -3043,7 +3233,7 @@ func collectNeighborhood(
 					}
 					seenRel[wKey] = true
 					wQ := canonicalDisplayQName(writer)
-					wPrio := score.ProvenanceTierWeight(wEdge.Provenance, wEdge.DispatchKind) + pprScores[writer.SymPK] + 0.40
+					wPrio := graph.ProvenanceTierWeight(wEdge.Provenance, wEdge.DispatchKind) + pprScores[writer.SymPK] + 0.40
 					if len(vc.findings[writer.SymPK]) > 0 {
 						wPrio += 0.25
 					}
@@ -3095,7 +3285,7 @@ func collectNeighborhood(
 			seenRel[key] = true
 			neighborMap[src.SymPK] = src
 
-			prio := score.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[src.SymPK] + 0.15
+			prio := graph.ProvenanceTierWeight(edge.Provenance, edge.DispatchKind) + pprScores[src.SymPK] + 0.15
 			if safetyOrRootCause && isSafetyConcurrencyEdge(edge.KindID) {
 				prio += 0.35
 			} else if isSalientRelationEdge(edge.KindID) && safetyOrRootCause {
@@ -4515,7 +4705,7 @@ func flowEdgePriority(e model.Edge) int {
 }
 
 func edgeImpactPriority(e model.Edge) float64 {
-	w := score.ProvenanceTierWeight(e.Provenance, e.DispatchKind)
+	w := graph.ProvenanceTierWeight(e.Provenance, e.DispatchKind)
 	if isSalientRelationEdge(e.KindID) {
 		w += 0.20
 	}
@@ -4624,9 +4814,7 @@ func (e *Engine) searchStandaloneVectorChunks(
 	if e.bridge == nil || strings.TrimSpace(query) == "" {
 		return nil, nil
 	}
-	if limit <= 0 {
-		limit = 20
-	}
+	limit = normalizeLimit(limit, 20)
 
 	kindLow := strings.ToLower(strings.TrimSpace(kind))
 	if kindLow == "fts" {

@@ -43,7 +43,7 @@ cks build --mode=ckg --src <go-stablenet> --out <graph dir>
 
 The profile (`projects/<pack>/filelist.yaml`) holds the project's usual build: `build_context` (goos, goarch, cgo,
 tags), `build_roots` (the entry packages), `include_package_tests`, `inclusions` and `exclude_globs`; unknown keys are
-an error. In v1 a legacy scope subcommand existed before Wave 5 merged scope resolution into `cks filelist` and `internal/scope`. `cmd/buildscope` runs the same extraction (`internal/buildscope.ExtractProject`).
+an error. In v1 a legacy scope subcommand existed before Wave 5 merged scope resolution into `cks filelist` and `pkg/scope`. `cmd/buildscope` runs the same extraction (`internal/buildscope.ExtractProject`).
 
 `inclusions` is the one place for exceptions: code the build does not compile that belongs to the scope because the
 compiled code cannot be understood without it, such as the system contracts of an EVM chain. Each entry has an `id`,
@@ -84,7 +84,7 @@ The binary check reads `go version -m` and compares its `GOOS`, `GOARCH`, `CGO_E
 main package with the scope's target and entry points. The scope records the profile's sha256 and every binary that
 matched.
 
-In v1, `ckg build` accepted `--scope`, and `cks setup` with a `filelist:` profile ran v1 scope extraction (`--build-goos`, `--build-goarch`, `--build-cgo`, `--build-tags`, `--build-binary` pass this run's options) before building the dataset; the options are part of the dataset's input digest. In Wave 5 Pure-Go v2, `cks setup --engine v2` and `cks build` run `internal/scope` directly.
+In v1, `ckg build` accepted `--scope`, and `cks setup` with a `filelist:` profile ran v1 scope extraction (`--build-goos`, `--build-goarch`, `--build-cgo`, `--build-tags`, `--build-binary` pass this run's options) before building the dataset; the options are part of the dataset's input digest. In Wave 5 Pure-Go v2, `cks setup --engine v2` and `cks build` run `pkg/scope` directly.
 
 The scope stops at the compiler. The linker keeps only the functions reachable from `main`: built with
 `-ldflags=-dumpdep` and inlining off, gstable keeps 7,205 of the graph's 9,498 production functions and methods

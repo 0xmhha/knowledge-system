@@ -12,8 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,6 +22,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -34,23 +35,21 @@ const (
 
 var cargoRunner = execguard.NewRunner()
 
-func cargoIsolatedEnv() map[string]string {
-	env := execguard.CargoIsolatedEnv()
-	env["RUSTC_WRAPPER"] = ""
-	env["RUSTC_WORKSPACE_WRAPPER"] = ""
-	// Preserve CARGO_HOME and RUSTUP_HOME (or resolve from UserHomeDir) so
-	// rustup proxy shims can locate the installed toolchain under IsolatedHome.
-	if v, ok := os.LookupEnv("CARGO_HOME"); ok && v != "" {
-		env["CARGO_HOME"] = v
-	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-		env["CARGO_HOME"] = filepath.Join(home, ".cargo")
+// cargoOptions is the execguard configuration of every cargo and rustc run
+// against the repository at absRoot: an isolated HOME, the binary resolved
+// outside the repository with a sanitized PATH (RepoRoot), and
+// execguard.RustToolchainEnv, which pins the rustc, rustc wrappers and
+// rustup toolchain the repository's .cargo/config.toml and
+// rust-toolchain.toml would otherwise choose.
+func cargoOptions(absRoot string, timeout time.Duration, maxBytes int64) execguard.Options {
+	return execguard.Options{
+		Dir:            absRoot,
+		Timeout:        timeout,
+		MaxOutputBytes: maxBytes,
+		IsolatedHome:   true,
+		ExtraEnv:       execguard.RustToolchainEnv(),
+		RepoRoot:       absRoot,
 	}
-	if v, ok := os.LookupEnv("RUSTUP_HOME"); ok && v != "" {
-		env["RUSTUP_HOME"] = v
-	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-		env["RUSTUP_HOME"] = filepath.Join(home, ".rustup")
-	}
-	return env
 }
 
 // CrateInfo describes a Cargo crate discovered from Cargo.toml or cargo metadata.
@@ -123,7 +122,7 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		configID = "cargo-default"
 	}
 
-	manifest, _ := ParseCargoToml(filepath.Join(absRoot, "Cargo.toml"))
+	manifest, _ := parseCargoTomlUnderRoot(absRoot, "Cargo.toml")
 	crates, outsideMods, cargoVer, targetTriple := discoverWithCargoMetadata(ctx, absRoot)
 	if len(crates) == 0 {
 		crates, outsideMods = discoverFallbackCrates(absRoot, manifest)
@@ -140,6 +139,9 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	for _, crate := range crates {
 		crateAbs := absRoot
 		if crate.RelDir != "" {
+			if err := safefs.CheckRegularDirUnderRoot(absRoot, crate.RelDir); err != nil {
+				continue
+			}
 			crateAbs = filepath.Join(absRoot, filepath.FromSlash(crate.RelDir))
 		}
 		if !dirExists(crateAbs) {
@@ -152,10 +154,16 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			if safefs.IsSymlinkDirEntry(d) {
+				return nil
+			}
 			if d.IsDir() {
 				if shouldSkipDir(d.Name()) {
 					return filepath.SkipDir
 				}
+				return nil
+			}
+			if !safefs.IsRegularDirEntry(d) {
 				return nil
 			}
 			if strings.ToLower(filepath.Ext(d.Name())) != ".rs" {
@@ -201,8 +209,11 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	var digestParts []string
 	for _, relSlash := range relPaths {
 		absFile := filepath.Join(absRoot, filepath.FromSlash(relSlash))
-		raw, err := os.ReadFile(absFile)
+		raw, err := safefs.ReadRegularFileUnderRoot(absRoot, relSlash, safefs.DefaultMaxSourceFileBytes)
 		if err != nil {
+			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				slog.Warn("scope/rust: skipped unsafe or oversized file", "path", relSlash, "error", err)
+			}
 			continue
 		}
 		if len(raw) == 0 {
@@ -282,10 +293,22 @@ func NormalizeCrateIdent(name string) string {
 // ParseCargoToml reads and parses key sections of a Cargo.toml file without
 // requiring an external TOML dependency.
 func ParseCargoToml(path string) (CargoManifest, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := safefs.ReadRegularFileBounded(path, safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return CargoManifest{}, err
 	}
+	return parseCargoTomlBytes(raw), nil
+}
+
+func parseCargoTomlUnderRoot(absRoot, relPath string) (CargoManifest, error) {
+	raw, err := safefs.ReadRegularFileUnderRoot(absRoot, relPath, safefs.DefaultMaxSourceFileBytes)
+	if err != nil {
+		return CargoManifest{}, err
+	}
+	return parseCargoTomlBytes(raw), nil
+}
+
+func parseCargoTomlBytes(raw []byte) CargoManifest {
 	var m CargoManifest
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	section := ""
@@ -368,7 +391,7 @@ func ParseCargoToml(path string) (CargoManifest, error) {
 	sort.Slice(m.Dependencies, func(i, j int) bool {
 		return m.Dependencies[i].Name < m.Dependencies[j].Name
 	})
-	return m, nil
+	return m
 }
 
 type cargoMetadataOut struct {
@@ -390,17 +413,12 @@ func discoverWithCargoMetadata(ctx context.Context, absRoot string) ([]CrateInfo
 	if !fileExists(filepath.Join(absRoot, "Cargo.toml")) {
 		return nil, nil, "", ""
 	}
-	cargoPath, err := exec.LookPath("cargo")
+	cargoPath, err := execguard.ResolveTool("cargo", absRoot)
 	if err != nil {
 		return nil, nil, "", ""
 	}
-	res, err := cargoRunner.Run(ctx, cargoPath, []string{"metadata", "--format-version", "1", "--no-deps", "--offline"}, execguard.Options{
-		Dir:            absRoot,
-		Timeout:        cargoMetadataTimeout,
-		MaxOutputBytes: cargoMetadataMaxBytes,
-		IsolatedHome:   true,
-		ExtraEnv:       cargoIsolatedEnv(),
-	})
+	res, err := cargoRunner.Run(ctx, cargoPath, []string{"metadata", "--format-version", "1", "--no-deps", "--offline"},
+		cargoOptions(absRoot, cargoMetadataTimeout, cargoMetadataMaxBytes))
 	if err != nil || res.Truncated || len(res.Stdout) == 0 {
 		return nil, nil, "", ""
 	}
@@ -421,17 +439,25 @@ func discoverWithCargoMetadata(ctx context.Context, absRoot string) ([]CrateInfo
 			continue
 		}
 		manAbs := pkg.ManifestPath
-		if resolved, err := filepath.EvalSymlinks(manAbs); err == nil {
-			manAbs = resolved
-		}
 		pkgDir := filepath.Dir(manAbs)
 		relDir, err := filepath.Rel(absRoot, pkgDir)
+		if err != nil || strings.HasPrefix(relDir, "..") {
+			if resolved, rerr := filepath.EvalSymlinks(manAbs); rerr == nil {
+				pkgDir = filepath.Dir(resolved)
+				relDir, err = filepath.Rel(absRoot, pkgDir)
+			}
+		}
 		if err != nil || strings.HasPrefix(relDir, "..") {
 			continue
 		}
 		relDir = filepath.ToSlash(filepath.Clean(relDir))
 		if relDir == "." {
 			relDir = ""
+		}
+		if relDir != "" {
+			if err := safefs.CheckRegularDirUnderRoot(absRoot, relDir); err != nil {
+				continue
+			}
 		}
 		manRel := "Cargo.toml"
 		if relDir != "" {
@@ -503,18 +529,17 @@ func discoverFallbackCrates(absRoot string, rootManifest CargoManifest) ([]Crate
 			if excludeSet[relSlash] {
 				continue
 			}
-			subManifestPath := filepath.Join(mDir, "Cargo.toml")
-			subManifest, err := ParseCargoToml(subManifestPath)
+			manRel := "Cargo.toml"
+			if relSlash != "" {
+				manRel = relSlash + "/Cargo.toml"
+			}
+			subManifest, err := parseCargoTomlUnderRoot(absRoot, manRel)
 			if err != nil {
 				continue
 			}
 			name := subManifest.PackageName
 			if name == "" {
 				name = filepath.Base(mDir)
-			}
-			manRel := "Cargo.toml"
-			if relSlash != "" {
-				manRel = relSlash + "/Cargo.toml"
 			}
 			crates = append(crates, CrateInfo{
 				Name:        NormalizeCrateIdent(name),
@@ -740,28 +765,15 @@ func shouldSkipDir(name string) bool {
 }
 
 func detectCargoVersion(ctx context.Context, absRoot string) string {
-	cargoPath, err := exec.LookPath("cargo")
-	if err != nil {
-		return "fallback-walker"
-	}
-	if v := readCmdLine(ctx, cargoPath, absRoot, "--version"); v != "" {
+	if v := readCmdLine(ctx, "cargo", absRoot, "--version"); v != "" {
 		return v
 	}
 	return "fallback-walker"
 }
 
 func detectRustcHostTriple(ctx context.Context, absRoot string) string {
-	rustcPath, err := exec.LookPath("rustc")
-	if err != nil {
-		return ""
-	}
-	res, err := cargoRunner.Run(ctx, rustcPath, []string{"-vV"}, execguard.Options{
-		Dir:            absRoot,
-		Timeout:        cargoVersionTimeout,
-		MaxOutputBytes: cargoVersionMaxBytes,
-		IsolatedHome:   true,
-		ExtraEnv:       cargoIsolatedEnv(),
-	})
+	res, err := cargoRunner.Run(ctx, "rustc", []string{"-vV"},
+		cargoOptions(absRoot, cargoVersionTimeout, cargoVersionMaxBytes))
 	if err != nil || res.Truncated {
 		return ""
 	}
@@ -774,13 +786,7 @@ func detectRustcHostTriple(ctx context.Context, absRoot string) string {
 }
 
 func readCmdLine(ctx context.Context, bin, dir string, args ...string) string {
-	res, err := cargoRunner.Run(ctx, bin, args, execguard.Options{
-		Dir:            dir,
-		Timeout:        cargoVersionTimeout,
-		MaxOutputBytes: cargoVersionMaxBytes,
-		IsolatedHome:   true,
-		ExtraEnv:       cargoIsolatedEnv(),
-	})
+	res, err := cargoRunner.Run(ctx, bin, args, cargoOptions(dir, cargoVersionTimeout, cargoVersionMaxBytes))
 	if err != nil || res.Truncated {
 		return ""
 	}
@@ -872,12 +878,12 @@ func extractDepVersion(val string) string {
 }
 
 func fileExists(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
+	info, err := os.Lstat(p)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func dirExists(p string) bool {
-	info, err := os.Stat(p)
+	info, err := os.Lstat(p)
 	return err == nil && info.IsDir()
 }
 

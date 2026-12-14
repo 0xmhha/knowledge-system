@@ -1079,7 +1079,7 @@
       "role": "reference",
       "source_paths": [
         "internal/core",
-        "internal/frontends",
+        "pkg/frontend",
         "internal/mcp",
         "internal/retrieval",
         "internal/storage",
@@ -1097,28 +1097,28 @@
     "docs/wiki/02-storage-and-sqlite-v2.md": {
       "role": "reference",
       "source_paths": [
-        "internal/storage/sqlite",
+        "pkg/store/sqlite",
         "internal/storage/vector"
       ]
     },
     "docs/wiki/03-graph-ranking-and-retrieval.md": {
       "role": "reference",
       "source_paths": [
-        "internal/core/score",
+        "pkg/graph",
         "internal/retrieval"
       ]
     },
     "docs/wiki/04-compiler-spi-and-multilang.md": {
       "role": "reference",
       "source_paths": [
-        "internal/core/spi",
-        "internal/frontends"
+        "pkg/spi",
+        "pkg/frontend"
       ]
     },
     "docs/wiki/05-safety-liveness-antislop-and-llm-ux.md": {
       "role": "reference",
       "source_paths": [
-        "internal/analysis",
+        "pkg/analysis",
         "internal/mcp"
       ]
     },
@@ -1132,7 +1132,7 @@
       "role": "reference",
       "source_paths": [
         "internal/core",
-        "internal/frontends",
+        "pkg/frontend",
         "internal/mcp",
         "internal/retrieval",
         "internal/storage"

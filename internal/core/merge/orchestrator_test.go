@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
-	"github.com/0xmhha/knowledge-system/internal/core/model"
-	"github.com/0xmhha/knowledge-system/internal/core/spi"
-	gofrontend "github.com/0xmhha/knowledge-system/internal/frontends/golang"
-	goscope "github.com/0xmhha/knowledge-system/internal/scope/golang"
-	"github.com/0xmhha/knowledge-system/internal/storage/sqlite"
+	gofrontend "github.com/0xmhha/knowledge-system/pkg/frontend/golang"
+	"github.com/0xmhha/knowledge-system/pkg/model"
+	goscope "github.com/0xmhha/knowledge-system/pkg/scope/golang"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 func copyFixtureDir(t *testing.T, src, dst string) {

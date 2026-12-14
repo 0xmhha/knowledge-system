@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/store/sqlite/internal/decisionlog"
 	_ "modernc.org/sqlite"
 )
 
@@ -30,6 +31,10 @@ type Store struct {
 	stmts     stmtCache
 	closeOnce sync.Once
 	closeErr  error
+
+	// Ledger supplies the spi.GovernanceStore methods (pending decisions and
+	// the hash-chained audit log) over the same database handle.
+	*decisionlog.Ledger
 }
 
 type stmtCache struct {
@@ -150,7 +155,7 @@ func openWithMode(path string, mode openMode, label string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping %s at %s: %w", label, path, err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, Ledger: decisionlog.New(db, upsertPromotedChunkTx)}, nil
 }
 
 func buildDSN(path string, mode openMode) (string, error) {

@@ -52,11 +52,7 @@ func SafePathWithinRoot(root, candidate string) (string, error) {
 		return "", fmt.Errorf("execguard: canonicalize target: %w", err)
 	}
 
-	rel, err := filepath.Rel(realRoot, realTarget)
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrPathEscape, err)
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if !isWithin(realTarget, realRoot) {
 		return "", fmt.Errorf("%w: %s", ErrPathEscape, candidate)
 	}
 

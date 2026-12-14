@@ -25,6 +25,12 @@ func (s *Store) InsertVectorChunks(chunks []model.VectorChunk) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.insertVectorChunksLocked(chunks)
+	return nil
+}
+
+// insertVectorChunksLocked normalizes and stores chunks; s.mu must be held.
+func (s *Store) insertVectorChunksLocked(chunks []model.VectorChunk) {
 	nowUnix := time.Now().UTC().Unix()
 	for _, ch := range chunks {
 		cp := cloneVectorChunk(ch)
@@ -57,7 +63,6 @@ func (s *Store) InsertVectorChunks(chunks []model.VectorChunk) error {
 		s.vectorChunks[cp.ChunkID] = cp
 	}
 	s.vectorFTSDirty = true
-	return nil
 }
 
 // DeleteVectorChunk deletes a single vector_chunk and its symbol links.
@@ -68,6 +73,12 @@ func (s *Store) DeleteVectorChunk(chunkID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.deleteVectorChunkLocked(chunkID)
+	return nil
+}
+
+// deleteVectorChunkLocked removes chunkID and its symbol links; s.mu must be held.
+func (s *Store) deleteVectorChunkLocked(chunkID string) {
 	delete(s.vectorChunks, chunkID)
 	for k := range s.chunkLinks {
 		if k.chunkID == chunkID {
@@ -75,7 +86,6 @@ func (s *Store) DeleteVectorChunk(chunkID string) error {
 		}
 	}
 	s.vectorFTSDirty = true
-	return nil
 }
 
 // DeleteVectorChunksByPath deletes all vector_chunks (and links) matching sourcePath.
@@ -157,6 +167,11 @@ func (s *Store) InsertChunkSymbolLinks(links []model.ChunkSymbolLink) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	return s.insertChunkSymbolLinksLocked(links)
+}
+
+// insertChunkSymbolLinksLocked stores links whose chunks exist; s.mu must be held.
+func (s *Store) insertChunkSymbolLinksLocked(links []model.ChunkSymbolLink) error {
 	for _, l := range links {
 		if _, ok := s.vectorChunks[l.ChunkID]; !ok {
 			return fmt.Errorf("insert chunk_symbol_link %q/%q/%q: chunk not found", l.ChunkID, l.SymbolID, l.Role)
