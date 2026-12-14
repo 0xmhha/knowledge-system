@@ -15,6 +15,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,6 +30,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	v2sqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/system/testpath"
@@ -166,7 +168,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	var scope spi.BuildScope
 	if opts.Scope != nil {
-		scope = *opts.Scope
+		scope = filterUnsafeScopedFiles(*opts.Scope)
 	} else if opts.UseWalkFallback {
 		scope, err = WalkBuildScope(reg, absSrc, opts.Languages)
 		if err != nil {
@@ -543,13 +545,19 @@ func NewEmbedder(backend, modelName string, dim int, ollamaURL string) (vector.E
 
 // WalkBuildScope discovers supported source files under absSrc matching langs.
 func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.BuildScope, error) {
+	if resolved, err := ResolveAbsRoot(absSrc); err == nil {
+		absSrc = resolved
+	}
 	langFilter := buildLangFilter(langs)
-	goModPath := readGoModModulePath(filepath.Join(absSrc, "go.mod"))
+	goModPath := readGoModModulePathUnderRoot(absSrc, "go.mod")
 
 	var files []spi.ScopedFile
 	err := filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
 		}
 		if d.IsDir() {
 			if p != absSrc {
@@ -563,7 +571,7 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		relFS, err := filepath.Rel(absSrc, p)
@@ -571,6 +579,10 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 			return err
 		}
 		rel := filepath.ToSlash(relFS)
+		if info, infoErr := d.Info(); infoErr == nil && info.Size() > safefs.DefaultMaxSourceFileBytes {
+			slog.Warn("v2build: skipped oversized source file", "path", rel, "size", info.Size(), "limit", safefs.DefaultMaxSourceFileBytes)
+			return nil
+		}
 		if pkgscope.IsArchiveOrIgnoredPath(rel) {
 			return nil
 		}
@@ -587,7 +599,7 @@ func WalkBuildScope(reg *spi.Registry, absSrc string, langs []string) (spi.Build
 		if testpath.IsTest(rel) {
 			layer = model.LayerTest
 		}
-		pkg := inferWalkPackage(lang, p, rel, goModPath)
+		pkg := inferWalkPackage(absSrc, lang, rel, goModPath)
 		files = append(files, spi.ScopedFile{
 			Path:     rel,
 			AbsPath:  p,
@@ -667,11 +679,37 @@ func buildLangFilter(langs []string) map[string]bool {
 	return filter
 }
 
-func readGoModModulePath(goModFile string) string {
-	raw, err := os.ReadFile(goModFile)
+func filterUnsafeScopedFiles(scope spi.BuildScope) spi.BuildScope {
+	if strings.TrimSpace(scope.Root) == "" || len(scope.Files) == 0 {
+		return scope
+	}
+	filtered := make([]spi.ScopedFile, 0, len(scope.Files))
+	for _, sf := range scope.Files {
+		target := sf.AbsPath
+		if target == "" {
+			target = filepath.FromSlash(sf.Path)
+		}
+		if _, err := safefs.StatRegularFileUnderRoot(scope.Root, target, safefs.DefaultMaxSourceFileBytes); err != nil {
+			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				slog.Warn("v2build: skipped unsafe or oversized scoped file", "path", sf.Path, "error", err)
+				continue
+			}
+		}
+		filtered = append(filtered, sf)
+	}
+	scope.Files = filtered
+	return scope
+}
+
+func readGoModModulePathUnderRoot(root, rel string) string {
+	raw, err := safefs.ReadRegularFileUnderRoot(root, rel, safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return ""
 	}
+	return parseGoModModulePath(raw)
+}
+
+func parseGoModModulePath(raw []byte) string {
 	for _, line := range strings.Split(string(raw), "\n") {
 		if idx := strings.Index(line, "//"); idx >= 0 {
 			line = line[:idx]
@@ -684,7 +722,7 @@ func readGoModModulePath(goModFile string) string {
 	return ""
 }
 
-func inferWalkPackage(lang, absFile, relPath, goModPath string) string {
+func inferWalkPackage(absRoot, lang, relPath, goModPath string) string {
 	if lang != "go" || goModPath == "" {
 		return ""
 	}
@@ -695,9 +733,11 @@ func inferWalkPackage(lang, absFile, relPath, goModPath string) string {
 	}
 	if strings.HasSuffix(relPath, "_test.go") {
 		fset := token.NewFileSet()
-		if f, err := parser.ParseFile(fset, absFile, nil, parser.PackageClauseOnly); err == nil && f.Name != nil {
-			if strings.HasSuffix(f.Name.Name, "_test") && !strings.HasSuffix(pkg, "_test") {
-				pkg += "_test"
+		if src, rerr := safefs.ReadRegularFileUnderRoot(absRoot, relPath, safefs.DefaultMaxSourceFileBytes); rerr == nil {
+			if f, err := parser.ParseFile(fset, relPath, src, parser.PackageClauseOnly); err == nil && f.Name != nil {
+				if strings.HasSuffix(f.Name.Name, "_test") && !strings.HasSuffix(pkg, "_test") {
+					pkg += "_test"
+				}
 			}
 		}
 	}

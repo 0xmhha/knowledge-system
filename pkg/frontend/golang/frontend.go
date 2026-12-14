@@ -24,6 +24,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -682,7 +683,7 @@ func (*Frontend) Dependencies(ctx context.Context, scope spi.BuildScope) (map[st
 		if absPath == "" && scope.Root != "" {
 			absPath = filepath.Join(scope.Root, filepath.FromSlash(sf.Path))
 		}
-		if src, err := os.ReadFile(absPath); err == nil {
+		if src, err := readGoScopedContent(scope.Root, sf); err == nil {
 			if af, err := parser.ParseFile(fset, absPath, src, parser.ImportsOnly); err == nil && af != nil {
 				for _, imp := range af.Imports {
 					if imp == nil || imp.Path == nil {
@@ -2877,11 +2878,22 @@ func originObj(obj types.Object) types.Object {
 	return obj
 }
 
+func readGoScopedContent(root string, sf spi.ScopedFile) ([]byte, error) {
+	target := sf.AbsPath
+	if target == "" {
+		target = filepath.FromSlash(sf.Path)
+	}
+	if strings.TrimSpace(root) != "" {
+		return safefs.ReadRegularFileUnderRoot(root, target, safefs.DefaultMaxSourceFileBytes)
+	}
+	return safefs.ReadRegularFileBounded(target, safefs.DefaultMaxSourceFileBytes)
+}
+
 func readGoModModulePath(root string) string {
 	if root == "" {
 		return ""
 	}
-	raw, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	raw, err := safefs.ReadRegularFileUnderRoot(root, "go.mod", safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return ""
 	}

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -82,13 +84,13 @@ func (*Extractor) BuildSystem() string {
 	return "go"
 }
 
-// Detect reports whether root contains a go.mod file.
+// Detect reports whether root contains a regular go.mod file.
 func (*Extractor) Detect(root string) bool {
 	if strings.TrimSpace(root) == "" {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(root, "go.mod"))
-	return err == nil && !info.IsDir()
+	info, err := os.Lstat(filepath.Join(root, "go.mod"))
+	return err == nil && info.Mode().IsRegular()
 }
 
 type goListPackage struct {
@@ -127,7 +129,7 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
 		absRoot = resolved
 	}
-	if info, err := os.Stat(filepath.Join(absRoot, "go.mod")); err != nil || info.IsDir() {
+	if info, err := os.Lstat(filepath.Join(absRoot, "go.mod")); err != nil || !info.Mode().IsRegular() {
 		return spi.BuildScope{}, fmt.Errorf("scope/golang: go.mod not found in %s", absRoot)
 	}
 
@@ -227,12 +229,24 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		}
 
 		pkgDir := pkg.Dir
-		if resolved, err := filepath.EvalSymlinks(pkgDir); err == nil {
-			pkgDir = resolved
-		}
 		relDir, err := filepath.Rel(absRoot, pkgDir)
 		if err != nil || strings.HasPrefix(relDir, "..") {
-			continue
+			if resolved, rerr := filepath.EvalSymlinks(pkgDir); rerr == nil {
+				if rrel, rerr2 := filepath.Rel(absRoot, resolved); rerr2 == nil && !strings.HasPrefix(rrel, "..") {
+					pkgDir = resolved
+					relDir = rrel
+				} else {
+					continue
+				}
+			} else {
+				continue
+			}
+		}
+		if relDir != "." {
+			if err := safefs.CheckRegularDirUnderRoot(absRoot, relDir); err != nil {
+				slog.Warn("scope/golang: skipped unsafe package directory", "path", relDir, "error", err)
+				continue
+			}
 		}
 
 		if pkg.Name == "main" {
@@ -249,8 +263,12 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 				if _, exists := seenFile[relFile]; exists {
 					continue
 				}
-				content, err := os.ReadFile(absFile)
+				content, err := safefs.ReadRegularFileUnderRoot(absRoot, relFile, safefs.DefaultMaxSourceFileBytes)
 				if err != nil {
+					if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+						slog.Warn("scope/golang: skipped unsafe or oversized file", "path", relFile, "error", err)
+						continue
+					}
 					return fmt.Errorf("scope/golang: read %s: %w", absFile, err)
 				}
 				layer := model.LayerProduction

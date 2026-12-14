@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	pkgscope "github.com/0xmhha/knowledge-system/pkg/scope"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -72,7 +74,7 @@ func (*Extractor) Detect(root string) bool {
 		return false
 	}
 	for _, marker := range []string{"tsconfig.json", "jsconfig.json", "package.json"} {
-		if info, err := os.Stat(filepath.Join(root, marker)); err == nil && !info.IsDir() {
+		if fileExists(filepath.Join(root, marker)) {
 			return true
 		}
 	}
@@ -83,11 +85,11 @@ func (*Extractor) Detect(root string) bool {
 // comment and trailing-comma tolerance.
 func ParseTSConfig(root string) (TSConfig, error) {
 	for _, name := range []string{"tsconfig.json", "jsconfig.json"} {
-		p := filepath.Join(root, name)
-		data, err := os.ReadFile(p)
+		data, err := safefs.ReadRegularFileUnderRoot(root, name, safefs.DefaultMaxSourceFileBytes)
 		if err != nil {
 			continue
 		}
+		p := filepath.Join(root, name)
 		return parseTSConfigFile(root, p, data, 0)
 	}
 	return TSConfig{}, os.ErrNotExist
@@ -104,12 +106,12 @@ func parseTSConfigFile(root, filePath string, data []byte, depth int) (TSConfig,
 	}
 	if cfg.Extends != "" && strings.HasPrefix(cfg.Extends, ".") {
 		basePath := filepath.Join(filepath.Dir(filePath), cfg.Extends)
-		if filepath.Ext(basePath) == "" && !fileExists(basePath) {
-			if fileExists(basePath + ".json") {
-				basePath += ".json"
-			}
+		baseData, err := safefs.ReadRegularFileUnderRoot(root, basePath, safefs.DefaultMaxSourceFileBytes)
+		if err != nil && errors.Is(err, os.ErrNotExist) && filepath.Ext(basePath) == "" {
+			basePath += ".json"
+			baseData, err = safefs.ReadRegularFileUnderRoot(root, basePath, safefs.DefaultMaxSourceFileBytes)
 		}
-		if baseData, err := os.ReadFile(basePath); err == nil {
+		if err == nil {
 			if baseCfg, err := parseTSConfigFile(root, basePath, baseData, depth+1); err == nil {
 				if cfg.CompilerOptions.BaseURL == "" {
 					cfg.CompilerOptions.BaseURL = baseCfg.CompilerOptions.BaseURL
@@ -209,8 +211,11 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 			continue
 		}
 		absFile := filepath.Join(absRoot, filepath.FromSlash(relSlash))
-		raw, err := os.ReadFile(absFile)
+		raw, err := safefs.ReadRegularFileUnderRoot(absRoot, relSlash, safefs.DefaultMaxSourceFileBytes)
 		if err != nil {
+			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				slog.Warn("scope/typescript: skipped unsafe or oversized file", "path", relSlash, "error", err)
+			}
 			continue
 		}
 		if isHardExcludedMinifiedOrDecl(relSlash, raw) {
@@ -271,10 +276,13 @@ func runTSCListFiles(ctx context.Context, tscPath, absRoot string) ([]string, er
 		if err != nil {
 			continue
 		}
-		if resolved, err := filepath.EvalSymlinks(absP); err == nil {
-			absP = resolved
-		}
 		rel, err := filepath.Rel(absRoot, absP)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			if resolved, rerr := filepath.EvalSymlinks(absP); rerr == nil {
+				absP = resolved
+				rel, err = filepath.Rel(absRoot, absP)
+			}
+		}
 		if err != nil || strings.HasPrefix(rel, "..") {
 			continue
 		}
@@ -295,12 +303,18 @@ func walkTSFiles(absRoot string, cfg TSConfig) ([]string, error) {
 		if err != nil {
 			return err
 		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
+		}
 		name := d.Name()
 		if d.IsDir() {
 			switch name {
 			case "node_modules", ".git", "dist", "build", ".next", ".nuxt", "coverage", ".turbo", ".cache":
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		rel, err := filepath.Rel(absRoot, path)
@@ -478,8 +492,7 @@ func matchGlobPattern(pattern, rel string) bool {
 
 func detectEntryPoints(absRoot string, files []spi.ScopedFile) []string {
 	var out []string
-	pkgPath := filepath.Join(absRoot, "package.json")
-	if data, err := os.ReadFile(pkgPath); err == nil {
+	if data, err := safefs.ReadRegularFileUnderRoot(absRoot, "package.json", safefs.DefaultMaxSourceFileBytes); err == nil {
 		var pkg struct {
 			Main   string `json:"main"`
 			Module string `json:"module"`
@@ -505,7 +518,7 @@ func detectEntryPoints(absRoot string, files []spi.ScopedFile) []string {
 }
 
 func readPackageDeps(absRoot string) []spi.ExternalModule {
-	data, err := os.ReadFile(filepath.Join(absRoot, "package.json"))
+	data, err := safefs.ReadRegularFileUnderRoot(absRoot, "package.json", safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return nil
 	}
@@ -642,8 +655,8 @@ func stripJSONC(src []byte) []byte {
 }
 
 func fileExists(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
+	info, err := os.Lstat(p)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func sha256Hex(b []byte) string {

@@ -21,6 +21,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	pyscope "github.com/0xmhha/knowledge-system/pkg/scope/python"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -242,7 +243,7 @@ func (f *Frontend) EnrichSemantic(ctx context.Context, scope spi.BuildScope, cha
 	// Optional Tier-B SCIP overlay if <root>/index.scip exists.
 	var scipUnit *spi.SemanticUnit
 	scipPath := filepath.Join(scope.Root, "index.scip")
-	if info, err := os.Stat(scipPath); err == nil && !info.IsDir() {
+	if info, err := os.Lstat(scipPath); err == nil && info.Mode().IsRegular() {
 		if u, err := scipbridge.ImportSCIPFile(scipPath, scope); err == nil {
 			scipUnit = &u
 		}
@@ -1682,20 +1683,23 @@ func detectSrcLayout(scope spi.BuildScope) bool {
 	if scope.Root == "" {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(scope.Root, "src"))
+	info, err := os.Lstat(filepath.Join(scope.Root, "src"))
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	_, initErr := os.Stat(filepath.Join(scope.Root, "src", "__init__.py"))
+	_, initErr := os.Lstat(filepath.Join(scope.Root, "src", "__init__.py"))
 	return initErr != nil
 }
 
 func readPyScopedContent(root string, sf spi.ScopedFile) ([]byte, error) {
-	p := sf.AbsPath
-	if p == "" {
-		p = filepath.Join(root, filepath.FromSlash(sf.Path))
+	target := sf.AbsPath
+	if target == "" {
+		target = filepath.FromSlash(sf.Path)
 	}
-	return os.ReadFile(p)
+	if strings.TrimSpace(root) != "" {
+		return safefs.ReadRegularFileUnderRoot(root, target, safefs.DefaultMaxSourceFileBytes)
+	}
+	return safefs.ReadRegularFileBounded(target, safefs.DefaultMaxSourceFileBytes)
 }
 
 func countLines(b []byte) int {

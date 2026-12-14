@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,6 +24,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -56,13 +58,16 @@ func (*Extractor) Detect(root string) bool {
 		return true
 	}
 	for _, marker := range []string{"CMakeLists.txt", "Makefile", "GNUmakefile", "meson.build"} {
-		if info, err := os.Stat(filepath.Join(root, marker)); err == nil && !info.IsDir() {
+		if info, err := os.Lstat(filepath.Join(root, marker)); err == nil && info.Mode().IsRegular() {
 			return true
 		}
 	}
 	found := false
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			return nil
+		}
+		if safefs.IsSymlinkDirEntry(d) {
 			return nil
 		}
 		if d.IsDir() {
@@ -73,6 +78,9 @@ func (*Extractor) Detect(root string) bool {
 			if strings.Count(filepath.ToSlash(rel), "/") > 2 {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		if isCCExt(filepath.Ext(d.Name())) {
@@ -144,7 +152,7 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	ccJSONPath := findCompileCommands(absRoot)
 	hasCompileDB := ccJSONPath != ""
 	if hasCompileDB {
-		entries, err := parseCompileCommandsFile(ccJSONPath)
+		entries, err := parseCompileCommandsFile(absRoot, ccJSONPath)
 		if err != nil {
 			return spi.BuildScope{}, err
 		}
@@ -155,8 +163,10 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 			baseDir := strings.TrimSpace(ent.Directory)
 			if baseDir == "" {
 				baseDir = absRoot
-			} else if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
-				baseDir = resolved
+			} else if relBase, berr := filepath.Rel(absRoot, baseDir); berr != nil || strings.HasPrefix(relBase, "..") {
+				if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
+					baseDir = resolved
+				}
 			}
 
 			srcPath := strings.TrimSpace(ent.File)
@@ -167,9 +177,6 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 				srcPath = filepath.Join(baseDir, srcPath)
 			}
 			srcPath = filepath.Clean(srcPath)
-			if resolved, err := filepath.EvalSymlinks(srcPath); err == nil {
-				srcPath = resolved
-			}
 
 			rel, err := filepath.Rel(absRoot, srcPath)
 			if err != nil || strings.HasPrefix(rel, "..") {
@@ -233,10 +240,16 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if safefs.IsSymlinkDirEntry(d) {
+			return nil
+		}
 		if d.IsDir() {
 			if shouldSkipDir(d.Name()) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !safefs.IsRegularDirEntry(d) {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
@@ -307,8 +320,11 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 
 	for _, relSlash := range paths {
 		rec := recordsByPath[relSlash]
-		raw, err := os.ReadFile(rec.absPath)
+		raw, err := safefs.ReadRegularFileUnderRoot(absRoot, relSlash, safefs.DefaultMaxSourceFileBytes)
 		if err != nil {
+			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				slog.Warn("scope/cc: skipped unsafe or oversized file", "path", relSlash, "error", err)
+			}
 			continue
 		}
 		layer := classifyCCLayer(relSlash, raw)
@@ -359,15 +375,20 @@ func findCompileCommands(root string) string {
 		candidates = append(candidates, matches...)
 	}
 	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+		if info, err := os.Lstat(c); err == nil && info.Mode().IsRegular() {
+			if dir := filepath.Dir(c); dir != root {
+				if err := safefs.CheckRegularDirUnderRoot(root, dir); err != nil {
+					continue
+				}
+			}
 			return c
 		}
 	}
 	return ""
 }
 
-func parseCompileCommandsFile(path string) ([]compileCommandEntry, error) {
-	data, err := os.ReadFile(path)
+func parseCompileCommandsFile(absRoot, path string) ([]compileCommandEntry, error) {
+	data, err := safefs.ReadRegularFileUnderRoot(absRoot, path, safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("scope/cc: read %s: %w", path, err)
 	}

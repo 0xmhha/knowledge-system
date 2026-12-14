@@ -4,8 +4,8 @@
 // FTS5, and dependency-tracked incremental shadow-generation rebuilds.
 //
 // This package depends ONLY on pkg/model, pkg/identity, pkg/spi, pkg/graph,
-// pkg/store/sqlite, pkg/trigram, and Go stdlib. It MUST NEVER import any
-// language-specific frontend or scope package.
+// pkg/security/safefs, pkg/store/sqlite, pkg/trigram, and Go stdlib. It MUST NEVER
+// import any language-specific frontend or scope package.
 package merge
 
 import (
@@ -14,8 +14,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
+	"log/slog"
+	"math"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -25,6 +27,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/trigram"
@@ -75,6 +78,7 @@ type BuildReport struct {
 	EdgesWritten     int
 	StmtFactsWritten int
 	FindingsWritten  int
+	Warnings         []string
 	Duration         time.Duration
 	PhaseTimings     map[string]time.Duration
 }
@@ -155,10 +159,13 @@ func (o *Orchestrator) buildColdInternal(ctx context.Context, scope spi.BuildSco
 
 	// 1. Read file contents and run Tier-A ExtractFast per file.
 	tFast := time.Now()
-	fileContents, fileBlobs, err := loadScopeFileBlobs(newGen, scope)
+	fileContents, fileBlobs, activeScope, loadWarnings, err := loadScopeFileBlobsBounded(newGen, scope, safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return report, err
 	}
+	scope = activeScope
+	report.FilesTotal = len(scope.Files)
+	report.Warnings = append(report.Warnings, loadWarnings...)
 	fastByLang, err := o.runExtractFast(ctx, scope.Files, fileContents)
 	if err != nil {
 		return report, err
@@ -276,21 +283,29 @@ func (o *Orchestrator) BuildIncremental(ctx context.Context, scope spi.BuildScop
 		return o.buildColdInternal(ctx, scope, prevGen, "cold_fallback")
 	}
 
+	var warnings []string
+	activeFiles := make([]spi.ScopedFile, 0, len(scope.Files))
 	scopeByPath := make(map[string]spi.ScopedFile, len(scope.Files))
 	var modified, added, deleted []string
 	diskContents := make(map[string][]byte)
 
 	for _, sf := range scope.Files {
-		scopeByPath[sf.Path] = sf
 		sha := sf.SHA256
 		if sha == "" {
 			raw, err := readScopedFile(scope.Root, sf)
 			if err != nil {
+				if isSkippedSourceError(err) {
+					warnings = append(warnings, formatSkipWarning(sf.Path, err))
+					slog.Warn("merge: skipped unsafe or oversized source file", "path", sf.Path, "error", err)
+					continue
+				}
 				return report, err
 			}
 			diskContents[sf.Path] = raw
 			sha = sha256Hex(raw)
 		}
+		activeFiles = append(activeFiles, sf)
+		scopeByPath[sf.Path] = sf
 		prev, exists := prevMeta[sf.Path]
 		if !exists {
 			added = append(added, sf.Path)
@@ -300,6 +315,8 @@ func (o *Orchestrator) BuildIncremental(ctx context.Context, scope spi.BuildScop
 			modified = append(modified, sf.Path)
 		}
 	}
+	scope.Files = activeFiles
+	report.FilesTotal = len(scope.Files)
 	for path := range prevMeta {
 		if _, exists := scopeByPath[path]; !exists {
 			deleted = append(deleted, path)
@@ -313,6 +330,7 @@ func (o *Orchestrator) BuildIncremental(ctx context.Context, scope spi.BuildScop
 	if len(modified) == 0 && len(added) == 0 && len(deleted) == 0 {
 		report.ViewGen = prevGen
 		report.Route = "clean"
+		report.Warnings = warnings
 		report.Duration = time.Since(start)
 		return report, nil
 	}
@@ -336,6 +354,9 @@ func (o *Orchestrator) BuildIncremental(ctx context.Context, scope spi.BuildScop
 		rep, err := o.buildColdInternal(ctx, scope, prevGen, "cold_fallback")
 		rep.ChangedFiles = changedAll
 		rep.DeletedFiles = deleted
+		if len(warnings) > 0 {
+			rep.Warnings = append(warnings, rep.Warnings...)
+		}
 		return rep, err
 	}
 
@@ -400,25 +421,44 @@ func (o *Orchestrator) BuildIncremental(ctx context.Context, scope spi.BuildScop
 	tFast := time.Now()
 	dirtyContents := make(map[string][]byte, len(dirtyInScope))
 	dirtyBlobs := make([]model.FileBlob, 0, len(dirtyInScope))
+	activeDirty := make([]spi.ScopedFile, 0, len(dirtyInScope))
+	activeDirtyPaths := make([]string, 0, len(dirtyPaths))
+	skippedDirty := make(map[string]bool)
 	for _, sf := range dirtyInScope {
 		raw, ok := diskContents[sf.Path]
 		if !ok {
 			raw, err = readScopedFile(scope.Root, sf)
 			if err != nil {
+				if isSkippedSourceError(err) {
+					warnings = append(warnings, formatSkipWarning(sf.Path, err))
+					slog.Warn("merge: skipped unsafe or oversized source file", "path", sf.Path, "error", err)
+					skippedDirty[sf.Path] = true
+					continue
+				}
 				return report, err
 			}
 		}
+		activeDirty = append(activeDirty, sf)
+		activeDirtyPaths = append(activeDirtyPaths, sf.Path)
 		dirtyContents[sf.Path] = raw
 		dirtyBlobs = append(dirtyBlobs, buildFileBlob(newGen, sf, raw))
 	}
-	fastByLang, err := o.runExtractFast(ctx, dirtyInScope, dirtyContents)
+	if len(skippedDirty) > 0 {
+		scope.Files = filterSkippedScopedFiles(scope.Files, skippedDirty)
+		report.FilesTotal = len(scope.Files)
+		report.ChangedFiles = filterSkippedStrings(report.ChangedFiles, skippedDirty)
+		report.DirtyClosure = activeDirtyPaths
+	}
+	report.FilesProcessed = len(activeDirty)
+	report.Warnings = warnings
+	fastByLang, err := o.runExtractFast(ctx, activeDirty, dirtyContents)
 	if err != nil {
 		return report, err
 	}
 	report.PhaseTimings["extract_fast"] = time.Since(tFast)
 
 	tSem := time.Now()
-	semUnits, _, err := o.runSemanticAndDeps(ctx, scope, dirtyPaths)
+	semUnits, _, err := o.runSemanticAndDeps(ctx, scope, activeDirtyPaths)
 	if err != nil {
 		return report, err
 	}
@@ -1538,18 +1578,57 @@ func (o *Orchestrator) cleanupShadowGen(viewGen int64) error {
 	return nil
 }
 
-func loadScopeFileBlobs(viewGen int64, scope spi.BuildScope) (map[string][]byte, []model.FileBlob, error) {
+func loadScopeFileBlobsBounded(viewGen int64, scope spi.BuildScope, maxBytes int64) (map[string][]byte, []model.FileBlob, spi.BuildScope, []string, error) {
 	contents := make(map[string][]byte, len(scope.Files))
 	blobs := make([]model.FileBlob, 0, len(scope.Files))
+	activeFiles := make([]spi.ScopedFile, 0, len(scope.Files))
+	var warnings []string
 	for _, sf := range scope.Files {
-		raw, err := readScopedFile(scope.Root, sf)
+		raw, err := readScopedFileBounded(scope.Root, sf, maxBytes)
 		if err != nil {
-			return nil, nil, err
+			if isSkippedSourceError(err) {
+				warnings = append(warnings, formatSkipWarning(sf.Path, err))
+				slog.Warn("merge: skipped unsafe or oversized source file", "path", sf.Path, "error", err)
+				continue
+			}
+			return nil, nil, scope, warnings, err
 		}
+		activeFiles = append(activeFiles, sf)
 		contents[sf.Path] = raw
 		blobs = append(blobs, buildFileBlob(viewGen, sf, raw))
 	}
-	return contents, blobs, nil
+	scope.Files = activeFiles
+	return contents, blobs, scope, warnings, nil
+}
+
+func isSkippedSourceError(err error) bool {
+	return errors.Is(err, safefs.ErrFileTooLarge) ||
+		errors.Is(err, safefs.ErrSymlinkOrNonRegular) ||
+		errors.Is(err, safefs.ErrPathEscape)
+}
+
+func formatSkipWarning(relPath string, err error) string {
+	return fmt.Sprintf("skipped %s: %v", relPath, err)
+}
+
+func filterSkippedScopedFiles(files []spi.ScopedFile, skipped map[string]bool) []spi.ScopedFile {
+	out := make([]spi.ScopedFile, 0, len(files))
+	for _, sf := range files {
+		if !skipped[sf.Path] {
+			out = append(out, sf)
+		}
+	}
+	return out
+}
+
+func filterSkippedStrings(items []string, skipped map[string]bool) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if !skipped[item] {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func buildFileBlob(viewGen int64, sf spi.ScopedFile, raw []byte) model.FileBlob {
@@ -1561,7 +1640,7 @@ func buildFileBlob(viewGen int64, sf spi.ScopedFile, raw []byte) model.FileBlob 
 	if layer == "" {
 		layer = model.LayerProduction
 	}
-	offsets := sqlite.ComputeLineOffsets(raw)
+	offsets := computeSafeLineOffsets(raw)
 	return model.FileBlob{
 		FileID:      identity.FileID(viewGen, sf.Path),
 		ViewGen:     viewGen,
@@ -1576,14 +1655,44 @@ func buildFileBlob(viewGen int64, sf spi.ScopedFile, raw []byte) model.FileBlob 
 	}
 }
 
-func readScopedFile(root string, sf spi.ScopedFile) ([]byte, error) {
-	abs := sf.AbsPath
-	if abs == "" && root != "" {
-		abs = filepath.Join(root, filepath.FromSlash(sf.Path))
+func computeSafeLineOffsets(content []byte) []uint32 {
+	if len(content) == 0 {
+		return nil
 	}
-	raw, err := os.ReadFile(abs)
+	if int64(len(content)) <= math.MaxUint32 {
+		return sqlite.ComputeLineOffsets(content)
+	}
+	offsets := []uint32{0}
+	for i, b := range content {
+		if b == '\n' && i+1 < len(content) {
+			if int64(i+1) > math.MaxUint32 {
+				break
+			}
+			offsets = append(offsets, uint32(i+1))
+		}
+	}
+	return offsets
+}
+
+func readScopedFile(root string, sf spi.ScopedFile) ([]byte, error) {
+	return readScopedFileBounded(root, sf, safefs.DefaultMaxSourceFileBytes)
+}
+
+func readScopedFileBounded(root string, sf spi.ScopedFile, maxBytes int64) ([]byte, error) {
+	target := sf.AbsPath
+	if target == "" {
+		target = filepath.FromSlash(sf.Path)
+	}
+	if strings.TrimSpace(root) != "" {
+		raw, err := safefs.ReadRegularFileUnderRoot(root, target, maxBytes)
+		if err != nil {
+			return nil, fmt.Errorf("merge: read %s: %w", target, err)
+		}
+		return raw, nil
+	}
+	raw, err := safefs.ReadRegularFileBounded(target, maxBytes)
 	if err != nil {
-		return nil, fmt.Errorf("merge: read %s: %w", abs, err)
+		return nil, fmt.Errorf("merge: read %s: %w", target, err)
 	}
 	return raw, nil
 }

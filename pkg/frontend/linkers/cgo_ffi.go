@@ -6,12 +6,11 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -247,14 +246,14 @@ func (l *CGoFFILinker) Link(ctx context.Context, units []spi.SemanticUnit) ([]mo
 }
 
 func (l *CGoFFILinker) readGoFile(relPath string) []byte {
-	candidates := []string{relPath}
-	if l.root != "" && !filepath.IsAbs(relPath) {
-		candidates = append([]string{filepath.Join(l.root, filepath.FromSlash(relPath))}, candidates...)
-	}
-	for _, p := range candidates {
-		if b, err := os.ReadFile(p); err == nil {
+	if strings.TrimSpace(l.root) != "" {
+		if b, err := safefs.ReadRegularFileUnderRoot(l.root, relPath, safefs.DefaultMaxSourceFileBytes); err == nil {
 			return b
 		}
+		return nil
+	}
+	if b, err := safefs.ReadRegularFileBounded(relPath, safefs.DefaultMaxSourceFileBytes); err == nil {
+		return b
 	}
 	return nil
 }

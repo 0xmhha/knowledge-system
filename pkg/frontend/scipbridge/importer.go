@@ -2,20 +2,20 @@ package scipbridge
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
 // ImportSCIPFile reads a SCIP binary index file from disk and imports it into a
 // TierCompilerVerified spi.SemanticUnit scoped to scope.
 func ImportSCIPFile(path string, scope spi.BuildScope) (spi.SemanticUnit, error) {
-	data, err := os.ReadFile(path)
+	data, err := safefs.ReadRegularFileBounded(path, safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return spi.SemanticUnit{}, fmt.Errorf("scipbridge: read %s: %w", path, err)
 	}

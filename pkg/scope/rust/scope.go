@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
@@ -120,7 +122,7 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		configID = "cargo-default"
 	}
 
-	manifest, _ := ParseCargoToml(filepath.Join(absRoot, "Cargo.toml"))
+	manifest, _ := parseCargoTomlUnderRoot(absRoot, "Cargo.toml")
 	crates, outsideMods, cargoVer, targetTriple := discoverWithCargoMetadata(ctx, absRoot)
 	if len(crates) == 0 {
 		crates, outsideMods = discoverFallbackCrates(absRoot, manifest)
@@ -137,6 +139,9 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	for _, crate := range crates {
 		crateAbs := absRoot
 		if crate.RelDir != "" {
+			if err := safefs.CheckRegularDirUnderRoot(absRoot, crate.RelDir); err != nil {
+				continue
+			}
 			crateAbs = filepath.Join(absRoot, filepath.FromSlash(crate.RelDir))
 		}
 		if !dirExists(crateAbs) {
@@ -149,10 +154,16 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			if safefs.IsSymlinkDirEntry(d) {
+				return nil
+			}
 			if d.IsDir() {
 				if shouldSkipDir(d.Name()) {
 					return filepath.SkipDir
 				}
+				return nil
+			}
+			if !safefs.IsRegularDirEntry(d) {
 				return nil
 			}
 			if strings.ToLower(filepath.Ext(d.Name())) != ".rs" {
@@ -198,8 +209,11 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	var digestParts []string
 	for _, relSlash := range relPaths {
 		absFile := filepath.Join(absRoot, filepath.FromSlash(relSlash))
-		raw, err := os.ReadFile(absFile)
+		raw, err := safefs.ReadRegularFileUnderRoot(absRoot, relSlash, safefs.DefaultMaxSourceFileBytes)
 		if err != nil {
+			if errors.Is(err, safefs.ErrFileTooLarge) || errors.Is(err, safefs.ErrSymlinkOrNonRegular) || errors.Is(err, safefs.ErrPathEscape) {
+				slog.Warn("scope/rust: skipped unsafe or oversized file", "path", relSlash, "error", err)
+			}
 			continue
 		}
 		if len(raw) == 0 {
@@ -279,10 +293,22 @@ func NormalizeCrateIdent(name string) string {
 // ParseCargoToml reads and parses key sections of a Cargo.toml file without
 // requiring an external TOML dependency.
 func ParseCargoToml(path string) (CargoManifest, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := safefs.ReadRegularFileBounded(path, safefs.DefaultMaxSourceFileBytes)
 	if err != nil {
 		return CargoManifest{}, err
 	}
+	return parseCargoTomlBytes(raw), nil
+}
+
+func parseCargoTomlUnderRoot(absRoot, relPath string) (CargoManifest, error) {
+	raw, err := safefs.ReadRegularFileUnderRoot(absRoot, relPath, safefs.DefaultMaxSourceFileBytes)
+	if err != nil {
+		return CargoManifest{}, err
+	}
+	return parseCargoTomlBytes(raw), nil
+}
+
+func parseCargoTomlBytes(raw []byte) CargoManifest {
 	var m CargoManifest
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	section := ""
@@ -365,7 +391,7 @@ func ParseCargoToml(path string) (CargoManifest, error) {
 	sort.Slice(m.Dependencies, func(i, j int) bool {
 		return m.Dependencies[i].Name < m.Dependencies[j].Name
 	})
-	return m, nil
+	return m
 }
 
 type cargoMetadataOut struct {
@@ -413,17 +439,25 @@ func discoverWithCargoMetadata(ctx context.Context, absRoot string) ([]CrateInfo
 			continue
 		}
 		manAbs := pkg.ManifestPath
-		if resolved, err := filepath.EvalSymlinks(manAbs); err == nil {
-			manAbs = resolved
-		}
 		pkgDir := filepath.Dir(manAbs)
 		relDir, err := filepath.Rel(absRoot, pkgDir)
+		if err != nil || strings.HasPrefix(relDir, "..") {
+			if resolved, rerr := filepath.EvalSymlinks(manAbs); rerr == nil {
+				pkgDir = filepath.Dir(resolved)
+				relDir, err = filepath.Rel(absRoot, pkgDir)
+			}
+		}
 		if err != nil || strings.HasPrefix(relDir, "..") {
 			continue
 		}
 		relDir = filepath.ToSlash(filepath.Clean(relDir))
 		if relDir == "." {
 			relDir = ""
+		}
+		if relDir != "" {
+			if err := safefs.CheckRegularDirUnderRoot(absRoot, relDir); err != nil {
+				continue
+			}
 		}
 		manRel := "Cargo.toml"
 		if relDir != "" {
@@ -495,18 +529,17 @@ func discoverFallbackCrates(absRoot string, rootManifest CargoManifest) ([]Crate
 			if excludeSet[relSlash] {
 				continue
 			}
-			subManifestPath := filepath.Join(mDir, "Cargo.toml")
-			subManifest, err := ParseCargoToml(subManifestPath)
+			manRel := "Cargo.toml"
+			if relSlash != "" {
+				manRel = relSlash + "/Cargo.toml"
+			}
+			subManifest, err := parseCargoTomlUnderRoot(absRoot, manRel)
 			if err != nil {
 				continue
 			}
 			name := subManifest.PackageName
 			if name == "" {
 				name = filepath.Base(mDir)
-			}
-			manRel := "Cargo.toml"
-			if relSlash != "" {
-				manRel = relSlash + "/Cargo.toml"
 			}
 			crates = append(crates, CrateInfo{
 				Name:        NormalizeCrateIdent(name),
@@ -845,12 +878,12 @@ func extractDepVersion(val string) string {
 }
 
 func fileExists(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
+	info, err := os.Lstat(p)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func dirExists(p string) bool {
-	info, err := os.Stat(p)
+	info, err := os.Lstat(p)
 	return err == nil && info.IsDir()
 }
 
