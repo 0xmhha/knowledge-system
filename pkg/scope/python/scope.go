@@ -33,7 +33,7 @@ const (
 	pythonVersionMaxBytes = 64 << 10
 )
 
-var pythonRunner = execguard.NewRunner()
+var defaultPythonRunner = execguard.NewRunner()
 
 func pythonIsolatedEnv() map[string]string {
 	return map[string]string{
@@ -48,11 +48,31 @@ var (
 )
 
 // Extractor implements spi.ScopeExtractor for Python projects.
-type Extractor struct{}
+type Extractor struct {
+	// Runner optionally overrides the subprocess runner used for python
+	// version probes. When nil, defaultPythonRunner is used.
+	Runner *execguard.Runner
+}
 
 // NewExtractor returns a Python ScopeExtractor.
 func NewExtractor() *Extractor {
 	return &Extractor{}
+}
+
+// WithRunner sets an explicit subprocess runner on e and returns e.
+func (e *Extractor) WithRunner(r *execguard.Runner) *Extractor {
+	if e == nil {
+		e = NewExtractor()
+	}
+	e.Runner = r
+	return e
+}
+
+func (e *Extractor) effectiveRunner() *execguard.Runner {
+	if e != nil && e.Runner != nil {
+		return e.Runner
+	}
+	return defaultPythonRunner
 }
 
 // BuildSystem returns "python".
@@ -103,7 +123,7 @@ func (*Extractor) Detect(root string) bool {
 // Extract discovers all in-scope Python source files under root, computes
 // dotted module package names, excludes virtualenvs/caches/site-packages,
 // classifies test and generated layers, and extracts external dependencies.
-func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
+func (e *Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -126,7 +146,7 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		configID = "python-default"
 	}
 
-	pyVer := detectPythonVersion(ctx, absRoot)
+	pyVer := e.detectPythonVersion(ctx, absRoot)
 	hasSrcLayout := dirExists(filepath.Join(absRoot, "src")) && !fileExists(filepath.Join(absRoot, "src", "__init__.py"))
 
 	var relPaths []string
@@ -361,8 +381,13 @@ func parseInlineTomlDeps(line string, seen map[string]spi.ExternalModule) {
 // that runs. RepoRoot makes execguard skip an interpreter the repository
 // ships and run the copy outside it, if any.
 func detectPythonVersion(ctx context.Context, dir string) string {
+	return NewExtractor().detectPythonVersion(ctx, dir)
+}
+
+func (e *Extractor) detectPythonVersion(ctx context.Context, dir string) string {
+	runner := e.effectiveRunner()
 	for _, bin := range []string{"python3", "python"} {
-		res, runErr := pythonRunner.Run(ctx, bin, []string{"--version"}, execguard.Options{
+		res, runErr := runner.Run(ctx, bin, []string{"--version"}, execguard.Options{
 			Dir:            dir,
 			Timeout:        pythonVersionTimeout,
 			MaxOutputBytes: pythonVersionMaxBytes,

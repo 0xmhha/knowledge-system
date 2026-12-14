@@ -3,9 +3,15 @@ package buildscope
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
 // files returns "role path" lines of the scope's files.
@@ -186,5 +192,71 @@ func TestExtractGo_CGOEnabledIsRecorded(t *testing.T) {
 		if s.Target.CGOEnabled != v {
 			t.Errorf("CGOEnabled = %q, want %q", s.Target.CGOEnabled, v)
 		}
+	}
+}
+
+func TestExtractGo_BlocksNetworkAndToolchainDownloadsAndUsesCustomRunner(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	t.Setenv("GOPROXY", srv.URL)
+	t.Setenv("GOTOOLCHAIN", "auto")
+	t.Setenv("GOENV", filepath.Join(t.TempDir(), "evil-goenv"))
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "should-not-leak")
+
+	dir := t.TempDir()
+	if err := writeFile(filepath.Join(dir, "go.mod"), "module example.com/bslocal\n\ngo 1.24\n\ntoolchain go1.99.99\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(dir, "main.go"), "package main\nfunc main() {}\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	customRunner := &execguard.Runner{
+		DefaultTimeout: execguard.DefaultTimeout,
+		MaxOutputBytes: 1 << 20,
+		AllowedEnvKeys: execguard.DefaultGoEnvAllowlist(),
+	}
+	s, err := ExtractGo(context.Background(), GoConfig{
+		Root:        dir,
+		EntryPoints: []string{"."},
+		Runner:      customRunner,
+	})
+	if err != nil {
+		t.Fatalf("ExtractGo with nonexistent toolchain and custom runner: %v", err)
+	}
+	if len(s.Files) != 1 || s.Files[0].Path != "main.go" {
+		t.Fatalf("unexpected files: %+v", s.Files)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP hits to fake GOPROXY despite toolchain go1.99.99, got %d", got)
+	}
+
+	// Verify runStderrWithRunner neutralizes host GOPROXY/GOTOOLCHAIN/GOENV/GOFLAGS/GOWORK
+	// even when caller passes os.Environ().
+	goPath, err := lookGo("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := runStderrWithRunner(context.Background(), customRunner, goPath, dir, os.Environ(), "env", "-json", "GOPROXY", "GOTOOLCHAIN", "GOENV", "GOWORK")
+	if err != nil {
+		t.Fatalf("go env: %v", err)
+	}
+	var gotEnv struct {
+		GOPROXY     string `json:"GOPROXY"`
+		GOTOOLCHAIN string `json:"GOTOOLCHAIN"`
+		GOENV       string `json:"GOENV"`
+		GOWORK      string `json:"GOWORK"`
+	}
+	if err := json.Unmarshal(out, &gotEnv); err != nil {
+		t.Fatalf("unmarshal go env: %v", err)
+	}
+	// Go's `go env GOENV` reports "" when GOENV=off (disabling the env file).
+	if gotEnv.GOPROXY != "off" || gotEnv.GOTOOLCHAIN != "local" || (gotEnv.GOENV != "" && gotEnv.GOENV != "off") || gotEnv.GOWORK != "off" {
+		t.Fatalf("subprocess go env not isolated: %+v", gotEnv)
 	}
 }

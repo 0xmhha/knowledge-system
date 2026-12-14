@@ -2,12 +2,20 @@ package execguard
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
+
+// ErrRustToolchainNotPinned reports that neither RUSTUP_TOOLCHAIN nor rustup's
+// default_toolchain is set, so running a rustup-managed tool or a repository
+// with a rust-toolchain override file would execute an untrusted toolchain.
+var ErrRustToolchainNotPinned = errors.New("execguard: rustup toolchain is not pinned")
 
 const (
 	envCargoHome       = "CARGO_HOME"
@@ -26,6 +34,11 @@ const (
 	// the toolchain; the real file is a few hundred bytes.
 	maxRustupSettingsBytes = 64 << 10
 )
+
+var rustToolchainOverrideFiles = []string{
+	"rust-toolchain.toml",
+	"rust-toolchain",
+}
 
 // rustHomeDefaults are the toolchain homes rustup and cargo use when the
 // variable is unset, relative to the real HOME. A child with an isolated
@@ -77,7 +90,7 @@ func RustToolchainEnv() map[string]string {
 			env[key] = dir
 		}
 	}
-	toolchain := os.Getenv(envRustupToolchain)
+	toolchain := strings.TrimSpace(os.Getenv(envRustupToolchain))
 	if toolchain == "" {
 		toolchain = rustupDefaultToolchain(env[envRustupHome])
 	}
@@ -85,6 +98,103 @@ func RustToolchainEnv() map[string]string {
 		env[envRustupToolchain] = toolchain
 	}
 	return env
+}
+
+// RustToolchainEnvStrict behaves like RustToolchainEnv and additionally fails
+// closed with ErrRustToolchainNotPinned when no operator toolchain is pinned
+// (neither RUSTUP_TOOLCHAIN nor rustup's default_toolchain) and either repoDir
+// contains a rust-toolchain override file or binaryPath is a rustup proxy.
+func RustToolchainEnvStrict(repoDir, binaryPath string) (map[string]string, error) {
+	env := RustToolchainEnv()
+	if err := CheckRustToolchainSafety(repoDir, binaryPath, env); err != nil {
+		return nil, err
+	}
+	return env, nil
+}
+
+// CheckRustToolchainSafety verifies that running binaryPath against repoDir
+// with env cannot silently delegate toolchain selection to an untrusted
+// repository's rust-toolchain.toml or rust-toolchain file.
+func CheckRustToolchainSafety(repoDir, binaryPath string, env map[string]string) error {
+	if strings.TrimSpace(env[envRustupToolchain]) != "" {
+		return nil
+	}
+	if repoHasRustToolchainFile(repoDir) {
+		return fmt.Errorf("%w: repository %s defines a rust-toolchain override file", ErrRustToolchainNotPinned, repoDir)
+	}
+	if isRustupProxy(binaryPath, env) {
+		return fmt.Errorf("%w: %s is a rustup proxy", ErrRustToolchainNotPinned, binaryPath)
+	}
+	return nil
+}
+
+func repoHasRustToolchainFile(repoDir string) bool {
+	if strings.TrimSpace(repoDir) == "" {
+		return false
+	}
+	for _, name := range rustToolchainOverrideFiles {
+		if _, err := os.Lstat(filepath.Join(repoDir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isRustupProxy(binaryPath string, env map[string]string) bool {
+	if strings.TrimSpace(binaryPath) == "" {
+		return false
+	}
+	realPath, evalErr := filepath.EvalSymlinks(binaryPath)
+	if evalErr == nil && isRustupBinaryName(filepath.Base(realPath)) {
+		return true
+	}
+	if binInfo, err := os.Stat(binaryPath); err == nil {
+		for _, dir := range proxyCheckDirs(binaryPath, realPath) {
+			if rustupInfo, rerr := os.Stat(filepath.Join(dir, rustupBinaryName())); rerr == nil && os.SameFile(binInfo, rustupInfo) {
+				return true
+			}
+		}
+	}
+	if cargoHome := env[envCargoHome]; cargoHome != "" && env[envRustupHome] != "" {
+		cargoBinDir := filepath.Clean(filepath.Join(cargoHome, "bin"))
+		if sameDir(filepath.Dir(binaryPath), cargoBinDir) || (realPath != "" && sameDir(filepath.Dir(realPath), cargoBinDir)) {
+			return true
+		}
+	}
+	return false
+}
+
+func proxyCheckDirs(binaryPath, realPath string) []string {
+	d1 := filepath.Dir(binaryPath)
+	if realPath == "" {
+		return []string{d1}
+	}
+	d2 := filepath.Dir(realPath)
+	if d2 == d1 {
+		return []string{d1}
+	}
+	return []string{d1, d2}
+}
+
+func sameDir(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ia, errA := os.Stat(ca)
+	ib, errB := os.Stat(cb)
+	return errA == nil && errB == nil && ia.IsDir() && ib.IsDir() && os.SameFile(ia, ib)
+}
+
+func rustupBinaryName() string {
+	if runtime.GOOS == "windows" {
+		return "rustup.exe"
+	}
+	return "rustup"
+}
+
+func isRustupBinaryName(base string) bool {
+	return strings.EqualFold(strings.TrimSuffix(base, ".exe"), "rustup")
 }
 
 // rustupDefaultToolchain returns default_toolchain from rustup's settings
@@ -105,17 +215,70 @@ func rustupDefaultToolchain(rustupHome string) string {
 	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(io.LimitReader(f, maxRustupSettingsBytes))
 	for sc.Scan() {
-		key, val, ok := strings.Cut(sc.Text(), "=")
+		line := strings.TrimSpace(stripTOMLInlineComment(sc.Text()))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			// In TOML, top-level keys precede any [table] header.
+			break
+		}
+		key, val, ok := strings.Cut(line, "=")
 		if !ok || strings.TrimSpace(key) != rustupDefaultKey {
 			continue
 		}
-		name := strings.Trim(strings.TrimSpace(val), `"'`)
+		name := unquoteTOMLValue(val)
 		if isToolchainName(name) {
 			return name
 		}
 		return ""
 	}
 	return ""
+}
+
+func stripTOMLInlineComment(line string) string {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func unquoteTOMLValue(val string) string {
+	s := strings.TrimSpace(val)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
 }
 
 // isToolchainName accepts channel and custom toolchain names, never a path

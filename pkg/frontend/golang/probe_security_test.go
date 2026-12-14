@@ -3,11 +3,14 @@ package golang
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
@@ -79,5 +82,36 @@ func TestSanitizeEnvPath(t *testing.T) {
 	want := []string{"GOFLAGS=", "PATH=/usr/bin", "HOME=/h"}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("sanitizeEnvPath = %q, want %q", got, want)
+	}
+}
+
+func TestLoadGoPackages_BlocksNonexistentToolchainDownload(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go binary not available")
+	}
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	t.Setenv("GOPROXY", srv.URL)
+	t.Setenv("GOTOOLCHAIN", "auto")
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/fegotc\n\ngo 1.24\n\ntoolchain go1.99.99\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgs, err := loadGoPackages(context.Background(), spi.BuildScope{Root: root}, []string{"./..."}, false)
+	if err != nil || len(pkgs) != 1 {
+		t.Fatalf("loadGoPackages = %d pkgs, %v; want 1", len(pkgs), err)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP hits to fake GOPROXY despite toolchain go1.99.99, got %d", got)
 	}
 }

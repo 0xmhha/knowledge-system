@@ -75,24 +75,35 @@ var toolchainEnv = sync.OnceValue(func() toolchainResolution {
 	r := toolenv.New()
 	res, err := r.Resolve(ctx, toolchainTools...)
 
-	// Values that are machine state rather than tool locations. Both are set
-	// only when the inherited environment leaves them unset, so an operator
-	// who chose one keeps it: GOPATH points a child at the module cache the
-	// operator's own builds already filled instead of defaulting to ~/go, and
-	// GOTOOLCHAIN=auto lets a go.mod that names a newer release fetch it.
-	extra := map[string]string{}
-	if os.Getenv("GOPATH") == "" {
-		extra["GOPATH"] = r.Var(ctx, "GOPATH")
-	}
-	if os.Getenv("GOTOOLCHAIN") == "" {
-		extra["GOTOOLCHAIN"] = "auto"
-	}
+	extra := resolveToolchainExtra(os.Getenv, func(name string) string {
+		return r.Var(ctx, name)
+	})
 	return toolchainResolution{
 		env:     toolenv.ChildEnv(os.Getenv(envPathKey), res, extra),
 		summary: strings.Join(toolenv.Describe(res), " "),
 		err:     err,
 	}
 })
+
+func resolveToolchainExtra(getenv func(string) string, resolveVar func(string) string) map[string]string {
+	// Values that are machine state rather than tool locations. Each is set
+	// only when the inherited environment leaves it unset, so an operator
+	// who chose one keeps it: GOPATH points a child at the module cache the
+	// operator's own builds already filled instead of defaulting to ~/go, while
+	// GOTOOLCHAIN=local and GOPROXY=off prevent untrusted repositories from
+	// triggering network toolchain or module downloads unless opted in.
+	extra := map[string]string{}
+	if getenv("GOPATH") == "" && resolveVar != nil {
+		extra["GOPATH"] = resolveVar("GOPATH")
+	}
+	if getenv("GOTOOLCHAIN") == "" {
+		extra["GOTOOLCHAIN"] = "local"
+	}
+	if getenv("GOPROXY") == "" {
+		extra["GOPROXY"] = "off"
+	}
+	return extra
+}
 
 // toolchainResolveTimeout bounds the whole resolution, login shell included.
 const toolchainResolveTimeout = 15 * time.Second

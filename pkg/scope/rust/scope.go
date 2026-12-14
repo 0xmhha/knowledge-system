@@ -33,23 +33,32 @@ const (
 	cargoMetadataMaxBytes = 16 << 20
 )
 
-var cargoRunner = execguard.NewRunner()
+var defaultCargoRunner = execguard.NewRunner()
 
-// cargoOptions is the execguard configuration of every cargo and rustc run
-// against the repository at absRoot: an isolated HOME, the binary resolved
-// outside the repository with a sanitized PATH (RepoRoot), and
-// execguard.RustToolchainEnv, which pins the rustc, rustc wrappers and
-// rustup toolchain the repository's .cargo/config.toml and
-// rust-toolchain.toml would otherwise choose.
-func cargoOptions(absRoot string, timeout time.Duration, maxBytes int64) execguard.Options {
-	return execguard.Options{
+// prepareCargoOptions resolves toolName outside absRoot and constructs the
+// hardened execguard.Options for cargo and rustc runs: an isolated HOME, a
+// sanitized PATH (RepoRoot), and execguard.RustToolchainEnvStrict, which pins
+// rustc/wrappers/RUSTUP_TOOLCHAIN and fails closed with
+// execguard.ErrRustToolchainNotPinned when no operator toolchain is pinned and
+// rustup or a repository rust-toolchain override file could select an untrusted
+// toolchain.
+func (e *Extractor) prepareCargoOptions(absRoot, toolName string, timeout time.Duration, maxBytes int64) (string, execguard.Options, error) {
+	toolPath, err := execguard.ResolveTool(toolName, absRoot)
+	if err != nil {
+		return "", execguard.Options{}, err
+	}
+	env, err := execguard.RustToolchainEnvStrict(absRoot, toolPath)
+	if err != nil {
+		return "", execguard.Options{}, err
+	}
+	return toolPath, execguard.Options{
 		Dir:            absRoot,
 		Timeout:        timeout,
 		MaxOutputBytes: maxBytes,
 		IsolatedHome:   true,
-		ExtraEnv:       execguard.RustToolchainEnv(),
+		ExtraEnv:       env,
 		RepoRoot:       absRoot,
-	}
+	}, nil
 }
 
 // CrateInfo describes a Cargo crate discovered from Cargo.toml or cargo metadata.
@@ -71,11 +80,31 @@ type CargoManifest struct {
 }
 
 // Extractor implements spi.ScopeExtractor for Cargo / Rust workspaces.
-type Extractor struct{}
+type Extractor struct {
+	// Runner optionally overrides the subprocess runner used for cargo and
+	// rustc probes. When nil, defaultCargoRunner is used.
+	Runner *execguard.Runner
+}
 
 // NewExtractor returns a Rust Cargo ScopeExtractor.
 func NewExtractor() *Extractor {
 	return &Extractor{}
+}
+
+// WithRunner sets an explicit subprocess runner on e and returns e.
+func (e *Extractor) WithRunner(r *execguard.Runner) *Extractor {
+	if e == nil {
+		e = NewExtractor()
+	}
+	e.Runner = r
+	return e
+}
+
+func (e *Extractor) effectiveRunner() *execguard.Runner {
+	if e != nil && e.Runner != nil {
+		return e.Runner
+	}
+	return defaultCargoRunner
 }
 
 // BuildSystem returns "cargo".
@@ -99,7 +128,7 @@ func (*Extractor) Detect(root string) bool {
 
 // Extract discovers all Rust source files, workspace crates, layer
 // classifications, entry points, and external dependencies for root.
-func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
+func (e *Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -123,12 +152,12 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	}
 
 	manifest, _ := parseCargoTomlUnderRoot(absRoot, "Cargo.toml")
-	crates, outsideMods, cargoVer, targetTriple := discoverWithCargoMetadata(ctx, absRoot)
+	crates, outsideMods, cargoVer, targetTriple := e.discoverWithCargoMetadata(ctx, absRoot)
 	if len(crates) == 0 {
 		crates, outsideMods = discoverFallbackCrates(absRoot, manifest)
 	}
 	if cargoVer == "" {
-		cargoVer = detectCargoVersion(ctx, absRoot)
+		cargoVer = e.detectCargoVersion(ctx, absRoot)
 	}
 	if targetTriple == "" {
 		targetTriple = "rust"
@@ -410,15 +439,21 @@ type cargoMetadataOut struct {
 }
 
 func discoverWithCargoMetadata(ctx context.Context, absRoot string) ([]CrateInfo, []spi.ExternalModule, string, string) {
+	return NewExtractor().discoverWithCargoMetadata(ctx, absRoot)
+}
+
+func (e *Extractor) discoverWithCargoMetadata(ctx context.Context, absRoot string) ([]CrateInfo, []spi.ExternalModule, string, string) {
 	if !fileExists(filepath.Join(absRoot, "Cargo.toml")) {
 		return nil, nil, "", ""
 	}
-	cargoPath, err := execguard.ResolveTool("cargo", absRoot)
+	cargoPath, cargoOpts, err := e.prepareCargoOptions(absRoot, "cargo", cargoMetadataTimeout, cargoMetadataMaxBytes)
 	if err != nil {
+		if errors.Is(err, execguard.ErrRustToolchainNotPinned) {
+			slog.Warn("scope/rust: skipping external cargo probe; rustup toolchain is not pinned", "root", absRoot, "error", err)
+		}
 		return nil, nil, "", ""
 	}
-	res, err := cargoRunner.Run(ctx, cargoPath, []string{"metadata", "--format-version", "1", "--no-deps", "--offline"},
-		cargoOptions(absRoot, cargoMetadataTimeout, cargoMetadataMaxBytes))
+	res, err := e.effectiveRunner().Run(ctx, cargoPath, []string{"metadata", "--format-version", "1", "--no-deps", "--offline"}, cargoOpts)
 	if err != nil || res.Truncated || len(res.Stdout) == 0 {
 		return nil, nil, "", ""
 	}
@@ -489,8 +524,8 @@ func discoverWithCargoMetadata(ctx context.Context, absRoot string) ([]CrateInfo
 		return outside[i].Name < outside[j].Name
 	})
 
-	cargoVer := readCmdLine(ctx, cargoPath, absRoot, "--version")
-	targetTriple := detectRustcHostTriple(ctx, absRoot)
+	cargoVer := e.readCmdLine(ctx, cargoPath, absRoot, "--version")
+	targetTriple := e.detectRustcHostTriple(ctx, absRoot)
 	return crates, outside, cargoVer, targetTriple
 }
 
@@ -765,15 +800,25 @@ func shouldSkipDir(name string) bool {
 }
 
 func detectCargoVersion(ctx context.Context, absRoot string) string {
-	if v := readCmdLine(ctx, "cargo", absRoot, "--version"); v != "" {
+	return NewExtractor().detectCargoVersion(ctx, absRoot)
+}
+
+func (e *Extractor) detectCargoVersion(ctx context.Context, absRoot string) string {
+	if v := e.readCmdLine(ctx, "cargo", absRoot, "--version"); v != "" {
 		return v
 	}
 	return "fallback-walker"
 }
 
-func detectRustcHostTriple(ctx context.Context, absRoot string) string {
-	res, err := cargoRunner.Run(ctx, "rustc", []string{"-vV"},
-		cargoOptions(absRoot, cargoVersionTimeout, cargoVersionMaxBytes))
+func (e *Extractor) detectRustcHostTriple(ctx context.Context, absRoot string) string {
+	rustcPath, rustcOpts, err := e.prepareCargoOptions(absRoot, "rustc", cargoVersionTimeout, cargoVersionMaxBytes)
+	if err != nil {
+		if errors.Is(err, execguard.ErrRustToolchainNotPinned) {
+			slog.Warn("scope/rust: skipping external rustc probe; rustup toolchain is not pinned", "root", absRoot, "error", err)
+		}
+		return ""
+	}
+	res, err := e.effectiveRunner().Run(ctx, rustcPath, []string{"-vV"}, rustcOpts)
 	if err != nil || res.Truncated {
 		return ""
 	}
@@ -785,8 +830,15 @@ func detectRustcHostTriple(ctx context.Context, absRoot string) string {
 	return ""
 }
 
-func readCmdLine(ctx context.Context, bin, dir string, args ...string) string {
-	res, err := cargoRunner.Run(ctx, bin, args, cargoOptions(dir, cargoVersionTimeout, cargoVersionMaxBytes))
+func (e *Extractor) readCmdLine(ctx context.Context, bin, dir string, args ...string) string {
+	toolPath, opts, err := e.prepareCargoOptions(dir, bin, cargoVersionTimeout, cargoVersionMaxBytes)
+	if err != nil {
+		if errors.Is(err, execguard.ErrRustToolchainNotPinned) {
+			slog.Warn("scope/rust: skipping external tool probe; rustup toolchain is not pinned", "root", dir, "tool", bin, "error", err)
+		}
+		return ""
+	}
+	res, err := e.effectiveRunner().Run(ctx, toolPath, args, opts)
 	if err != nil || res.Truncated {
 		return ""
 	}

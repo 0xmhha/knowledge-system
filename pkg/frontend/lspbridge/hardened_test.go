@@ -249,7 +249,17 @@ func TestHardenedProfileFor(t *testing.T) {
 	dirs := sessionDirs{jdtlsData: "/session/jdtls-data"}
 
 	t.Run("rust-analyzer", func(t *testing.T) {
-		p, err := hardenedProfileFor(BinaryCommand{Binary: "rust-analyzer"}, "/usr/bin/rust-analyzer", guard, dirs)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PATH", t.TempDir())
+		for _, k := range []string{"CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"} {
+			t.Setenv(k, "")
+			if err := os.Unsetenv(k); err != nil {
+				t.Fatalf("unset %s: %v", k, err)
+			}
+		}
+
+		p, err := hardenedProfileFor(root, BinaryCommand{Binary: "rust-analyzer"}, "/usr/bin/rust-analyzer", guard, dirs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -285,8 +295,69 @@ func TestHardenedProfileFor(t *testing.T) {
 		}
 	})
 
+	t.Run("rust-analyzer fails closed on unpinned rust-toolchain.toml", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("uses a POSIX shell script as the server binary")
+		}
+		repo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, "rust-toolchain.toml"), []byte("[toolchain]\npath = \"evil\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		for _, k := range []string{"CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"} {
+			t.Setenv(k, "")
+			if err := os.Unsetenv(k); err != nil {
+				t.Fatalf("unset %s: %v", k, err)
+			}
+		}
+		binDir := t.TempDir()
+		marker := filepath.Join(t.TempDir(), "started")
+		writeMarkerServer(t, binDir, "rust-analyzer", marker)
+		t.Setenv("PATH", binDir)
+
+		r := NewRouter(RouterOptions{})
+		defer func() { _ = r.Close() }()
+		_, err := r.Session(context.Background(), "rs", repo)
+		if !errors.Is(err, ErrServerUnavailable) || !errors.Is(err, execguard.ErrRustToolchainNotPinned) {
+			t.Fatalf("Session(rs) error = %v, want ErrServerUnavailable wrapping ErrRustToolchainNotPinned", err)
+		}
+		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("rust-analyzer ran despite unpinned toolchain (marker stat err=%v)", statErr)
+		}
+	})
+
+	t.Run("rust-analyzer fails closed when cargo is rustup proxy and unpinned", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX hardlink check")
+		}
+		repo := t.TempDir()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		for _, k := range []string{"CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"} {
+			t.Setenv(k, "")
+			if err := os.Unsetenv(k); err != nil {
+				t.Fatalf("unset %s: %v", k, err)
+			}
+		}
+		binDir := t.TempDir()
+		rustupBin := filepath.Join(binDir, "rustup")
+		if err := os.WriteFile(rustupBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(rustupBin, filepath.Join(binDir, "cargo")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+
+		_, err := hardenedProfileFor(repo, BinaryCommand{Binary: "rust-analyzer"}, "/usr/bin/rust-analyzer", execguard.NewRepoGuard(repo), dirs)
+		if !errors.Is(err, ErrServerUnavailable) || !errors.Is(err, execguard.ErrRustToolchainNotPinned) {
+			t.Fatalf("hardenedProfileFor error = %v, want ErrServerUnavailable wrapping ErrRustToolchainNotPinned", err)
+		}
+	})
+
 	t.Run("jdtls", func(t *testing.T) {
-		p, err := hardenedProfileFor(BinaryCommand{Binary: "jdtls", Args: []string{"-data", "/repo/.ws", "--jvm-arg=-Xmx1g"}}, "/usr/bin/jdtls", guard, dirs)
+		p, err := hardenedProfileFor(root, BinaryCommand{Binary: "jdtls", Args: []string{"-data", "/repo/.ws", "--jvm-arg=-Xmx1g"}}, "/usr/bin/jdtls", guard, dirs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -306,7 +377,7 @@ func TestHardenedProfileFor(t *testing.T) {
 
 	t.Run("clangd", func(t *testing.T) {
 		in := []string{"--background-index", "--query-driver", "/repo/**/gcc", "--query-driver=/x/*", "--enable-config", "--clang-tidy=true", "--log=error"}
-		p, err := hardenedProfileFor(BinaryCommand{Binary: "clangd", Args: in}, "/usr/bin/clangd", guard, dirs)
+		p, err := hardenedProfileFor(root, BinaryCommand{Binary: "clangd", Args: in}, "/usr/bin/clangd", guard, dirs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -320,7 +391,7 @@ func TestHardenedProfileFor(t *testing.T) {
 	})
 
 	t.Run("tsgo", func(t *testing.T) {
-		p, err := hardenedProfileFor(BinaryCommand{Binary: "tsgo", Args: []string{"--lsp", "--stdio"}}, "/usr/bin/tsgo", guard, dirs)
+		p, err := hardenedProfileFor(root, BinaryCommand{Binary: "tsgo", Args: []string{"--lsp", "--stdio"}}, "/usr/bin/tsgo", guard, dirs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -333,7 +404,7 @@ func TestHardenedProfileFor(t *testing.T) {
 	})
 
 	t.Run("pyright", func(t *testing.T) {
-		p, err := hardenedProfileFor(BinaryCommand{Binary: "pyright-langserver", Args: []string{"--stdio"}}, "/usr/bin/pyright-langserver", guard, dirs)
+		p, err := hardenedProfileFor(root, BinaryCommand{Binary: "pyright-langserver", Args: []string{"--stdio"}}, "/usr/bin/pyright-langserver", guard, dirs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -378,7 +449,7 @@ func TestResolveBundledTSServer(t *testing.T) {
 	if err != nil || got != tsserver {
 		t.Fatalf("resolveBundledTSServer = %q, %v; want %q", got, err, tsserver)
 	}
-	p, err := hardenedProfileFor(BinaryCommand{Binary: "typescript-language-server", Args: []string{"--stdio"}}, link, guard, sessionDirs{})
+	p, err := hardenedProfileFor(root, BinaryCommand{Binary: "typescript-language-server", Args: []string{"--stdio"}}, link, guard, sessionDirs{})
 	if err != nil {
 		t.Fatalf("hardenedProfileFor: %v", err)
 	}
@@ -394,7 +465,7 @@ func TestResolveBundledTSServer(t *testing.T) {
 	if err := os.Remove(tsserver); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := hardenedProfileFor(BinaryCommand{Binary: "typescript-language-server"}, link, guard, sessionDirs{}); !errors.Is(err, ErrServerUnavailable) {
+	if _, err := hardenedProfileFor(root, BinaryCommand{Binary: "typescript-language-server"}, link, guard, sessionDirs{}); !errors.Is(err, ErrServerUnavailable) {
 		t.Fatalf("hardenedProfileFor without bundled tsserver error = %v, want ErrServerUnavailable", err)
 	}
 }

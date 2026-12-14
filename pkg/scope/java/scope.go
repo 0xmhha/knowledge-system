@@ -31,7 +31,7 @@ const (
 	javaVersionMaxBytes = 64 << 10
 )
 
-var javaRunner = execguard.NewRunner()
+var defaultJavaRunner = execguard.NewRunner()
 
 func javaIsolatedEnv() map[string]string {
 	env := map[string]string{
@@ -54,6 +54,9 @@ var (
 // Extractor implements spi.ScopeExtractor for Gradle and Maven Java projects.
 type Extractor struct {
 	buildSystem string
+	// Runner optionally overrides the subprocess runner used for javac
+	// version probes. When nil, defaultJavaRunner is used.
+	Runner *execguard.Runner
 }
 
 // NewExtractor returns a Java ScopeExtractor (default BuildSystem "gradle",
@@ -65,6 +68,22 @@ func NewExtractor() *Extractor {
 // NewMavenExtractor returns a Java ScopeExtractor whose BuildSystem() reports "maven".
 func NewMavenExtractor() *Extractor {
 	return &Extractor{buildSystem: "maven"}
+}
+
+// WithRunner sets an explicit subprocess runner on e and returns e.
+func (e *Extractor) WithRunner(r *execguard.Runner) *Extractor {
+	if e == nil {
+		e = NewExtractor()
+	}
+	e.Runner = r
+	return e
+}
+
+func (e *Extractor) effectiveRunner() *execguard.Runner {
+	if e != nil && e.Runner != nil {
+		return e.Runner
+	}
+	return defaultJavaRunner
 }
 
 // BuildSystem returns "gradle" or "maven".
@@ -182,7 +201,7 @@ func (e *Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOpti
 	}
 	sort.Strings(relPaths)
 
-	tcVer := detectJavacVersion(ctx, absRoot)
+	tcVer := e.detectJavacVersion(ctx, absRoot)
 	scope := spi.BuildScope{
 		Root:           absRoot,
 		BuildSystem:    detectedBS,
@@ -391,7 +410,11 @@ func readJavaDependencies(absRoot string) []spi.ExternalModule {
 // detectJavacVersion returns javac's version line. RepoRoot makes execguard
 // skip a javac the repository ships and run the copy outside it, if any.
 func detectJavacVersion(ctx context.Context, absRoot string) string {
-	res, err := javaRunner.Run(ctx, "javac", []string{"-version"}, execguard.Options{
+	return NewExtractor().detectJavacVersion(ctx, absRoot)
+}
+
+func (e *Extractor) detectJavacVersion(ctx context.Context, absRoot string) string {
+	res, err := e.effectiveRunner().Run(ctx, "javac", []string{"-version"}, execguard.Options{
 		Dir:            absRoot,
 		Timeout:        javaVersionTimeout,
 		MaxOutputBytes: javaVersionMaxBytes,

@@ -33,14 +33,34 @@ const (
 	ccVersionMaxBytes = 64 << 10
 )
 
-var ccRunner = execguard.NewRunner()
+var defaultCCRunner = execguard.NewRunner()
 
 // Extractor implements spi.ScopeExtractor for C and C++ workspaces.
-type Extractor struct{}
+type Extractor struct {
+	// Runner optionally overrides the subprocess runner used for compiler
+	// version probes. When nil, defaultCCRunner is used.
+	Runner *execguard.Runner
+}
 
 // NewExtractor returns a C/C++ ScopeExtractor.
 func NewExtractor() *Extractor {
 	return &Extractor{}
+}
+
+// WithRunner sets an explicit subprocess runner on e and returns e.
+func (e *Extractor) WithRunner(r *execguard.Runner) *Extractor {
+	if e == nil {
+		e = NewExtractor()
+	}
+	e.Runner = r
+	return e
+}
+
+func (e *Extractor) effectiveRunner() *execguard.Runner {
+	if e != nil && e.Runner != nil {
+		return e.Runner
+	}
+	return defaultCCRunner
 }
 
 // BuildSystem returns "cmake".
@@ -103,7 +123,7 @@ type compileCommandEntry struct {
 // compile_commands.json is found (in root, build/, out/, or cmake-build-*),
 // it parses each translation unit's -D macros and -I include paths into
 // ScopedFile.CompileArgs. Otherwise it falls back to walking the source tree.
-func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
+func (e *Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -126,7 +146,7 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		configID = "cmake-default"
 	}
 
-	tcVer := detectCCToolchain(ctx, absRoot)
+	tcVer := e.detectCCToolchain(ctx, absRoot)
 	scope := spi.BuildScope{
 		Root:          absRoot,
 		BuildSystem:   "cmake",
@@ -638,8 +658,13 @@ func hasMainFunc(content []byte) bool {
 // tool that runs. RepoRoot makes execguard skip a tool the repository ships
 // and run the copy outside it, if any.
 func detectCCToolchain(ctx context.Context, root string) string {
+	return NewExtractor().detectCCToolchain(ctx, root)
+}
+
+func (e *Extractor) detectCCToolchain(ctx context.Context, root string) string {
+	runner := e.effectiveRunner()
 	for _, bin := range []string{"clangd", "clang", "gcc"} {
-		res, runErr := ccRunner.Run(ctx, bin, []string{"--version"}, execguard.Options{
+		res, runErr := runner.Run(ctx, bin, []string{"--version"}, execguard.Options{
 			Dir:            root,
 			Timeout:        ccVersionTimeout,
 			MaxOutputBytes: ccVersionMaxBytes,

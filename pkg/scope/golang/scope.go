@@ -27,56 +27,38 @@ import (
 
 var goGeneratedRe = regexp.MustCompile(`^// Code generated .* DO NOT EDIT\.$`)
 
-var goAllowedEnvKeys = append(
-	execguard.DefaultAllowedEnvKeys(),
-	"HOME",
-	"XDG_CACHE_HOME",
-	"GOPATH",
-	"GOMODCACHE",
-	"GOCACHE",
-	"GOTMPDIR",
-	"GOROOT",
-	"GOTOOLCHAIN",
-	"GOPROXY",
-	"GONOPROXY",
-	"GOSUMDB",
-	"GONOSUMDB",
-	"GOPRIVATE",
-	"GOENV",
-	"TMP",
-	"TEMP",
-	"CGO_ENABLED",
-	"GOOS",
-	"GOARCH",
-	"GOARM",
-	"GOAMD64",
-	"CC",
-	"CXX",
-	"AR",
-	"SDKROOT",
-	"DEVELOPER_DIR",
-)
-
-var allowedGoEnvSet = func() map[string]struct{} {
-	m := make(map[string]struct{}, len(goAllowedEnvKeys))
-	for _, k := range goAllowedEnvKeys {
-		m[k] = struct{}{}
-	}
-	return m
-}()
-
-var goRunner = &execguard.Runner{
+var defaultGoRunner = &execguard.Runner{
 	DefaultTimeout: execguard.DefaultTimeout,
 	MaxOutputBytes: 64 * 1024 * 1024,
-	AllowedEnvKeys: goAllowedEnvKeys,
+	AllowedEnvKeys: execguard.DefaultGoEnvAllowlist(),
 }
 
 // Extractor implements spi.ScopeExtractor for Go modules using `go list`.
-type Extractor struct{}
+type Extractor struct {
+	// Runner optionally overrides the subprocess runner used for `go`
+	// invocations. When nil, defaultGoRunner is used.
+	Runner *execguard.Runner
+}
 
 // NewExtractor returns a Go ScopeExtractor.
 func NewExtractor() *Extractor {
 	return &Extractor{}
+}
+
+// WithRunner sets an explicit subprocess runner on e and returns e.
+func (e *Extractor) WithRunner(r *execguard.Runner) *Extractor {
+	if e == nil {
+		e = NewExtractor()
+	}
+	e.Runner = r
+	return e
+}
+
+func (e *Extractor) effectiveRunner() *execguard.Runner {
+	if e != nil && e.Runner != nil {
+		return e.Runner
+	}
+	return defaultGoRunner
 }
 
 // BuildSystem returns "go".
@@ -118,7 +100,7 @@ type goListModule struct {
 
 // Extract runs `go list -json -e -deps` in root using opts (including Env like
 // CGO_ENABLED=0, GOOS, GOARCH, and BuildTags) to construct an exact BuildScope.
-func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
+func (e *Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOptions) (spi.BuildScope, error) {
 	if strings.TrimSpace(root) == "" {
 		return spi.BuildScope{}, errors.New("scope/golang: empty root")
 	}
@@ -143,13 +125,13 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 		return spi.BuildScope{}, fmt.Errorf("scope/golang: go binary %q not found: %w", goBin, err)
 	}
 
-	extraEnv := buildSubprocessEnv(opts.Env)
+	extraEnv := buildSubprocessEnvForRepo(absRoot, opts.Env)
 
-	goos, goarch, cgoEnabled, err := readGoTargetEnv(ctx, goPath, absRoot, extraEnv)
+	goos, goarch, cgoEnabled, err := e.readGoTargetEnv(ctx, goPath, absRoot, extraEnv)
 	if err != nil {
 		return spi.BuildScope{}, err
 	}
-	goVer, err := readGoVersion(ctx, goPath, absRoot, extraEnv)
+	goVer, err := e.readGoVersion(ctx, goPath, absRoot, extraEnv)
 	if err != nil {
 		return spi.BuildScope{}, err
 	}
@@ -177,7 +159,7 @@ func (*Extractor) Extract(ctx context.Context, root string, opts spi.ScopeOption
 	}
 	args = append(args, patterns...)
 
-	out, stderrText, err := runCmd(ctx, goPath, absRoot, extraEnv, args...)
+	out, stderrText, err := e.runCmd(ctx, goPath, absRoot, extraEnv, args...)
 	if err != nil {
 		return spi.BuildScope{}, fmt.Errorf("scope/golang: go list failed (%s): %w", strings.TrimSpace(stderrText), err)
 	}
@@ -357,23 +339,17 @@ func isGeneratedGoSource(src []byte) bool {
 	return false
 }
 
+func buildSubprocessEnvForRepo(repoRoot string, overrides map[string]string) map[string]string {
+	return execguard.BuildGoEnvMap(execguard.GoEnvOptions{
+		RepoDir:                repoRoot,
+		Extra:                  overrides,
+		AllowNetworkProxy:      overrides["GOPROXY"] != "",
+		AllowToolchainDownload: overrides["GOTOOLCHAIN"] != "",
+	})
+}
+
 func buildSubprocessEnv(overrides map[string]string) map[string]string {
-	extra := make(map[string]string, len(overrides)+16)
-	// Default GOPROXY=off so untrusted repositories cannot trigger network module
-	// fetches during `go list -deps` unless the caller explicitly sets GOPROXY.
-	extra["GOPROXY"] = "off"
-	for k, v := range overrides {
-		if _, ok := allowedGoEnvSet[k]; ok {
-			extra[k] = v
-		}
-	}
-	for k, v := range execguard.GoIsolatedEnv() {
-		extra[k] = v
-	}
-	for k, v := range execguard.GitIsolatedEnv() {
-		extra[k] = v
-	}
-	return extra
+	return buildSubprocessEnvForRepo("", overrides)
 }
 
 func copyStringMap(m map[string]string) map[string]string {
@@ -387,8 +363,8 @@ func copyStringMap(m map[string]string) map[string]string {
 	return out
 }
 
-func readGoTargetEnv(ctx context.Context, goBin, dir string, extraEnv map[string]string) (goos, goarch, cgo string, err error) {
-	out, stderrText, err := runCmd(ctx, goBin, dir, extraEnv, "env", "-json", "GOOS", "GOARCH", "CGO_ENABLED")
+func (e *Extractor) readGoTargetEnv(ctx context.Context, goBin, dir string, extraEnv map[string]string) (goos, goarch, cgo string, err error) {
+	out, stderrText, err := e.runCmd(ctx, goBin, dir, extraEnv, "env", "-json", "GOOS", "GOARCH", "CGO_ENABLED")
 	if err != nil {
 		return "", "", "", fmt.Errorf("scope/golang: go env failed (%s): %w", strings.TrimSpace(stderrText), err)
 	}
@@ -406,19 +382,27 @@ func readGoTargetEnv(ctx context.Context, goBin, dir string, extraEnv map[string
 	return parsed.GOOS, parsed.GOARCH, parsed.CGOEnabled, nil
 }
 
-func readGoVersion(ctx context.Context, goBin, dir string, extraEnv map[string]string) (string, error) {
-	out, stderrText, err := runCmd(ctx, goBin, dir, extraEnv, "version")
+func (e *Extractor) readGoVersion(ctx context.Context, goBin, dir string, extraEnv map[string]string) (string, error) {
+	out, stderrText, err := e.runCmd(ctx, goBin, dir, extraEnv, "version")
 	if err != nil {
 		return "", fmt.Errorf("scope/golang: go version failed (%s): %w", strings.TrimSpace(stderrText), err)
 	}
 	return strings.TrimSpace(string(out)), nil
 }
 
-// runCmd runs the go command in the repository at dir. RepoRoot keeps the
-// tools go starts itself, such as the cgo compiler, on a PATH without
-// repository entries.
+func (e *Extractor) runCmd(ctx context.Context, bin, dir string, extraEnv map[string]string, args ...string) ([]byte, string, error) {
+	return runCmdWithRunner(ctx, e.effectiveRunner(), bin, dir, extraEnv, args...)
+}
+
 func runCmd(ctx context.Context, bin, dir string, extraEnv map[string]string, args ...string) ([]byte, string, error) {
-	res, err := goRunner.Run(ctx, bin, args, execguard.Options{
+	return runCmdWithRunner(ctx, defaultGoRunner, bin, dir, extraEnv, args...)
+}
+
+// runCmdWithRunner runs the go command in the repository at dir. RepoRoot
+// keeps the tools go starts itself, such as the cgo compiler, on a PATH without
+// repository entries.
+func runCmdWithRunner(ctx context.Context, runner *execguard.Runner, bin, dir string, extraEnv map[string]string, args ...string) ([]byte, string, error) {
+	res, err := runner.Run(ctx, bin, args, execguard.Options{
 		Dir:      dir,
 		ExtraEnv: extraEnv,
 		RepoRoot: dir,

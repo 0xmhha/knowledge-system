@@ -17,42 +17,17 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
 )
 
-var goAllowedEnvKeys = append(
-	execguard.DefaultAllowedEnvKeys(),
-	"HOME",
-	"XDG_CACHE_HOME",
-	"GOPATH",
-	"GOMODCACHE",
-	"GOCACHE",
-	"GOROOT",
-	"GOTOOLCHAIN",
-	"GOPROXY",
-	"GONOPROXY",
-	"GOSUMDB",
-	"GONOSUMDB",
-	"GOPRIVATE",
-	"GOENV",
-	"CGO_ENABLED",
-	"GOOS",
-	"GOARCH",
-	"GOARM",
-	"GOAMD64",
-	"CC",
-	"CXX",
-)
-
-var goAllowedEnvKeySet = func() map[string]bool {
-	m := make(map[string]bool, len(goAllowedEnvKeys))
-	for _, k := range goAllowedEnvKeys {
-		m[k] = true
-	}
-	return m
-}()
-
-var goRunner = &execguard.Runner{
+var defaultGoRunner = &execguard.Runner{
 	DefaultTimeout: execguard.DefaultTimeout,
 	MaxOutputBytes: 64 * 1024 * 1024,
-	AllowedEnvKeys: goAllowedEnvKeys,
+	AllowedEnvKeys: execguard.DefaultGoEnvAllowlist(),
+}
+
+func effectiveRunner(r *execguard.Runner) *execguard.Runner {
+	if r != nil {
+		return r
+	}
+	return defaultGoRunner
 }
 
 // GoConfig is one Go build configuration.
@@ -79,6 +54,9 @@ type GoConfig struct {
 	// test package. Their own files are added, not their dependencies, and
 	// each file records the set that added it.
 	PackageSets []PackageSet
+	// Runner optionally overrides the subprocess runner used for `go`
+	// commands. When nil, defaultGoRunner is used.
+	Runner *execguard.Runner
 }
 
 // PackageSet is a named group of package patterns.
@@ -132,6 +110,7 @@ func ExtractGo(ctx context.Context, cfg GoConfig) (*Scope, error) {
 		return nil, err
 	}
 	env := goEnv(cfg)
+	runner := effectiveRunner(cfg.Runner)
 
 	scope := &Scope{
 		SchemaVersion: SchemaVersion,
@@ -140,13 +119,13 @@ func ExtractGo(ctx context.Context, cfg GoConfig) (*Scope, error) {
 		EntryPoints:   append([]string(nil), cfg.EntryPoints...),
 		Target:        Target{GOOS: cfg.GOOS, GOARCH: cfg.GOARCH, Tags: append([]string(nil), cfg.Tags...)},
 	}
-	tc, err := goToolchain(ctx, goPath, root, env)
+	tc, err := goToolchain(ctx, runner, goPath, root, env)
 	if err != nil {
 		return nil, err
 	}
 	scope.Toolchains = []Toolchain{tc}
 	// Record the effective platform and cgo setting, defaults included.
-	goos, goarch, cgo, err := goTarget(ctx, goPath, root, env)
+	goos, goarch, cgo, err := goTarget(ctx, runner, goPath, root, env)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +145,7 @@ func ExtractGo(ctx context.Context, cfg GoConfig) (*Scope, error) {
 			args = append(args, "-tags", strings.Join(cfg.Tags, ","))
 		}
 		args = append(args, patterns...)
-		out, warn, err := runStderr(ctx, goPath, root, env, args...)
+		out, warn, err := runStderrWithRunner(ctx, runner, goPath, root, env, args...)
 		if err != nil {
 			return err
 		}
@@ -309,8 +288,8 @@ func goEnv(cfg GoConfig) []string {
 	return env
 }
 
-func goTarget(ctx context.Context, goPath, root string, env []string) (string, string, string, error) {
-	out, err := run(ctx, goPath, root, env, "env", "GOOS", "GOARCH", "CGO_ENABLED")
+func goTarget(ctx context.Context, runner *execguard.Runner, goPath, root string, env []string) (string, string, string, error) {
+	out, _, err := runStderrWithRunner(ctx, runner, goPath, root, env, "env", "GOOS", "GOARCH", "CGO_ENABLED")
 	if err != nil {
 		return "", "", "", err
 	}
@@ -323,8 +302,8 @@ func goTarget(ctx context.Context, goPath, root string, env []string) (string, s
 
 // goToolchain records the go command's version and checksum and the version
 // go.mod declares (its toolchain line, else its go line).
-func goToolchain(ctx context.Context, goPath, root string, env []string) (Toolchain, error) {
-	out, err := run(ctx, goPath, root, env, "env", "GOVERSION")
+func goToolchain(ctx context.Context, runner *execguard.Runner, goPath, root string, env []string) (Toolchain, error) {
+	out, _, err := runStderrWithRunner(ctx, runner, goPath, root, env, "env", "GOVERSION")
 	if err != nil {
 		return Toolchain{}, err
 	}
@@ -387,25 +366,30 @@ func fileSHA256(path string) (string, error) {
 }
 
 func run(ctx context.Context, bin, dir string, env []string, args ...string) ([]byte, error) {
-	out, _, err := runStderr(ctx, bin, dir, env, args...)
+	out, _, err := runStderrWithRunner(ctx, defaultGoRunner, bin, dir, env, args...)
 	return out, err
 }
 
-// runStderr is run that also returns what the command wrote to standard
-// error when it succeeded: go list -e exits 0 after load errors and after
-// warnings (a build or module cache it cannot write), and says so only there.
-func runStderr(ctx context.Context, bin, dir string, env []string, args ...string) ([]byte, string, error) {
-	extra := execguard.GoIsolatedEnv()
+// runStderrWithRunner is run that also returns what the command wrote to
+// standard error when it succeeded: go list -e exits 0 after load errors and
+// after warnings (a build or module cache it cannot write), and says so only
+// there.
+func runStderrWithRunner(ctx context.Context, runner *execguard.Runner, bin, dir string, env []string, args ...string) ([]byte, string, error) {
+	overrides := make(map[string]string, len(env))
 	for _, entry := range env {
 		k, v, ok := strings.Cut(entry, "=")
-		if !ok || !goAllowedEnvKeySet[k] {
+		if !ok || k == "" {
 			continue
 		}
-		extra[k] = v
+		overrides[k] = v
 	}
+	extra := execguard.BuildGoEnvMap(execguard.GoEnvOptions{
+		RepoDir: dir,
+		Extra:   overrides,
+	})
 	// RepoRoot keeps the tools go starts itself, such as the cgo compiler,
 	// on a PATH without repository entries.
-	res, err := goRunner.Run(ctx, bin, args, execguard.Options{
+	res, err := effectiveRunner(runner).Run(ctx, bin, args, execguard.Options{
 		Dir:      dir,
 		ExtraEnv: extra,
 		RepoRoot: dir,

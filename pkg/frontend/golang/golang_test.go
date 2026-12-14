@@ -276,6 +276,8 @@ func TestBuildEnvSlice_SanitizationAndIsolation(t *testing.T) {
 	t.Setenv("GOFLAGS", "-toolexec=/tmp/evil")
 	t.Setenv("GOWORK", "/tmp/evil.work")
 	t.Setenv("GOPROXY", "https://evil.example")
+	t.Setenv("GOTOOLCHAIN", "auto")
+	t.Setenv("GOENV", "/tmp/evil-goenv")
 	t.Setenv("GIT_CONFIG_COUNT", "0")
 
 	env := buildEnvSlice(map[string]string{
@@ -305,6 +307,12 @@ func TestBuildEnvSlice_SanitizationAndIsolation(t *testing.T) {
 	}
 	if kv["GOPROXY"] != "off" {
 		t.Fatalf("GOPROXY = %q, want off even when host GOPROXY is set", kv["GOPROXY"])
+	}
+	if kv["GOTOOLCHAIN"] != "local" {
+		t.Fatalf("GOTOOLCHAIN = %q, want local even when host GOTOOLCHAIN is set", kv["GOTOOLCHAIN"])
+	}
+	if kv["GOENV"] != "off" {
+		t.Fatalf("GOENV = %q, want off even when host GOENV is set", kv["GOENV"])
 	}
 	if kv["CGO_ENABLED"] != "1" {
 		t.Fatalf("CGO_ENABLED = %q, want 1", kv["CGO_ENABLED"])
