@@ -487,6 +487,15 @@ func (p *ProcessPlugin) terminalReadError(method string) error {
 	if rerr != nil && !errors.Is(rerr, io.EOF) {
 		return fmt.Errorf("rpcplugin: %s: %w", method, rerr)
 	}
+	if p.waitDone != nil {
+		timer := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-p.waitDone:
+		case <-p.stopCh:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
 	stderr := strings.TrimSpace(p.stderrBuf.String())
 	if stderr != "" {
 		return fmt.Errorf("rpcplugin: %s closed unexpectedly: %s", method, stderr)
