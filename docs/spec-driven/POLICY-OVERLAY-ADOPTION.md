@@ -6,7 +6,7 @@
 
 ## 실행 범위와 결과
 
-archived v1 `adopted-policy/manifest.json`에 명령·바이너리 buildinfo/SHA·source inventory·DB manifest·저장된 정책/연결 행·실제 MCP 요청/응답·초기 실패를 결속했다. [실행기](../../scripts/eval-adopted-policy.py)는 source commit0bf2f4d1bfeb6605006d556957ef8c045d8f8ed8의 non-test Go882개와 원래 go.mod/go.sum을 소유한 임시 경로에 복구한다. Go packages discovery가 실제 선택한 파일은843개다. build tag/플랫폼으로 제외된 파일과 non-Go 자료·테스트를 포함한 전체 프로젝트 build 검증으로 확대하지 않는다. 대상의 테스트·명령·노드는 실행하지 않았다.
+archived v1 `adopted-policy/manifest.json`에 명령·바이너리 buildinfo/SHA·source inventory·DB manifest·저장된 정책/연결 행·실제 MCP 요청/응답·초기 실패를 결속했다. [실행기](../../scripts/archive/eval-adopted-policy.py)(v1 보관본; 재실행은 `652ac854` worktree 기준)는 source commit0bf2f4d1bfeb6605006d556957ef8c045d8f8ed8의 non-test Go882개와 원래 go.mod/go.sum을 소유한 임시 경로에 복구한다. Go packages discovery가 실제 선택한 파일은843개다. build tag/플랫폼으로 제외된 파일과 non-Go 자료·테스트를 포함한 전체 프로젝트 build 검증으로 확대하지 않는다. 대상의 테스트·명령·노드는 실행하지 않았다.
 
 | 검증 | 관측 |
 |---|---|

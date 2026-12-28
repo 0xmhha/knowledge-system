@@ -33,23 +33,18 @@ make lint
 make test-race
 make manager-test
 python3 scripts/check-refactoring-progress.py
-python3 scripts/check-operational-acceptance.py
-python3 scripts/factory_native_overlap.py
-python3 -m unittest discover -s scripts -p 'test_factory_native_overlap.py'
-python3 scripts/wiv1_generation_boundary.py
-python3 -m unittest discover -s scripts -p 'test_wiv1_generation_boundary.py'
-python3 scripts/wiv1_transport_generation.py
-python3 -m unittest discover -s scripts -p 'test_wiv1_transport_generation.py'
-python3 scripts/wiv1_notify_transport_generation.py
-python3 -m unittest discover -s scripts -p 'test_wiv1_notify_transport_generation.py'
-python3 scripts/wiv1_progress_generation.py
-python3 -m unittest discover -s scripts -p 'test_wiv1_progress_generation.py'
-python3 scripts/wiv1_contract_evidence.py
-python3 -m unittest discover -s scripts -p 'test_wiv1_contract_evidence.py'
 python3 scripts/d04_role_assignment.py
 python3 -m unittest discover -s scripts -p 'test_d04_role_assignment.py'
-python3 scripts/wiv1_reviewer_packet.py
-python3 -m unittest discover -s scripts -p 'test_wiv1_reviewer_packet.py'
+```
+
+과거 13묶음 수용 검사기(`scripts/archive/check-operational-acceptance.py`)와 `factory_native_overlap`·`wiv1_*` 증거 시험은 `scripts/archive/`로 보관되었으며, v1 제거 직전 커밋 `652ac854`의 임시 worktree에서 실행한다([스크립트 안내](../../scripts/README.md)):
+
+```sh
+git worktree add --detach /tmp/ks-652ac854 652ac854
+(cd /tmp/ks-652ac854 && PYTHONDONTWRITEBYTECODE=1 python3 scripts/check-operational-acceptance.py)
+(cd /tmp/ks-652ac854 && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_factory_native_overlap.py')
+(cd /tmp/ks-652ac854 && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_wiv1_reviewer_packet.py')
+git worktree remove --force /tmp/ks-652ac854
 ```
 
 ### scripts 시험 전체

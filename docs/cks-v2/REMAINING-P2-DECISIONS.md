@@ -12,7 +12,7 @@
 |---|---|---|---|---|---|---|
 | **대규모 아키텍처 (4건)** | **RR-C1** (`F2`) | 제품(`internal/`)·SDK(`pkg/`) 빌드·검색 엔진 이원화 | 중 (이중 유지보수) | 2~4주 | **전용 Wave 6으로 분리 검토** | 외부 프로젝트가 `pkg/cks` 검색 품질을 제품급으로 요구할 때 |
 | | **RR-C2** (`F3`) | 제품 엔진의 SPI 우회 및 `*sqlite.Store` 직접 결합 (`43`곳 `.DB()`) | 중 (백엔드 교체 불가) | +1주 (`RR-C1` 동반) | **`RR-C1`과 묶어 추진** | CLI/MCP에서 PostgreSQL·Memory 백엔드 운영이 필요할 때 |
-| | **RR-C11** (`F12`) | `scripts/` 평면 디렉터리 `563`개 `.py` (`75,527 LOC`) 밀집 | 낮음 (탐색/유지보수) | 1~5일 | **경량 격리(옵션 B) 또는 보류** | 스크립트 추가/CI 정리 시점 (`Makefile`/CI 활성 19개만 먼저 분리) |
+| | **RR-C11** (`F12`) | `scripts/` 평면 디렉터리 정리 완료 (`516`개 `scripts/archive/` 격리, 최상위 `.py` `563 → 70` 88% 감소, [scripts/README.md](../../scripts/README.md) 신설) | 해소 (Wave 6A PR 2 완료) | 완료 | **완료 (후속: 버전 고정 `ruff` 도입)** | Tier 1 스크립트 `ruff` 린트 추가 시 별도 후속 PR 진행 |
 | | **RR-C12** (`F13`) | `tools/viewer` `GraphCanvas.tsx` (`1,448 LOC`) + `Atlas.tsx` 직접 `fetch` 2곳 | 낮음 (UI 변경 비용) | 2~4일 | **UI 기능 확장 시 착수 (Quick Win은 `fetch` 2곳만 먼저)** | Viewer 대규모 기능 추가·리디자인 착수 시 |
 | **외부 환경 검증 (1건)** | **RR-D7** (W6 후속) | `--lsp=on` 실행 차단 키의 실 언어 서버 검증 미수행 | 낮음 (`--lsp=off` 기본) | 1~2일 | **보류 유지 (선택: 로컬 `clangd` 우선 실측 또는 Docker 매트릭스)** | 비신뢰/준신뢰 저장소에서 `--lsp=on` 운영 정책을 열 때 |
 | **기존 사용자 결정 보류 (3건)** | **RR-E1** (`MOD-5`) | 비-Go Tier-A 파서(`py/java/rs/cc`) Tree-sitter 전환 | 매우 낮음 (golden 8/8 `1.0`) | 미측정 (CGO 증가) | **보류 유지** | 실제 코드베이스에서 Pure-Go 렉서 `call_recall` 하락 반례 발생 시 |
@@ -117,8 +117,9 @@ flowchart LR
 | **옵션 C (현행 유지)** | `scripts/` 구조 동결 (`RR-E2` 역사 보존 정책과 동일선상) | 0일 | 변경 비용·회귀 리스크 0 | 디렉터리 혼잡 지속 |
 
 #### 권장 결정 및 검증 기준
-- **권장**: 저장소 탐색성 개선을 원할 경우 **옵션 B(1~2일)**로 안전하게 정리 가능하며, 우선순위가 낮다면 **옵션 C**를 유지합니다.
-- **착수 시 검증 기준**: `make lint`, `make manager-test` (272/272), `make sbom`, `make refactoring-check`, CI 7/7 PASS.
+- **완료 (Wave 6A PR 2)**: 옵션 B 경량 격리를 적용해 `516`개 과거/보관 스크립트를 `scripts/archive/`로 이동하고 `78`개(Tier 1 `33` + Tier 2 `45`, 최상위 `.py` `563 → 70`, 88% 감소)만 유지했습니다. 계층 규칙·13묶음 재개 조건·Tier 1 규약은 [scripts/README.md](../../scripts/README.md)에 문서화했습니다.
+- **후속 항목**: 버전을 고정한 `ruff` 린트를 Tier 1 스크립트(`29`개 `.py`)에 도입하고 기존 `subprocess` `timeout=` 미지정 14건을 보완하는 작업은 별도 경량 PR로 분리합니다.
+- **검증 결과**: `make docs-check`, `make refactoring-check`, `make manager-test` (272/272), `make sbom`, `make lint`, `make sdk-test`, `make test-race`, `d04_role_assignment.py` (15/15) 통과.
 
 ---
 

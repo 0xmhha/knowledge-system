@@ -61,7 +61,7 @@
 
 ## 검증과 재현
 
-[generator](../../scripts/prepare-policy-security-inputs.py)는 Git commit의882개 blob을 batch로 읽으며 현재 checkout 내용에 의존하지 않는다. Go AST helper는 표준 라이브러리만 사용하고 대상 소스의 package/build/test를 실행하지 않는다. YAML 준비 parsing은 PyYAML6.0을 사용했다. frozen JSON/bytes 검사에는 PyYAML이 필요 없다. helper·generator bytes/SHA와 source file/blob/span, public/private artifact hash를 기록했다.
+[generator](../../scripts/archive/prepare-policy-security-inputs.py)(v1 보관본; 재실행은 `652ac854` worktree 기준)는 Git commit의882개 blob을 batch로 읽으며 현재 checkout 내용에 의존하지 않는다. Go AST helper는 표준 라이브러리만 사용하고 대상 소스의 package/build/test를 실행하지 않는다. YAML 준비 parsing은 PyYAML6.0을 사용했다. frozen JSON/bytes 검사에는 PyYAML이 필요 없다. helper·generator bytes/SHA와 source file/blob/span, public/private artifact hash를 기록했다.
 
 새 source helper 시험8개는 alias·shadow·closure의 미확정성, 변환 tuple, generated 제외, 동명이인과 dirty checkout의 pinned commit 읽기를 확인한다. packet 시험8개는 재해시한 가짜 승인, public 정답 노출, FINAL/채점 조기 배정, source 힌트의 graph/flow/gold 승격과 변조를 거부한다. 초기 필터 전 조사와 생성기의 구문 오류도 보존하며 최종 통과로 세지 않는다.
 

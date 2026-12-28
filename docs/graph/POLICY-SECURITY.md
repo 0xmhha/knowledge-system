@@ -54,7 +54,7 @@ and signed annotation trust remain unsupported. Unit HTTP transport tests cover
 rejection before tool invocation; the owned public evaluator separately covers
 real stdio index/query/EOF execution.
 
-`scripts/eval-policy-security.py` compiles and race-tests an owned Go corpus,
+`scripts/archive/eval-policy-security.py` (archived v1 evaluator; replay on `652ac854` worktree) compiles and race-tests an owned Go corpus,
 indexes policy and security overlays, checks typed fields and unknown provenance,
 manual/automatic separation, positive/untagged/missing/canonical results, caps,
 stale pins and invalid input. It then deletes live Go and overlay files and
