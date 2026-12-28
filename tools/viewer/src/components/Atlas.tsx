@@ -12,20 +12,19 @@
 //  이 경로들을 Python 백엔드로 프록시한다. 라우팅/프록시는 별도 처리.)
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  API,
+  type VectorAtlasAxisDTO,
+  type VectorAtlasMetaTuple,
+  type VectorSearchHitDTO,
+  type VectorSearchResultDTO,
+} from '@/lib/api';
 import styles from './Atlas.module.css';
 
 // ---- 데이터 형상 (serve.py + index.html 사용처와 일치) ----
 // meta 튜플: [chunk_id, sym, file, category, lang, kind, line, isTest, cluster]
-type Meta = [string, string, string, string, string, string, number, number, number];
-
-interface PointsData {
-  n: number;
-  xyz: number[];
-  meta: Meta[];
-  cluster_labels?: string[];
-}
-
-interface Axis { pos: string; neg: string; }
+type Meta = VectorAtlasMetaTuple;
+type Axis = VectorAtlasAxisDTO;
 
 interface Config {
   dim?: number;
@@ -36,23 +35,10 @@ interface Config {
   axes?: Axis[] | null;
 }
 
-interface Hit {
-  chunk_id: string;
-  symbol?: string;
-  score: { normalized: number };
-  citation: { file: string; start_line: number; end_line: number };
-  snippet?: string;
-  category?: string;
-}
+type Hit = VectorSearchHitDTO;
+type QueryResult = VectorSearchResultDTO;
 
-interface QueryResult {
-  hits?: Hit[];
-  query_xyz?: [number, number, number] | null;
-  sim?: (number | null)[][] | null;
-  metadata?: { tokens_used?: number };
-  error?: string;
-  stderr?: string;
-}
+const atlasApi = new API();
 
 type ViewMode = 'space' | 'score' | 'matrix';
 
@@ -199,8 +185,7 @@ export default function Atlas() {
     const my = ++st.seq;
     setStatusNode(<>검색중… &quot;<b>{q}</b>&quot; → ckv(bge-m3)</>);
     try {
-      const res = await fetch(`/api/v2/vector/search?q=${encodeURIComponent(q)}&k=${st.k}&lang=${st.lang}`);
-      const d: QueryResult = await res.json();
+      const d: QueryResult = await atlasApi.vectorSearch(q, st.k, st.lang);
       if (my !== st.seq) return;
       if (d.error) {
         setStatusNode(
@@ -730,8 +715,7 @@ export default function Atlas() {
     // ---- Boot ----
     (async () => {
       try {
-        const res = await fetch('/api/v2/vector/atlas-projection');
-        const payload = (await res.json()) as PointsData & Partial<Config>;
+        const payload = await atlasApi.vectorAtlasProjection();
         st.N = payload.n || 0;
         st.XYZ = new Float32Array(payload.xyz || []);
         st.META = payload.meta || [];

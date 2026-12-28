@@ -13,8 +13,8 @@
 | **대규모 아키텍처 (4건)** | **RR-C1** (`F2`) | 제품(`internal/`)·SDK(`pkg/`) 빌드·검색 엔진 이원화 | 중 (이중 유지보수) | 2~4주 | **전용 Wave 6으로 분리 검토** | 외부 프로젝트가 `pkg/cks` 검색 품질을 제품급으로 요구할 때 |
 | | **RR-C2** (`F3`) | 제품 엔진의 SPI 우회 및 `*sqlite.Store` 직접 결합 (`43`곳 `.DB()`) | 중 (백엔드 교체 불가) | +1주 (`RR-C1` 동반) | **`RR-C1`과 묶어 추진** | CLI/MCP에서 PostgreSQL·Memory 백엔드 운영이 필요할 때 |
 | | **RR-C11** (`F12`) | `scripts/` 평면 디렉터리 정리 완료 (`516`개 `scripts/archive/` 격리, 최상위 `.py` `563 → 70` 88% 감소, [scripts/README.md](../../scripts/README.md) 신설) | 해소 (Wave 6A PR 2 완료) | 완료 | **완료 (후속: 버전 고정 `ruff` 도입)** | Tier 1 스크립트 `ruff` 린트 추가 시 별도 후속 PR 진행 |
-| | **RR-C12** (`F13`) | `tools/viewer` `GraphCanvas.tsx` (`1,448 LOC`) + `Atlas.tsx` 직접 `fetch` 2곳 | 낮음 (UI 변경 비용) | 2~4일 | **UI 기능 확장 시 착수 (Quick Win은 `fetch` 2곳만 먼저)** | Viewer 대규모 기능 추가·리디자인 착수 시 |
-| **외부 환경 검증 (1건)** | **RR-D7** (W6 후속) | `--lsp=on` 실행 차단 키의 실 언어 서버 검증 미수행 | 낮음 (`--lsp=off` 기본) | 1~2일 | **보류 유지 (선택: 로컬 `clangd` 우선 실측 또는 Docker 매트릭스)** | 비신뢰/준신뢰 저장소에서 `--lsp=on` 운영 정책을 열 때 |
+| | **RR-C12** (`F13`) | `tools/viewer` `GraphCanvas.tsx` 분할 완료 (`1,448 → 187 LOC`, `components/graph/` 6모듈) + `Atlas.tsx` 직접 `fetch` 2곳 `api.ts` 이관 + 번들 재빌드 | 해소 (Wave 6B 완료) | 완료 | **완료 (Playwright E2E 7/7 + 7/7 PASS)** | — |
+| **외부 환경 검증 (1건)** | **RR-D7** (W6 후속) | 실 `clangd 21.0.0` 양성/음성 대조군 로컬 실증 + 4대 서버 opt-in CI 매트릭스(`.github/workflows/lsp-security-matrix.yml`) 구축 및 버전 매트릭스 문서화 | 해소 (Wave 6B 완료) | 완료 | **완료 (`--lsp=off` 기본 유지 + 수동 CI 매트릭스)** | 언어 서버 버전 업그레이드 시 `lsp-security-matrix` 수동 재실행 |
 | **기존 사용자 결정 보류 (3건)** | **RR-E1** (`MOD-5`) | 비-Go Tier-A 파서(`py/java/rs/cc`) Tree-sitter 전환 | 매우 낮음 (golden 8/8 `1.0`) | 미측정 (CGO 증가) | **보류 유지** | 실제 코드베이스에서 Pure-Go 렉서 `call_recall` 하락 반례 발생 시 |
 | | **RR-E2** (`MINOR-1`) | `plugins/knowledge-manager` 호환 경로 + `operational-preparation` 부분 퇴역 완료 (`11,065`파일 / `387.3 MiB` 제거, `2,743`파일 / `33.8 MiB` 유지) | 해소 (Wave 6A PR 1 완료) | 완료 | **완료 (`2a975e44` 복구·`652ac854` 과거 시험 분리)** | 필요 시 [OPERATIONAL-PREPARATION-RETIRED.json](../spec-driven/OPERATIONAL-PREPARATION-RETIRED.json)로 복구 |
 | | **RR-E3** (`N-16`) | `make refactoring-check` 17/18 중 `N-16` (공개키 서명·외부 배포 신뢰 경로) | 없음 (로컬 개인 운영) | 정책·키 발급 중심 | **보류 유지** | 로컬 개인 운영 → **외부 공개 바이너리 서명 배포**로 전환 시 |
@@ -139,8 +139,7 @@ flowchart LR
 | **옵션 C (현행 유지)** | Viewer 기능 추가 시점에 맞춰 리팩토링 | 0일 | 안정적 번들 유지 | 다음 Viewer 변경 시 리뷰 부담 잔존 |
 
 #### 권장 결정 및 검증 기준
-- **권장**: 당장 Viewer 기능 변경 계획이 없다면 **옵션 C** 유지 (단, `api.ts` 단일화가 필요하면 **옵션 B** 반나절 Quick Win 가능).
-- **착수 시 검증 기준**: 정적 번들 재생성 + `bin/cks viewer` 및 `bin/cks-viewer` 실 Chromium Playwright E2E **7/7 + 7/7 PASS** + TypeScript 타입체크 0 에러.
+- **완료 (Wave 6B)**: `GraphCanvas.tsx` (`1,448 → 187 LOC`, **87% 축소**)를 `tools/viewer/src/components/graph/` 6개 모듈(`graphShapes.ts`, `graphTooltip.ts`, `useGraphData.ts`, `useGraphCamera.ts`, `useGraphSimulation.ts`, `useGraphRenderers.ts`)로 분리하고, `Atlas.tsx` 직접 `fetch()` 2곳을 `tools/viewer/src/lib/api.ts`(`vectorSearch`, `vectorAtlasProjection`)로 일원화했습니다. 정적 번들(`pkg/viewerapi/web_assets/app`)을 재빌드해 `npm run lint`/`typecheck`/`build` 및 `bin/cks viewer`·`bin/cks-viewer` 실 Chromium Playwright E2E **7/7 + 7/7 PASS**로 검증했습니다.
 
 ---
 
@@ -168,8 +167,7 @@ flowchart LR
 | **옵션 C (보류 유지 + 문서 정책 고정)** | `--lsp=on`을 신뢰 저장소 전용 opt-in 기능으로 정책 고정하고 실 서버 매트릭스는 보류 | 0일 | 외부 툴체인 유지보수 비용 0 | 비신뢰 저장소 `--lsp=on` 시나리오는 미보증 |
 
 #### 권장 결정 및 검증 기준
-- **권장**: 비신뢰 저장소에 `--lsp=on`을 허용할 계획이 없다면 **옵션 C(보류 유지)**로 충분하며, 멀티언어 LSP 보안 보증을 공식화할 때 **옵션 A**(수동/주간 opt-in Docker 워크플로)를 권장합니다.
-- **착수 시 검증 기준**: 각 서버별 악성 픽스처에서 설정 제거 시 마커 파일 생성(양성 대조군) 및 설정 적용 시 마커 파일 0건(음성 검증).
+- **완료 (Wave 6B)**: [pkg/frontend/lspbridge/hardened_live_test.go](../../pkg/frontend/lspbridge/hardened_live_test.go)에 실 `clangd` 양성/음성 대조군 테스트(`.clangd` 프로젝트 설정 차단 + `compile_commands.json`/`--query-driver` 가짜 컴파일러 실행 차단)와 `CKS_LIVE_LSP_MATRIX=1` 4대 서버 매트릭스 테스트(`clangd`, `rust-analyzer`, `typescript-language-server`, `jdtls`)를 추가하고, opt-in [.github/workflows/lsp-security-matrix.yml](../../.github/workflows/lsp-security-matrix.yml) (`workflow_dispatch`) 및 [docs/graph/ARCHITECTURE.md](../graph/ARCHITECTURE.md) 버전 매트릭스를 구축했습니다. 로컬 Apple `clangd 21.0.0` 양성/음성 대조군 2/2 PASS 확인 완료.
 
 ---
 

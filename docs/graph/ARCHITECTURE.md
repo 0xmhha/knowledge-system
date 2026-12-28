@@ -26,6 +26,17 @@ SQLite is the default store. The PostgreSQL integration is opt-in; supported sel
 
 Turn it on only for repositories you trust: the settings above narrow what a server runs, but a server is still a large program reading untrusted input.
 
+#### Verified real-server hardening matrix (`RR-D7`)
+
+Positive/negative live control tests live in `pkg/frontend/lspbridge/hardened_live_test.go` and can be executed across all four language servers via the opt-in `.github/workflows/lsp-security-matrix.yml` (`workflow_dispatch`, `CKS_LIVE_LSP_MATRIX=1`):
+
+| Server | Verified Controls | Tested Version / Runner |
+|---|---|---|
+| `clangd` | Positive control loads repo `.clangd` and runs `--query-driver` fake compiler; hardened launch (`--enable-config=false`, stripped `--query-driver`) blocks both | Apple `clangd 21.0.0` (macOS arm64, runs automatically when `clangd` is on `PATH`) + Ubuntu `clangd` via `lsp-security-matrix` |
+| `rust-analyzer` | Blocks `build.rs` execution even when repository ships `rust-analyzer.toml` attempting to re-enable `cargo.buildScripts`/`procMacro` | Opt-in `lsp-security-matrix` (`rustup` `rust-analyzer`) |
+| `typescript-language-server` | Pins bundled `tsserver.js` outside repository; blocks execution of malicious `<repo>/node_modules/typescript/lib/tsserver.js` | Opt-in `lsp-security-matrix` (`typescript-language-server 4.3.3` + `typescript 5.8.3`) |
+| `jdtls` | Disables Gradle/Maven import, wrapper, and annotation processing against repo `build.gradle`, `.project`, `.factorypath` | Opt-in `lsp-security-matrix` (Eclipse JDTLS `1.44.0`, OpenJDK 21) |
+
 The toolchain probes that run on every build, with or without `--lsp` (`go`, `cargo` and `rustc`, `tsc`, `javac`, `python3`, `clangd`/`clang`/`gcc`), and `cks filelist` resolve their tools the same way: only absolute `PATH` entries outside the repository are searched, a binary inside it is never run, and the child gets that reduced `PATH`. Cargo and rustc also run with `RUSTC=rustc`, empty rustc wrappers, `RUSTUP_AUTO_INSTALL=0` and `RUSTUP_TOOLCHAIN` set to the operator's toolchain (the caller's `RUSTUP_TOOLCHAIN`, else rustup's `default_toolchain`), so `.cargo/config.toml` cannot name a program, and `rust-toolchain.toml` cannot either while one of those is set. When neither `RUSTUP_TOOLCHAIN` nor rustup's `default_toolchain` is set and the repository contains a `rust-toolchain.toml`/`rust-toolchain` override file or the resolved tool is a rustup proxy, `cargo`/`rustc` probes and `rust-analyzer` fail closed (`execguard.ErrRustToolchainNotPinned`) instead of letting `rust-toolchain.toml` select a toolchain (scope extraction falls back to static `Cargo.toml`/filesystem discovery without running `cargo`). `cks filelist` runs `go list` with `-buildvcs=false`, git overrides and a private `HOME`, so go never runs git in the repository, where its fsmonitor or filter commands would run.
 
 ## Public surfaces
