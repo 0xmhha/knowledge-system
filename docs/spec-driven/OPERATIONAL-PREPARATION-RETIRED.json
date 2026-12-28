@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "retired_at": "2026-12-28",
+  "directory": "docs/spec-driven/operational-preparation",
+  "recovery_revision": "2a975e44cb11defcdde8055a8b2cc6408a056e73",
+  "recovery_tree_sha1": "68eea8ec2d3f1ee24c1f937aaaa183fdefcaa6f2",
+  "historical_tests_revision": "652ac854cbbcdd423e54f718bd6928212b1cca96",
+  "original_file_count": 13808,
+  "retained_file_count": 2743,
+  "retired_file_count": 11065,
+  "retired_bytes": 406130511,
+  "retained_bytes": 35460983,
+  "retention_rules": [
+    "All tracked files outside docs/spec-driven/operational-preparation/source-review-supplement/ (672 files).",
+    "Files inside source-review-supplement/ linked by current prose, catalogued in docs/DOCUMENTATION-CATALOG.json, listed in restored_artifacts of HANDOFF-HISTORY.json, or cited by REFACTORING-PROGRESS.json.",
+    "Complete packets referenced by MACHINE-HANDOFF.md and CURRENT-HANDOFF.md.",
+    "Files referenced by path in docs/spec-driven/*.json ledgers."
+  ],
+  "restore_commands": {
+    "recover_retired_files_worktree": "git worktree add /tmp/ks-2a975e44 2a975e44",
+    "recover_retired_files_archive": "git archive 2a975e44 docs/spec-driven/operational-preparation | tar -x -C /tmp/ks-op-prep",
+    "run_historical_evidence_tests": "git worktree add /tmp/ks-652ac854 652ac854 && cd /tmp/ks-652ac854 && python3 -m unittest discover -s scripts -p 'test_consumer_opt_in.py'"
+  },
+  "notes": [
+    "REFACTORING-RETIRED-DOCUMENTS.json is unchanged because the single operational-preparation file cited by REFACTORING-PROGRESS.json is retained in the working tree.",
+    "DOCUMENTATION-CLEANUP.json is unchanged because no catalogued prose document was removed."
+  ]
+}

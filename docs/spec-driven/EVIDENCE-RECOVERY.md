@@ -16,4 +16,6 @@ Inspect a recorded artifact with `git show REVISION:PATH`. Replace both argument
 
 Original inputs, source captures, protocols and raw results under the retained evaluation directories remain byte-identical. Links inside a frozen artifact belong to its capture revision; use that revision when resolving them. Current reference links are checked against the current working tree instead.
 
+For the 11,065 non-referenced historical packet files retired from `docs/spec-driven/operational-preparation/source-review-supplement/` (387.3 MiB removed; 2,743 active/referenced files retained), see [OPERATIONAL-PREPARATION-RETIRED.json](./OPERATIONAL-PREPARATION-RETIRED.json). Recover exact bytes from commit `2a975e44` (tree SHA `68eea8ec2d3f1ee24c1f937aaaa183fdefcaa6f2`) via `git worktree add /tmp/ks-2a975e44 2a975e44`, and run historical 13-bundle evidence test suites from commit `652ac854` (`git worktree add /tmp/ks-652ac854 652ac854`).
+
 No recovery command runs a model, modifies a dataset, approves a concept or activates a feature. If a required evidence object is unavailable, completion verification must fail rather than substituting a current report.
