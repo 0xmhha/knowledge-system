@@ -16,7 +16,7 @@
 | | **RR-C12** (`F13`) | `tools/viewer` `GraphCanvas.tsx` (`1,448 LOC`) + `Atlas.tsx` 직접 `fetch` 2곳 | 낮음 (UI 변경 비용) | 2~4일 | **UI 기능 확장 시 착수 (Quick Win은 `fetch` 2곳만 먼저)** | Viewer 대규모 기능 추가·리디자인 착수 시 |
 | **외부 환경 검증 (1건)** | **RR-D7** (W6 후속) | `--lsp=on` 실행 차단 키의 실 언어 서버 검증 미수행 | 낮음 (`--lsp=off` 기본) | 1~2일 | **보류 유지 (선택: 로컬 `clangd` 우선 실측 또는 Docker 매트릭스)** | 비신뢰/준신뢰 저장소에서 `--lsp=on` 운영 정책을 열 때 |
 | **기존 사용자 결정 보류 (3건)** | **RR-E1** (`MOD-5`) | 비-Go Tier-A 파서(`py/java/rs/cc`) Tree-sitter 전환 | 매우 낮음 (golden 8/8 `1.0`) | 미측정 (CGO 증가) | **보류 유지** | 실제 코드베이스에서 Pure-Go 렉서 `call_recall` 하락 반례 발생 시 |
-| | **RR-E2** (`MINOR-1`) | `plugins/knowledge-manager` 호환 경로 + `operational-preparation` (`13,808`파일 / `460 MB`) | 낮음 (저장소 크기·경고 1건) | 1~2일 | **보류 유지 (선택: 아카이브 분리 검토)** | 클론 크기 축소 또는 `v1` 역사 감사 기록 외부 이관 합의 시 |
+| | **RR-E2** (`MINOR-1`) | `plugins/knowledge-manager` 호환 경로 + `operational-preparation` 부분 퇴역 완료 (`11,065`파일 / `387.3 MiB` 제거, `2,743`파일 / `33.8 MiB` 유지) | 해소 (Wave 6A PR 1 완료) | 완료 | **완료 (`2a975e44` 복구·`652ac854` 과거 시험 분리)** | 필요 시 [OPERATIONAL-PREPARATION-RETIRED.json](../spec-driven/OPERATIONAL-PREPARATION-RETIRED.json)로 복구 |
 | | **RR-E3** (`N-16`) | `make refactoring-check` 17/18 중 `N-16` (공개키 서명·외부 배포 신뢰 경로) | 없음 (로컬 개인 운영) | 정책·키 발급 중심 | **보류 유지** | 로컬 개인 운영 → **외부 공개 바이너리 서명 배포**로 전환 시 |
 
 ---
