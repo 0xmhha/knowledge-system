@@ -11,7 +11,7 @@
 | 분류 | ID (원래 ID) | 요약 | 현재 위험도 | 예상 공수 | 권장 결정 | 핵심 재개/착수 트리거 |
 |---|---|---|---|---|---|---|
 | **대규모 아키텍처 (4건)** | **RR-C1** (`F2`) | 제품(`internal/`)·SDK(`pkg/`) 빌드·검색 엔진 이원화 | 중 (이중 유지보수) | 2~4주 | **전용 Wave 6으로 분리 검토** | 외부 프로젝트가 `pkg/cks` 검색 품질을 제품급으로 요구할 때 |
-| | **RR-C2** (`F3`) | 제품 엔진의 SPI 우회 및 `*sqlite.Store` 직접 결합 (`43`곳 `.DB()`) | 중 (백엔드 교체 불가) | +1주 (`RR-C1` 동반) | **`RR-C1`과 묶어 추진** | CLI/MCP에서 PostgreSQL·Memory 백엔드 운영이 필요할 때 |
+| | **RR-C2** (`F3`) | 제품 엔진의 SPI 우회 해소 (Wave 6C 1단계 완료: `pkg/spi` 빌드/유지보수 포트 4종 신설 및 `sqlite`/`memory`/`postgres` 구현, `internal/` 비테스트 `.DB()` `19 → 2`건 감축; Wave 6D에서 잔여 읽기/캐시 2건 및 통합 엔진 연결 예정) | 낮음 (1단계 완료, 2단계 진행 예정) | Wave 6D 마무리 | **Wave 6C 1단계 완료 → Wave 6D 2단계 진행** | Wave 6D에서 읽기 경로 통합 완료 |
 | | **RR-C11** (`F12`) | `scripts/` 평면 디렉터리 정리 완료 (`516`개 `scripts/archive/` 격리, 최상위 `.py` `563 → 70` 88% 감소, [scripts/README.md](../../scripts/README.md) 신설) | 해소 (Wave 6A PR 2 완료) | 완료 | **완료 (후속: 버전 고정 `ruff` 도입)** | Tier 1 스크립트 `ruff` 린트 추가 시 별도 후속 PR 진행 |
 | | **RR-C12** (`F13`) | `tools/viewer` `GraphCanvas.tsx` 분할 완료 (`1,448 → 187 LOC`, `components/graph/` 6모듈) + `Atlas.tsx` 직접 `fetch` 2곳 `api.ts` 이관 + 번들 재빌드 | 해소 (Wave 6B 완료) | 완료 | **완료 (Playwright E2E 7/7 + 7/7 PASS)** | — |
 | **외부 환경 검증 (1건)** | **RR-D7** (W6 후속) | 실 `clangd 21.0.0` 양성/음성 대조군 로컬 실증 + 4대 서버 opt-in CI 매트릭스(`.github/workflows/lsp-security-matrix.yml`) 구축 및 버전 매트릭스 문서화 | 해소 (Wave 6B 완료) | 완료 | **완료 (`--lsp=off` 기본 유지 + 수동 CI 매트릭스)** | 언어 서버 버전 업그레이드 시 `lsp-security-matrix` 수동 재실행 |

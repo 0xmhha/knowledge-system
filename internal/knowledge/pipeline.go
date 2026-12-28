@@ -515,14 +515,29 @@ func loadCallNeighborsBySymPK(store *sqlite.Store, viewGen int64, symbols []mode
 	}
 	callers := make(map[int64][]string)
 	callees := make(map[int64][]string)
-	rows, err := store.DB().Query(`SELECT src_pk, dst_pk
-		FROM edges
-		WHERE view_gen = ? AND kind_id IN (1, 2, 3)
-		ORDER BY provenance DESC, line ASC, src_pk ASC, dst_pk ASC`, viewGen)
+	edges, err := store.ListEdges(viewGen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("query call edges for view_gen %d: %w", viewGen, err)
 	}
-	defer func() { _ = rows.Close() }()
+	callEdges := make([]model.Edge, 0, len(edges))
+	for _, e := range edges {
+		if e.KindID == 1 || e.KindID == 2 || e.KindID == 3 {
+			callEdges = append(callEdges, e)
+		}
+	}
+	sort.Slice(callEdges, func(i, j int) bool {
+		a, b := callEdges[i], callEdges[j]
+		if a.Provenance != b.Provenance {
+			return a.Provenance > b.Provenance
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		if a.SrcPK != b.SrcPK {
+			return a.SrcPK < b.SrcPK
+		}
+		return a.DstPK < b.DstPK
+	})
 
 	appendBoundedUnique := func(m map[int64][]string, pk int64, lbl string) {
 		if lbl == "" {
@@ -540,20 +555,13 @@ func loadCallNeighborsBySymPK(store *sqlite.Store, viewGen int64, symbols []mode
 		m[pk] = append(existing, lbl)
 	}
 
-	for rows.Next() {
-		var srcPK, dstPK int64
-		if err := rows.Scan(&srcPK, &dstPK); err != nil {
-			return nil, nil, fmt.Errorf("scan call edge: %w", err)
+	for _, e := range callEdges {
+		if srcLbl := labelByPK[e.SrcPK]; srcLbl != "" {
+			appendBoundedUnique(callers, e.DstPK, srcLbl)
 		}
-		if srcLbl := labelByPK[srcPK]; srcLbl != "" {
-			appendBoundedUnique(callers, dstPK, srcLbl)
+		if dstLbl := labelByPK[e.DstPK]; dstLbl != "" {
+			appendBoundedUnique(callees, e.SrcPK, dstLbl)
 		}
-		if dstLbl := labelByPK[dstPK]; dstLbl != "" {
-			appendBoundedUnique(callees, srcPK, dstLbl)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("iterate call edges: %w", err)
 	}
 	return callers, callees, nil
 }
@@ -587,61 +595,14 @@ func loadSymbolCallNeighbors(store *sqlite.Store, viewGen, symPK int64) ([]strin
 }
 
 func loadAllSymbolsForGen(store *sqlite.Store, viewGen int64) ([]model.Symbol, error) {
-	rows, err := store.DB().Query(`SELECT
-		s.sym_pk, s.view_gen, s.symbol_id, s.language, s.kind, s.lang_kind, s.sub_kind,
-		s.name, s.simple_name, s.qualified_name, COALESCE(s.file_id, 0), COALESCE(fb.file_path, ''),
-		s.start_line, s.end_line, s.start_byte, s.end_byte, s.layer, s.config_mask,
-		s.visibility, s.signature, s.doc_summary, s.search_tokens, s.provenance,
-		s.in_degree, s.out_degree, s.authority, s.hub, s.is_reachable, COALESCE(s.attrs_json, '')
-		FROM symbols s
-		LEFT JOIN file_blobs fb ON fb.file_id = s.file_id
-		WHERE s.view_gen = ?
-		ORDER BY s.sym_pk ASC`, viewGen,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("query symbols for view_gen %d: %w", viewGen, err)
-	}
-	defer func() { _ = rows.Close() }()
-	return scanSymbolRows(rows)
+	return store.ListSymbols(viewGen)
 }
 
 func loadAllFileBlobsForGen(store *sqlite.Store, viewGen int64) ([]model.FileBlob, error) {
-	rows, err := store.DB().Query(`SELECT
-		file_id, view_gen, file_path, language, layer, sha256, byte_len, line_count, content_zstd, line_offsets
-		FROM file_blobs
-		WHERE view_gen = ?
-		ORDER BY file_path ASC`, viewGen,
-	)
+	blobs, err := store.ListFileBlobs(viewGen)
 	if err != nil {
-		return nil, fmt.Errorf("query file_blobs for view_gen %d: %w", viewGen, err)
+		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var out []model.FileBlob
-	for rows.Next() {
-		var fb model.FileBlob
-		var layer string
-		var compressed, offsetsBlob []byte
-		if err := rows.Scan(
-			&fb.FileID, &fb.ViewGen, &fb.FilePath, &fb.Language, &layer,
-			&fb.SHA256, &fb.ByteLen, &fb.LineCount, &compressed, &offsetsBlob,
-		); err != nil {
-			return nil, fmt.Errorf("scan file_blob: %w", err)
-		}
-		raw, err := sqlite.DecompressBlob(compressed)
-		if err != nil {
-			return nil, fmt.Errorf("decompress file_blob %q: %w", fb.FilePath, err)
-		}
-		fb.Layer = model.Layer(layer)
-		fb.Content = raw
-		fb.LineOffsets = sqlite.DecodeLineOffsets(offsetsBlob)
-		if len(fb.LineOffsets) == 0 && len(raw) > 0 {
-			fb.LineOffsets = sqlite.ComputeLineOffsets(raw)
-		}
-		out = append(out, fb)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate file_blobs: %w", err)
-	}
-	return out, nil
+	sort.Slice(blobs, func(i, j int) bool { return blobs[i].FilePath < blobs[j].FilePath })
+	return blobs, nil
 }

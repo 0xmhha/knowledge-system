@@ -19,6 +19,7 @@ func TestStore_ContractSuite_TS04(t *testing.T) {
 		}
 	}
 	storetest.RunContractSuite(t, newMem)
+	storetest.RunBuildPortContract(t, newMem)
 	t.Run("ConcurrentAuditChain", func(t *testing.T) {
 		storetest.RunConcurrentAuditChainContract(t, newMem)
 	})

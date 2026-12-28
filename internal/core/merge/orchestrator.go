@@ -4,14 +4,13 @@
 // FTS5, and dependency-tracked incremental shadow-generation rebuilds.
 //
 // This package depends ONLY on pkg/model, pkg/identity, pkg/spi, pkg/graph,
-// pkg/security/safefs, pkg/store/sqlite, pkg/trigram, and Go stdlib. It MUST NEVER
-// import any language-specific frontend or scope package.
+// pkg/security/safefs, pkg/trigram, and Go stdlib. It MUST NEVER import any
+// language-specific frontend, scope package, or concrete storage driver.
 package merge
 
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,7 +28,6 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/safefs"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
-	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
 
@@ -84,9 +82,9 @@ type BuildReport struct {
 }
 
 // Orchestrator drives cold and dependency-tracked incremental graph builds
-// over SQLite v2 using only the Hexagonal Core SPI.
+// over any spi.GraphStore using only the Hexagonal Core SPI.
 type Orchestrator struct {
-	store          *sqlite.Store
+	store          spi.GraphStore
 	registry       *spi.Registry
 	churnThreshold float64
 	commitSHA      string
@@ -96,7 +94,7 @@ type Orchestrator struct {
 }
 
 // NewOrchestrator constructs a Build Orchestrator bound to store and registry.
-func NewOrchestrator(store *sqlite.Store, registry *spi.Registry, opts ...Option) *Orchestrator {
+func NewOrchestrator(store spi.GraphStore, registry *spi.Registry, opts ...Option) *Orchestrator {
 	o := &Orchestrator{
 		store:          store,
 		registry:       registry,
@@ -152,8 +150,10 @@ func (o *Orchestrator) buildColdInternal(ctx context.Context, scope spi.BuildSco
 	}
 
 	tDrop := time.Now()
-	if err := o.store.DropBulkIndexes(); err != nil {
-		return report, fmt.Errorf("merge: drop bulk indexes: %w", err)
+	if bulk, ok := o.store.(spi.BulkIndexController); ok {
+		if err := bulk.DropBulkIndexes(); err != nil {
+			return report, fmt.Errorf("merge: drop bulk indexes: %w", err)
+		}
 	}
 	report.PhaseTimings["drop_indexes"] = time.Since(tDrop)
 
@@ -216,11 +216,13 @@ func (o *Orchestrator) buildColdInternal(ctx context.Context, scope spi.BuildSco
 	if err := o.store.RebuildSymbolFTS(newGen); err != nil {
 		return report, fmt.Errorf("merge: rebuild symbol_fts: %w", err)
 	}
-	if err := o.store.RebuildBulkIndexes(); err != nil {
-		return report, fmt.Errorf("merge: rebuild bulk indexes: %w", err)
-	}
-	if err := o.store.Analyze(); err != nil {
-		return report, fmt.Errorf("merge: analyze: %w", err)
+	if bulk, ok := o.store.(spi.BulkIndexController); ok {
+		if err := bulk.RebuildBulkIndexes(); err != nil {
+			return report, fmt.Errorf("merge: rebuild bulk indexes: %w", err)
+		}
+		if err := bulk.Analyze(); err != nil {
+			return report, fmt.Errorf("merge: analyze: %w", err)
+		}
 	}
 	report.PhaseTimings["rebuild_indexes"] = time.Since(tIdx)
 
@@ -544,7 +546,7 @@ type cleanGraphSlice struct {
 type assembledGraph struct {
 	blobs      []model.FileBlob
 	deps       []model.FileDep
-	trigrams   []sqlite.FileTrigram
+	trigrams   []spi.FileTrigram
 	symbols    []model.Symbol
 	edges      []model.Edge
 	stmtFacts  []model.StmtFact
@@ -573,15 +575,16 @@ func (o *Orchestrator) upsertBuildConfig(scope spi.BuildScope) error {
 }
 
 func (o *Orchestrator) buildConfigChanged(scope spi.BuildScope) (bool, error) {
-	var cfgID, bs, triple, tcHash string
-	err := o.store.DB().QueryRow(
-		`SELECT config_id, build_system, target_triple, toolchain_hash FROM build_configs WHERE config_bit = 0`,
-	).Scan(&cfgID, &bs, &triple, &tcHash)
-	if err == sql.ErrNoRows {
+	bp, ok := o.store.(spi.GraphBuildPort)
+	if !ok {
 		return false, nil
 	}
+	cfg, found, err := bp.GetBuildConfig(0)
 	if err != nil {
 		return false, fmt.Errorf("merge: query build_configs: %w", err)
+	}
+	if !found {
+		return false, nil
 	}
 	wantID := scope.ConfigID
 	if wantID == "" {
@@ -591,34 +594,26 @@ func (o *Orchestrator) buildConfigChanged(scope spi.BuildScope) (bool, error) {
 	if wantBS == "" {
 		wantBS = "unknown"
 	}
-	if cfgID != wantID || bs != wantBS || triple != scope.TargetTriple || tcHash != scope.ToolchainHash {
+	if cfg.ConfigID != wantID || cfg.BuildSystem != wantBS || cfg.TargetTriple != scope.TargetTriple || cfg.ToolchainHash != scope.ToolchainHash {
 		return true, nil
 	}
 	return false, nil
 }
 
 func (o *Orchestrator) loadPrevFileBlobMeta(viewGen int64) (map[string]prevFileMeta, error) {
-	rows, err := o.store.DB().Query(
-		`SELECT file_id, file_path, language, layer, sha256 FROM file_blobs WHERE view_gen = ?`,
-		viewGen,
-	)
+	blobs, err := o.store.ListFileBlobs(viewGen)
 	if err != nil {
 		return nil, fmt.Errorf("merge: query prev file_blobs: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	out := make(map[string]prevFileMeta)
-	for rows.Next() {
-		var m prevFileMeta
-		var layer string
-		if err := rows.Scan(&m.FileID, &m.FilePath, &m.Language, &layer, &m.SHA256); err != nil {
-			return nil, fmt.Errorf("merge: scan prev file_blob meta: %w", err)
+	out := make(map[string]prevFileMeta, len(blobs))
+	for _, fb := range blobs {
+		out[fb.FilePath] = prevFileMeta{
+			FileID:   fb.FileID,
+			FilePath: fb.FilePath,
+			Language: fb.Language,
+			Layer:    fb.Layer,
+			SHA256:   fb.SHA256,
 		}
-		m.Layer = model.Layer(layer)
-		out[m.FilePath] = m
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("merge: iterate prev file_blob meta: %w", err)
 	}
 	return out, nil
 }
@@ -725,294 +720,176 @@ func (o *Orchestrator) computeDirtyClosure(
 }
 
 func (o *Orchestrator) loadCleanPrevSlice(prevGen, newGen int64, cleanPrevFileIDs map[int64]string) (*cleanGraphSlice, []model.FileBlob, error) {
-	db := o.store.DB()
 	slice := &cleanGraphSlice{
 		dirtyFiles:  make(map[string]bool),
 		outsideByID: make(map[string]model.Symbol),
 	}
 
 	// 1. Load clean file_blobs and re-key to newGen.
-	blobRows, err := db.Query(
-		`SELECT file_id, file_path, language, layer, sha256, byte_len, line_count, content_zstd, line_offsets
-		 FROM file_blobs WHERE view_gen = ?`,
-		prevGen,
-	)
+	prevBlobs, err := o.store.ListFileBlobs(prevGen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("merge: load clean file_blobs: %w", err)
 	}
 	var cleanBlobs []model.FileBlob
-	for blobRows.Next() {
-		var prevFID int64
-		var path, lang, layerStr, sha string
-		var byteLen, lineCount int
-		var compressed, offsetsBlob []byte
-		if err := blobRows.Scan(&prevFID, &path, &lang, &layerStr, &sha, &byteLen, &lineCount, &compressed, &offsetsBlob); err != nil {
-			_ = blobRows.Close()
-			return nil, nil, fmt.Errorf("merge: scan clean file_blob: %w", err)
-		}
-		if _, isClean := cleanPrevFileIDs[prevFID]; !isClean {
+	for _, fb := range prevBlobs {
+		if _, isClean := cleanPrevFileIDs[fb.FileID]; !isClean {
 			continue
 		}
-		raw, err := sqlite.DecompressBlob(compressed)
-		if err != nil {
-			_ = blobRows.Close()
-			return nil, nil, fmt.Errorf("merge: decompress clean file_blob %s: %w", path, err)
-		}
-		cleanBlobs = append(cleanBlobs, model.FileBlob{
-			FileID:      identity.FileID(newGen, path),
-			ViewGen:     newGen,
-			FilePath:    path,
-			Language:    lang,
-			Layer:       model.Layer(layerStr),
-			SHA256:      sha,
-			ByteLen:     byteLen,
-			LineCount:   lineCount,
-			Content:     raw,
-			LineOffsets: sqlite.DecodeLineOffsets(offsetsBlob),
-		})
+		fb.FileID = identity.FileID(newGen, fb.FilePath)
+		fb.ViewGen = newGen
+		cleanBlobs = append(cleanBlobs, fb)
 	}
-	if err := blobRows.Err(); err != nil {
-		_ = blobRows.Close()
-		return nil, nil, fmt.Errorf("merge: iterate clean file_blobs: %w", err)
-	}
-	_ = blobRows.Close()
 
-	// 2. Load symbols for prevGen, separating clean in-scope symbols vs outside symbols.
-	symRows, err := db.Query(
-		`SELECT sym_pk, symbol_id, language, kind, lang_kind, sub_kind,
-		        name, simple_name, qualified_name, COALESCE(file_id, 0),
-		        start_line, end_line, start_byte, end_byte, layer, config_mask,
-		        visibility, signature, doc_summary, search_tokens, provenance,
-		        is_reachable, COALESCE(attrs_json, '')
-		 FROM symbols WHERE view_gen = ?`,
-		prevGen,
-	)
+	// 2. Load symbols for prevGen, separating clean in-scope vs outside symbols.
+	prevSyms, err := o.store.ListSymbols(prevGen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("merge: load prev symbols: %w", err)
 	}
-	prevSymIDByPK := make(map[int64]string)
+	prevSymIDByPK := make(map[int64]string, len(prevSyms))
 	cleanSymPKs := make(map[int64]bool)
-	outsideSymPKs := make(map[int64]model.Symbol)
+	outsideByOldPK := make(map[int64]model.Symbol)
 
-	for symRows.Next() {
-		var sym model.Symbol
-		var layerStr string
-		var prov, reachable int
-		if err := symRows.Scan(
-			&sym.SymPK, &sym.SymbolID, &sym.Language, &sym.Kind, &sym.LangKind, &sym.SubKind,
-			&sym.Name, &sym.SimpleName, &sym.QualifiedName, &sym.FileID,
-			&sym.StartLine, &sym.EndLine, &sym.StartByte, &sym.EndByte, &layerStr, &sym.ConfigMask,
-			&sym.Visibility, &sym.Signature, &sym.DocSummary, &sym.SearchTokens, &prov,
-			&reachable, &sym.AttrsJSON,
-		); err != nil {
-			_ = symRows.Close()
-			return nil, nil, fmt.Errorf("merge: scan prev symbol: %w", err)
-		}
-		sym.Layer = model.Layer(layerStr)
-		sym.Provenance = model.ProvenanceTier(prov)
-		sym.IsReachable = reachable != 0
-		prevSymIDByPK[sym.SymPK] = sym.SymbolID
-
+	for _, sym := range prevSyms {
+		oldPK := sym.SymPK
+		prevSymIDByPK[oldPK] = sym.SymbolID
 		if sym.FileID != 0 {
 			if path, isClean := cleanPrevFileIDs[sym.FileID]; isClean {
-				cleanSymPKs[sym.SymPK] = true
+				cleanSymPKs[oldPK] = true
 				sym.FilePath = path
 				sym.ViewGen = newGen
 				sym.FileID = identity.FileID(newGen, path)
-				sym.SymPK = 0 // reassigned during assembly
+				sym.SymPK = 0
 				slice.symbols = append(slice.symbols, sym)
 			}
 		} else if sym.Layer == model.LayerOutside {
 			sym.ViewGen = newGen
 			sym.SymPK = 0
-			outsideSymPKs[sym.SymPK] = sym
-			// Note: outsideSymPKs keyed by old PK before clearing SymPK:
-		}
-	}
-	if err := symRows.Err(); err != nil {
-		_ = symRows.Close()
-		return nil, nil, fmt.Errorf("merge: iterate prev symbols: %w", err)
-	}
-	_ = symRows.Close()
-
-	// Re-query outside PK map cleanly (since sym.SymPK was zeroed above).
-	outsideByOldPK := make(map[int64]model.Symbol)
-	{
-		rows, err := db.Query(
-			`SELECT sym_pk, symbol_id, language, kind, lang_kind, sub_kind,
-			        name, simple_name, qualified_name, layer, config_mask,
-			        visibility, signature, doc_summary, search_tokens, provenance,
-			        is_reachable, COALESCE(attrs_json, '')
-			 FROM symbols WHERE view_gen = ? AND layer = 'outside'`,
-			prevGen,
-		)
-		if err != nil {
-			return nil, nil, fmt.Errorf("merge: load prev outside symbols: %w", err)
-		}
-		for rows.Next() {
-			var oldPK int64
-			var sym model.Symbol
-			var layerStr string
-			var prov, reachable int
-			if err := rows.Scan(
-				&oldPK, &sym.SymbolID, &sym.Language, &sym.Kind, &sym.LangKind, &sym.SubKind,
-				&sym.Name, &sym.SimpleName, &sym.QualifiedName, &layerStr, &sym.ConfigMask,
-				&sym.Visibility, &sym.Signature, &sym.DocSummary, &sym.SearchTokens, &prov,
-				&reachable, &sym.AttrsJSON,
-			); err != nil {
-				_ = rows.Close()
-				return nil, nil, fmt.Errorf("merge: scan prev outside symbol: %w", err)
-			}
-			sym.Layer = model.Layer(layerStr)
-			sym.Provenance = model.ProvenanceTier(prov)
-			sym.IsReachable = reachable != 0
-			sym.ViewGen = newGen
 			outsideByOldPK[oldPK] = sym
 		}
-		_ = rows.Close()
 	}
-	_ = outsideSymPKs
 
 	// 3. Load clean edges (both endpoints in cleanSymPKs or outsideByOldPK).
-	edgeRows, err := db.Query(
-		`SELECT src_pk, dst_pk, kind_id, line, count, provenance, dispatch_kind, config_mask
-		 FROM edges WHERE view_gen = ?`,
-		prevGen,
-	)
+	prevEdges, err := o.store.ListEdges(prevGen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("merge: load prev edges: %w", err)
 	}
-	for edgeRows.Next() {
-		var srcPK, dstPK, cfgMask int64
-		var kindID, line, count, prov int
-		var dk string
-		if err := edgeRows.Scan(&srcPK, &dstPK, &kindID, &line, &count, &prov, &dk, &cfgMask); err != nil {
-			_ = edgeRows.Close()
-			return nil, nil, fmt.Errorf("merge: scan prev edge: %w", err)
-		}
-		srcClean := cleanSymPKs[srcPK]
-		dstClean := cleanSymPKs[dstPK]
-		_, dstOutside := outsideByOldPK[dstPK]
+	for _, e := range prevEdges {
+		srcClean := cleanSymPKs[e.SrcPK]
+		dstClean := cleanSymPKs[e.DstPK]
+		_, dstOutside := outsideByOldPK[e.DstPK]
 		if !srcClean || (!dstClean && !dstOutside) {
 			continue
 		}
-		srcID := prevSymIDByPK[srcPK]
-		dstID := prevSymIDByPK[dstPK]
+		srcID := prevSymIDByPK[e.SrcPK]
+		dstID := prevSymIDByPK[e.DstPK]
 		if srcID == "" || dstID == "" {
 			continue
 		}
 		if dstOutside {
-			slice.outsideByID[dstID] = outsideByOldPK[dstPK]
+			slice.outsideByID[dstID] = outsideByOldPK[e.DstPK]
 		}
 		slice.edges = append(slice.edges, spi.EdgeSpec{
 			SrcSymbolID:  srcID,
 			DstSymbolID:  dstID,
-			KindID:       model.EdgeKindID(kindID),
-			Line:         line,
-			Count:        count,
-			Provenance:   model.ProvenanceTier(prov),
-			DispatchKind: dk,
-			ConfigMask:   cfgMask,
+			KindID:       e.KindID,
+			Line:         e.Line,
+			Count:        e.Count,
+			Provenance:   e.Provenance,
+			DispatchKind: e.DispatchKind,
+			ConfigMask:   e.ConfigMask,
 		})
 	}
-	if err := edgeRows.Err(); err != nil {
-		_ = edgeRows.Close()
-		return nil, nil, fmt.Errorf("merge: iterate prev edges: %w", err)
-	}
-	_ = edgeRows.Close()
 
-	// 4. Load clean stmt_facts.
-	sfRows, err := db.Query(
-		`SELECT sf.owner_pk, sf.stmt_ord, sf.parent_ord, sf.fact_kind, sf.start_line, sf.end_line, COALESCE(sf.target_pk, 0), sf.flags, sf.meta_tag
-		 FROM stmt_facts sf JOIN symbols s ON s.sym_pk = sf.owner_pk
-		 WHERE s.view_gen = ?`,
-		prevGen,
-	)
-	if err != nil {
-		return nil, nil, fmt.Errorf("merge: load prev stmt_facts: %w", err)
+	// 4-6. Load clean stmt_facts, unresolved_refs, and safety_findings via GraphBuildPort (with SPI fallback).
+	if err := o.loadCleanPrevDetails(prevGen, cleanSymPKs, prevSymIDByPK, outsideByOldPK, slice); err != nil {
+		return nil, nil, err
 	}
-	for sfRows.Next() {
-		var ownerPK, targetPK, flags int64
-		var stmtOrd, parentOrd, kind, startLine, endLine int
-		var meta string
-		if err := sfRows.Scan(&ownerPK, &stmtOrd, &parentOrd, &kind, &startLine, &endLine, &targetPK, &flags, &meta); err != nil {
-			_ = sfRows.Close()
-			return nil, nil, fmt.Errorf("merge: scan prev stmt_fact: %w", err)
+	return slice, cleanBlobs, nil
+}
+
+func (o *Orchestrator) loadCleanPrevDetails(
+	prevGen int64,
+	cleanSymPKs map[int64]bool,
+	prevSymIDByPK map[int64]string,
+	outsideByOldPK map[int64]model.Symbol,
+	slice *cleanGraphSlice,
+) error {
+	var (
+		facts    []model.StmtFact
+		unres    []model.UnresolvedRef
+		findings []model.SafetyFinding
+		err      error
+	)
+	if bp, ok := o.store.(spi.GraphBuildPort); ok {
+		if facts, err = bp.ListStmtFacts(prevGen); err != nil {
+			return fmt.Errorf("merge: load prev stmt_facts: %w", err)
 		}
-		if !cleanSymPKs[ownerPK] {
+		if unres, err = bp.ListUnresolvedRefs(prevGen); err != nil {
+			return fmt.Errorf("merge: load prev unresolved_refs: %w", err)
+		}
+		if findings, err = bp.ListSafetyFindings(prevGen); err != nil {
+			return fmt.Errorf("merge: load prev safety_findings: %w", err)
+		}
+	} else {
+		for pk := range cleanSymPKs {
+			sf, sfErr := o.store.GetStmtFacts(pk)
+			if sfErr != nil {
+				return fmt.Errorf("merge: load prev stmt_facts: %w", sfErr)
+			}
+			facts = append(facts, sf...)
+			ur, urErr := o.store.GetUnresolvedRefs(prevGen, pk)
+			if urErr != nil {
+				return fmt.Errorf("merge: load prev unresolved_refs: %w", urErr)
+			}
+			unres = append(unres, ur...)
+			fd, fdErr := o.store.GetSafetyFindings(prevGen, pk)
+			if fdErr != nil {
+				return fmt.Errorf("merge: load prev safety_findings: %w", fdErr)
+			}
+			findings = append(findings, fd...)
+		}
+	}
+
+	for _, f := range facts {
+		if !cleanSymPKs[f.OwnerPK] {
 			continue
 		}
 		targetID := ""
-		if targetPK != 0 {
-			if tid, ok := prevSymIDByPK[targetPK]; ok {
-				if cleanSymPKs[targetPK] {
+		if f.TargetPK != 0 {
+			if tid, ok := prevSymIDByPK[f.TargetPK]; ok {
+				if cleanSymPKs[f.TargetPK] {
 					targetID = tid
-				} else if osym, ok := outsideByOldPK[targetPK]; ok {
+				} else if osym, ok := outsideByOldPK[f.TargetPK]; ok {
 					targetID = tid
 					slice.outsideByID[tid] = osym
 				}
 			}
 		}
 		slice.stmtFacts = append(slice.stmtFacts, spi.StmtFactSpec{
-			OwnerSymbolID:  prevSymIDByPK[ownerPK],
-			StmtOrd:        stmtOrd,
-			ParentOrd:      parentOrd,
-			FactKind:       model.FactKindID(kind),
-			StartLine:      startLine,
-			EndLine:        endLine,
+			OwnerSymbolID:  prevSymIDByPK[f.OwnerPK],
+			StmtOrd:        f.StmtOrd,
+			ParentOrd:      f.ParentOrd,
+			FactKind:       f.FactKind,
+			StartLine:      f.StartLine,
+			EndLine:        f.EndLine,
 			TargetSymbolID: targetID,
-			Flags:          uint32(flags),
-			MetaTag:        meta,
+			Flags:          f.Flags,
+			MetaTag:        f.MetaTag,
 		})
 	}
-	_ = sfRows.Close()
-
-	// 5. Load clean unresolved_refs.
-	unresRows, err := db.Query(
-		`SELECT src_pk, line, written_target, reason FROM unresolved_refs WHERE view_gen = ?`,
-		prevGen,
-	)
-	if err != nil {
-		return nil, nil, fmt.Errorf("merge: load prev unresolved_refs: %w", err)
-	}
-	for unresRows.Next() {
-		var srcPK int64
-		var line int
-		var target, reason string
-		if err := unresRows.Scan(&srcPK, &line, &target, &reason); err != nil {
-			_ = unresRows.Close()
-			return nil, nil, fmt.Errorf("merge: scan prev unresolved_ref: %w", err)
-		}
-		if !cleanSymPKs[srcPK] {
+	for _, r := range unres {
+		if !cleanSymPKs[r.SrcPK] {
 			continue
 		}
 		slice.unresolved = append(slice.unresolved, spi.UnresolvedRefSpec{
-			SrcSymbolID:   prevSymIDByPK[srcPK],
-			Line:          line,
-			WrittenTarget: target,
-			Reason:        reason,
+			SrcSymbolID:   prevSymIDByPK[r.SrcPK],
+			Line:          r.Line,
+			WrittenTarget: r.WrittenTarget,
+			Reason:        r.Reason,
 		})
 	}
-	_ = unresRows.Close()
-
-	// 6. Load clean safety_findings.
-	findRows, err := db.Query(
-		`SELECT sym_pk, category, rule_id, severity, file_line, evidence_json, provenance
-		 FROM safety_findings WHERE view_gen = ?`,
-		prevGen,
-	)
-	if err != nil {
-		return nil, nil, fmt.Errorf("merge: load prev safety_findings: %w", err)
-	}
-	for findRows.Next() {
-		var symPK int64
-		var cat, ruleID, sev, evJSON string
-		var line, prov int
-		if err := findRows.Scan(&symPK, &cat, &ruleID, &sev, &line, &evJSON, &prov); err != nil {
-			_ = findRows.Close()
-			return nil, nil, fmt.Errorf("merge: scan prev safety_finding: %w", err)
-		}
-		if !cleanSymPKs[symPK] {
+	for _, f := range findings {
+		if !cleanSymPKs[f.SymPK] {
 			continue
 		}
 		var ev struct {
@@ -1021,23 +898,21 @@ func (o *Orchestrator) loadCleanPrevSlice(prevGen, newGen int64, cleanPrevFileID
 			Evidence    string   `json:"evidence"`
 			Witness     []string `json:"witness"`
 		}
-		_ = json.Unmarshal([]byte(evJSON), &ev)
+		_ = json.Unmarshal([]byte(f.EvidenceJSON), &ev)
 		slice.findings = append(slice.findings, spi.DiagnosticFinding{
-			SymbolID:    prevSymIDByPK[symPK],
+			SymbolID:    prevSymIDByPK[f.SymPK],
 			SymbolQName: ev.SymbolQName,
-			Category:    cat,
-			RuleID:      ruleID,
-			Severity:    sev,
+			Category:    f.Category,
+			RuleID:      f.RuleID,
+			Severity:    f.Severity,
 			FilePath:    ev.FilePath,
-			FileLine:    line,
+			FileLine:    f.FileLine,
 			Evidence:    ev.Evidence,
 			Witness:     ev.Witness,
-			Provenance:  model.ProvenanceTier(prov),
+			Provenance:  f.Provenance,
 		})
 	}
-	_ = findRows.Close()
-
-	return slice, cleanBlobs, nil
+	return nil
 }
 
 func (o *Orchestrator) runExtractFast(ctx context.Context, files []spi.ScopedFile, contents map[string][]byte) (map[string][]spi.FastUnit, error) {
@@ -1553,27 +1428,11 @@ func (o *Orchestrator) persistGeneration(viewGen int64, g assembledGraph) error 
 }
 
 func (o *Orchestrator) cleanupShadowGen(viewGen int64) error {
-	if viewGen <= 0 || o.store == nil || o.store.DB() == nil {
+	if viewGen <= 0 || o.store == nil {
 		return nil
 	}
-	db := o.store.DB()
-	stmts := []struct {
-		sql  string
-		args []any
-	}{
-		{`DELETE FROM symbol_fts WHERE view_gen = ?`, []any{viewGen}},
-		{`DELETE FROM safety_findings WHERE view_gen = ?`, []any{viewGen}},
-		{`DELETE FROM reach_index WHERE view_gen = ?`, []any{viewGen}},
-		{`DELETE FROM unresolved_refs WHERE view_gen = ?`, []any{viewGen}},
-		{`DELETE FROM edges WHERE view_gen = ?`, []any{viewGen}},
-		{`DELETE FROM symbols WHERE view_gen = ?`, []any{viewGen}},
-		{`DELETE FROM file_trigrams WHERE view_gen = ?`, []any{viewGen}},
-		{`DELETE FROM file_deps WHERE view_gen = ?`, []any{viewGen}},
-		{`DELETE FROM file_blobs WHERE view_gen = ?`, []any{viewGen}},
-		{`DELETE FROM view_generations WHERE view_gen = ? AND state = 'building'`, []any{viewGen}},
-	}
-	for _, st := range stmts {
-		_, _ = db.Exec(st.sql, st.args...)
+	if bp, ok := o.store.(spi.GraphBuildPort); ok {
+		return bp.AbortViewGen(viewGen)
 	}
 	return nil
 }
@@ -1659,9 +1518,6 @@ func computeSafeLineOffsets(content []byte) []uint32 {
 	if len(content) == 0 {
 		return nil
 	}
-	if int64(len(content)) <= math.MaxUint32 {
-		return sqlite.ComputeLineOffsets(content)
-	}
 	offsets := []uint32{0}
 	for i, b := range content {
 		if b == '\n' && i+1 < len(content) {
@@ -1706,7 +1562,7 @@ func groupFilesByLanguage(files []spi.ScopedFile) map[string][]spi.ScopedFile {
 	return out
 }
 
-func buildFileTrigrams(viewGen int64, blobs []model.FileBlob) []sqlite.FileTrigram {
+func buildFileTrigrams(viewGen int64, blobs []model.FileBlob) []spi.FileTrigram {
 	byLayer := make(map[int][]model.FileBlob)
 	for _, b := range blobs {
 		li := b.Layer.Int()
@@ -1715,7 +1571,7 @@ func buildFileTrigrams(viewGen int64, blobs []model.FileBlob) []sqlite.FileTrigr
 		}
 		byLayer[li] = append(byLayer[li], b)
 	}
-	var rows []sqlite.FileTrigram
+	var rows []spi.FileTrigram
 	for layerInt, list := range byLayer {
 		sort.Slice(list, func(i, j int) bool { return list[i].FileID < list[j].FileID })
 		postings := make(map[trigram.Trigram][]uint32)
@@ -1724,7 +1580,7 @@ func buildFileTrigrams(viewGen int64, blobs []model.FileBlob) []sqlite.FileTrigr
 			extractLowerASCIITrigrams(docID, fb.Content, postings)
 		}
 		for tri, ids := range postings {
-			rows = append(rows, sqlite.FileTrigram{
+			rows = append(rows, spi.FileTrigram{
 				ViewGen:        viewGen,
 				Layer:          layerInt,
 				Trigram:        [3]byte{byte(tri >> 16), byte(tri >> 8), byte(tri)},
