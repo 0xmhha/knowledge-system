@@ -2,7 +2,6 @@ package knowledge
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 
@@ -182,12 +181,6 @@ func (g *GovernanceEngine) VerifyAuditChain() error {
 // returning a structured brief so agents write rich PR/commit/ADR rationale.
 func (g *GovernanceEngine) PrepareCommitRationale(ctx context.Context, symbolIDs []string, changedFiles []string) (*CommitRationaleBrief, error) {
 	return g.mgr.PrepareCommitRationale(ctx, symbolIDs, changedFiles)
-}
-
-// insertHashedAuditLog appends one hash-chained audit row inside tx for
-// callers that batch audit rows with their own writes (drift detection).
-func insertHashedAuditLog(tx *sql.Tx, decisionID, action, actor, reason, contentSHA256 string, atUnix int64) error {
-	return sqlite.AppendAuditLogTx(tx, decisionID, action, actor, reason, contentSHA256, atUnix)
 }
 
 func dedupJoinedTokens(tokens []string) string {

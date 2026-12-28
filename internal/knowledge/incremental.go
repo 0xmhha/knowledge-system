@@ -16,6 +16,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/execguard"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
@@ -63,16 +64,7 @@ type IncrementalSyncReport struct {
 	DriftReport         DriftReport
 }
 
-type storedDocFingerprint struct {
-	ChunkID       string
-	SourceKind    string
-	SourcePath    string
-	Title         string
-	BodyText      string
-	ContextPrefix string
-	ValidFrom     int64
-	ValidUntil    sql.NullInt64
-}
+type storedDocFingerprint = spi.DeterministicDocFingerprint
 
 // SyncWorkspaceIncremental incrementally synchronizes code chunks, multilingual
 // source constraints, markdown ADRs/policies/incidents/PRs, and new Git history
@@ -562,10 +554,10 @@ func docBaseUnchanged(fp storedDocFingerprint, d parsedMarkdownDoc) bool {
 		fp.BodyText != d.bodyText {
 		return false
 	}
-	if fp.ValidUntil.Valid != (d.meta.validUntil != nil) {
+	if (fp.ValidUntil != nil) != (d.meta.validUntil != nil) {
 		return false
 	}
-	if fp.ValidUntil.Valid && d.meta.validUntil != nil && fp.ValidUntil.Int64 != *d.meta.validUntil {
+	if fp.ValidUntil != nil && d.meta.validUntil != nil && *fp.ValidUntil != *d.meta.validUntil {
 		return false
 	}
 	return true
@@ -579,88 +571,46 @@ func docChunkUnchanged(fp storedDocFingerprint, ch model.VectorChunk) bool {
 		fp.ContextPrefix != ch.ContextPrefix {
 		return false
 	}
-	if fp.ValidUntil.Valid != (ch.ValidUntil != nil) {
+	if (fp.ValidUntil != nil) != (ch.ValidUntil != nil) {
 		return false
 	}
-	if fp.ValidUntil.Valid && ch.ValidUntil != nil && fp.ValidUntil.Int64 != *ch.ValidUntil {
+	if fp.ValidUntil != nil && ch.ValidUntil != nil && *fp.ValidUntil != *ch.ValidUntil {
 		return false
 	}
 	return true
 }
 
 func loadActiveFilePathsForGen(store *sqlite.Store, viewGen int64) ([]string, error) {
-	rows, err := store.DB().Query(`SELECT file_path FROM file_blobs WHERE view_gen = ? ORDER BY file_path ASC`, viewGen)
+	blobs, err := store.ListFileBlobs(viewGen)
 	if err != nil {
 		return nil, fmt.Errorf("list file_blobs paths for view_gen %d: %w", viewGen, err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	var out []string
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, fmt.Errorf("scan file_blob path: %w", err)
-		}
-		if norm := normRelPath(p); norm != "" {
+	out := make([]string, 0, len(blobs))
+	for _, fb := range blobs {
+		if norm := normRelPath(fb.FilePath); norm != "" {
 			out = append(out, norm)
 		}
 	}
-	return out, rows.Err()
+	sort.Strings(out)
+	return out, nil
 }
 
 func loadStoredDeterministicCodePaths(store *sqlite.Store) ([]string, error) {
-	rows, err := store.DB().Query(`SELECT DISTINCT source_path FROM vector_chunks
-		WHERE author_type = 'deterministic'
-		  AND source_kind IN ('code', 'invariant', 'constraint')
-		  AND source_path <> ''`)
+	paths, err := store.ListDeterministicSourcePaths([]string{"code", "invariant", "constraint"})
 	if err != nil {
 		return nil, fmt.Errorf("list stored deterministic code paths: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
-	var out []string
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, fmt.Errorf("scan deterministic code path: %w", err)
-		}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
 		if norm := normRelPath(p); norm != "" {
 			out = append(out, norm)
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func loadFileBlobForPath(store *sqlite.Store, viewGen int64, relPath string) (model.FileBlob, bool, error) {
-	var fb model.FileBlob
-	var layer string
-	var compressed, offsetsBlob []byte
-	err := store.DB().QueryRow(`SELECT
-		file_id, view_gen, file_path, language, layer, sha256, byte_len, line_count, content_zstd, line_offsets
-		FROM file_blobs
-		WHERE view_gen = ? AND file_path = ?
-		LIMIT 1`, viewGen, relPath,
-	).Scan(
-		&fb.FileID, &fb.ViewGen, &fb.FilePath, &fb.Language, &layer,
-		&fb.SHA256, &fb.ByteLen, &fb.LineCount, &compressed, &offsetsBlob,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return model.FileBlob{}, false, nil
-	}
-	if err != nil {
-		return model.FileBlob{}, false, fmt.Errorf("query file_blob %q: %w", relPath, err)
-	}
-	raw, err := sqlite.DecompressBlob(compressed)
-	if err != nil {
-		return model.FileBlob{}, false, fmt.Errorf("decompress file_blob %q: %w", relPath, err)
-	}
-	fb.Layer = model.Layer(layer)
-	fb.Content = raw
-	fb.LineOffsets = sqlite.DecodeLineOffsets(offsetsBlob)
-	if len(fb.LineOffsets) == 0 && len(raw) > 0 {
-		fb.LineOffsets = sqlite.ComputeLineOffsets(raw)
-	}
-	return fb, true, nil
+	return store.GetFileBlobByPath(viewGen, relPath)
 }
 
 var deterministicMarkdownSourceKinds = []string{
@@ -668,38 +618,13 @@ var deterministicMarkdownSourceKinds = []string{
 }
 
 func loadStoredDeterministicDocFingerprints(store *sqlite.Store) (map[string]storedDocFingerprint, error) {
-	// Query one source_kind at a time so SQLite's planner uses idx_vc_active_kind
-	// instead of falling back to a full vector_chunks table scan across code blobs.
-	out := make(map[string]storedDocFingerprint)
-	for _, kind := range deterministicMarkdownSourceKinds {
-		rows, err := store.DB().Query(`SELECT
-			chunk_id, source_kind, source_path, title, body_text, context_prefix, valid_from, valid_until
-			FROM vector_chunks
-			WHERE source_kind = ?
-			  AND author_type = 'deterministic'
-			  AND (language = 'markdown' OR language = '')
-			  AND source_path <> ''`, kind)
-		if err != nil {
-			return nil, fmt.Errorf("list stored deterministic markdown chunks (kind=%s): %w", kind, err)
-		}
-		for rows.Next() {
-			var fp storedDocFingerprint
-			if err := rows.Scan(
-				&fp.ChunkID, &fp.SourceKind, &fp.SourcePath, &fp.Title,
-				&fp.BodyText, &fp.ContextPrefix, &fp.ValidFrom, &fp.ValidUntil,
-			); err != nil {
-				_ = rows.Close()
-				return nil, fmt.Errorf("scan stored markdown fingerprint: %w", err)
-			}
-			out[fp.ChunkID] = fp
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		if err := rows.Close(); err != nil {
-			return nil, err
-		}
+	fps, err := store.ListDeterministicDocFingerprints(deterministicMarkdownSourceKinds)
+	if err != nil {
+		return nil, fmt.Errorf("list stored deterministic markdown chunks: %w", err)
+	}
+	out := make(map[string]storedDocFingerprint, len(fps))
+	for _, fp := range fps {
+		out[fp.ChunkID] = fp
 	}
 	return out, nil
 }

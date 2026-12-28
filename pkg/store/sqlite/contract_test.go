@@ -8,7 +8,7 @@ import (
 )
 
 func TestStore_ContractSuite_TS04(t *testing.T) {
-	storetest.RunContractSuite(t, func(t *testing.T) storetest.StoreBundle {
+	newSQLite := func(t *testing.T) storetest.StoreBundle {
 		t.Helper()
 		st, err := Open(filepath.Join(t.TempDir(), "contract.db"))
 		if err != nil {
@@ -25,5 +25,7 @@ func TestStore_ContractSuite_TS04(t *testing.T) {
 			Ontology:   st.Ontology(),
 			Close:      st.Close,
 		}
-	})
+	}
+	storetest.RunContractSuite(t, newSQLite)
+	storetest.RunBuildPortContract(t, newSQLite)
 }

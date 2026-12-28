@@ -82,6 +82,11 @@ type Options struct {
 	// language servers during the build. The zero value, lspbridge.ModeOff,
 	// launches none; see RegistryOptions.LSP.
 	LSP lspbridge.Mode
+
+	// GraphStore optionally injects a pre-opened spi.GraphStore (e.g., memory
+	// or postgres) for graph-only builds without creating a SQLite DB on disk.
+	// Callers retain ownership of GraphStore.Close().
+	GraphStore spi.GraphStore
 }
 
 // Result summarizes a completed CKS v2 build or incremental reindex.
@@ -282,6 +287,10 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
+	if opts.GraphStore != nil && !withKnowledge {
+		return runInjectedGraphStore(ctx, start, opts)
+	}
+
 	dbPath, err := ResolveDBPath(opts.DBPath, opts.OutDir)
 	if err != nil {
 		return nil, err
@@ -401,6 +410,67 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+func runInjectedGraphStore(ctx context.Context, start time.Time, opts Options) (*Result, error) {
+	absSrc, err := ResolveAbsRoot(opts.SrcRoot)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifySourceRootReadable(absSrc); err != nil {
+		return nil, err
+	}
+	reg, err := NewRegistry(absSrc, RegistryOptions{LSP: opts.LSP})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = reg.Close() }()
+
+	scope, skipRep, err := resolveBuildScope(ctx, reg, absSrc, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	var orchOpts []merge.Option
+	if sha, shaErr := srcCommitHash(ctx, absSrc); shaErr == nil && sha != "" {
+		orchOpts = append(orchOpts, merge.WithCommitSHA(sha))
+	}
+	orch := merge.NewOrchestrator(opts.GraphStore, reg, orchOpts...)
+
+	var (
+		buildRep merge.BuildReport
+		usedInc  bool
+	)
+	if opts.Incremental && !opts.ForceCold {
+		prevGen, gErr := opts.GraphStore.ActiveViewGen()
+		if gErr == nil && prevGen > 0 {
+			buildRep, err = orch.BuildIncremental(ctx, scope, prevGen)
+			if err != nil {
+				return nil, fmt.Errorf("v2 build incremental: %w", err)
+			}
+			usedInc = true
+		}
+	}
+	if !usedInc {
+		buildRep, err = orch.BuildCold(ctx, scope)
+		if err != nil {
+			return nil, fmt.Errorf("v2 build cold: %w", err)
+		}
+	}
+
+	for _, w := range buildRep.Warnings {
+		if skipRep.seenWarnings == nil || !skipRep.seenWarnings[w] {
+			skipRep.skippedFiles++
+		}
+		skipRep.addWarning(w)
+	}
+	return &Result{
+		BuildReport:     buildRep,
+		SkippedFiles:    skipRep.skippedFiles,
+		UnreadableFiles: skipRep.unreadableFiles,
+		Warnings:        skipRep.warnings,
+		Duration:        time.Since(start),
+	}, nil
 }
 
 func resolveBuildMode(opts Options) (mode string, withKnowledge bool, err error) {

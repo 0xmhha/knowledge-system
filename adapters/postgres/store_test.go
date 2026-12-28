@@ -122,6 +122,7 @@ func TestStore_ContractSuite_Postgres_TS04(t *testing.T) {
 	}
 
 	storetest.RunContractSuite(t, newPGStore)
+	storetest.RunBuildPortContract(t, newPGStore)
 	t.Run("ConcurrentAuditChain", func(t *testing.T) {
 		storetest.RunConcurrentAuditChainContract(t, newPGStore)
 	})

@@ -2,7 +2,6 @@ package vector
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
@@ -31,25 +31,25 @@ var defaultRationaleRoles = []string{
 	"defines",
 }
 
-// Bridge coordinates vector embeddings, SQLite v2 vector_chunks storage,
+// Bridge coordinates vector embeddings, spi.VectorStore vector_chunks storage,
 // bidirectional N:M chunk_symbol_links lookups, an in-memory INT8 Stage-1 slab
 // index, and calibrated hybrid fusion.
 type Bridge struct {
-	store    *sqlite.Store
+	store    spi.VectorStore
 	embedder Embedder
 
 	rerankerMu sync.RWMutex
 	reranker   Reranker
 
 	slabMu     sync.RWMutex
-	slabs      []sqlite.VectorChunkSlab
+	slabs      []spi.VectorChunkSlab
 	slabLoaded bool
 	slabDirty  bool
 }
 
 // NewBridge creates a Vector-Graph Bridge backed by store and embedder.
 // When embedder is nil, a 256-dim LocalHashEmbedder is used.
-func NewBridge(store *sqlite.Store, embedder Embedder) *Bridge {
+func NewBridge(store spi.VectorStore, embedder Embedder) *Bridge {
 	if embedder == nil {
 		embedder = NewLocalHashEmbedder(DefaultDims)
 	}
@@ -63,8 +63,14 @@ func NewBridge(store *sqlite.Store, embedder Embedder) *Bridge {
 // Embedder returns the configured Embedder.
 func (b *Bridge) Embedder() Embedder { return b.embedder }
 
-// Store returns the underlying SQLite v2 store.
-func (b *Bridge) Store() *sqlite.Store { return b.store }
+// VectorStore returns the underlying spi.VectorStore port.
+func (b *Bridge) VectorStore() spi.VectorStore { return b.store }
+
+// Store returns the underlying SQLite v2 store when backed by *sqlite.Store, or nil.
+func (b *Bridge) Store() *sqlite.Store {
+	s, _ := b.store.(*sqlite.Store)
+	return s
+}
 
 // SetReranker attaches an optional post-fusion Reranker to Bridge.
 func (b *Bridge) SetReranker(r Reranker) {
@@ -89,7 +95,7 @@ func (b *Bridge) InvalidateSlab() {
 	b.slabMu.Unlock()
 }
 
-func (b *Bridge) loadSlabs() ([]sqlite.VectorChunkSlab, error) {
+func (b *Bridge) loadSlabs() ([]spi.VectorChunkSlab, error) {
 	b.slabMu.RLock()
 	if b.slabLoaded && !b.slabDirty {
 		slabs := b.slabs
@@ -419,50 +425,51 @@ func (b *Bridge) GetConstraintsForSymbolsAt(symbolIDs []string, asOfUnix int64, 
 		return nil, nil
 	}
 
-	var q strings.Builder
-	args := make([]any, 0, len(cleanIDs)+len(defaultRationaleRoles)+2)
-	q.WriteString(`SELECT csl.chunk_id, csl.symbol_id, csl.role, csl.weight, csl.provenance,
-		vc.source_kind, vc.language, vc.title, vc.body_text, vc.verified, vc.created_at,
-		vc.embed_model, vc.dims, vc.vec_f32, vc.context_prefix, vc.search_tokens,
-		vc.source_path, vc.commit_sha, vc.pr_number, vc.valid_from, vc.valid_until,
-		COALESCE(vc.superseded_by, ''), vc.recorded_at, vc.author_type, vc.rationale_slot,
-		vc.linked_code_hash, vc.drift_status, vc.vec_int8, vc.vec_scale
-		FROM chunk_symbol_links csl
-		JOIN vector_chunks vc ON vc.chunk_id = csl.chunk_id
-		WHERE csl.symbol_id IN (` + sqlPlaceholders(len(cleanIDs)) + `)`)
-	for _, id := range cleanIDs {
-		args = append(args, id)
+	type rawCandidate struct {
+		chunk model.VectorChunk
+		link  model.ChunkSymbolLink
 	}
-	q.WriteString(` AND csl.role IN (` + sqlPlaceholders(len(defaultRationaleRoles)) + `)`)
-	for _, r := range defaultRationaleRoles {
-		args = append(args, r)
+	var candidates []rawCandidate
+	for _, symID := range cleanIDs {
+		linked, err := b.store.GetLinkedChunksForSymbol(symID, defaultRationaleRoles, 10000)
+		if err != nil {
+			return nil, fmt.Errorf("get constraints for symbol %q: %w", symID, err)
+		}
+		for _, lc := range linked {
+			ch := lc.Chunk
+			if isQuarantinedChunk(ch) {
+				continue
+			}
+			if asOfUnix > 0 {
+				if ch.ValidFrom > asOfUnix || (ch.ValidUntil != nil && *ch.ValidUntil <= asOfUnix) {
+					continue
+				}
+			} else if !includeSuperseded {
+				if ch.SupersededBy != "" || ch.ValidUntil != nil {
+					continue
+				}
+			}
+			candidates = append(candidates, rawCandidate{chunk: ch, link: lc.Link})
+		}
 	}
-	q.WriteString(` AND vc.drift_status <> 'quarantined_untrusted' AND vc.author_type <> 'quarantined_untrusted'`)
-	if asOfUnix > 0 {
-		q.WriteString(` AND vc.valid_from <= ? AND (vc.valid_until IS NULL OR vc.valid_until > ?)`)
-		args = append(args, asOfUnix, asOfUnix)
-	} else if !includeSuperseded {
-		q.WriteString(` AND (vc.superseded_by IS NULL OR vc.superseded_by = '') AND vc.valid_until IS NULL`)
-	}
-	q.WriteString(` ORDER BY vc.verified DESC,
-		CASE csl.role
-			WHEN 'constrains' THEN 1
-			WHEN 'warns_against' THEN 2
-			WHEN 'fixes_regression' THEN 3
-			WHEN 'motivates' THEN 4
-			WHEN 'changes' THEN 5
-			WHEN 'defines' THEN 6
-			ELSE 7
-		END ASC,
-		csl.weight DESC,
-		vc.chunk_id ASC,
-		csl.symbol_id ASC`)
 
-	rows, err := b.store.DB().Query(q.String(), args...)
-	if err != nil {
-		return nil, fmt.Errorf("get constraints for symbols: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.chunk.Verified != b.chunk.Verified {
+			return a.chunk.Verified
+		}
+		ra, rb := rationaleRolePriority(a.link.Role), rationaleRolePriority(b.link.Role)
+		if ra != rb {
+			return ra < rb
+		}
+		if a.link.Weight != b.link.Weight {
+			return a.link.Weight > b.link.Weight
+		}
+		if a.chunk.ChunkID != b.chunk.ChunkID {
+			return a.chunk.ChunkID < b.chunk.ChunkID
+		}
+		return a.link.SymbolID < b.link.SymbolID
+	})
 
 	type groupKey struct {
 		chunkID string
@@ -470,58 +477,39 @@ func (b *Bridge) GetConstraintsForSymbolsAt(symbolIDs []string, asOfUnix int64, 
 	}
 	byKey := make(map[groupKey]int)
 	var out []LinkedRationale
-
-	for rows.Next() {
-		var link model.ChunkSymbolLink
-		var chunk model.VectorChunk
-		var verified int
-		var vecBlob, vecInt8Blob []byte
-		var prNum, validUntil sql.NullInt64
-		var vecScale float64
-		if err := rows.Scan(
-			&link.ChunkID, &link.SymbolID, &link.Role, &link.Weight, &link.Provenance,
-			&chunk.SourceKind, &chunk.Language, &chunk.Title, &chunk.BodyText,
-			&verified, &chunk.CreatedAt, &chunk.EmbedModel, &chunk.Dims, &vecBlob,
-			&chunk.ContextPrefix, &chunk.SearchTokens, &chunk.SourcePath, &chunk.CommitSHA,
-			&prNum, &chunk.ValidFrom, &validUntil, &chunk.SupersededBy, &chunk.RecordedAt,
-			&chunk.AuthorType, &chunk.RationaleSlot, &chunk.LinkedCodeHash, &chunk.DriftStatus,
-			&vecInt8Blob, &vecScale,
-		); err != nil {
-			return nil, fmt.Errorf("scan constraint rationale: %w", err)
-		}
-		chunk.ChunkID = link.ChunkID
-		chunk.Verified = verified != 0
-		if isQuarantinedChunk(chunk) {
-			continue
-		}
-		chunk.VecF32 = DecodeFloat32s(vecBlob)
-		chunk.VecInt8 = DecodeInt8s(vecInt8Blob)
-		chunk.VecScale = float32(vecScale)
-		if prNum.Valid {
-			n := int(prNum.Int64)
-			chunk.PRNumber = &n
-		}
-		if validUntil.Valid {
-			v := validUntil.Int64
-			chunk.ValidUntil = &v
-		}
-
-		k := groupKey{chunkID: link.ChunkID, role: link.Role}
+	for _, c := range candidates {
+		k := groupKey{chunkID: c.link.ChunkID, role: c.link.Role}
 		if idx, exists := byKey[k]; exists {
-			out[idx].SymbolIDs = appendUnique(out[idx].SymbolIDs, link.SymbolID)
+			out[idx].SymbolIDs = appendUnique(out[idx].SymbolIDs, c.link.SymbolID)
 			continue
 		}
 		byKey[k] = len(out)
 		out = append(out, LinkedRationale{
-			Chunk:     chunk,
-			Link:      link,
-			SymbolIDs: []string{link.SymbolID},
+			Chunk:     c.chunk,
+			Link:      c.link,
+			SymbolIDs: []string{c.link.SymbolID},
 		})
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate constraint rationales: %w", err)
-	}
 	return out, nil
+}
+
+func rationaleRolePriority(role string) int {
+	switch role {
+	case "constrains":
+		return 1
+	case "warns_against":
+		return 2
+	case "fixes_regression":
+		return 3
+	case "motivates":
+		return 4
+	case "changes":
+		return 5
+	case "defines":
+		return 6
+	default:
+		return 7
+	}
 }
 
 func (b *Bridge) embedQuery(ctx context.Context, query string) ([]float32, error) {
@@ -1025,32 +1013,19 @@ func (b *Bridge) loadChunkLinksByIDs(ctx context.Context, chunkIDs []string) (ma
 	if len(cleanIDs) == 0 {
 		return nil, nil, nil
 	}
-	args := make([]any, len(cleanIDs))
-	for i, id := range cleanIDs {
-		args[i] = id
+	vmp, ok := b.store.(spi.VectorMaintenancePort)
+	if !ok {
+		return nil, nil, nil
 	}
-	query := `SELECT chunk_id, symbol_id, role, weight, provenance
-		FROM chunk_symbol_links
-		WHERE chunk_id IN (` + sqlPlaceholders(len(args)) + `)
-		ORDER BY weight DESC, symbol_id ASC, role ASC`
-	rows, err := b.store.DB().QueryContext(ctx, query, args...)
+	links, err := vmp.ListChunkLinksByChunkIDs(ctx, cleanIDs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("expand chunk_symbol_links: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-
 	linksByID := make(map[string][]model.ChunkSymbolLink, len(cleanIDs))
 	symIDsByID := make(map[string][]string, len(cleanIDs))
-	for rows.Next() {
-		var l model.ChunkSymbolLink
-		if err := rows.Scan(&l.ChunkID, &l.SymbolID, &l.Role, &l.Weight, &l.Provenance); err != nil {
-			return nil, nil, fmt.Errorf("scan chunk_symbol_link: %w", err)
-		}
+	for _, l := range links {
 		linksByID[l.ChunkID] = append(linksByID[l.ChunkID], l)
 		symIDsByID[l.ChunkID] = appendUnique(symIDsByID[l.ChunkID], l.SymbolID)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("iterate chunk_symbol_links: %w", err)
 	}
 	return linksByID, symIDsByID, nil
 }
@@ -2069,18 +2044,6 @@ func appendUnique(slice []string, item string) []string {
 		}
 	}
 	return append(slice, item)
-}
-
-func sqlPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	out := make([]byte, 0, 2*n-1)
-	out = append(out, '?')
-	for i := 1; i < n; i++ {
-		out = append(out, ',', '?')
-	}
-	return string(out)
 }
 
 func isQuarantinedChunk(ch model.VectorChunk) bool {
