@@ -78,7 +78,7 @@
 - 13묶음 완료 0/13, 정식 수용 0/9, 독립 승인 0, FINAL 0
 - 동결(freeze) 없음, 정식 실행 불가(`execution_allowed=false`)
 - F-01~F-08 동결 결정 모두 대기. F-05는 역할만 정했고 검토자의 독립성 선언을 기다린다.
-- 프로토콜의 남은 구조 조건 97개(`scripts/check-operational-acceptance.py`)
+- 프로토콜의 남은 구조 조건 97개(과거 수용 검사기 `scripts/archive/check-operational-acceptance.py`는 `652ac854` worktree에서 실행하며, 13묶음 작업을 재개할 때는 이 검사기를 `main`에 먼저 복구·재결속해야 한다 — [스크립트 안내](../scripts/README.md))
 - 리팩토링 원장이 인용하는 문서 54개는 2026-10-13 문서 정리(`cd5c35d6`)로 트리에서 빠졌다. [색인](./spec-driven/REFACTORING-RETIRED-DOCUMENTS.json)이 읽을 커밋과 SHA-256을 묶고, `check-refactoring-progress.py`가 인용 경로마다 현재 파일이나 이 색인과 맞는지 검사한다.
 - 우선순위: 지금은 그래프와 질의 도구의 정확성이 먼저다. 검색 평가(go-stablenet 개발, indexer-go 홀드아웃)와 코딩 에이전트 묶음(WI-V1, WI-V2, WI-4, WI-C)은 사용자가 새 연구 접근을 설명한 뒤에 순서를 다시 정한다. WI-V1 정식 수용 시범은 보류했다(취소가 아니다).
 

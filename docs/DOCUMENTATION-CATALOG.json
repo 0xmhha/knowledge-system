@@ -331,7 +331,7 @@
       "role": "workflow",
       "source_paths": [
         "scripts/operational-host-probe.py",
-        "scripts/check-operational-acceptance.py",
+        "scripts/archive/check-operational-acceptance.py",
         "system/eval/operational-preparation-2026-10-15/isolated-host"
       ]
     },
@@ -371,7 +371,7 @@
         "internal/system/collection",
         "internal/setup",
         "pkg/system/contract",
-        "scripts/check-knowledge-roadmap.py"
+        "scripts/archive/check-knowledge-roadmap.py"
       ]
     },
     "docs/spec-driven/ONTOLOGY-20-USAGE.md": {
@@ -386,9 +386,9 @@
     "docs/spec-driven/ONTOLOGY-EFFECT-DEV-OBSERVATION.md": {
       "role": "workflow",
       "source_paths": [
-        "scripts/eval-ontology-effect-dev.py",
-        "scripts/score-ontology-effect-dev.py",
-        "scripts/check-ontology-effect-dev.py",
+        "scripts/archive/eval-ontology-effect-dev.py",
+        "scripts/archive/score-ontology-effect-dev.py",
+        "scripts/archive/check-ontology-effect-dev.py",
         "internal/system/semantic",
         "internal/system/composer"
       ]
@@ -405,17 +405,17 @@
     "docs/spec-driven/OPERATIONAL-ACCEPTANCE-PROTOCOL.md": {
       "role": "workflow",
       "source_paths": [
-        "scripts/check-operational-acceptance.py",
-        "scripts/test_operational_acceptance.py",
+        "scripts/archive/check-operational-acceptance.py",
+        "scripts/archive/test_operational_acceptance.py",
         "internal/system/mcp",
-        "scripts/prepare-operational-inputs.py",
-        "scripts/acceptance_ast_metadata.go.txt"
+        "scripts/archive/prepare-operational-inputs.py",
+        "scripts/archive/acceptance_ast_metadata.go.txt"
       ]
     },
     "docs/spec-driven/OPERATIONAL-ACCEPTANCE-READINESS-FIXES.md": {
       "role": "workflow",
       "source_paths": [
-        "scripts/check-operational-acceptance.py",
+        "scripts/archive/check-operational-acceptance.py",
         "system/eval/operational-preparation-2026-10-15/chainbench-stdio",
         "system/eval/operational-preparation-2026-10-15/coding-agent-exit",
         "system/eval/operational-preparation-2026-10-15/isolated-host"
@@ -425,7 +425,7 @@
       "role": "workflow",
       "source_paths": [
         "pkg/graph/valueflow",
-        "scripts/check-operational-acceptance.py"
+        "scripts/archive/check-operational-acceptance.py"
       ]
     },
     "docs/spec-driven/PATCH-WORKFLOW.md": {
@@ -441,8 +441,8 @@
       "role": "workflow",
       "source_paths": [
         "projects/stablenet/evaluation/policy-0bf2f4d1.profile.json",
-        "scripts/eval-adopted-policy.py",
-        "scripts/check-adopted-policy.py",
+        "scripts/archive/eval-adopted-policy.py",
+        "scripts/archive/check-adopted-policy.py",
         "system/eval/operational-preparation-2026-10-15/adopted-policy",
         "docs/spec-driven/operational-preparation/ontology-effect-dev"
       ]
@@ -450,8 +450,8 @@
     "docs/spec-driven/POLICY-REFERENCE-DIAGNOSIS.md": {
       "role": "workflow",
       "source_paths": [
-        "scripts/policy_reference_probe.go.txt",
-        "scripts/prepare-policy-reference-diagnosis.py",
+        "scripts/archive/policy_reference_probe.go.txt",
+        "scripts/archive/prepare-policy-reference-diagnosis.py",
         "scripts/check-policy-reference-diagnosis.py",
         "internal/graph/parse/golang",
         "pkg/graph/policy",
@@ -461,9 +461,9 @@
     "docs/spec-driven/POLICY-SECURITY-INPUT-REVIEW.md": {
       "role": "workflow",
       "source_paths": [
-        "scripts/prepare-policy-security-inputs.py",
-        "scripts/acceptance_source_inventory.go.txt",
-        "scripts/check-policy-security-preparation.py",
+        "scripts/archive/prepare-policy-security-inputs.py",
+        "scripts/archive/acceptance_source_inventory.go.txt",
+        "scripts/archive/check-policy-security-preparation.py",
         "docs/spec-driven/operational-preparation/policy-security-drafts",
         "projects/stablenet/policies/graph.yaml"
       ]
@@ -474,16 +474,16 @@
         "internal/system/collection",
         "internal/setup",
         "pkg/system/contract",
-        "scripts/check-knowledge-roadmap.py",
+        "scripts/archive/check-knowledge-roadmap.py",
         "internal/system/config/collection.go",
         "internal/system/mcp/collection.go",
         "cmd/cks/mcpcli/collection.go",
-        "scripts/check-collection-public.py",
-        "scripts/verify-collection-public.py",
-        "scripts/verify-collection-isolation.py",
-        "scripts/check-collection-isolation.py",
-        "scripts/test_collection_isolation.py",
-        "scripts/test_knowledge_roadmap_current.py"
+        "scripts/archive/check-collection-public.py",
+        "scripts/archive/verify-collection-public.py",
+        "scripts/archive/verify-collection-isolation.py",
+        "scripts/archive/check-collection-isolation.py",
+        "scripts/archive/test_collection_isolation.py",
+        "scripts/archive/test_knowledge_roadmap_current.py"
       ]
     },
     "docs/spec-driven/PUBLIC-CONTRACT-V2.md": {
@@ -582,9 +582,9 @@
         "system/contracts/versioned-maintenance/v1",
         "internal/setup",
         "internal/system/mcp",
-        "scripts/dataset_contract.py",
-        "scripts/check-versioned-maintenance-contract.py",
-        "scripts/check-maintenance-design-evidence.py"
+        "scripts/archive/dataset_contract.py",
+        "scripts/archive/check-versioned-maintenance-contract.py",
+        "scripts/archive/check-maintenance-design-evidence.py"
       ]
     },
     "docs/spec-driven/VERSIONED-MAINTENANCE-RUNTIME.md": {
@@ -593,9 +593,9 @@
         "system/contracts/versioned-maintenance/v1",
         "internal/setup",
         "internal/system/mcp",
-        "scripts/dataset_contract.py",
-        "scripts/check-versioned-maintenance-contract.py",
-        "scripts/check-maintenance-design-evidence.py"
+        "scripts/archive/dataset_contract.py",
+        "scripts/archive/check-versioned-maintenance-contract.py",
+        "scripts/archive/check-maintenance-design-evidence.py"
       ]
     },
     "docs/spec-driven/WORKSHEET-CATALOG-CONTRACT-V1.md": {
@@ -830,14 +830,14 @@
       "source_paths": [
         "scripts/check-handoff-history.py",
         "docs/spec-driven/HANDOFF-HISTORY.json",
-        "scripts/factory_native_overlap.py",
+        "scripts/archive/factory_native_overlap.py",
         "scripts/wiv1_generation_boundary.py",
-        "scripts/wiv1_transport_generation.py",
-        "scripts/wiv1_notify_transport_generation.py",
-        "scripts/wiv1_progress_generation.py",
-        "scripts/wiv1_contract_evidence.py",
+        "scripts/archive/wiv1_transport_generation.py",
+        "scripts/archive/wiv1_notify_transport_generation.py",
+        "scripts/archive/wiv1_progress_generation.py",
+        "scripts/archive/wiv1_contract_evidence.py",
         "scripts/d04_role_assignment.py",
-        "scripts/wiv1_reviewer_packet.py",
+        "scripts/archive/wiv1_reviewer_packet.py",
         ".github/workflows/ci.yml",
         "scripts/evidence_revision.py",
         "scripts/evidence-revisions.json",
@@ -848,7 +848,7 @@
     "docs/spec-driven/operational-preparation/source-review-supplement/followups/wiv1-reviewer-packet-v1/REVIEW-GUIDE.md": {
       "role": "workflow",
       "source_paths": [
-        "scripts/wiv1_reviewer_packet.py"
+        "scripts/archive/wiv1_reviewer_packet.py"
       ]
     },
     "docs/spec-driven/RETRIEVAL-EVAL-SPEC.md": {
@@ -1155,6 +1155,15 @@
     },
     "eval/golden/fixtures/crosslang/hybrid_ko/docs/ko/wbft-quorum-incident.md": {
       "role": "fixture"
+    },
+    "scripts/README.md": {
+      "role": "reference",
+      "source_paths": [
+        "scripts/check-docs.py",
+        "scripts/check-refactoring-progress.py",
+        "scripts/check-boundaries.sh",
+        "scripts/generate-sbom.py"
+      ]
     }
   }
 }

@@ -45,7 +45,7 @@ activation receipt는 과거 전환의 증거이며 현재 모든 reader가 새 
 
 ## 검증과 원자료
 
-현재 공개 durable host 재현 진입점은 `python3 scripts/verify-durable-maintenance.py --out /private/tmp/<new-owned-directory>`다. 이전 process-lifetime 실행 진입점은 당시 Git snapshot에서만 재현한다. 실제 CKG/CKV와 stdio MCP, 두 소유 프로젝트, deterministic mock embedding을 사용한다. 유료 모델 호출·독립 수용·검색 품질 판단은 포함하지 않는다.
+과거 v1 공개 durable host 재현 진입점은 `python3 scripts/archive/verify-durable-maintenance.py --out /private/tmp/<new-owned-directory>`(재실행은 `652ac854` worktree 기준)다. 이전 process-lifetime 실행 진입점은 당시 Git snapshot에서만 재현한다. 실제 CKG/CKV와 stdio MCP, 두 소유 프로젝트, deterministic mock embedding을 사용한다. 유료 모델 호출·독립 수용·검색 품질 판단은 포함하지 않는다.
 
 최종 공개 시험28항목은 기본33도구 호환·4도구 opt-in/schema·inspect 무변경·stale profile/source/input/model·경로 주입/타 프로젝트 거부·첫 구축/게시·replay/conflict·타 작업 조회/취소 거부·게시 후 취소·두 프로젝트 held·이전 DB 보존·stale base·두 번째 게시·실행 중 writer 충돌/취소·종료 snapshot·재연결 범위·이전/새 버전 실제 조회·다섯 연결 EOF를 확인한다. polling 횟수는 실행 시간에 따라 달라지므로 고정 시험 수와 합치지 않는다.
 
