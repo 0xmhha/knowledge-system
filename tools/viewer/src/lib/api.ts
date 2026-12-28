@@ -268,6 +268,44 @@ export interface GovernanceAuditLogDTO {
   total: number;
 }
 
+export type VectorAtlasMetaTuple = [string, string, string, string, string, string, number, number, number];
+
+export interface VectorAtlasAxisDTO {
+  pos: string;
+  neg: string;
+}
+
+export interface VectorAtlasProjectionDTO {
+  n: number;
+  xyz: number[];
+  meta: VectorAtlasMetaTuple[];
+  cluster_labels?: string[];
+  dim?: number;
+  evr?: number[];
+  db?: string;
+  model?: string;
+  projection?: boolean;
+  axes?: VectorAtlasAxisDTO[] | null;
+}
+
+export interface VectorSearchHitDTO {
+  chunk_id: string;
+  symbol?: string;
+  score: { normalized: number };
+  citation: { file: string; start_line: number; end_line: number };
+  snippet?: string;
+  category?: string;
+}
+
+export interface VectorSearchResultDTO {
+  hits?: VectorSearchHitDTO[];
+  query_xyz?: [number, number, number] | null;
+  sim?: (number | null)[][] | null;
+  metadata?: { tokens_used?: number };
+  error?: string;
+  stderr?: string;
+}
+
 export class API implements IAPI {
   constructor(private base: string = '') {}
 
@@ -407,6 +445,18 @@ export class API implements IAPI {
     const r = await fetch(`${this.base}/api/v2/governance/audit-log`);
     if (!r.ok) throw new Error(`/api/v2/governance/audit-log ${r.status}`);
     return await r.json() as GovernanceAuditLogDTO;
+  }
+
+  async vectorSearch(q: string, k: string | number, lang: string = ''): Promise<VectorSearchResultDTO> {
+    const params = new URLSearchParams({ q, k: String(k), lang });
+    const r = await fetch(`${this.base}/api/v2/vector/search?${params}`);
+    return await r.json() as VectorSearchResultDTO;
+  }
+
+  async vectorAtlasProjection(): Promise<VectorAtlasProjectionDTO> {
+    const r = await fetch(`${this.base}/api/v2/vector/atlas-projection`);
+    if (!r.ok) throw new Error(`/api/v2/vector/atlas-projection ${r.status}`);
+    return await r.json() as VectorAtlasProjectionDTO;
   }
 }
 

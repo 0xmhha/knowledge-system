@@ -1,0 +1,56 @@
+name: lsp-security-matrix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-lsp-security-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Install clangd, rust-analyzer, typescript-language-server, and jdtls
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clangd openjdk-21-jdk-headless curl tar
+
+          # Rust + rust-analyzer (pinned via rustup default toolchain)
+          rustup component add rust-analyzer
+
+          # TypeScript + typescript-language-server installed outside repo
+          npm install -g typescript@5.8.3 typescript-language-server@4.3.3
+
+          # Eclipse JDTLS pinned milestone tarball
+          JDTLS_DIR="/opt/jdtls"
+          sudo mkdir -p "$JDTLS_DIR"
+          curl -fsSL "https://download.eclipse.org/jdtls/milestones/1.44.0/jdt-language-server-1.44.0-202501221502.tar.gz" \
+            | sudo tar -xz -C "$JDTLS_DIR"
+          sudo ln -sf "$JDTLS_DIR/bin/jdtls" /usr/local/bin/jdtls
+
+      - name: Record tested server versions
+        run: |
+          {
+            echo "## Live LSP Security Matrix Versions"
+            echo ""
+            echo "- \`clangd\`: $(clangd --version | head -n 1)"
+            echo "- \`rust-analyzer\`: $(rust-analyzer --version)"
+            echo "- \`typescript-language-server\`: $(typescript-language-server --version)"
+            echo "- \`jdtls\`: 1.44.0-202501221502 (OpenJDK $(java -version 2>&1 | head -n 1))"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run live 4-server LSP hardening positive/negative control tests
+        env:
+          CKS_LIVE_LSP_MATRIX: '1'
+        run: |
+          CGO_ENABLED=0 go test -count=1 -v ./pkg/frontend/lspbridge -run '^TestLive'
