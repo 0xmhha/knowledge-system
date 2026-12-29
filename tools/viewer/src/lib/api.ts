@@ -11,12 +11,58 @@ const unwrapArray = <T,>(v: unknown, key: string): T[] => {
   return [];
 };
 
+// The server rejects a request that names more ids than this (maxPostIDs in
+// pkg/viewerapi/graph_handlers.go).
+const MAX_IDS_PER_REQUEST = 256;
+const MAX_REQUESTS_IN_FLIGHT = 4;
+// The server cuts an edge response at this many rows without saying so.
+const EDGE_RESPONSE_LIMIT = 50_000;
+
+// postInBatches runs post over the distinct ids in server-sized batches and
+// joins the rows in batch order. The first failure stops the remaining
+// batches and rejects, so callers never mistake a partial result for all of it.
+async function postInBatches<T>(
+  ids: ReadonlyArray<NodeId>, post: (batch: NodeId[]) => Promise<T[]>,
+): Promise<T[]> {
+  const unique = [...new Set(ids)];
+  const batches: NodeId[][] = [];
+  for (let i = 0; i < unique.length; i += MAX_IDS_PER_REQUEST) {
+    batches.push(unique.slice(i, i + MAX_IDS_PER_REQUEST));
+  }
+  const results: T[][] = new Array(batches.length);
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < batches.length) {
+      const i = next++;
+      try {
+        results[i] = await post(batches[i]);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(MAX_REQUESTS_IN_FLIGHT, batches.length) }, worker));
+  return results.flat();
+}
+
+// Git history nodes are recognised by their qualified name: `commit:<sha>`
+// and `hunk:<sha>:<file>:<index>`.
+export function isCommitNode(n: GraphNode): boolean {
+  return (n.qualified_name ?? '').startsWith('commit:');
+}
+export function isHunkNode(n: GraphNode): boolean {
+  return (n.qualified_name ?? '').startsWith('hunk:');
+}
+
 export type TopMetric = 'pagerank' | 'usage';
 
 // ImpactNode is one row in any impact bucket. Mirrors the shape returned
 // by pkg/impact.Compute → nodeToImpactEntry on the backend (see
 // internal/server/handleImpact and pkg/impact/impact.go). Optional fields
-// reflect that some node kinds (Package, Endpoint) lack file scope.
+// reflect that some node kinds lack file scope.
 export interface ImpactNode {
   id: NodeId;
   type?: string;
@@ -74,19 +120,17 @@ export interface ImpactResult {
 export interface IAPI {
   manifest(): Promise<Manifest>;
   hierarchy(kind?: string): Promise<HierarchyRow[]>;
-  nodes(parentId?: string, limit?: number): Promise<GraphNode[]>;
+  // nodesOfKind returns up to limit nodes of one kind (an id from
+  // lib/nodeKinds.ts).
+  nodesOfKind(kind: string, limit: number): Promise<GraphNode[]>;
   // topNodes returns top-N nodes ranked by metric, descending. Used by
-  // the viewer boot path so the initial seed contains hub functions/
-  // methods/types and 1-hop expansion shows real call/import structure
-  // rather than 37 disconnected Package nodes.
-  // excludeTypes filters out node kinds at the SQL layer — the viewer
-  // passes ['Commit', 'Hunk'] so the boot seed isn't dominated by meta
-  // nodes (Commit/Hunk are excluded from PageRank in score.Compute per
-  // schema 1.8 §11.7, but the SQL filter is kept as a defensive hedge
-  // for older graph.db files and future PageRank-rule shifts).
-  // Returns [] on older backends that don't expose /api/nodes/top —
-  // callers should fall back to nodes('') in that case.
-  topNodes(metric: TopMetric, limit: number, excludeTypes?: string[]): Promise<GraphNode[]>;
+  // the viewer boot path so the initial seed contains the hub symbols and
+  // 1-hop expansion shows real call/import structure.
+  // excludeKinds leaves out whole node kinds before the limit applies, so
+  // kinds the user has hidden do not take up the seed.
+  topNodes(metric: TopMetric, limit: number, excludeKinds?: ReadonlyArray<string>): Promise<GraphNode[]>;
+  // edges returns every edge incident to the given nodes, each once. Any
+  // number of ids is fine; the API class splits them to fit the server limit.
   edges(nodeIds: NodeId[]): Promise<GraphEdge[]>;
   // edgeCounts returns total edge count per edge type across the entire
   // graph (no node filter). Powers the viewer's per-group axis weight
@@ -323,31 +367,45 @@ export class API implements IAPI {
     return fetch(`${this.base}/api/hierarchy?kind=${encodeURIComponent(kind)}`).then(r => r.json()).then(asArray<HierarchyRow>);
   }
 
-  async nodes(parentId: string = '', limit: number = 5000): Promise<GraphNode[]> {
-    const q = new URLSearchParams({ limit: String(limit) });
-    if (parentId) q.set('parent', parentId);
-    const v = await fetch(`${this.base}/api/v2/graph/nodes?${q}`).then(r => r.json());
-    return unwrapArray<GraphNode>(v, 'nodes');
+  async nodesOfKind(kind: string, limit: number): Promise<GraphNode[]> {
+    const q = new URLSearchParams({ kind, limit: String(limit) });
+    const r = await fetch(`${this.base}/api/v2/graph/nodes?${q}`);
+    if (!r.ok) throw new Error(`/api/v2/graph/nodes ${r.status}`);
+    return unwrapArray<GraphNode>(await r.json(), 'nodes');
   }
 
-  async topNodes(metric: TopMetric, limit: number, excludeTypes?: string[]): Promise<GraphNode[]> {
+  async topNodes(metric: TopMetric, limit: number, excludeKinds?: ReadonlyArray<string>): Promise<GraphNode[]> {
     const q = new URLSearchParams({ top: metric, limit: String(limit) });
-    if (excludeTypes && excludeTypes.length > 0) {
-      q.set('exclude', excludeTypes.join(','));
+    if (excludeKinds && excludeKinds.length > 0) {
+      q.set('exclude', excludeKinds.join(','));
     }
     const r = await fetch(`${this.base}/api/v2/graph/nodes?${q}`);
-    if (r.status === 404) return [];
     if (!r.ok) throw new Error(`/api/v2/graph/nodes ${r.status}`);
     return unwrapArray<GraphNode>(await r.json(), 'nodes');
   }
 
   async edges(nodeIds: NodeId[]): Promise<GraphEdge[]> {
-    const v = await fetch(`${this.base}/api/v2/graph/edges`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ node_ids: nodeIds }),
-    }).then(r => r.json());
-    return unwrapArray<GraphEdge>(v, 'edges');
+    const fetchEdges = async (batch: NodeId[]): Promise<GraphEdge[]> => {
+      const r = await fetch(`${this.base}/api/v2/graph/edges`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ node_ids: batch }),
+      });
+      if (!r.ok) throw new Error(`/api/v2/graph/edges ${r.status}`);
+      const found = unwrapArray<GraphEdge>(await r.json(), 'edges');
+      if (found.length < EDGE_RESPONSE_LIMIT || batch.length === 1) return found;
+      const half = Math.ceil(batch.length / 2);
+      return [...await fetchEdges(batch.slice(0, half)), ...await fetchEdges(batch.slice(half))];
+    };
+    const rows = await postInBatches(nodeIds, fetchEdges);
+    // An edge between two batches comes back with both of them.
+    const seen = new Set<string>();
+    return rows.filter(e => {
+      const key = `${e.src}\n${e.dst}\n${e.type}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
 
   async edgeCounts(): Promise<Record<string, number>> {
@@ -362,13 +420,15 @@ export class API implements IAPI {
   }
 
   async nodesByIds(ids: NodeId[]): Promise<GraphNode[]> {
-    if (!Array.isArray(ids) || ids.length === 0) return [];
-    const v = await fetch(`${this.base}/api/v2/graph/nodes`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ids }),
-    }).then(r => r.json());
-    return unwrapArray<GraphNode>(v, 'nodes');
+    return postInBatches(ids, async batch => {
+      const r = await fetch(`${this.base}/api/v2/graph/nodes`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ids: batch }),
+      });
+      if (!r.ok) throw new Error(`/api/v2/graph/nodes ${r.status}`);
+      return unwrapArray<GraphNode>(await r.json(), 'nodes');
+    });
   }
 
   async blob(nodeId: NodeId): Promise<string> {
@@ -469,7 +529,6 @@ export class API implements IAPI {
 export class StaticAPI implements IAPI {
   private nodesCache: GraphNode[] | null = null;
   private edgesCache: GraphEdge[] | null = null;
-  private pkgTreeCache: HierarchyRow[] | null = null;
 
   async manifest(): Promise<Manifest> {
     return fetch('./manifest.json', { cache: 'no-store' }).then(r => r.json());
@@ -490,26 +549,16 @@ export class StaticAPI implements IAPI {
     return this.edgesCache;
   }
 
-  private async pkgTree(): Promise<HierarchyRow[]> {
-    if (!this.pkgTreeCache) this.pkgTreeCache = await this.hierarchy('pkg');
-    return this.pkgTreeCache;
-  }
-
-  async nodes(parentId: string = '', limit: number = 5000): Promise<GraphNode[]> {
+  async nodesOfKind(kind: string, limit: number): Promise<GraphNode[]> {
     const all = await this.allNodes();
-    if (!parentId) {
-      return all.filter(n => n.type === 'Package').slice(0, limit);
-    }
-    const tree = await this.pkgTree();
-    const childIds = new Set(tree.filter(r => r.parent_id === parentId).map(r => r.child_id));
-    return all.filter(n => childIds.has(n.id)).slice(0, limit);
+    return all.filter(n => n.type === kind).slice(0, limit);
   }
 
   // topNodes sorts the static-export node set client-side. Mirrors the
   // backend ORDER BY <metric> DESC, id ASC for cross-mode parity, and
-  // applies the same excludeTypes filter at the JS layer so static and
+  // applies the same excludeKinds filter at the JS layer so static and
   // serve modes stay symmetrical.
-  async topNodes(metric: TopMetric, limit: number, excludeTypes?: string[]): Promise<GraphNode[]> {
+  async topNodes(metric: TopMetric, limit: number, excludeKinds?: ReadonlyArray<string>): Promise<GraphNode[]> {
     const all = await this.allNodes();
     const key = metric === 'usage' ? 'usage_score' : 'pagerank';
     const score = (n: GraphNode) => {
@@ -517,8 +566,8 @@ export class StaticAPI implements IAPI {
       return typeof v === 'number' ? v : 0;
     };
     let filtered: GraphNode[] = all;
-    if (excludeTypes && excludeTypes.length > 0) {
-      const exclSet = new Set<string>(excludeTypes);
+    if (excludeKinds && excludeKinds.length > 0) {
+      const exclSet = new Set<string>(excludeKinds);
       // GraphNode.type is optional in the static export shape; nodes
       // missing a type are kept (they can't match any exclude entry).
       filtered = all.filter(n => n.type === undefined || !exclSet.has(n.type));
@@ -572,7 +621,7 @@ export class StaticAPI implements IAPI {
     // path. Returns [] on graphs with no AMBIGUOUS rows.
     const all = await this.allNodes();
     return all.filter(n =>
-      (n.type === 'Hunk' || n.type === 'Commit') && n.confidence === 'AMBIGUOUS');
+      (isCommitNode(n) || isHunkNode(n)) && n.confidence === 'AMBIGUOUS');
   }
 
   async tickets(_limit: number = 100): Promise<TicketRow[]> {

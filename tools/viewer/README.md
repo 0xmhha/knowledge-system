@@ -119,10 +119,12 @@ cd tools/viewer && npm run dev   # :3001
 | `app/{page,layout}.tsx`, `app/globals.css` | Next App Router 엔트리, 전역 CSS |
 | `src/components/App.tsx` | 부팅·네비게이션·키보드 단축키·패널 레이아웃 |
 | `src/components/GraphCanvas.tsx` | 2D/3D 그래프 본체. react-force-graph 래핑 |
+| `src/components/focus/` | 선택한 노드와 이웃을 보여 주는 화면. 지도를 덮고, 방향키로 이웃 노드로 이동한다 |
 | `src/components/{NodeDetail,NodeList,TopBar,…}.tsx` | UI 패널들 |
-| `src/store/store.ts` | zustand 전역 상태 (visibleIds, focusDistance, anchor, history…) |
+| `src/store/store.ts` | zustand 전역 상태 (visibleIds, walk, anchorId, history…) |
 | `src/lib/api.ts` | `IAPI`, `API`, `StaticAPI`, `detectMode` |
-| `src/lib/{edges,encoding,depth,trace}.ts` | 색·엣지 그룹·BFS·trace 유틸 |
+| `src/lib/{edges,encoding,depth}.ts` | 색·엣지 그룹·초기 로딩 |
+| `src/lib/{focusGraph,focusLabels,focusLayout,walk}.ts` | 선택 화면의 이웃·이름·배치·이동 규칙 (순수 함수, `tests/focus-layout.spec.js`) |
 | `out/` (`.gitignore`) | `npm run build` 결과. 정적 자산을 `pkg/viewerapi/web_assets`로 복사해 embed |
 
 ---
@@ -166,8 +168,8 @@ make build-bins
 | 효과 | 위치 | 키 변수 |
 |---|---|---|
 | 배경 보라/네이비 radial gradient | `app/globals.css .canvas-host` | `radial-gradient(...)` + `backgroundColor="rgba(0,0,0,0)"` |
-| Dolly-in (거리 ×0.6, 400ms) | `GraphCanvas.tsx centerOnNode` 3D 분기 | `DOLLY_FACTOR`, `CENTER_DURATION_MS` |
-| Focus-locked orbit (선택 노드 중심 회전) | `GraphCanvas.tsx centerOnNode` 3D + `zoomReset` | `controls().target.set(...)` |
+| 마지막 선택 노드의 링 | `src/components/graph/selectionMark.ts` | `drawMark` (2D), `createMark` (3D) |
+| 선택 화면 이동 슬라이드 (220ms) | `src/components/focus/FocusView.module.css` | `from-right`, `from-left` |
 | Edge gradient (src 불투명 → dst 투명) | `GraphCanvas.tsx linkCanvasObject` 2D | `linkCanvasObjectMode='after'`, alpha 0.85→0 |
 
 BFS-ripple은 기존 문서의 선택적 UI 제안이며 필수 잔여로 승인된 기능이 아니다. 채택 시 cooldown 후 redraw와 성능·접근성 기준을 정해 [별도 후속 범위](../../docs/REMAINING-WORK.md)로 진행한다.

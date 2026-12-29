@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { usePersistedBool } from '@/lib/usePersistedState';
-import type { IAPI } from '@/lib/api';
+import { isCommitNode, isHunkNode, type IAPI } from '@/lib/api';
 import type { GraphNode } from '@/types';
 
 // RecoveryPanel surfaces the §11.3 unreachable-history track —
@@ -64,8 +64,8 @@ export default function RecoveryPanel({ api }: Props) {
   // so a single string-prefix match groups them client-side.
   const groups: CommitGroup[] = useMemo(() => {
     if (!nodes) return [];
-    const commits = nodes.filter(n => n.type === 'Commit');
-    const hunks = nodes.filter(n => n.type === 'Hunk');
+    const commits = nodes.filter(isCommitNode);
+    const hunks = nodes.filter(isHunkNode);
     return commits.map(commit => {
       const qn = commit.qualified_name ?? '';
       const sha = qn.replace(/^commit:/, '');
@@ -107,7 +107,7 @@ export default function RecoveryPanel({ api }: Props) {
         <span className="recovery-arrow">{collapsed ? '▶' : '▼'}</span>
         <span className="recovery-title">⚠ RECOVERY</span>
         <span className="recovery-meta">
-          {nodes ? `${groups.length} commits / ${nodes.filter(n => n.type === 'Hunk').length} hunks` : '…'}
+          {nodes ? `${groups.length} commits / ${nodes.filter(isHunkNode).length} hunks` : '…'}
         </span>
       </button>
       {!collapsed && (

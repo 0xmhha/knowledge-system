@@ -4,54 +4,16 @@ import type {
   CommitGraph, GraphEdge, GraphNode, NodeId, ColorMode, ViewMode, TraceDirection,
 } from '@/types';
 import { DEFAULT_EDGE_TYPES, type GraphGroupSpec } from '@/lib/edges';
+import type { Side } from '@/lib/focusGraph';
+import { DEFAULT_HIDDEN_KINDS } from '@/lib/nodeKinds';
+import { centerOf, pick, startWalk, stepTo, type Walk } from '@/lib/walk';
 
-// Default node-type whitelist for the boot canvas. Two tiers stay OFF:
-//   - Statement-level kinds (IfStmt / LoopStmt / ReturnStmt / SwitchStmt /
-//     CallSite) — verbose control-flow detail; turn on for "show me the
-//     control structure" views.
-//   - Fine-grained-detail kinds (Parameter / LocalVariable / Import /
-//     Export / Decorator / Modifier / Constructor) — usually only useful
-//     when drilling into a single function.
-//
-// Everything else is ON by default. The 2026-05-09 graphify-comparison
-// audit showed users were reading "data is missing" when the boot canvas
-// hid Field / Variable / Constant / Goroutine / Channel / Mutex even
-// though the graph had thousands of each. Default-on follows the
-// principle: surface every node the parsers extract for the major
-// languages so the data the user paid build-time for is visible without
-// rummaging through filter UI. Turn off in NodeTypeFilters if a specific
-// graph has too many of one kind to render.
-const DEFAULT_NODE_TYPES_ON: ReadonlyArray<string> = [
-  // Symbols: top-level declarations
-  'Function', 'Method', 'Type', 'Struct', 'Interface', 'TypeAlias',
-  'Class', 'Enum', 'Contract',
-  // Members: Field/Variable/Constant intentionally excluded from the
-  // default whitelist. They balloon node count ~18K on the target
-  // repo without contributing to the architectural picture the boot
-  // view tries to convey. Users opt them in via NodeTypeFilters;
-  // backend boot seed (BOOT_EXCLUDED_TYPES in lib/depth.ts) keeps
-  // them out of the initial fetch too so opt-in needs a re-load.
-  // Containers: scopes and route entrypoints
-  'Package', 'File', 'Endpoint', 'MessageType',
-  // Concurrency primitives (Go) / VCS meta nodes
-  'Goroutine', 'Channel', 'Mutex', 'Commit',
-];
-
-// HistorySnapshot captures everything a "go back" navigation needs to
-// restore visually identical state. Keep this minimal — anything not
-// captured here (edgeTypeWhitelist, nodeTypeWhitelist, traceDirection,
-// dimmedCommunities, view/color mode) is treated as a *preference* that
-// survives navigation rather than as part of the location stack. This
-// matches browser back-button semantics: scroll position and selection
-// come back, but global preferences don't.
+// HistorySnapshot is what "go back" restores: the walk through the focus view,
+// or the map when it is null. Filters, search and view settings are preferences
+// and survive navigation, like in a browser.
 export interface HistorySnapshot {
-  anchorId: NodeId | null;
-  depth: number;
+  walk: Walk | null;
   selectedId: NodeId | null;
-  visibleRootIds: Set<NodeId>;
-  dimmedNodes: Set<NodeId>;
-  searchQuery: string;
-  focusDistance: Map<NodeId, number>;
 }
 
 const HISTORY_MAX = 20;
@@ -62,11 +24,13 @@ interface State {
   edges: GraphEdge[];
   edgesBySrc: Map<NodeId, GraphEdge[]>;
   edgesByDst: Map<NodeId, GraphEdge[]>;
+  // edgesLoaded names the nodes whose edges were all requested and received.
+  // Other nodes may still have edges here that they share with a loaded one.
+  edgesLoaded: ReadonlySet<NodeId>;
 
-  // Render-driving state. These three are the *commit* surface — they
-  // change together via store.commit() and the canvas listens to all three.
+  // Render-driving state. These two are the *commit* surface — they change
+  // together via store.commit() and the canvas listens to both.
   visibleIds: Set<NodeId>;
-  focusDistance: Map<NodeId, number>;
   lastCommitReason: CommitGraph['reason'];
 
   // visibleRootIds is the "non-search" base — i.e. what visibleIds was the
@@ -89,22 +53,30 @@ interface State {
   // layoutMode: "레이아웃 = 데이터에 던지는 질문" 전환.
   //   force — 군집 구조 (무엇끼리 뭉치나; 기본)
   //   dag   — 호출·의존 흐름 (무엇이 무엇을 부르나; 좌→우 계층)
-  // anchorId 기반 dagMode(내비게이션 시 국소 DAG)와 별개의 전역 모드.
   layoutMode: 'force' | 'dag';
+  // walk is the state of the focus view, null while the map is shown.
+  // anchorId is the node in its middle.
+  walk: Walk | null;
   anchorId: NodeId | null;
-  depth: number;
+  // markedId is the last selected node. The map draws a ring around it.
+  markedId: NodeId | null;
 
   // Visual prefs (persisted in localStorage by the components that own them).
   viewMode: ViewMode;
   colorMode: ColorMode;
   fontSize: number;
   edgeTypeWhitelist: Set<string>;
-  // Node-type whitelist mirrors edgeTypeWhitelist for parity with the
-  // edge filter UX. Persisted via NodeTypeFilters under
-  // `ckg.nodeTypeWhitelist`. GraphCanvas.nodeVisibility consults this
-  // set so toggling 'Function' off hides every Function node without a
-  // re-fetch (the node data stays cached, only render gates flip).
-  nodeTypeWhitelist: Set<string>;
+  // hiddenNodeKinds: node kinds the user does not want to see, persisted by
+  // the setters below. It stores the hidden kinds, not the shown ones, so a
+  // kind the viewer has never heard of is visible.
+  hiddenNodeKinds: ReadonlySet<string>;
+  // seedHiddenKinds: the hidden kinds the last boot seed was fetched without.
+  // Showing one of them again needs a new seed; any other toggle is a pure
+  // render filter.
+  seedHiddenKinds: ReadonlySet<string>;
+  // loadError: message of the last failed graph request, shown as a banner
+  // until the next reload of the view or until the user dismisses it.
+  loadError: string | null;
   // graphModeIsolation: when true, GraphPillStrip pill clicks REPLACE the
   // whitelist with just that group's edges (single-graph view) instead of
   // bulk-toggling the group on/off. Used to study one CKS axis (e.g. G4
@@ -113,11 +85,6 @@ interface State {
   graphModeIsolation: boolean;
   dimmedCommunities: Set<number>;
   isolatedCommunity: number | null;
-  // dimmedNodes: render at low alpha but keep in the visible set. Used
-  // by Impact-item clicks (NodeDetail.onImpactItemClick) to spotlight
-  // the impact subgraph against the wider context instead of replacing
-  // the visible set. Cleared by Home / search-clear / canvas-node click.
-  dimmedNodes: Set<NodeId>;
   // historyStack: rolling LIFO of navigation snapshots. pushHistory
   // appends; popHistory removes + returns the top. Capped at HISTORY_MAX
   // so heavy explorers don't accumulate unbounded state. The TopBar
@@ -141,7 +108,6 @@ interface State {
 
   // Trace controls.
   traceDirection: TraceDirection;
-  traceDepth: number;
 
   // excludeTests: when true (default), test-code nodes (file_path
   // matches isTestPath) are filtered out of the boot seed and any
@@ -175,7 +141,8 @@ interface State {
 
   // ── actions ──────────────────────────────────────────────────────────
   loadNodes: (arr: GraphNode[]) => void;
-  addEdges: (arr: GraphEdge[]) => number;
+  // addEdges also records the nodes whose edges are now complete.
+  addEdges: (arr: GraphEdge[], completeFor?: ReadonlyArray<NodeId>) => number;
   edgesIncidentTo: (id: NodeId) => GraphEdge[];
 
   // commit() is the single render trigger. Callers build their entire
@@ -189,7 +156,14 @@ interface State {
   setSearchQuery: (q: string) => void;
   setSearchHighlightIds: (ids: Set<NodeId>) => void;
   setLayoutMode: (m: 'force' | 'dag') => void;
-  setAnchor: (id: NodeId | null, depth: number) => void;
+  // selectNode opens the focus view on a node. Every way to select one, on the
+  // map or in a list, goes through it.
+  selectNode: (id: NodeId) => void;
+  // walkTo moves the focus view to a neighbor of the node in the middle.
+  walkTo: (side: Side, id: NodeId) => void;
+  highlightNeighbor: (side: Side, id: NodeId) => void;
+  // showMap leaves the focus view and keeps the node selected.
+  showMap: () => void;
   setViewMode: (m: ViewMode) => void;
   setColorMode: (m: ColorMode) => void;
   setFontSize: (n: number) => void;
@@ -205,30 +179,19 @@ interface State {
   setEdgeCountsByType: (m: Record<string, number>) => void;
   toggleDimCommunity: (c: number) => void;
   setIsolatedCommunity: (c: number | null) => void;
-  // Node-type whitelist setters. toggleNodeType flips one type;
-  // setNodeTypeWhitelistBulk turns N types on/off in a single commit
-  // (used by group "all on / all off" controls).
-  toggleNodeType: (t: string) => void;
-  setNodeTypeWhitelistBulk: (nodeTypes: ReadonlyArray<string>, on: boolean) => void;
-  // Dim-set actions. setDimmedNodes replaces the entire set in one
-  // commit (callers compute the dim set themselves). clearDimmedNodes
-  // is a convenience for the home / canvas-click reset paths.
-  setDimmedNodes: (s: Set<NodeId>) => void;
-  clearDimmedNodes: () => void;
-  // History actions. pushHistory captures the current navigation slice
-  // BEFORE a navigation runs (caller is responsible for ordering).
-  // popHistory removes and returns the most recent snapshot, or null
-  // when the stack is empty.
-  pushHistory: (snap: HistorySnapshot) => void;
-  popHistory: () => HistorySnapshot | null;
+  // setNodeKindsHidden hides or shows node kinds in a single update.
+  setNodeKindsHidden: (kinds: ReadonlyArray<string>, hidden: boolean) => void;
+  setSeedHiddenKinds: (kinds: ReadonlySet<string>) => void;
+  setLoadError: (message: string | null) => void;
+  // goBack returns to the view before the last selection.
+  goBack: () => void;
   setTraceDirection: (d: TraceDirection) => void;
-  setTraceDepth: (n: number) => void;
   setExcludeTests: (v: boolean) => void;
   setNodeLimit: (n: number) => void;
   setLastRenderMs: (n: number) => void;
   setSelectedIssueID: (id: string | null) => void;
   // hydrateFromStorage applies persisted preferences (graphModeIsolation,
-  // firstTimeSeen, nodeTypeWhitelist) onto the store. Called by App on
+  // firstTimeSeen, hiddenNodeKinds) onto the store. Called by App on
   // mount; the store's create() initialiser uses SSR-safe defaults so
   // build-time render and the client's first render agree on shape,
   // and only the post-hydrate values diverge — by then React has
@@ -236,10 +199,22 @@ interface State {
   hydrateFromStorage: () => void;
 }
 
+// viewOf is the part of the state that belongs to one focused node.
+const viewOf = (walk: Walk): Partial<State> => ({
+  walk,
+  anchorId: centerOf(walk),
+  selectedId: centerOf(walk),
+  markedId: centerOf(walk),
+});
+
+// withHistory returns the history with the current view on top.
+const withHistory = ({ walk, selectedId, historyStack }: State): HistorySnapshot[] =>
+  [...historyStack, { walk, selectedId }].slice(-HISTORY_MAX);
+
 let pending: CommitGraph | null = null;
 let raf: number | null = null;
 
-// readGraphMode / readFirstTimeSeen / readNodeTypeWhitelist read the
+// readGraphMode / readFirstTimeSeen / readHiddenNodeKinds read the
 // stored preference from localStorage. Used by hydrateFromStorage()
 // AFTER the React tree commits — calling them inside the zustand
 // create() initialiser would diverge the SSR snapshot from the
@@ -253,7 +228,7 @@ let raf: number | null = null;
 //     hydrateFromStorage's `=== '1'` check leaves it TRUE, then the
 //     boot-time check in App.tsx flips it to FALSE if it was never set.
 //     (See App's first-time gate for the full handshake.)
-//   - nodeTypeWhitelist defaults to DEFAULT_NODE_TYPES_ON.
+//   - hiddenNodeKinds defaults to DEFAULT_HIDDEN_KINDS.
 const readGraphMode = (): boolean => {
   if (typeof localStorage === 'undefined') return false;
   try { return localStorage.getItem('ckg.graphMode') === '1'; }
@@ -267,10 +242,15 @@ const readFirstTimeSeen = (): boolean | null => {
     return raw === '1';
   } catch { return null; }
 };
-const readNodeTypeWhitelist = (): Set<string> | null => {
+
+// HIDDEN_KINDS_KEY is versioned: the former 'ckg.nodeTypeWhitelist' listed the
+// shown types under names the API no longer sends, and honouring it would hide
+// every node.
+const HIDDEN_KINDS_KEY = 'ckg.hiddenNodeKinds.v1';
+const readHiddenNodeKinds = (): Set<string> | null => {
   if (typeof localStorage === 'undefined') return null;
   try {
-    const raw = localStorage.getItem('ckg.nodeTypeWhitelist');
+    const raw = localStorage.getItem(HIDDEN_KINDS_KEY);
     if (raw) {
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) {
@@ -281,12 +261,12 @@ const readNodeTypeWhitelist = (): Set<string> | null => {
   return null;
 };
 
-// Persist node-type whitelist on every change so the next session boots
-// with the user's choices applied. Failures are silent — localStorage
-// being blocked is a degraded but non-fatal mode.
-const persistNodeTypeWhitelist = (s: Set<string>): void => {
+// Persist on every change so the next session boots with the user's choices
+// applied. Failures are silent — localStorage being blocked is a degraded but
+// non-fatal mode.
+const persistHiddenNodeKinds = (s: ReadonlySet<string>): void => {
   if (typeof localStorage === 'undefined') return;
-  try { localStorage.setItem('ckg.nodeTypeWhitelist', JSON.stringify([...s])); }
+  try { localStorage.setItem(HIDDEN_KINDS_KEY, JSON.stringify([...s])); }
   catch { /* ignore */ }
 };
 
@@ -295,8 +275,8 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   edges: [],
   edgesBySrc: new Map(),
   edgesByDst: new Map(),
+  edgesLoaded: new Set(),
   visibleIds: new Set(),
-  focusDistance: new Map(),
   lastCommitReason: 'boot',
   visibleRootIds: new Set(),
   selectedId: null,
@@ -304,8 +284,9 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   searchQuery: '',
   searchHighlightIds: new Set(),
   layoutMode: 'force',
+  walk: null,
   anchorId: null,
-  depth: 0,
+  markedId: null,
   viewMode: '3d',
   // 'type' default: real indexes are often single-language, which made
   // the old 'lang' default paint every node the same colour. Type-based
@@ -318,15 +299,13 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   // markup. Initialising them from localStorage at create()-time would
   // diverge build-time HTML from the client's first render and trigger
   // React #418 (text/attribute hydration mismatch).
-  nodeTypeWhitelist: new Set(DEFAULT_NODE_TYPES_ON),
+  hiddenNodeKinds: new Set(DEFAULT_HIDDEN_KINDS),
   graphModeIsolation: false,
   firstTimeSeen: true,
   dimmedCommunities: new Set(),
   isolatedCommunity: null,
-  dimmedNodes: new Set(),
   historyStack: [],
   traceDirection: 'both',
-  traceDepth: 2,
   // excludeTests default TRUE matches user intent ("test 코드를 제외하고
   // 보여지는 기능이 필요해"). Hydrated from localStorage post-mount via
   // hydrateFromStorage; SSR snapshot uses the default to keep React #418
@@ -340,17 +319,27 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   lastRenderMs: 0,
   edgeCountsByType: {},
   selectedIssueID: null,
+  seedHiddenKinds: new Set(),
+  loadError: null,
 
   loadNodes: (arr) => {
     if (!Array.isArray(arr) || arr.length === 0) return;
     const next = new Map(get().nodes);
-    for (const n of arr) if (n && n.id) next.set(n.id, n);
+    for (const n of arr) {
+      if (!n || !n.id) continue;
+      // A known node keeps its object: the canvas stores the position on it,
+      // and loaded edges point at it. A new object would make the node jump
+      // and leave its edges behind.
+      const known = next.get(n.id);
+      if (known) Object.assign(known, n);
+      else next.set(n.id, n);
+    }
     set({ nodes: next });
   },
 
-  addEdges: (arr) => {
-    if (!Array.isArray(arr) || arr.length === 0) return 0;
-    const { edges, edgesBySrc, edgesByDst } = get();
+  addEdges: (arr, completeFor = []) => {
+    if (!Array.isArray(arr)) return 0;
+    const { edges, edgesBySrc, edgesByDst, edgesLoaded } = get();
     let added = 0;
     const nextEdges = edges;            // append in place; we replace refs at end
     const nextBySrc = edgesBySrc;
@@ -367,7 +356,7 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
       if (toList) toList.push(e);
       else nextByDst.set(e.dst, [e]);
     }
-    if (added) {
+    if (added || completeFor.length > 0) {
       // P5: trigger re-derivation by replacing the INDEX refs only.
       // `edges` is already appended in place above — the old
       // `edges.slice()` re-copied the whole array on every call, which
@@ -380,6 +369,7 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
         edges: nextEdges,
         edgesBySrc: new Map(nextBySrc),
         edgesByDst: new Map(nextByDst),
+        edgesLoaded: new Set([...edgesLoaded, ...completeFor]),
       });
     }
     return added;
@@ -405,15 +395,9 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
       // root snapshot alone: the user is just re-rendering.
       const patch: Partial<State> = {
         visibleIds: g.visibleIds,
-        focusDistance: g.focusDistance,
         lastCommitReason: g.reason,
       };
-      // 'list-pick' is also transient: clicking a Visible-Nodes list item
-      // updates focusDistance (so the canvas highlights the picked node)
-      // without changing the underlying view. Reverting search after a
-      // list-pick should restore the trace/boot view, not the list-picked
-      // single-node halo.
-      if (g.reason !== 'search-pick' && g.reason !== 'filter' && g.reason !== 'list-pick') {
+      if (g.reason !== 'search-pick' && g.reason !== 'filter') {
         patch.visibleRootIds = g.visibleIds;
       }
       set(patch);
@@ -425,7 +409,24 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   setSearchQuery: (q) => set({ searchQuery: q }),
   setSearchHighlightIds: (ids) => set({ searchHighlightIds: ids }),
   setLayoutMode: (m) => set({ layoutMode: m }),
-  setAnchor: (id, depth) => set({ anchorId: id, depth }),
+  selectNode: (id) => {
+    const s = get();
+    if (s.anchorId === id) return;
+    set({ historyStack: withHistory(s), ...viewOf(startWalk(id)) });
+  },
+  walkTo: (side, id) => {
+    const s = get();
+    if (!s.walk) return;
+    set({ historyStack: withHistory(s), ...viewOf(stepTo(s.walk, side, id)) });
+  },
+  highlightNeighbor: (side, id) => {
+    const { walk } = get();
+    if (walk) set({ walk: pick(walk, side, id) });
+  },
+  showMap: () => {
+    const s = get();
+    if (s.walk) set({ historyStack: withHistory(s), walk: null, anchorId: null });
+  },
   setViewMode: (m) => set({ viewMode: m }),
   setColorMode: (m) => set({ colorMode: m }),
   setFontSize: (n) => set({ fontSize: n }),
@@ -452,46 +453,26 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
     set({ dimmedCommunities: next });
   },
   setIsolatedCommunity: (c) => set({ isolatedCommunity: c }),
-  toggleNodeType: (t) => {
-    const next = new Set(get().nodeTypeWhitelist);
-    if (next.has(t)) next.delete(t); else next.add(t);
-    persistNodeTypeWhitelist(next);
-    set({ nodeTypeWhitelist: next });
+  setNodeKindsHidden: (kinds, hidden) => {
+    const next = new Set(get().hiddenNodeKinds);
+    if (hidden) for (const k of kinds) next.add(k);
+    else        for (const k of kinds) next.delete(k);
+    persistHiddenNodeKinds(next);
+    set({ hiddenNodeKinds: next });
   },
-  setNodeTypeWhitelistBulk: (nodeTypes, on) => {
-    const next = new Set(get().nodeTypeWhitelist);
-    if (on) for (const t of nodeTypes) next.add(t);
-    else    for (const t of nodeTypes) next.delete(t);
-    persistNodeTypeWhitelist(next);
-    set({ nodeTypeWhitelist: next });
-  },
-  setDimmedNodes: (s) => set({ dimmedNodes: s }),
-  clearDimmedNodes: () => {
-    // Only allocate a fresh empty Set when the current value is non-empty.
-    // No-op skips the render trigger that an unconditional set() would
-    // cause on every Home/clear path even when nothing is dimmed.
-    if (get().dimmedNodes.size === 0) return;
-    set({ dimmedNodes: new Set() });
-  },
-  pushHistory: (snap) => {
-    const cur = get().historyStack;
-    // LIFO append, drop oldest when over cap. slice() keeps the array
-    // immutable from the consumer's perspective so subscribers see a new
-    // reference and React reconciles correctly.
-    const next = cur.length >= HISTORY_MAX
-      ? cur.slice(1).concat(snap)
-      : cur.concat(snap);
-    set({ historyStack: next });
-  },
-  popHistory: () => {
-    const cur = get().historyStack;
-    if (cur.length === 0) return null;
-    const top = cur[cur.length - 1];
-    set({ historyStack: cur.slice(0, -1) });
-    return top;
+  setSeedHiddenKinds: (kinds) => set({ seedHiddenKinds: kinds }),
+  setLoadError: (message) => set({ loadError: message }),
+  goBack: () => {
+    const { historyStack } = get();
+    const last = historyStack[historyStack.length - 1];
+    if (!last) return;
+    set({
+      historyStack: historyStack.slice(0, -1),
+      ...(last.walk ? viewOf({ ...last.walk, arrived: null })
+        : { walk: null, anchorId: null, selectedId: last.selectedId }),
+    });
   },
   setTraceDirection: (d) => set({ traceDirection: d }),
-  setTraceDepth: (n) => set({ traceDepth: n }),
   setExcludeTests: (v) => {
     set({ excludeTests: v });
     if (typeof localStorage !== 'undefined') {
@@ -525,8 +506,8 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
       // flag so FirstTimeOverlay renders one frame after hydration.
       patch.firstTimeSeen = false;
     }
-    const wl = readNodeTypeWhitelist();
-    if (wl !== null) patch.nodeTypeWhitelist = wl;
+    const hidden = readHiddenNodeKinds();
+    if (hidden !== null) patch.hiddenNodeKinds = hidden;
     if (typeof localStorage !== 'undefined') {
       try {
         const raw = localStorage.getItem('ckg.excludeTests');
@@ -548,29 +529,3 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
     set(patch);
   },
 })));
-
-// computeFocusDistance: BFS undirected, capped. Pure function — callers
-// pass it the indices they already have. Returns the map; commit() applies.
-export function computeFocusDistance(
-  focusId: NodeId | null,
-  edgesBySrc: Map<NodeId, GraphEdge[]>,
-  edgesByDst: Map<NodeId, GraphEdge[]>,
-  maxDepth: number,
-): Map<NodeId, number> {
-  const dist = new Map<NodeId, number>();
-  if (!focusId) return dist;
-  dist.set(focusId, 0);
-  let frontier: NodeId[] = [focusId];
-  for (let d = 0; d < maxDepth; d++) {
-    const next: NodeId[] = [];
-    for (const id of frontier) {
-      const outs = edgesBySrc.get(id) ?? [];
-      const ins = edgesByDst.get(id) ?? [];
-      for (const e of outs) if (!dist.has(e.dst)) { dist.set(e.dst, d + 1); next.push(e.dst); }
-      for (const e of ins) if (!dist.has(e.src)) { dist.set(e.src, d + 1); next.push(e.src); }
-    }
-    frontier = next;
-    if (!frontier.length) break;
-  }
-  return dist;
-}

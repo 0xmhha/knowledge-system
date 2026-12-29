@@ -1,6 +1,7 @@
 'use client';
 
 import { memo, useMemo } from 'react';
+import { nodeKindLabel } from '@/lib/nodeKinds';
 import { useStore } from '@/store/store';
 import type { GraphNode, NodeId } from '@/types';
 
@@ -10,9 +11,8 @@ interface Props {
 
 // CallFlow walks the callee tree (downward flow) from the active anchor
 // using already-cached edges in the store. It does NOT call the API: the
-// trace that anchored the user's attention has already loaded the
-// neighbouring nodes & edges via traceFromNode, so a synchronous BFS is
-// enough for the first cut.
+// focus view has already loaded the neighbouring nodes & edges of the
+// selected node, so a synchronous BFS is enough for the first cut.
 //
 // Bounds:
 //   - DEPTH_MAX = 3 layers below the anchor.
@@ -134,7 +134,7 @@ function CallFlowImpl({ onPick }: Props) {
               )}
               <div className="cf-content">
                 <div className="cf-name">
-                  <span className="cf-type">[{n?.type ?? '?'}]</span> {name}
+                  <span className="cf-type">[{nodeKindLabel(n?.type)}]</span> {name}
                 </div>
                 {sig && <div className="cf-sig">{sig}</div>}
                 {file && <div className="cf-file">{file}</div>}

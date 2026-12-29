@@ -18,8 +18,8 @@ html, body {
 
 #app {
   display: grid;
-  /* Row 1 (auto) is reserved for the optional stale-banner. When the banner
-     is absent the row collapses to 0px (no children). Without this row the
+  /* Row 1 (auto) is reserved for the optional banners. When there are
+     none the row collapses to 0px (no children). Without this row the
      banner shoves TopBar into the 1fr canvas row, breaking the layout. */
   /* minmax(0, 1fr) is critical: the default `1fr` resolves to
      `minmax(auto, 1fr)`, where the auto floor takes the implicit
@@ -260,9 +260,8 @@ html, body {
      transparent on top via backgroundColor="rgba(0,0,0,0)", so this
      bleeds through and gives the otherwise-flat dark canvas a sense
      of depth — D2 decision (2026-05-21). The ellipse is offset
-     slightly up-left of centre so the focused subgraph (typically
-     near the centre after centerOnNode) sits in the brightest band
-     without the gradient masking node hue. */
+     slightly up-left of centre, so the middle of the graph sits in
+     the brightest band without the gradient masking node hue. */
   background:
     radial-gradient(
       ellipse 70% 60% at 45% 38%,
@@ -272,7 +271,10 @@ html, body {
     ),
     #15171c;
 }
-.canvas-host > div { width: 100%; height: 100%; min-width: 0; }
+.canvas-host > .map-layer { width: 100%; height: 100%; min-width: 0; }
+/* The focus view covers the map. visibility keeps the map's size and WebGL
+   context; display: none would drop them. */
+.canvas-host > .map-layer.is-covered { visibility: hidden; pointer-events: none; }
 /* H: hidden until ForceGraph's first onEngineStop fires; .viewer-ready
    gets added by App.tsx and triggers a 250ms opacity ramp so the
    initial zoom-to-fit and any settling motion happen off-screen. */
@@ -760,9 +762,8 @@ html, body {
 .edge-filters .graph-group-edges { padding-left: 14px; padding-top: 2px; }
 
 /* ── NodeTypeFilters (#6) ──────────────────────────────────────────────
-   Mirrors .edge-filters look-and-feel. Five collapsible groups (Symbols,
-   Members, Containers, Statements, Concurrency / VCS) each contain the
-   per-type checkbox list. UPPERCASE heading "NODE TYPES" matches the
+   Mirrors .edge-filters look-and-feel. One collapsible group per entry of
+   NODE_KIND_GROUPS, each with the per-kind checkbox list. UPPERCASE heading "NODE TYPES" matches the
    "EDGE TYPES" parity called out in the user request. */
 .node-type-filters {
   padding: 6px 8px;
@@ -974,12 +975,6 @@ html, body {
   text-transform: none;
   letter-spacing: 0;
 }
-.trace-controls .trace-count {
-  margin-left: auto;
-  color: #7ab8ff;
-  font-size: 10px;
-  font-family: ui-monospace, monospace;
-}
 .trace-controls button {
   background: #232529;
   color: #e6e7e9;
@@ -1002,20 +997,36 @@ html, body {
   gap: 12px;
   align-items: center;
 }
-/* Stale-banner sits in grid row 1 (auto). When the graph isn't stale
-   the banner doesn't render and row 1 collapses to 0 — but the other
-   grid items must still know their explicit row, otherwise auto-
+/* The banners sit in grid row 1 (auto). When there are none, row 1
+   collapses to 0 — but the other grid items must still know their
+   explicit row, otherwise auto-
    placement pulls topbar into row 1 and shifts every subsequent item
    one row up, leaving canvas+panel in the 32px topbar slot and
    bottombar in the 1fr canvas slot. Hence the explicit grid-row on
    .topbar/.canvas-host/.panel/.bottombar above. */
+.banners { grid-column: 1 / -1; grid-row: 1; }
 .stale-banner {
-  grid-column: 1 / -1;
-  grid-row: 1;
   background: #5a4a00;
   color: #fff;
   padding: 4px 8px;
   font-size: 11px;
+}
+.load-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #6b1f1f;
+  color: #fff;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+.load-error-banner button {
+  background: transparent;
+  border: none;
+  color: #fff;
+  cursor: pointer;
+  padding: 0 4px;
 }
 
 /* ── HelpOverlay ─────────────────────────────────────────────────────────── */
@@ -1185,14 +1196,7 @@ html, body {
    not persisted — opening the legend always shows both sections so
    users see all the symbols at a glance. */
 /* 계층(흐름) 레이아웃 축 라벨 — canvas-host 하단 중앙 오버레이.
-   "이 뷰는 무슨 질문에 답하는가"(호출 방향)를 화면에 명시한다.
-
-   셀렉터를 `.canvas-host > .dag-axis-hint` 로 쓴 이유(중요): 위쪽의
-   `.canvas-host > div { width:100%; height:100% }` (force-graph 래퍼용)
-   가 특이도 (0,1,1) 로 이 오버레이에도 적용돼, 작은 필이 캔버스 전체를
-   덮는 78% 어둠 베일이 됐었다(user 가 "블러 레이어"로 관찰 — 하단
-   border 라인 아래 scene-nav-info 영역만 정상으로 보이던 원인).
-   (0,2,0) 특이도 + 명시적 크기로 그 강제 규칙을 무효화한다. */
+   "이 뷰는 무슨 질문에 답하는가"(호출 방향)를 화면에 명시한다. */
 .canvas-host > .dag-axis-hint {
   position: absolute;
   left: 50%;

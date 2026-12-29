@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useStore } from '@/store/store';
 import type { IAPI } from '@/lib/api';
+import { loadEdges } from '@/lib/loadEdges';
 import type { NodeId } from '@/types';
 
 interface Props { api: IAPI; }
@@ -13,7 +14,6 @@ export default function SearchBox({ api }: Props) {
   const setSearchQuery = useStore(s => s.setSearchQuery);
   const setSearchHighlightIds = useStore(s => s.setSearchHighlightIds);
   const loadNodes = useStore(s => s.loadNodes);
-  const addEdges = useStore(s => s.addEdges);
   const commit = useStore(s => s.commit);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -52,17 +52,8 @@ export default function SearchBox({ api }: Props) {
     setSearchResults([]);
     setSearchHighlightIds(new Set());
     const cur = useStore.getState();
-    // Search clear is part of the "leave search context" reset — wipe
-    // the dim set so a stale impact spotlight from before the search
-    // doesn't linger on the reverted root view.
-    cur.clearDimmedNodes();
     commit({
       visibleIds: new Set(cur.visibleRootIds),
-      // Preserve the trace's focus distances if any — clearing search reverts
-      // to the pre-search view, which may be a trace; we want its anchor halo
-      // to come back too. When the pre-search view was a fresh boot (no
-      // trace), focusDistance is already empty so this is a no-op.
-      focusDistance: cur.focusDistance,
       reason: 'search-pick',
     });
     inputRef.current?.focus();
@@ -140,15 +131,13 @@ export default function SearchBox({ api }: Props) {
         // previous query's contribution while preserving the user's
         // boot/trace context.
         const ids = results.map(n => n.id);
-        const fresh = await api.edges(ids);
-        if (fresh.length) addEdges(fresh);
+        await loadEdges(api, ids);
 
         const cur = useStore.getState();
         const next = new Set<NodeId>(cur.visibleRootIds);
         for (const id of ids) next.add(id);
         commit({
           visibleIds: next,
-          focusDistance: cur.focusDistance,
           reason: 'search-pick',
         });
       } catch (e) {
@@ -157,7 +146,7 @@ export default function SearchBox({ api }: Props) {
       }
     }, 200);
     return () => clearTimeout(t);
-  }, [q, api, setSearchResults, setSearchHighlightIds, loadNodes, addEdges, commit]);
+  }, [q, api, setSearchResults, setSearchHighlightIds, loadNodes, commit]);
 
   return (
     <span className="search-wrap">

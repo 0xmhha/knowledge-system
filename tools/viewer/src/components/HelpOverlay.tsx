@@ -11,8 +11,8 @@ const SECTIONS: Array<{ title: string; rows: Array<[string, string]> }> = [
   {
     title: 'Navigation',
     rows: [
-      ['[', 'depth out'],
-      [']', 'depth in'],
+      ['←  →', 'selected node: go to the highlighted neighbor'],
+      ['↑  ↓', 'selected node: highlight another neighbor'],
       ['Backspace', 'go back to previous state'],
       ['Home', 'reset to root'],
       ['+  /  =', 'zoom in'],
@@ -24,7 +24,6 @@ const SECTIONS: Array<{ title: string; rows: Array<[string, string]> }> = [
     title: 'Trace & Filter',
     rows: [
       ['t', 'cycle trace direction'],
-      ['1 – 4', 'set trace depth'],
       ['m', 'toggle colour mode'],
       ['v', 'toggle 2D / 3D'],
     ],
@@ -33,7 +32,7 @@ const SECTIONS: Array<{ title: string; rows: Array<[string, string]> }> = [
     title: 'Search',
     rows: [
       ['/', 'focus search box'],
-      ['Esc', 'blur search / close this'],
+      ['Esc', 'blur search / close this / back to the map'],
     ],
   },
   {
