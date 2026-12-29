@@ -26,9 +26,13 @@ export function useIdleWhenCovered(
   }, layoutInputs);
   useEffect(update, [covered, update]);
 
+  const timerRef = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => () => clearTimeout(timerRef.current), []);
+
   return useCallback(() => {
     settledRef.current = true;
     // This runs inside a frame, which asks for the next one when it ends.
-    setTimeout(update, 0);
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(update, 0);
   }, [update]);
 }

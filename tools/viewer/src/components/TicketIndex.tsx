@@ -15,10 +15,11 @@ import type { IAPI, TicketRow, EvidencePack } from '@/lib/api';
 // /api/evidence?issue_id=… and inlines the resulting EvidencePack so
 // the user can read the actual hunks without bouncing to git.
 //
-// Hidden when the graph has no Hunks with `issues:` doc_comment
-// (a fresh repo, a build with H4 disabled, or static-export mode).
+// Hidden while there are no tickets: a graph without issue references, or a
+// backend that does not collect them.
 
 const STORAGE_KEY_COLLAPSED = 'ckg.ticketIndexCollapsed';
+const MAX_TICKETS = 100;
 
 interface Props {
   api: IAPI | null;
@@ -30,9 +31,7 @@ export default function TicketIndex({ api }: Props) {
   // The hook then reads localStorage on mount and flips state if the
   // user's last session had the panel expanded.
   const [collapsed, setCollapsed] = usePersistedBool(STORAGE_KEY_COLLAPSED, true);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [rows, setRows] = useState<TicketRow[] | null>(null);
+  const [rows, setRows] = useState<TicketRow[]>([]);
   const [openTicket, setOpenTicket] = useState<string | null>(null);
   // Per-ticket evidence cache. Keyed by issue_id; null = loading,
   // missing key = not yet requested. The cache is intentionally
@@ -65,13 +64,13 @@ export default function TicketIndex({ api }: Props) {
   }, [collapsed, setCollapsed]);
 
   useEffect(() => {
-    if (collapsed || rows !== null || !api || loading) return;
-    setLoading(true);
-    api.tickets(100)
-      .then(setRows)
-      .catch(e => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setLoading(false));
-  }, [collapsed, rows, api, loading]);
+    if (!api) return;
+    let cancelled = false;
+    api.tickets(MAX_TICKETS)
+      .then(r => { if (!cancelled) setRows(r); })
+      .catch(e => console.warn('ticket list fetch failed', e));
+    return () => { cancelled = true; };
+  }, [api]);
 
   // loadPatches is called when the user clicks "patches" on a ticket
   // row. It fetches /api/evidence?issue_id=X — IssueID-only mode
@@ -133,9 +132,7 @@ export default function TicketIndex({ api }: Props) {
 
   // Cross-panel jump: when NodeDetail's H4 pill stages selectedIssueID,
   // force-expand the panel + open the matching row + auto-load
-  // patches + scroll the row into view. Two-phase because rows are
-  // lazy-loaded on first expand: phase 1 expands the panel (which
-  // triggers the rows-fetch effect); phase 2 runs once rows arrive.
+  // patches + scroll the row into view.
   useEffect(() => {
     if (!selectedIssueID) return;
     if (collapsed) {
@@ -144,7 +141,7 @@ export default function TicketIndex({ api }: Props) {
   }, [selectedIssueID, collapsed, setCollapsed]);
 
   useEffect(() => {
-    if (!selectedIssueID || !rows) return;
+    if (!selectedIssueID) return;
     // Tickets with no matching row (e.g. an old graph that doesn't
     // index this issue) silently no-op rather than scrolling to top.
     const exists = rows.some(r => r.issue_id === selectedIssueID);
@@ -163,12 +160,7 @@ export default function TicketIndex({ api }: Props) {
     setSelectedIssueID(null);
   }, [selectedIssueID, rows, loadPatches, setSelectedIssueID]);
 
-  // Collapsed state is rendered even on empty graphs (so the user can
-  // always toggle to confirm). Once expanded and we know there are
-  // zero tickets, hide the body to free vertical space.
-  if (!collapsed && rows !== null && rows.length === 0) {
-    return null;
-  }
+  if (rows.length === 0) return null;
 
   return (
     <div className="ticket-index" data-ticket-index="true">
@@ -178,86 +170,82 @@ export default function TicketIndex({ api }: Props) {
         <span className="ticket-arrow">{collapsed ? '▶' : '▼'}</span>
         <span className="ticket-title">🎫 TICKETS</span>
         <span className="ticket-meta">
-          {rows ? `${rows.length} tickets` : '…'}
+          {rows.length} tickets
         </span>
       </button>
       {!collapsed && (
         <div className="ticket-body" ref={bodyRef}>
-          {loading && <div className="ticket-loading">loading…</div>}
-          {error && <div className="ticket-error">error: {error}</div>}
-          {rows && rows.length > 0 && (
-            <ul className="ticket-list">
-              {rows.map(row => {
-                const isOpen = openTicket === row.issue_id;
-                return (
-                  <li key={row.issue_id} className={`ticket-row ${isOpen ? 'open' : ''}`} data-ticket-id={row.issue_id}>
-                    <button className="ticket-row-button"
-                      onClick={() => setOpenTicket(isOpen ? null : row.issue_id)}
-                      aria-expanded={isOpen}>
-                      <span className="ticket-id">{row.issue_id}</span>
-                      <span className="ticket-counts">
-                        {row.hunk_count}h / {row.commit_count}c
-                      </span>
-                    </button>
-                    {isOpen && (
-                      <div className="ticket-detail">
-                        {row.sample_commits && row.sample_commits.length > 0 && (
-                          <ul className="ticket-commits">
-                            {row.sample_commits.map(c => (
-                              <li key={c.sha} className="ticket-commit">
-                                <div className="ticket-commit-line">
-                                  <span className="ticket-sha">{c.sha.slice(0, 12)}</span>
-                                  <span className="ticket-subject">{c.subject}</span>
+          <ul className="ticket-list">
+            {rows.map(row => {
+              const isOpen = openTicket === row.issue_id;
+              return (
+                <li key={row.issue_id} className={`ticket-row ${isOpen ? 'open' : ''}`} data-ticket-id={row.issue_id}>
+                  <button className="ticket-row-button"
+                    onClick={() => setOpenTicket(isOpen ? null : row.issue_id)}
+                    aria-expanded={isOpen}>
+                    <span className="ticket-id">{row.issue_id}</span>
+                    <span className="ticket-counts">
+                      {row.hunk_count}h / {row.commit_count}c
+                    </span>
+                  </button>
+                  {isOpen && (
+                    <div className="ticket-detail">
+                      {row.sample_commits && row.sample_commits.length > 0 && (
+                        <ul className="ticket-commits">
+                          {row.sample_commits.map(c => (
+                            <li key={c.sha} className="ticket-commit">
+                              <div className="ticket-commit-line">
+                                <span className="ticket-sha">{c.sha.slice(0, 12)}</span>
+                                <span className="ticket-subject">{c.subject}</span>
+                              </div>
+                              {c.top_files && c.top_files.length > 0 && (
+                                <div className="ticket-commit-files">
+                                  {c.top_files.map(f => (
+                                    // title surfaces the full dirname when
+                                    // the pill's max-width clips it (deep
+                                    // paths like crypto/secp256k1/libsecp256k1/include).
+                                    <span key={f} className="ticket-file-pill" title={f}>{f}</span>
+                                  ))}
                                 </div>
-                                {c.top_files && c.top_files.length > 0 && (
-                                  <div className="ticket-commit-files">
-                                    {c.top_files.map(f => (
-                                      // title surfaces the full dirname when
-                                      // the pill's max-width clips it (deep
-                                      // paths like crypto/secp256k1/libsecp256k1/include).
-                                      <span key={f} className="ticket-file-pill" title={f}>{f}</span>
-                                    ))}
-                                  </div>
-                                )}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                        {!packs[row.issue_id] && (
-                          <button className="ticket-patches-button"
-                            onClick={() => loadPatches(row.issue_id)}
-                            aria-label={`Load patches for ${row.issue_id}`}>
-                            ▸ patches
-                          </button>
-                        )}
-                        {packs[row.issue_id] === null && (
-                          <div className="ticket-patches-loading">loading patches…</div>
-                        )}
-                        {typeof packs[row.issue_id] === 'string' && (
-                          <div className="ticket-patches-error">
-                            evidence error: {packs[row.issue_id] as string}
-                          </div>
-                        )}
-                        {packs[row.issue_id] && typeof packs[row.issue_id] === 'object' && (
-                          <>
-                            <EvidenceView pack={packs[row.issue_id] as EvidencePack} />
-                            {!ended.has(row.issue_id) && (
-                              <button className="ticket-patches-button"
-                                onClick={() => loadMore(row.issue_id)}
-                                disabled={loadingMore.has(row.issue_id)}
-                                aria-label={`Load more patches for ${row.issue_id}`}>
-                                {loadingMore.has(row.issue_id) ? '… loading' : '▾ load more'}
-                              </button>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {!packs[row.issue_id] && (
+                        <button className="ticket-patches-button"
+                          onClick={() => loadPatches(row.issue_id)}
+                          aria-label={`Load patches for ${row.issue_id}`}>
+                          ▸ patches
+                        </button>
+                      )}
+                      {packs[row.issue_id] === null && (
+                        <div className="ticket-patches-loading">loading patches…</div>
+                      )}
+                      {typeof packs[row.issue_id] === 'string' && (
+                        <div className="ticket-patches-error">
+                          evidence error: {packs[row.issue_id] as string}
+                        </div>
+                      )}
+                      {packs[row.issue_id] && typeof packs[row.issue_id] === 'object' && (
+                        <>
+                          <EvidenceView pack={packs[row.issue_id] as EvidencePack} />
+                          {!ended.has(row.issue_id) && (
+                            <button className="ticket-patches-button"
+                              onClick={() => loadMore(row.issue_id)}
+                              disabled={loadingMore.has(row.issue_id)}
+                              aria-label={`Load more patches for ${row.issue_id}`}>
+                              {loadingMore.has(row.issue_id) ? '… loading' : '▾ load more'}
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
         </div>
       )}
     </div>

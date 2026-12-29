@@ -191,8 +191,8 @@ jobs:
             (cd tools/viewer && VIEWER_BASE_URL="http://127.0.0.1:${port}" npx playwright test "$@" --reporter=list)
           }
 
-          run_e2e "./bin/cks viewer" 18787 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js
-          run_e2e "./bin/cks-viewer" 18788 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js
+          run_e2e "./bin/cks viewer" 18787 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js controls.spec.js
+          run_e2e "./bin/cks-viewer" 18788 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js controls.spec.js
           VIEWER_MIN_NODES=257 run_e2e "./bin/cks viewer" 18791 "$LARGE_DB" graph-render.spec.js focus-view.spec.js focus-layout.spec.js
 
           run_auth_e2e() {

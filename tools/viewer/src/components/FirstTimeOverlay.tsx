@@ -1,5 +1,6 @@
 'use client';
 
+import { useLayoutEffect, useRef } from 'react';
 import { useStore } from '@/store/store';
 
 const STORAGE_KEY = 'ckg.firstTimeSeen';
@@ -15,12 +16,7 @@ const HINTS: Array<[string, string]> = [
   ['Home', '🏠 to return to root view'],
 ];
 
-// FirstTimeOverlay is the lightweight onboarding card shown once per
-// browser. The user dismisses it by clicking anywhere (the backdrop OR
-// the panel itself); we persist firstTimeSeen=true so the overlay never
-// reappears on the same machine. firstTimeSeen hydrates synchronously
-// from localStorage in store.ts (initFirstTimeSeen), so no useEffect is
-// needed here — first paint already reflects the persisted state.
+// FirstTimeOverlay shows the onboarding card once per browser.
 export default function FirstTimeOverlay() {
   const seen = useStore(s => s.firstTimeSeen);
   const setSeen = useStore(s => s.setFirstTimeSeen);
@@ -36,22 +32,39 @@ export default function FirstTimeOverlay() {
     setSeen(true);
   };
 
+  return <WelcomeDialog onClose={dismiss} />;
+}
+
+// WelcomeDialog is a native modal dialog: the browser keeps the focus inside,
+// closes it on Escape, and returns the focus to where it was. It covers the
+// whole window, so a click anywhere closes it.
+function WelcomeDialog({ onClose }: { onClose: () => void }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  // Before the first paint: a click on a dialog that is not open yet is lost.
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || dialog.open) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
+  // In development React can run the effect again. The event of the close in
+  // between arrives when the dialog is open again.
+  const handleClose = () => { if (!dialogRef.current?.open) onClose(); };
+
   return (
-    <div
+    <dialog
+      ref={dialogRef}
       className="first-time-overlay"
-      onClick={dismiss}
-      role="dialog"
-      aria-modal="true"
       aria-label="Welcome — first time hints"
+      onClose={handleClose}
+      onClick={() => dialogRef.current?.close()}
+      // The page listens for its shortcuts on the window. They must not act on
+      // the graph behind the dialog.
+      onKeyDown={e => e.stopPropagation()}
     >
-      <div
-        className="first-time-card"
-        // Stop propagation so a click *inside* the card still dismisses
-        // (we want any click anywhere to count) — but we explicitly do
-        // NOT call ev.stopPropagation here. The backdrop handler runs
-        // either way; this onClick is just for keyboard parity.
-        onClick={dismiss}
-      >
+      <div className="first-time-card">
         <div className="first-time-title">Welcome to ckg viewer</div>
         <div className="first-time-subtitle">
           A code knowledge graph — explore your codebase as a network of
@@ -65,8 +78,9 @@ export default function FirstTimeOverlay() {
             </li>
           ))}
         </ul>
-        <div className="first-time-dismiss">click anywhere to dismiss</div>
+        <button type="button" className="first-time-close">Got it</button>
+        <div className="first-time-dismiss">or click anywhere to dismiss</div>
       </div>
-    </div>
+    </dialog>
   );
 }

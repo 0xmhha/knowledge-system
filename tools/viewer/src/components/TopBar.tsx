@@ -1,11 +1,19 @@
 'use client';
 
+import type { RefObject } from 'react';
 import { useStore } from '@/store/store';
+import { cycleColorMode, useHasCommunities } from '@/lib/colorMode';
 import SearchBox from './SearchBox';
 import type { IAPI } from '@/lib/api';
+import type { ColorMode } from '@/types';
+
+const COLOR_MODE_LABELS: Record<ColorMode, string> = {
+  type: 'TYPE', lang: 'LANG', community: 'COMMUNITY',
+};
 
 interface Props {
   api: IAPI;
+  searchRef: RefObject<HTMLInputElement>;
   srcInfo: string;
   onTogglePanel: () => void;
   onHome: () => void;
@@ -19,14 +27,14 @@ interface Props {
 }
 
 export default function TopBar({
-  api, srcInfo, onTogglePanel, onHome, onBack, onHelpClick,
+  api, searchRef, srcInfo, onTogglePanel, onHome, onBack, onHelpClick,
   panelOpen, canGoBack,
 }: Props) {
   const viewMode = useStore(s => s.viewMode);
   const colorMode = useStore(s => s.colorMode);
+  const communities = useHasCommunities();
   const layoutMode = useStore(s => s.layoutMode);
   const setViewMode = useStore(s => s.setViewMode);
-  const setColorMode = useStore(s => s.setColorMode);
   const setLayoutMode = useStore(s => s.setLayoutMode);
   const excludeTests = useStore(s => s.excludeTests);
   const setExcludeTests = useStore(s => s.setExcludeTests);
@@ -36,7 +44,7 @@ export default function TopBar({
   return (
     <div className="topbar">
       <strong>ckg</strong>
-      <SearchBox api={api} />
+      <SearchBox api={api} inputRef={searchRef} />
       {/* ← Back is between SearchBox and Home. Disabled when no history
           is captured. Amber accent distinguishes it from Home (blue):
           Home resets EVERYTHING while Back unwinds the most recent
@@ -77,15 +85,10 @@ export default function TopBar({
         {viewMode === '2d' ? '2D' : '3D'}
       </button>
       <button
-        title="Color by node type / language / community (key: m)"
-        onClick={() => {
-          const next = colorMode === 'type' ? 'lang'
-            : colorMode === 'lang' ? 'community' : 'type';
-          setColorMode(next);
-          try { localStorage.setItem('ckg.colorMode', next); } catch { /* ignore */ }
-        }}
+        title={`Color by node type / language${communities ? ' / community' : ''} (key: m)`}
+        onClick={cycleColorMode}
       >
-        {colorMode === 'type' ? 'TYPE' : colorMode === 'lang' ? 'LANG' : 'COMMUNITY'}
+        {COLOR_MODE_LABELS[colorMode]}
       </button>
       <button
         title="레이아웃 = 던지는 질문 — 군집(force): 무엇끼리 뭉치나 / 흐름(계층): 무엇이 무엇을 부르나 (좌→우)"

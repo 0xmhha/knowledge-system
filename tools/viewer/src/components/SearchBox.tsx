@@ -1,21 +1,24 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useStore } from '@/store/store';
 import type { IAPI } from '@/lib/api';
-import { loadEdges } from '@/lib/loadEdges';
+import { describeError, loadEdges } from '@/lib/loadEdges';
+import { isKeyTaken } from '@/lib/ownKeys';
 import type { NodeId } from '@/types';
 
-interface Props { api: IAPI; }
+interface Props {
+  api: IAPI;
+  inputRef: RefObject<HTMLInputElement>;
+}
 
-export default function SearchBox({ api }: Props) {
+export default function SearchBox({ api, inputRef }: Props) {
   const [q, setQ] = useState('');
   const setSearchResults = useStore(s => s.setSearchResults);
   const setSearchQuery = useStore(s => s.setSearchQuery);
   const setSearchHighlightIds = useStore(s => s.setSearchHighlightIds);
   const loadNodes = useStore(s => s.loadNodes);
   const commit = useStore(s => s.commit);
-  const inputRef = useRef<HTMLInputElement>(null);
 
   // Instant highlight (projector-style): every keystroke substring-
   // matches the ALREADY-LOADED nodes and tints them on the canvas —
@@ -49,7 +52,7 @@ export default function SearchBox({ api }: Props) {
   const clearSearch = useCallback(() => {
     setQ('');
     setSearchQuery('');
-    setSearchResults([]);
+    setSearchResults(null);
     setSearchHighlightIds(new Set());
     const cur = useStore.getState();
     commit({
@@ -57,11 +60,11 @@ export default function SearchBox({ api }: Props) {
       reason: 'search-pick',
     });
     inputRef.current?.focus();
-  }, [setSearchResults, setSearchQuery, setSearchHighlightIds, commit]);
+  }, [setSearchResults, setSearchQuery, setSearchHighlightIds, commit, inputRef]);
 
   useEffect(() => {
     const handler = (ev: KeyboardEvent) => {
-      if (ev.key === '/' && document.activeElement?.tagName !== 'INPUT') {
+      if (ev.key === '/' && !isKeyTaken(ev)) {
         ev.preventDefault();
         inputRef.current?.focus();
       }
@@ -71,10 +74,9 @@ export default function SearchBox({ api }: Props) {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, []);
+  }, [inputRef]);
 
-  // Mirror the input value into the store so other components (NodeList
-  // empty state) can show the actual query the user typed.
+  // Mirror the input value into the store, where Home resets it.
   useEffect(() => { setSearchQuery(q); }, [q, setSearchQuery]);
 
   // External resets (Home button → store.setState({ searchQuery: '' }))
@@ -93,25 +95,25 @@ export default function SearchBox({ api }: Props) {
   useEffect(() => {
     if (storeQuery === '' && qRef.current !== '') {
       setQ('');
-      setSearchResults([]);
+      setSearchResults(null);
       setSearchHighlightIds(new Set());
     }
   }, [storeQuery, setSearchResults, setSearchHighlightIds]);
 
   useEffect(() => {
-    if (!q.trim()) {
-      setSearchResults([]);
+    const query = q.trim();
+    if (!query) {
+      setSearchResults(null);
       return;
     }
+    // A slow answer to a former query must not replace the current one.
+    let superseded = false;
     const t = setTimeout(async () => {
       try {
-        const results = await api.search(q.trim());
-        if (!results.length) {
-          setSearchResults([]);
-          return;
-        }
+        const results = await api.search(query);
+        if (superseded) return;
         loadNodes(results);
-        setSearchResults(results);
+        setSearchResults({ query, nodes: results });
 
         // Union backend hits into the live highlight — they can include
         // nodes the instant client-side pass couldn't see (not yet
@@ -124,28 +126,31 @@ export default function SearchBox({ api }: Props) {
         // this, hits show up in the list but never appear in the graph,
         // which makes search feel broken (V1-5).
         //
-        // Critically: union onto visibleRootIds (the stable boot/trace
-        // snapshot), NOT the current visibleIds. Unioning onto current
-        // would accumulate hits across consecutive queries until we hit
-        // MAX_VISIBLE for no good reason. Each new query REPLACES the
-        // previous query's contribution while preserving the user's
-        // boot/trace context.
+        // Critically: union onto visibleRootIds (the map without search
+        // hits), NOT the current visibleIds. Unioning onto current would
+        // pile up the hits of consecutive queries. Each new query REPLACES
+        // the previous query's contribution and leaves the map as it was.
         const ids = results.map(n => n.id);
         await loadEdges(api, ids);
+        if (superseded) return;
 
         const cur = useStore.getState();
-        const next = new Set<NodeId>(cur.visibleRootIds);
-        for (const id of ids) next.add(id);
+        // Without hits the set keeps its identity, so the layout does not restart.
         commit({
-          visibleIds: next,
+          visibleIds: ids.length > 0
+            ? new Set([...cur.visibleRootIds, ...ids]) : cur.visibleRootIds,
           reason: 'search-pick',
         });
       } catch (e) {
-        console.error('search failed', e);
-        setSearchResults([]);
+        if (superseded) return;
+        setSearchResults(null);
+        useStore.getState().setLoadError(`Search failed (${describeError(e)}).`);
       }
     }, 200);
-    return () => clearTimeout(t);
+    return () => {
+      superseded = true;
+      clearTimeout(t);
+    };
   }, [q, api, setSearchResults, setSearchHighlightIds, loadNodes, commit]);
 
   return (

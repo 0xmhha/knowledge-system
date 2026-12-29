@@ -18,9 +18,8 @@ import type { GraphNode } from '@/types';
 //   3. Visual treatment uses an amber/red accent so the operator
 //      always knows they're looking at history that was rolled back.
 //
-// On graphs without any AMBIGUOUS Hunk/Commit rows the panel renders
-// nothing (no header, no empty-state) so it doesn't waste vertical
-// space in the panel column.
+// The panel is hidden while there is nothing to recover: the repository has no
+// rewritten history, or the backend does not record it.
 
 const STORAGE_KEY_COLLAPSED = 'ckg.recoveryCollapsed';
 
@@ -37,9 +36,7 @@ export default function RecoveryPanel({ api }: Props) {
   // collapsed defaults `true` on SSR + first render to keep static
   // export HTML aligned with the hydrated DOM (avoids React #418).
   const [collapsed, setCollapsed] = usePersistedBool(STORAGE_KEY_COLLAPSED, true);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [nodes, setNodes] = useState<GraphNode[] | null>(null);
+  const [nodes, setNodes] = useState<GraphNode[]>([]);
   const [openCommit, setOpenCommit] = useState<string | null>(null);
   const [blobs, setBlobs] = useState<Map<string, string>>(new Map());
 
@@ -47,23 +44,20 @@ export default function RecoveryPanel({ api }: Props) {
     setCollapsed(!collapsed);
   }, [collapsed, setCollapsed]);
 
-  // Lazy-fetch on first expand so the panel costs nothing on graphs the
-  // operator never opens it on.
   useEffect(() => {
-    if (collapsed || nodes !== null || !api || loading) return;
-    setLoading(true);
+    if (!api) return;
+    let cancelled = false;
     api.ambiguousNodes()
-      .then(ns => setNodes(ns))
-      .catch(e => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setLoading(false));
-  }, [collapsed, nodes, api, loading]);
+      .then(ns => { if (!cancelled) setNodes(ns); })
+      .catch(e => console.warn('recovery list fetch failed', e));
+    return () => { cancelled = true; };
+  }, [api]);
 
   // Group hunks under their parent commit. The commit→hunk relationship
   // lives in `has_hunk` edges, but we don't need to fetch edges here —
   // hunk QualifiedName encodes the parent SHA as `hunk:<sha>:<file>:<idx>`,
   // so a single string-prefix match groups them client-side.
   const groups: CommitGroup[] = useMemo(() => {
-    if (!nodes) return [];
     const commits = nodes.filter(isCommitNode);
     const hunks = nodes.filter(isHunkNode);
     return commits.map(commit => {
@@ -92,12 +86,7 @@ export default function RecoveryPanel({ api }: Props) {
     } catch { /* leave the row empty */ }
   }, [api, blobs]);
 
-  // Don't render at all when there are no AMBIGUOUS rows. Avoid a
-  // visual placeholder for the (common) case where the graph was
-  // built on a clean repo with no force-pushed history.
-  if (!collapsed && nodes !== null && nodes.length === 0) {
-    return null;
-  }
+  if (nodes.length === 0) return null;
 
   return (
     <div className="recovery-panel" data-recovery-panel="true">
@@ -107,7 +96,7 @@ export default function RecoveryPanel({ api }: Props) {
         <span className="recovery-arrow">{collapsed ? '▶' : '▼'}</span>
         <span className="recovery-title">⚠ RECOVERY</span>
         <span className="recovery-meta">
-          {nodes ? `${groups.length} commits / ${nodes.filter(isHunkNode).length} hunks` : '…'}
+          {groups.length} commits / {nodes.filter(isHunkNode).length} hunks
         </span>
       </button>
       {!collapsed && (
@@ -117,50 +106,46 @@ export default function RecoveryPanel({ api }: Props) {
             LLM tools per §11.3 — visible here so a human can recover code
             an agent overwrote.
           </div>
-          {loading && <div className="recovery-loading">loading…</div>}
-          {error && <div className="recovery-error">error: {error}</div>}
-          {nodes && nodes.length > 0 && (
-            <ul className="recovery-list">
-              {groups.map(g => {
-                const sha = (g.commit.qualified_name ?? '').replace(/^commit:/, '').slice(0, 12);
-                const subject = (g.commit.signature ?? '').split(':').slice(1).join(':').trim();
-                const isOpen = openCommit === g.commit.id;
-                return (
-                  <li key={g.commit.id} className={`recovery-commit ${isOpen ? 'open' : ''}`}>
-                    <button className="recovery-commit-row"
-                      onClick={() => setOpenCommit(isOpen ? null : g.commit.id)}
-                      aria-expanded={isOpen}>
-                      <span className="recovery-sha">{sha}</span>
-                      <span className="recovery-subject">{subject || '(no subject)'}</span>
-                      <span className="recovery-hunk-count">{g.hunks.length}h</span>
-                    </button>
-                    {isOpen && (
-                      <ul className="recovery-hunks">
-                        {g.hunks.length === 0 && (
-                          <li className="recovery-empty">(no hunks captured)</li>
-                        )}
-                        {g.hunks.map(h => (
-                          <li key={h.id} className="recovery-hunk">
-                            <button className="recovery-hunk-row"
-                              onClick={() => onPickHunk(h)}
-                              aria-label={`Show patch for ${h.file_path}`}>
-                              <span className="recovery-file">{h.file_path}</span>
-                              <span className="recovery-line">L{h.start_line}</span>
-                            </button>
-                            {blobs.has(h.id) && (
-                              <pre className="recovery-blob">
-                                {blobs.get(h.id)}
-                              </pre>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+          <ul className="recovery-list">
+            {groups.map(g => {
+              const sha = (g.commit.qualified_name ?? '').replace(/^commit:/, '').slice(0, 12);
+              const subject = (g.commit.signature ?? '').split(':').slice(1).join(':').trim();
+              const isOpen = openCommit === g.commit.id;
+              return (
+                <li key={g.commit.id} className={`recovery-commit ${isOpen ? 'open' : ''}`}>
+                  <button className="recovery-commit-row"
+                    onClick={() => setOpenCommit(isOpen ? null : g.commit.id)}
+                    aria-expanded={isOpen}>
+                    <span className="recovery-sha">{sha}</span>
+                    <span className="recovery-subject">{subject || '(no subject)'}</span>
+                    <span className="recovery-hunk-count">{g.hunks.length}h</span>
+                  </button>
+                  {isOpen && (
+                    <ul className="recovery-hunks">
+                      {g.hunks.length === 0 && (
+                        <li className="recovery-empty">(no hunks captured)</li>
+                      )}
+                      {g.hunks.map(h => (
+                        <li key={h.id} className="recovery-hunk">
+                          <button className="recovery-hunk-row"
+                            onClick={() => onPickHunk(h)}
+                            aria-label={`Show patch for ${h.file_path}`}>
+                            <span className="recovery-file">{h.file_path}</span>
+                            <span className="recovery-line">L{h.start_line}</span>
+                          </button>
+                          {blobs.has(h.id) && (
+                            <pre className="recovery-blob">
+                              {blobs.get(h.id)}
+                            </pre>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
         </div>
       )}
     </div>

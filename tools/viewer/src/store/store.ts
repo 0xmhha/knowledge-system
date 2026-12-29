@@ -16,6 +16,13 @@ export interface HistorySnapshot {
   selectedId: NodeId | null;
 }
 
+// SearchResults keeps the hits together with the query that produced them, so
+// that a message about a search never names a query still being typed.
+export interface SearchResults {
+  query: string;
+  nodes: GraphNode[];
+}
+
 const HISTORY_MAX = 20;
 
 interface State {
@@ -34,16 +41,16 @@ interface State {
   lastCommitReason: CommitGraph['reason'];
 
   // visibleRootIds is the "non-search" base — i.e. what visibleIds was the
-  // last time something other than a search committed (boot / navigate /
-  // trace / filter). Search results are unioned ON TOP of this set, so
-  // each new search REPLACES the previous search additions instead of
+  // last time the map was loaded. Search results are unioned ON TOP of this
+  // set, so each new search REPLACES the previous search additions instead of
   // accumulating them, and clearing search reverts to this snapshot.
-  // Without it, successive searches grew visibleIds past MAX_VISIBLE.
   visibleRootIds: Set<NodeId>;
 
   // UX state.
   selectedId: NodeId | null;
-  searchResults: GraphNode[];
+  // searchResults is null when no search is active, and has no nodes when the
+  // search found nothing.
+  searchResults: SearchResults | null;
   searchQuery: string;
   // searchHighlightIds: live as-you-type match set (projector-style).
   // Every keystroke updates it from a client-side substring match over
@@ -151,8 +158,7 @@ interface State {
   // (RAF gating, see implementation).
   commit: (graph: CommitGraph) => void;
 
-  setSelected: (id: NodeId | null) => void;
-  setSearchResults: (rs: GraphNode[]) => void;
+  setSearchResults: (rs: SearchResults | null) => void;
   setSearchQuery: (q: string) => void;
   setSearchHighlightIds: (ids: Set<NodeId>) => void;
   setLayoutMode: (m: 'force' | 'dag') => void;
@@ -280,7 +286,7 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   lastCommitReason: 'boot',
   visibleRootIds: new Set(),
   selectedId: null,
-  searchResults: [],
+  searchResults: null,
   searchQuery: '',
   searchHighlightIds: new Set(),
   layoutMode: 'force',
@@ -390,9 +396,9 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
       if (!g) return;
       // Track the "root" view (everything except search additions) so
       // SearchBox can union onto a stable base instead of unioning onto
-      // the previous union — that accumulation grew visibleIds past
-      // MAX_VISIBLE on repeated queries. Filter commits also leave the
-      // root snapshot alone: the user is just re-rendering.
+      // the previous union, which would grow with every query. Filter
+      // commits also leave the root snapshot alone: the user is just
+      // re-rendering.
       const patch: Partial<State> = {
         visibleIds: g.visibleIds,
         lastCommitReason: g.reason,
@@ -404,7 +410,6 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
     });
   },
 
-  setSelected: (id) => set({ selectedId: id }),
   setSearchResults: (rs) => set({ searchResults: rs }),
   setSearchQuery: (q) => set({ searchQuery: q }),
   setSearchHighlightIds: (ids) => set({ searchHighlightIds: ids }),

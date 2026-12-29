@@ -53,6 +53,25 @@ test.describe('Picture', () => {
     await expectReadable(page);
   });
 
+  test('the heading of a side that is off fits in large type', async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await boot(page, { storage: { 'ckg.fontSize': 'L' } });
+    for (const [name, direction, off] of [
+      ['Shared', 'Incoming', 'Outgoing off'], ['F5', 'Outgoing', 'Incoming off'], ['Item', 'Outgoing', 'Incoming off'],
+    ]) {
+      await open(page, name);
+      await page.locator('.trace-controls button', { hasText: direction }).click();
+      await expect(page.locator('[data-focus-side]').filter({ hasText: off })).toHaveCount(1);
+      await expectReadable(page);
+      const outside = await page.locator('[data-focus-side]').evaluateAll((sides) => sides.filter((side) => {
+        const frame = side.querySelector('rect').getBoundingClientRect();
+        const title = side.querySelector('[data-focus-heading]').getBoundingClientRect();
+        return title.left < frame.left || title.right > frame.right;
+      }).map((side) => side.dataset.focusSide));
+      expect(outside, name).toEqual([]);
+    }
+  });
+
   for (const viewport of [{ width: 1440, height: 900 }, { width: 1024, height: 768 }]) {
     test(`shows the whole tooltip of the last row at ${viewport.width}x${viewport.height}`, async ({ page }) => {
       await page.setViewportSize(viewport);
@@ -291,6 +310,42 @@ test.describe('Walk', () => {
     await expectCenter(page, id('F250'));
     expect(await sideTotal(page, 'out')).toBe(3);
   });
+
+  test('offers no new try once a search has loaded the node', async ({ page }) => {
+    // Without the edges of the first load, every selection asks for its own.
+    await page.route(EDGES_URL, (route) => route.fulfill({ status: 500, body: 'no' }));
+    await boot(page);
+    await search(page, 'Again', `${PACKAGE}:Again`);
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await page.unroute(EDGES_URL);
+    await page.locator('input.search').fill('Agai');
+    await expect(page.getByText('No connections to other symbols')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Try again' })).toHaveCount(0);
+  });
+
+  test('keys pressed before or after a failure do nothing once loading works', async ({ page }) => {
+    await boot(page, { storage: { 'ckg.nodeLimit': '100' } });
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    await page.route(EDGES_URL, async (route) => {
+      await held;
+      await route.fulfill({ status: 500, body: 'no' });
+    });
+    await search(page, 'F250', `${PACKAGE}:F250`);
+    await expect(center(page)).toHaveAttribute('data-focus-center', id('F250'));
+    await press(page, 'ArrowRight');
+    answer();
+    await expect(page.getByText('Could not load the connections')).toBeVisible();
+    await press(page, 'ArrowRight');
+    await page.unroute(EDGES_URL);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expectCenter(page, id('F250'));
+    await page.waitForTimeout(300);
+    await expectCenter(page, id('F250'));
+
+    await press(page, 'ArrowRight');
+    await expectCenter(page, id('F251'));
+  });
 });
 
 test.describe('Keys', () => {
@@ -311,6 +366,18 @@ test.describe('Keys', () => {
     await expectCenter(page, id('F5'));
     await press(page, 'Escape');
     await expect(center(page)).toHaveCount(0);
+  });
+
+  test('arrows move on after a click on a filter', async ({ page }) => {
+    await boot(page);
+    await open(page, 'F5');
+    const members = page.locator('.node-type-group', { hasText: 'Members' });
+    await members.locator('.node-type-group-label').click();
+    const checkbox = members.getByRole('checkbox', { name: 'Field' });
+    await checkbox.click();
+    await expect(checkbox).toBeFocused();
+    await press(page, 'ArrowRight');
+    await expectCenter(page, id('F6'));
   });
 
   test('Tab reaches the nodes and Enter opens one', async ({ page }) => {

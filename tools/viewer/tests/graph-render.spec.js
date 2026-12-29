@@ -1,5 +1,5 @@
-// The graph must actually draw what it loads. The other specs read the bottom
-// bar, which counts loaded nodes and keeps its value when every node is hidden.
+// The graph must actually draw what it loads. The numbers of the canvas come
+// from its data attributes, the loaded ones from the bottom bar.
 //
 // The spec runs against any index. VIEWER_MIN_NODES makes it fail when the
 // index is smaller than the caller expects, so that the run which is meant to
@@ -56,10 +56,11 @@ async function boot(page, viewMode, storage = {}) {
 }
 
 // loaded reads the bottom bar: nodes and edges in the current view, whether or
-// not the filters let them through.
+// not the filters let them through. The bar names them apart from the drawn ones
+// only when the two differ.
 async function loaded(page) {
   const text = (await page.locator('.bottombar').textContent()) ?? '';
-  const m = text.match(/(\d+)\s*nodes\s*\/\s*(\d+)\s*edges/);
+  const m = text.match(/\((\d+) \/ (\d+) loaded\)/) ?? text.match(/(\d+) nodes \/ (\d+) edges/);
   return { nodes: Number(m?.[1] ?? 0), edges: Number(m?.[2] ?? 0) };
 }
 

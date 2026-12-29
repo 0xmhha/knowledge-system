@@ -2,16 +2,15 @@
 
 import { memo, useEffect, useMemo, useState } from 'react';
 import { useStore } from '@/store/store';
-import { detectMode, API, StaticAPI } from '@/lib/api';
+import { connectBackend } from '@/lib/api';
 import { usePersistedBool } from '@/lib/usePersistedState';
 import { MODULE_KIND, nodeKindLabel } from '@/lib/nodeKinds';
-import type { IAPI } from '@/lib/api';
 import type { GraphNode, NodeId } from '@/types';
 
 interface Props {
   onPick: (id: NodeId) => void;
   // apiReady is false during the brief window between mount and the
-  // detectMode() / first commit completing. Without it the empty
+  // connectBackend() / first commit completing. Without it the empty
   // state read "No visible nodes — bootstrap may still be running."
   // for both the loading case AND the legitimately-empty case, which
   // confused users on small graphs.
@@ -30,9 +29,7 @@ const PKG_PREVIEW = 25;
 const PKG_FETCH_LIMIT = 500;
 
 function NodeListImpl({ onPick, apiReady }: Props) {
-  const isSearch = useStore(s => s.searchResults.length > 0);
-  const searchResults = useStore(s => s.searchResults);
-  const searchQuery = useStore(s => s.searchQuery);
+  const search = useStore(s => s.searchResults);
   const visibleIds = useStore(s => s.visibleIds);
   const nodes = useStore(s => s.nodes);
   const selectedId = useStore(s => s.selectedId);
@@ -61,11 +58,10 @@ function NodeListImpl({ onPick, apiReady }: Props) {
     let cancelled = false;
     (async () => {
       try {
-        const mode = await detectMode();
-        const a: IAPI = mode === 'static' ? new StaticAPI() : new API('');
+        const { api } = await connectBackend();
         // Sort alphabetically by qualified name so the order does not depend
         // on the backend.
-        const pkgs = await a.nodesOfKind(MODULE_KIND, PKG_FETCH_LIMIT);
+        const pkgs = await api.nodesOfKind(MODULE_KIND, PKG_FETCH_LIMIT);
         if (cancelled) return;
         const sorted = [...pkgs].sort((x, y) => {
           const ax = x.qualified_name ?? x.name ?? x.id;
@@ -84,21 +80,21 @@ function NodeListImpl({ onPick, apiReady }: Props) {
   }, [apiReady]);
 
   const source = useMemo<GraphNode[]>(() => {
-    if (isSearch) return searchResults;
+    if (search) return search.nodes;
     const arr: GraphNode[] = [];
     for (const id of visibleIds) {
       const n = nodes.get(id);
       if (n) arr.push(n);
     }
     return arr;
-  }, [isSearch, searchResults, visibleIds, nodes]);
+  }, [search, visibleIds, nodes]);
 
   const items = source.slice(0, 200);
-  const titleText = isSearch ? '🔎 Search Results' : '👁 Visible Nodes';
+  const titleText = search ? '🔎 Search Results' : '👁 Visible Nodes';
   const countText = source.length > 200 ? `${source.length} (showing 200)` : `${source.length}`;
 
   let ctxText = '';
-  if (!isSearch) {
+  if (!search) {
     if (!anchorId) ctxText = 'map · click a node to see its connections';
     else {
       const a = nodes.get(anchorId);
@@ -109,15 +105,15 @@ function NodeListImpl({ onPick, apiReady }: Props) {
 
   // Three real empty states:
   //   1. API not ready → bootstrap genuinely in flight
-  //   2. User typed a query but server returned nothing
+  //   2. The search found nothing
   //   3. Bootstrap done but visibleIds is empty (rare; small graphs,
   //      or a filter dropping everything visible)
   let emptyMessage = '';
   if (items.length === 0) {
     if (!apiReady) {
       emptyMessage = 'Loading graph…';
-    } else if (searchQuery.trim()) {
-      emptyMessage = `No matches for «${searchQuery.trim()}». Try a partial identifier.`;
+    } else if (search) {
+      emptyMessage = `No results for “${search.query}”. Try part of a name.`;
     } else {
       emptyMessage = 'Graph empty — try a search or click the home button.';
     }
@@ -126,7 +122,7 @@ function NodeListImpl({ onPick, apiReady }: Props) {
   // Show the package section only on the non-search root view; search
   // results have their own context and a phantom Packages list above
   // would just dilute the result density.
-  const showPackages = !isSearch && packages.length > 0;
+  const showPackages = !search && packages.length > 0;
   const visiblePkgs = pkgExpanded ? packages : packages.slice(0, PKG_PREVIEW);
   const hiddenPkgs = packages.length - visiblePkgs.length;
 

@@ -5,9 +5,11 @@ import { SIDE_TITLES } from '@/lib/focusGraph';
 import type { TraceDirection } from '@/types';
 
 const DIRS: Array<{ id: TraceDirection; label: string; title: string }> = [
-  { id: 'callers', label: `◀ ${SIDE_TITLES.in}`, title: 'Show only the connections into the selected node' },
+  { id: 'callers', label: `◀ ${SIDE_TITLES.in}`,
+    title: 'Show only the incoming connections: what calls, uses, or contains the selected node' },
   { id: 'both',    label: '◆ Both', title: 'Show the connections in both directions' },
-  { id: 'callees', label: `${SIDE_TITLES.out} ▶`, title: 'Show only the connections out of the selected node' },
+  { id: 'callees', label: `${SIDE_TITLES.out} ▶`,
+    title: 'Show only the outgoing connections: what the selected node calls, uses, or contains' },
 ];
 
 // TraceControls chooses which side of the selected node the focus view shows.

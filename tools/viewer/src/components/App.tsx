@@ -1,11 +1,14 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { API, StaticAPI, detectMode } from '@/lib/api';
+import { flushSync } from 'react-dom';
+import { connectBackend } from '@/lib/api';
 import type { IAPI } from '@/lib/api';
 import { useStore } from '@/store/store';
+import { cycleColorMode, leaveEmptyCommunityMode } from '@/lib/colorMode';
 import { recomputeVisible } from '@/lib/depth';
 import { describeError } from '@/lib/loadEdges';
+import { isKeyTaken } from '@/lib/ownKeys';
 import GraphCanvas from './GraphCanvas';
 import type { GraphCanvasHandle, RenderedCounts } from './GraphCanvas';
 import FocusView from './focus/FocusView';
@@ -75,7 +78,21 @@ export default function App() {
   }, []);
   const panelWidthRef = useRef(panelWidth);
   panelWidthRef.current = panelWidth;
+  const shownCallflowWidthRef = useRef(0);
+  const setPanelOpen = useCallback((open: boolean) => {
+    setPanelHidden(!open);
+    try { localStorage.setItem('ckg.panelOpen', open ? '1' : '0'); } catch { /* ignore */ }
+  }, []);
   const [helpOpen, setHelpOpen] = useState(false);
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  const nodeTypesRef = useRef<HTMLDivElement>(null);
+  const showFilters = useCallback(() => {
+    // A closed panel has no width, so it has to be open before the focus can
+    // scroll the section into view.
+    flushSync(() => setPanelOpen(true));
+    nodeTypesRef.current?.focus();
+  }, [setPanelOpen]);
 
   const forceGraphRef = useRef<GraphCanvasHandle>(null);
   const focusViewRef = useRef<GraphCanvasHandle>(null);
@@ -96,9 +113,8 @@ export default function App() {
   // reads as a janky zoom-out the moment they load the page. Hidden
   // canvas + opacity fade in gives a clean "graph just appeared".
   const [viewerReady, setViewerReady] = useState(false);
-  // rendered: how many nodes and edges pass the filters and are drawn. The
-  // bottom bar counts what is loaded; tests compare the two through the
-  // data-rendered-* attributes below.
+  // rendered: how many nodes and edges pass the filters and are drawn, as the
+  // canvas reports it.
   const [rendered, setRendered] = useState<RenderedCounts>({ nodes: 0, edges: 0 });
   // mounted: false during SSR / first render. We hold off the inline
   // grid-template-columns until after mount so the SSR HTML defers to
@@ -179,12 +195,11 @@ export default function App() {
   const onBack = useStore(s => s.goBack);
   const historyDepth = useStore(s => s.historyStack.length);
 
-  // Boot: detect mode, restore prefs, fetch manifest, push initial commit.
+  // Boot: find the backend, restore prefs, push initial commit.
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const mode = await detectMode();
-      const a: IAPI = mode === 'static' ? new StaticAPI() : new API('');
+      const { api: a, manifest } = await connectBackend();
       if (cancelled) return;
       setApi(a);
 
@@ -199,14 +214,10 @@ export default function App() {
         if (fs && FONT_SIZES[fs]) setFontSize(FONT_SIZES[fs]);
       } catch { /* localStorage may be blocked */ }
 
-      try {
-        const m = await a.manifest();
-        if (cancelled) return;
-        setSrcInfo(m.src_root ?? '');
-        if (m.graph_stale && m.src_commit && m.current_commit) {
-          setStale({ src: m.src_commit, cur: m.current_commit });
-        }
-      } catch (e) { console.warn('manifest fetch failed', e); }
+      setSrcInfo(manifest?.src_root ?? '');
+      if (manifest?.graph_stale && manifest.src_commit && manifest.current_commit) {
+        setStale({ src: manifest.src_commit, cur: manifest.current_commit });
+      }
 
       // Boot-time edge count fetch — total count per edge type across the
       // whole graph (NOT visibleIds-restricted). Powers EdgeFilters axis-
@@ -220,6 +231,7 @@ export default function App() {
       try {
         const g = await recomputeVisible(a);
         if (cancelled) return;
+        leaveEmptyCommunityMode();
         commit(g);
         // No layout will settle for an empty graph, so show the canvas now.
         if (g.visibleIds.size === 0) setViewerReady(true);
@@ -307,7 +319,7 @@ export default function App() {
     useStore.setState({
       selectedId: null,
       searchQuery: '',
-      searchResults: [],
+      searchResults: null,
       edgeTypeWhitelist: new Set(DEFAULT_EDGE_TYPES),
       graphModeIsolation: false,
       dimmedCommunities: new Set<number>(),
@@ -331,9 +343,7 @@ export default function App() {
   // Keyboard shortcuts.
   useEffect(() => {
     const handler = (ev: KeyboardEvent) => {
-      // Skip when a field has the focus: its keys belong to it.
-      const ae = document.activeElement as HTMLElement | null;
-      if (ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return;
+      if (isKeyTaken(ev)) return;
 
       // Escape: close help overlay first, then leave the focus view.
       if (ev.key === 'Escape') {
@@ -356,7 +366,7 @@ export default function App() {
       if (ev.key === 'Home') { onHome(); return; }
 
       // Back navigation. Backspace is the natural fit (matches browser
-      // behaviour) and we already early-returned on input focus above
+      // behaviour) and we already early-returned for text fields above
       // so it can't intercept text editing. preventDefault() keeps
       // some browsers from also navigating the embedding window's
       // history stack on top of our own pop.
@@ -366,15 +376,7 @@ export default function App() {
         return;
       }
 
-      // Cycle colour mode: type → lang → community → type.
-      if (ev.key === 'm') {
-        const cur = useStore.getState().colorMode;
-        const next: ColorMode =
-          cur === 'type' ? 'lang' : cur === 'lang' ? 'community' : 'type';
-        setColorMode(next);
-        try { localStorage.setItem('ckg.colorMode', next); } catch { /* ignore */ }
-        return;
-      }
+      if (ev.key === 'm') { cycleColorMode(); return; }
 
       // Cycle view mode.
       if (ev.key === 'v') {
@@ -414,7 +416,7 @@ export default function App() {
   }, [
     helpOpen,
     onHome, onBack, onShowMap,
-    setColorMode, setViewMode, setTraceDirection,
+    setViewMode, setTraceDirection,
   ]);
 
   const apiBox = useMemo(() => api, [api]);
@@ -432,12 +434,10 @@ export default function App() {
       // Panel is on the right; dragging the handle leftward grows it.
       const dx = startX - ev.clientX;
       // Compute the viewport-aware cap on every move so window resize
-      // mid-drag is respected. Reserve = nav(52, always collapsed) +
-      // callflow(260 when anchor active) + canvas_min(500). Panel
-      // cannot exceed viewport - reserve.
-      const navW = 52;
-      const callflowW = useStore.getState().anchorId ? 260 : 0;
-      const liveMax = Math.max(240, window.innerWidth - navW - callflowW - 500);
+      // mid-drag is respected. Reserve = nav + callflow (while it is
+      // shown) + canvas_min(500). Panel cannot exceed viewport - reserve.
+      const reserve = SIDENAV_WIDTH + shownCallflowWidthRef.current + 500;
+      const liveMax = Math.max(240, window.innerWidth - reserve);
       const next = Math.min(liveMax, Math.max(240, startWidth + dx));
       setPanelWidth(next);
     };
@@ -477,12 +477,14 @@ export default function App() {
     Math.min(CALLFLOW_MAX, Math.max(CALLFLOW_MIN, windowSize.w * CALLFLOW_SHARE)));
   const spareWidth = windowSize.w - SIDENAV_WIDTH - (panelHidden ? 0 : effectivePanelWidth) - callflowWidth;
   const hasCallflow = isMapCovered && spareWidth >= MIN_FOCUS_WIDTH;
+  const shownCallflowWidth = hasCallflow ? callflowWidth : 0;
+  shownCallflowWidthRef.current = shownCallflowWidth;
   // Each entry maps 1:1 to col 1/2/3/4 in globals.css. Setting a col
   // to 0px collapses it without unmounting its children — panel state
   // and editor focus survive a close/reopen toggle.
   const gridTemplateColumns = [
     `${SIDENAV_WIDTH}px`,
-    hasCallflow ? `${callflowWidth}px` : '0px',
+    `${shownCallflowWidth}px`,
     'minmax(0, 1fr)',
     panelHidden ? '0px' : `${effectivePanelWidth}px`,
   ].join(' ');
@@ -518,24 +520,17 @@ export default function App() {
       {apiBox && (
         <TopBar
           api={apiBox}
+          searchRef={searchRef}
           srcInfo={srcInfo}
           panelOpen={!panelHidden}
           canGoBack={historyDepth > 0}
-          onTogglePanel={() => {
-            setPanelHidden(p => {
-              const nextHidden = !p;
-              try {
-                localStorage.setItem('ckg.panelOpen', nextHidden ? '0' : '1');
-              } catch { /* ignore */ }
-              return nextHidden;
-            });
-          }}
+          onTogglePanel={() => setPanelOpen(panelHidden)}
           onHome={onHome}
           onBack={onBack}
           onHelpClick={() => setHelpOpen(true)}
         />
       )}
-      <SideNav />
+      <SideNav onSearch={() => searchRef.current?.focus()} onFilters={showFilters} />
       {hasCallflow && <CallFlow onPick={onListPick} />}
       <div
         className={`canvas-host${viewerReady || isMapCovered ? ' viewer-ready' : ''}`}
@@ -600,13 +595,13 @@ export default function App() {
         <NodeList onPick={onListPick} apiReady={apiBox !== null} />
         {apiBox && <NodeDetail api={apiBox} />}
         <TraceControls />
-        <NodeTypeFilters />
+        <NodeTypeFilters rootRef={nodeTypesRef} />
         <EdgeTypeFilters />
         <Legend />
         <TicketIndex api={apiBox} />
         <RecoveryPanel api={apiBox} />
       </div>
-      <BottomBar onHome={onHome} />
+      <BottomBar drawn={rendered} onHome={onHome} />
     </div>
   );
 }

@@ -46,14 +46,17 @@ export function createMark(): THREE.Sprite {
   mark.frustumCulled = false;
   // Clicks go to the node.
   mark.raycast = () => {};
+  // Filled anew in every frame.
+  const position = new THREE.Vector3();
+  const viewSize = new THREE.Vector2();
   mark.onBeforeRender = (renderer, _scene, camera) => {
     const mesh = mark.parent as THREE.Mesh | null;
     if (!mesh || !(camera instanceof THREE.PerspectiveCamera)) return;
     if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
     const nodeRadius = (mesh.geometry.boundingSphere?.radius ?? 1) * mesh.scale.x;
-    const distance = camera.position.distanceTo(mesh.getWorldPosition(new THREE.Vector3()));
+    const distance = camera.position.distanceTo(mesh.getWorldPosition(position));
     const viewHeight = 2 * distance * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-    const unitsPerPixel = viewHeight / renderer.getSize(new THREE.Vector2()).y;
+    const unitsPerPixel = viewHeight / renderer.getSize(viewSize).y;
     const radius = Math.max(nodeRadius * RADIUS_FACTOR, MIN_RADIUS_PX * unitsPerPixel);
     mark.scale.setScalar(2 * radius / mesh.scale.x);
     mark.updateMatrixWorld(true);

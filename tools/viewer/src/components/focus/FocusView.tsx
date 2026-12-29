@@ -5,7 +5,7 @@ import {
 } from 'react';
 import type { IAPI } from '@/lib/api';
 import { edgeLabel } from '@/lib/edges';
-import { SIDE_TITLES, focusName, type Neighborhood, type Side } from '@/lib/focusGraph';
+import { SIDE_OFF, SIDE_TITLES, focusName, type Neighborhood, type Side } from '@/lib/focusGraph';
 import { relationText } from '@/lib/focusLabels';
 import { layoutFocus, type Area, type Picture, type Transform } from '@/lib/focusLayout';
 import { nodeKindText } from '@/lib/nodeKinds';
@@ -36,7 +36,7 @@ const HINT_STEPS = 3;
 
 const ARROWS: Readonly<Record<Side, string>> = { in: '◀', out: '▶' };
 const KEY_NAMES: Readonly<Record<Side, string>> = { in: 'Left arrow', out: 'Right arrow' };
-const HIDDEN_SIDE: Partial<Record<TraceDirection, Side>> = { callers: 'out', callees: 'in' };
+const OFF_SIDE: Partial<Record<TraceDirection, Side>> = { callers: 'out', callees: 'in' };
 const NO_NEIGHBORS = { in: [], out: [] };
 
 interface Props {
@@ -51,7 +51,7 @@ const sum = (n: Neighborhood['hidden']): number => n.in + n.out;
 // emptyReason says why there is nothing to go to on a side.
 function emptyReason(side: Side, neighborhood: Neighborhood | null, direction: TraceDirection): string {
   if (!neighborhood) return 'Loading…';
-  if (HIDDEN_SIDE[direction] === side) return 'Turned off in the Trace panel';
+  if (OFF_SIDE[direction] === side) return SIDE_OFF;
   if (neighborhood.hidden[side] > 0) return 'Hidden by filters';
   return `Nothing ${SIDE_TITLES[side].toLowerCase()}`;
 }
@@ -164,7 +164,7 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
   { api, width, height, onShowMap }, ref,
 ) {
   const { focus, error, retry } = useFocusState(api);
-  useWalkKeys(focus);
+  useWalkKeys(focus, error !== null);
   const direction = useStore(s => s.traceDirection);
   const fontScale = useStore(s => s.fontSize);
   const walkTo = useStore(s => s.walkTo);
@@ -178,11 +178,12 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
   const picture = useMemo(() => focus && layoutFocus({
     center: centerNode ?? { id: focus.centerId },
     sides: focus.neighborhood?.sides ?? NO_NEIGHBORS,
+    offSide: OFF_SIDE[direction] ?? null,
     self: focus.neighborhood?.self ?? [],
     candidates: focus.candidates,
     cameFrom: focus.cameFrom,
     area, fontScale, measures,
-  }), [focus, centerNode, area, fontScale]);
+  }), [focus, centerNode, direction, area, fontScale]);
 
   const svgRef = useRef<SVGSVGElement>(null);
   const fit = picture?.fit ?? { x: 0, y: 0, k: 1 };

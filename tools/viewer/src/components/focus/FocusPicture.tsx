@@ -1,7 +1,7 @@
 import { memo, type FocusEvent, type KeyboardEvent, type RefObject } from 'react';
 import { edgeColor, edgeDash, edgeWidth } from '@/lib/edges';
 import { hexCss } from '@/lib/encoding';
-import { ORDER_RULES, SIDES, SIDE_TITLES, type Side } from '@/lib/focusGraph';
+import { ORDER_RULES, SIDES, SIDE_OFF, SIDE_TITLES, type Side } from '@/lib/focusGraph';
 import {
   ACTIVE_SIGN, type CenterCard, type PageButton as PlacedButton, type Picture, type PlacedEdge,
   type PlacedNode, type SideView, type TextSizes,
@@ -137,7 +137,7 @@ function SideFrame({ side, view, isActive, sizes, onHighlight }: {
   side: Side; view: SideView; isActive: boolean; sizes: TextSizes;
   onHighlight: Props['onHighlight'];
 }) {
-  const { box, total, title, pages } = view;
+  const { box, isOff, total, title, pages } = view;
   const anchor = anchorOf(side);
   const goTo = (index: number) => onHighlight(side, index);
   return (
@@ -150,7 +150,7 @@ function SideFrame({ side, view, isActive, sizes, onHighlight }: {
         x={title.x} y={title.y} fontSize={sizes.title} textAnchor={anchor}
         className={isActive ? styles.activeTitle : styles.title} data-focus-heading=""
       >
-        <title>{ORDER_RULES[side]}</title>
+        <title>{isOff ? SIDE_OFF : ORDER_RULES[side]}</title>
         {title.text + (isActive && total > 1 ? ACTIVE_SIGN : '')}
       </text>
       {pages && (
