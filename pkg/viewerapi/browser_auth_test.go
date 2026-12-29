@@ -4,6 +4,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"slices"
 	"strings"
@@ -14,12 +16,19 @@ const testViewerToken = "test-token"
 
 // stubBackend is the server behind the proxy; it records what it receives.
 type stubBackend struct {
-	status int
-	got    http.Header
+	status     int
+	earlyHints bool // send an informational response first
+	got        http.Header
 }
 
 func (b *stubBackend) RoundTrip(r *http.Request) (*http.Response, error) {
 	b.got = r.Header.Clone()
+	if b.earlyHints {
+		trace := httptrace.ContextClientTrace(r.Context())
+		if err := trace.Got1xxResponse(http.StatusEarlyHints, textproto.MIMEHeader{}); err != nil {
+			return nil, err
+		}
+	}
 	h := http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"max-age=60"}}
 	if b.status == http.StatusUnauthorized {
 		h.Set("WWW-Authenticate", `Basic realm="backend"`)
@@ -72,6 +81,42 @@ func TestProxyCredentialBoundary(t *testing.T) {
 			}
 			if tc.wantStatus == http.StatusBadGateway && !strings.Contains(rec.Body.String(), "proxy_upstream_auth") {
 				t.Errorf("body = %q, want proxy_upstream_auth", rec.Body.String())
+			}
+		})
+	}
+}
+
+// finalResponseRecorder skips informational responses, which
+// httptest.ResponseRecorder would record as the final one.
+type finalResponseRecorder struct{ *httptest.ResponseRecorder }
+
+func (r finalResponseRecorder) WriteHeader(code int) {
+	if code >= http.StatusOK {
+		r.ResponseRecorder.WriteHeader(code)
+	}
+}
+
+// The reverse proxy clears the response headers after each informational
+// response, so no-store has to survive that.
+func TestProxyNoStoreAfterInformationalResponse(t *testing.T) {
+	base, err := url.Parse("http://127.0.0.1:9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, backendStatus := range []int{http.StatusOK, http.StatusUnauthorized} {
+		t.Run(http.StatusText(backendStatus), func(t *testing.T) {
+			backend := &stubBackend{status: backendStatus, earlyHints: true}
+			h, err := newProxyHandlerWithTransportAndAuth(base, "", testViewerToken, backend)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/v2/manifest", nil)
+			req.Host = "127.0.0.1:8080"
+			req.SetBasicAuth("cks", testViewerToken)
+			rec := finalResponseRecorder{httptest.NewRecorder()}
+			h.ServeHTTP(rec, req)
+			if got := rec.Header().Values("Cache-Control"); !slices.Equal(got, []string{"no-store"}) {
+				t.Fatalf("Cache-Control = %q, want only no-store", got)
 			}
 		})
 	}

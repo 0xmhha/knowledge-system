@@ -141,7 +141,7 @@ func newProxyHandlerWithTransportAndAuth(apiBase *url.URL, staticDir, authToken 
 			if resp.StatusCode == http.StatusUnauthorized {
 				return errBackendAuth
 			}
-			resp.Header.Del("Cache-Control") // protectWithToken sets no-store
+			resp.Header.Set("Cache-Control", noStore)
 		}
 		httpguard.ApplySecurityHeadersWithCSP(resp.Header, s.csp)
 		return nil
@@ -151,11 +151,14 @@ func newProxyHandlerWithTransportAndAuth(apiBase *url.URL, staticDir, authToken 
 		if errors.Is(err, errBackendAuth) {
 			op = "proxy_upstream_auth"
 		}
+		if authToken != "" {
+			w.Header().Set("Cache-Control", noStore)
+		}
 		writeError(w, http.StatusBadGateway, op, err)
 	}
 	var backend http.Handler = proxy
 	if authToken != "" {
-		backend = withoutAuthorization(proxy)
+		backend = isolateBackend(proxy)
 	}
 	for _, pattern := range dataPatterns {
 		s.mux.Handle(pattern, backend)
@@ -254,6 +257,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /query", s.handleVectorSearch)
 }
 
+// noStore is the Cache-Control value of every token-protected response.
+const noStore = "no-store"
+
 // errBackendAuth reports that the proxied backend wants credentials of its own.
 var errBackendAuth = errors.New("viewerapi: backend requires its own credentials")
 
@@ -281,7 +287,7 @@ func protectWithToken(token string, next http.Handler) http.Handler {
 	authenticated := httpguard.BrowserTokenAuth(token)(next)
 	sameOrigin := httpguard.SameOriginFetchOnly(authenticated)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Cache-Control", noStore)
 		if isDataPath(r.URL.Path) {
 			sameOrigin.ServeHTTP(w, r)
 			return
@@ -290,9 +296,13 @@ func protectWithToken(token string, next http.Handler) http.Handler {
 	})
 }
 
-// withoutAuthorization keeps this server's credential from reaching next.
-func withoutAuthorization(next http.Handler) http.Handler {
+// isolateBackend keeps this server's credential from reaching the reverse proxy
+// next. It also leaves Cache-Control to next, which has to set it on the final
+// response: httputil.ReverseProxy drops headers set earlier when the backend
+// sends an informational response, and otherwise adds its own next to them.
+func isolateBackend(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Del("Cache-Control")
 		out := r.Clone(r.Context())
 		out.Header.Del("Authorization")
 		next.ServeHTTP(w, out)
