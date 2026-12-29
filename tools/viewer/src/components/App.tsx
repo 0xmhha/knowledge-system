@@ -77,6 +77,7 @@ export default function App() {
   }, []);
   const panelWidthRef = useRef(panelWidth);
   panelWidthRef.current = panelWidth;
+  const shownCallflowWidthRef = useRef(0);
   const setPanelOpen = useCallback((open: boolean) => {
     setPanelHidden(!open);
     try { localStorage.setItem('ckg.panelOpen', open ? '1' : '0'); } catch { /* ignore */ }
@@ -434,12 +435,10 @@ export default function App() {
       // Panel is on the right; dragging the handle leftward grows it.
       const dx = startX - ev.clientX;
       // Compute the viewport-aware cap on every move so window resize
-      // mid-drag is respected. Reserve = nav(52, always collapsed) +
-      // callflow(260 when anchor active) + canvas_min(500). Panel
-      // cannot exceed viewport - reserve.
-      const navW = 52;
-      const callflowW = useStore.getState().anchorId ? 260 : 0;
-      const liveMax = Math.max(240, window.innerWidth - navW - callflowW - 500);
+      // mid-drag is respected. Reserve = nav + callflow (while it is
+      // shown) + canvas_min(500). Panel cannot exceed viewport - reserve.
+      const reserve = SIDENAV_WIDTH + shownCallflowWidthRef.current + 500;
+      const liveMax = Math.max(240, window.innerWidth - reserve);
       const next = Math.min(liveMax, Math.max(240, startWidth + dx));
       setPanelWidth(next);
     };
@@ -479,12 +478,14 @@ export default function App() {
     Math.min(CALLFLOW_MAX, Math.max(CALLFLOW_MIN, windowSize.w * CALLFLOW_SHARE)));
   const spareWidth = windowSize.w - SIDENAV_WIDTH - (panelHidden ? 0 : effectivePanelWidth) - callflowWidth;
   const hasCallflow = isMapCovered && spareWidth >= MIN_FOCUS_WIDTH;
+  const shownCallflowWidth = hasCallflow ? callflowWidth : 0;
+  shownCallflowWidthRef.current = shownCallflowWidth;
   // Each entry maps 1:1 to col 1/2/3/4 in globals.css. Setting a col
   // to 0px collapses it without unmounting its children — panel state
   // and editor focus survive a close/reopen toggle.
   const gridTemplateColumns = [
     `${SIDENAV_WIDTH}px`,
-    hasCallflow ? `${callflowWidth}px` : '0px',
+    `${shownCallflowWidth}px`,
     'minmax(0, 1fr)',
     panelHidden ? '0px' : `${effectivePanelWidth}px`,
   ].join(' ');

@@ -249,6 +249,26 @@ test.describe('Welcome dialog', () => {
   });
 });
 
+test('the panel can grow while a selected node leaves no room for the call flow', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await mockGraph(page);
+  await boot(page);
+  await listItem(page, 'service').click();
+  await expectCenter(page, 'service');
+  await expect(page.locator('.call-flow')).toHaveCount(0);
+
+  const width = async () => (await page.locator('.panel').boundingBox()).width;
+  const before = await width();
+  const handle = await page.getByRole('separator', { name: 'Resize panel column' }).boundingBox();
+  const [x, y, by] = [handle.x + handle.width / 2, handle.y + 200, 80];
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x - by, y, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(width).toBe(before + by);
+  expectNoErrors();
+});
+
 test.describe('Panels that need data', () => {
   const TICKETS = '**/api/tickets?*';
   const RECOVERY = '**/api/nodes/ambiguous';
