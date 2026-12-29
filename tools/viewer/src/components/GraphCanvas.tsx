@@ -93,6 +93,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     viewMode,
     colorMode,
     theme,
+    text,
     layoutMode,
     nodeCount: graphData.nodes.length,
     searchHighlightIds,

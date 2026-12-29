@@ -89,7 +89,7 @@ test.describe('Track A: 7 viewer complaints', () => {
     await expect(bb).toBeVisible();
     expect(await bb.locator('button[title="Home"]').count()).toBe(1);
 
-    await page.getByRole('radiogroup', { name: 'Text size' }).getByText('L', { exact: true }).click();
+    await page.getByRole('radiogroup', { name: 'Text size' }).getByRole('radio', { name: 'L' }).click();
     await page.waitForFunction(() => localStorage.getItem('ckg.fontSize') === 'L');
   });
 

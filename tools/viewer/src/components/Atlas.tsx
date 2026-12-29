@@ -483,6 +483,9 @@ export default function Atlas() {
     }
 
     function draw() {
+      // This effect runs before the menu has read the theme and the text size.
+      // Their arrival draws again.
+      if (!st.theme.ui.bg || !st.text.min) return;
       const [W, H] = getWH();
       const { ui, name: themeName } = st.theme;
       ctx!.setTransform(st.DPR, 0, 0, st.DPR, 0, 0); ctx!.clearRect(0, 0, W, H);
