@@ -126,12 +126,10 @@ export default function SearchBox({ api, inputRef }: Props) {
         // this, hits show up in the list but never appear in the graph,
         // which makes search feel broken (V1-5).
         //
-        // Critically: union onto visibleRootIds (the stable boot/trace
-        // snapshot), NOT the current visibleIds. Unioning onto current
-        // would accumulate hits across consecutive queries until we hit
-        // MAX_VISIBLE for no good reason. Each new query REPLACES the
-        // previous query's contribution while preserving the user's
-        // boot/trace context.
+        // Critically: union onto visibleRootIds (the map without search
+        // hits), NOT the current visibleIds. Unioning onto current would
+        // pile up the hits of consecutive queries. Each new query REPLACES
+        // the previous query's contribution and leaves the map as it was.
         const ids = results.map(n => n.id);
         await loadEdges(api, ids);
         if (superseded) return;

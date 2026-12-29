@@ -41,11 +41,9 @@ interface State {
   lastCommitReason: CommitGraph['reason'];
 
   // visibleRootIds is the "non-search" base — i.e. what visibleIds was the
-  // last time something other than a search committed (boot / navigate /
-  // trace / filter). Search results are unioned ON TOP of this set, so
-  // each new search REPLACES the previous search additions instead of
+  // last time the map was loaded. Search results are unioned ON TOP of this
+  // set, so each new search REPLACES the previous search additions instead of
   // accumulating them, and clearing search reverts to this snapshot.
-  // Without it, successive searches grew visibleIds past MAX_VISIBLE.
   visibleRootIds: Set<NodeId>;
 
   // UX state.
@@ -160,7 +158,6 @@ interface State {
   // (RAF gating, see implementation).
   commit: (graph: CommitGraph) => void;
 
-  setSelected: (id: NodeId | null) => void;
   setSearchResults: (rs: SearchResults | null) => void;
   setSearchQuery: (q: string) => void;
   setSearchHighlightIds: (ids: Set<NodeId>) => void;
@@ -399,9 +396,9 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
       if (!g) return;
       // Track the "root" view (everything except search additions) so
       // SearchBox can union onto a stable base instead of unioning onto
-      // the previous union — that accumulation grew visibleIds past
-      // MAX_VISIBLE on repeated queries. Filter commits also leave the
-      // root snapshot alone: the user is just re-rendering.
+      // the previous union, which would grow with every query. Filter
+      // commits also leave the root snapshot alone: the user is just
+      // re-rendering.
       const patch: Partial<State> = {
         visibleIds: g.visibleIds,
         lastCommitReason: g.reason,
@@ -413,7 +410,6 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
     });
   },
 
-  setSelected: (id) => set({ selectedId: id }),
   setSearchResults: (rs) => set({ searchResults: rs }),
   setSearchQuery: (q) => set({ searchQuery: q }),
   setSearchHighlightIds: (ids) => set({ searchHighlightIds: ids }),
