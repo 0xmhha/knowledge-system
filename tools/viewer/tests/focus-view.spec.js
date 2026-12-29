@@ -311,6 +311,18 @@ test.describe('Walk', () => {
     expect(await sideTotal(page, 'out')).toBe(3);
   });
 
+  test('offers no new try once a search has loaded the node', async ({ page }) => {
+    // Without the edges of the first load, every selection asks for its own.
+    await page.route(EDGES_URL, (route) => route.fulfill({ status: 500, body: 'no' }));
+    await boot(page);
+    await search(page, 'Again', `${PACKAGE}:Again`);
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+    await page.unroute(EDGES_URL);
+    await page.locator('input.search').fill('Agai');
+    await expect(page.getByText('No connections to other symbols')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Try again' })).toHaveCount(0);
+  });
+
   test('keys pressed before or after a failure do nothing once loading works', async ({ page }) => {
     await boot(page, { storage: { 'ckg.nodeLimit': '100' } });
     let answer;
