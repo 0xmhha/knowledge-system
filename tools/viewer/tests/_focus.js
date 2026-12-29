@@ -40,10 +40,8 @@ export async function search(page, query, qualifiedName) {
 export function readPicture(page) {
   return page.evaluate(async () => {
     await Promise.all(document.getAnimations().map((a) => a.finished));
-    const box = (el) => {
-      const { left, top, right, bottom } = el.getBoundingClientRect();
-      return { left, top, right, bottom };
-    };
+    const edges = ({ left, top, right, bottom }) => ({ left, top, right, bottom });
+    const box = (el) => edges(el.getBoundingClientRect());
     const all = (selector) => [...document.querySelectorAll(selector)];
     const strip = (selector) => document.querySelector(selector)?.getBoundingClientRect();
     const view = document.querySelector('[data-focus-view]').getBoundingClientRect();
@@ -53,6 +51,8 @@ export function readPicture(page) {
         text: el.lastChild.textContent, size: Number(getComputedStyle(el).fontSize.replace('px', '')) *
           el.getScreenCTM().a, ...box(el),
       })),
+      // One box per line of text.
+      notes: all('[data-focus-note]').flatMap((el) => [...el.getClientRects()].map(edges)),
       marks: all('[data-focus-node] > path, [data-focus-side] [role="button"]').map(box),
       center: box(document.querySelector('[data-focus-center] > rect')),
       legend: box(document.querySelector('.canvas-legend, .canvas-legend-trigger')),
@@ -64,6 +64,21 @@ export function readPicture(page) {
 const overlaps = (a, b) =>
   Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 &&
   Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5;
+
+// expectNoteClear checks that nothing covers the note about hidden neighbors and
+// its button.
+export async function expectNoteClear(page) {
+  const { names, notes, marks, center: card, legend, area } = await readPicture(page);
+  expect(notes.length).toBeGreaterThan(0);
+  for (const [i, note] of notes.entries()) {
+    expect(note.left).toBeGreaterThanOrEqual(area.left);
+    expect(note.right).toBeLessThanOrEqual(area.right);
+    expect(note.bottom).toBeLessThanOrEqual(area.bottom);
+    for (const other of [legend, card, ...names, ...marks, ...notes.slice(i + 1)]) {
+      expect(overlaps(note, other), `the note on ${other.text ?? 'something else'}`).toBe(false);
+    }
+  }
+}
 
 // expectReadable checks that a person can read every name in the picture.
 export async function expectReadable(page) {

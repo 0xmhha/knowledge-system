@@ -26,8 +26,12 @@ export interface Neighborhood {
   sides: BySide<Neighbor[]>;
   // Edge kinds from the node to itself.
   self: string[];
-  // hidden counts the neighbors the filters take away, and names the filters.
+  // hidden counts the neighbors the filters take away.
   hidden: BySide<number>;
+  // offKinds are those of them that only the edge filter hides: they appear once
+  // the edge kinds in types are switched on.
+  offKinds: { count: number; types: string[] };
+  // hiddenBy names the filters that hide the others.
   hiddenBy: string[];
 }
 
@@ -84,8 +88,7 @@ export function neighborhoodOf(
   relations.delete(id);
 
   const sides: Record<Side, Neighbor[]> = { in: [], out: [] };
-  const hidden: Record<Side, number> = { in: 0, out: 0 };
-  const hiddenBy = new Set<string>();
+  const hidden: HiddenNeighbor[] = [];
   for (const [other, all] of relations) {
     const entry = {
       in: filters.traceDirection === 'callees' ? [] : all.in,
@@ -95,20 +98,35 @@ export function neighborhoodOf(
     const node = index.nodes.get(other)!;
     const neighbor = { node, in: shown(entry.in), out: shown(entry.out) };
     const isWalked = other === walked.in || other === walked.out;
-    const reasons = neighbor.in.length + neighbor.out.length === 0
-      ? [...entry.in, ...entry.out].map(edgeLabel)
-      : isWalked ? [] : hiddenAs(node, filters);
-    const side = sideOf(reasons.length > 0 ? entry : neighbor, other, walked);
-    if (reasons.length === 0) sides[side].push(neighbor);
-    else hidden[side]++;
-    for (const reason of reasons) hiddenBy.add(reason);
+    const offTypes = neighbor.in.length + neighbor.out.length === 0 ? [...entry.in, ...entry.out] : [];
+    const nodeFilters = isWalked ? [] : hiddenAs(node, filters);
+    if (offTypes.length + nodeFilters.length === 0) {
+      sides[sideOf(neighbor, other, walked)].push(neighbor);
+    } else {
+      hidden.push({ side: sideOf(entry, other, walked), offTypes, nodeFilters });
+    }
   }
   for (const side of SIDES) sides[side].sort(compareOn(side));
   return {
     sides,
     self: self ? shown([...new Set([...self.in, ...self.out])]) : [],
-    hidden,
-    hiddenBy: [...hiddenBy].sort(),
+    ...summarize(hidden),
+  };
+}
+
+// HiddenNeighbor is a neighbor with the reasons why it is not shown: edge kinds
+// that are switched off, and names of node filters.
+interface HiddenNeighbor { side: Side; offTypes: string[]; nodeFilters: string[] }
+
+function summarize(all: HiddenNeighbor[]): Pick<Neighborhood, 'hidden' | 'offKinds' | 'hiddenBy'> {
+  const distinct = (names: string[]) => [...new Set(names)].sort();
+  const countOn = (side: Side) => all.filter(n => n.side === side).length;
+  const offOnly = all.filter(n => n.nodeFilters.length === 0);
+  const others = all.filter(n => n.nodeFilters.length > 0);
+  return {
+    hidden: { in: countOn('in'), out: countOn('out') },
+    offKinds: { count: offOnly.length, types: distinct(offOnly.flatMap(n => n.offTypes)) },
+    hiddenBy: distinct(others.flatMap(n => [...n.nodeFilters, ...n.offTypes.map(edgeLabel)])),
   };
 }
 

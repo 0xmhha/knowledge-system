@@ -96,12 +96,14 @@
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
+  /* Without a width the text would wrap at half of the view. */
+  width: max-content;
   max-width: 80%;
   text-align: center;
   font-size: 13px;
   color: #cfd0d3;
 }
-.message button {
+.message button, .hiddenNote button {
   margin-left: 8px;
   background: #232529;
   color: #7ab8ff;
@@ -110,6 +112,8 @@
   padding: 3px 10px;
   cursor: pointer;
 }
+.message button:hover, .hiddenNote button:hover { background: #1d2a3a; }
+.message button:focus-visible, .hiddenNote button:focus-visible { outline: 2px solid #ffffff; outline-offset: 1px; }
 
 /* The legend button is in the corner on the right. */
 .bottomStrip {
@@ -120,7 +124,10 @@
   color: #a6adb8;
   pointer-events: none;
 }
-.bottomStrip > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bottomStrip > div, .hiddenNote > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bottomStrip > .hiddenNote { display: flex; align-items: center; overflow: visible; }
+.hiddenNote > * { pointer-events: auto; }
+.hiddenNote button { flex: none; height: 24px; padding: 0 8px; font-size: 12px; }
 
 .tooltip {
   position: absolute;

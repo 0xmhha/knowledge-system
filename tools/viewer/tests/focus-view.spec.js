@@ -4,8 +4,8 @@
 import { test, expect } from '@playwright/test';
 import { seedFirstTimeSeen } from './_lib.js';
 import {
-  boot, candidateId, center, centerId, EDGES_URL, expectCenter, expectReadable, hasRing, loneliestNode,
-  mapState, readPicture, rowIds, rows, search, settledMap, sideTotal,
+  boot, candidateId, center, centerId, EDGES_URL, expectCenter, expectNoteClear, expectReadable, hasRing,
+  loneliestNode, mapState, readPicture, rowIds, rows, search, settledMap, sideTotal,
 } from './_focus.js';
 
 const PACKAGE = 'example.com/many';
@@ -344,6 +344,79 @@ test.describe('Walk', () => {
 
     await press(page, 'ArrowRight');
     await expectCenter(page, id('F251'));
+  });
+});
+
+test.describe('Hidden connections', () => {
+  const NOTHING_HIDDEN = { 'ckg.hiddenNodeKinds.v1': '[]' };
+  const note = (page) => page.locator('[data-focus-view] span[data-focus-note]');
+  const showButton = (page) => page.locator('[data-focus-view]').getByRole('button', { name: /^Show (it|them)$/ });
+  const edgeKind = (page, kind) => page.locator('.graph-group-edges').getByRole('checkbox', { name: kind, exact: true });
+  const openGroup = (page, group) => page.locator('.graph-group-header', { hasText: group }).click();
+
+  test('a button shows them, also with the keyboard, and the filter panel follows', async ({ page }) => {
+    await boot(page, { storage: NOTHING_HIDDEN });
+    await open(page, 'Shared');
+    await expect(note(page)).toHaveText('1 more hidden by filters: reads field');
+    const before = await sideTotal(page, 'out');
+    for (let i = 0; i < 30 && !(await showButton(page).evaluate((b) => b === document.activeElement)); i++) {
+      await press(page, 'Tab');
+    }
+    await expect(showButton(page)).toBeFocused();
+    await expect(showButton(page)).toHaveCSS('outline-style', 'solid');
+    await press(page, 'Enter');
+
+    await expect(showButton(page)).toHaveCount(0);
+    await expect(note(page)).toHaveCount(0);
+    expect(await sideTotal(page, 'out')).toBe(before + 1);
+    expect(await rowIds(page, 'out')).toContain(id('Item.Name'));
+    await expect(center(page)).toBeFocused();
+    await openGroup(page, 'G2');
+    await expect(edgeKind(page, 'reads_field')).toBeChecked();
+    await expect(edgeKind(page, 'references')).not.toBeChecked();
+  });
+
+  test('offers no button where a node filter hides them too', async ({ page }) => {
+    await boot(page);
+    await open(page, 'Shared');
+    await expect(note(page)).toHaveText('1 more hidden by filters: Field, reads field');
+    await expect(showButton(page)).toHaveCount(0);
+  });
+
+  test('says how many the button shows when there are two reasons', async ({ page }) => {
+    await boot(page, { storage: { 'ckg.hiddenNodeKinds.v1': '["constant"]' } });
+    await open(page, 'Show');
+    await expect(note(page)).toHaveText('Filters hide all 2 connections: 1 by Constant, references; 1 by references');
+    await showButton(page).click();
+    await expect.poll(() => rowIds(page, 'out')).toEqual([id('Latest')]);
+    await expect(note(page)).toHaveText('1 more hidden by filters: Constant');
+    await expect(showButton(page)).toHaveCount(0);
+  });
+
+  test('the note stays clear of the legend at 1024 px', async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await boot(page, { storage: NOTHING_HIDDEN });
+    for (const legend of ['closed', 'open']) {
+      if (legend === 'open') await page.locator('.canvas-legend-trigger').click();
+      for (const name of ['Shared', 'Show']) {
+        await open(page, name);
+        await expect(showButton(page)).toBeVisible();
+        await expectNoteClear(page);
+      }
+    }
+  });
+
+  test('the filter panel shows the state in Solo mode too', async ({ page }) => {
+    await boot(page, { storage: NOTHING_HIDDEN });
+    const pill = (group) => page.locator('.graph-pill', { hasText: group });
+    await page.locator('.graph-mode-toggle').click();
+    await pill('G3').click();
+    await expect(pill('G3')).toHaveClass(/pill-active/);
+    await expect(pill('G2')).toHaveClass(/pill-off/);
+    await open(page, 'Show');
+    await showButton(page).click();
+    await expect(pill('G2')).toHaveClass(/pill-partial/);
+    await expect(pill('G3')).toHaveClass(/pill-on/);
   });
 });
 

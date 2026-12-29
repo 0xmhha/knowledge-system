@@ -3,7 +3,7 @@
 // needs the source that ci.yml generates for the large index.
 import { test, expect } from '@playwright/test';
 import { seedFirstTimeSeen } from './_lib.js';
-import { center, expectCenter, rowIds, rows, settledMap, sideTotal } from './_focus.js';
+import { center, expectCenter, expectNoteClear, expectReadable, rowIds, rows, settledMap, sideTotal } from './_focus.js';
 
 const PACKAGE = 'example.com/many';
 const TOP_NODES = '**/api/v2/graph/nodes?top=*';
@@ -42,11 +42,13 @@ async function openLink(page, name) {
   expect(nodes.map((n) => n.id)).not.toContain(id(name));
 }
 
-// neighborsOf asks the server for the neighbors on both sides over some kinds
-// of edges.
-async function neighborsOf(request, name, edgeTypes) {
+const SHOWN_BY_DEFAULT = (edge) => ['calls', 'uses_type'].includes(edge.type);
+
+// neighborsOf asks the server for the neighbors on both sides, over all edges or
+// some of them.
+async function neighborsOf(request, name, isShown = () => true) {
   const answer = await request.post('/api/v2/graph/edges', { data: { node_ids: [id(name)] } });
-  const edges = (await answer.json()).edges.filter((e) => edgeTypes.includes(e.type));
+  const edges = (await answer.json()).edges.filter(isShown);
   return {
     in: [...new Set(edges.filter((e) => e.dst === id(name)).map((e) => e.src))],
     out: [...new Set(edges.filter((e) => e.src === id(name)).map((e) => e.dst))],
@@ -66,20 +68,29 @@ async function expectMap(page) {
 }
 
 for (const [kind, name] of Object.entries(HIDDEN_KINDS)) {
-  test(`opens a ${kind}, a kind that is hidden by default`, async ({ page, request }) => {
+  test(`opens a ${kind}, a kind that is hidden by default, and shows its neighbors`, async ({ page, request }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
     await openLink(page, name);
     await expect(page.locator('.node-detail')).toContainText(`${PACKAGE}:${name}`);
-    // Its edges are of a kind that is off by default, but the neighbors are
-    // loaded: showing that kind does not ask for them again.
+    // Its edges are of a kind that is off by default.
+    const show = page.getByRole('button', { name: 'Show them' });
     await expect(page.locator('[data-focus-view]')).toContainText('Filters hide all 2 connections');
+    await expectReadable(page);
+    await expectNoteClear(page);
+    await page.locator('.canvas-legend-trigger').click();
+    await expectNoteClear(page);
+
+    // The neighbors are loaded, so showing them does not ask for them again.
     const asked = [];
     page.on('request', (r) => {
       if (r.method() === 'POST' && r.url().endsWith('/graph/nodes')) asked.push(...r.postDataJSON().ids);
     });
-    await page.locator('.graph-pill', { hasText: 'G2' }).click();
-    const expected = await neighborsOf(request, name, ['references', 'reads_field']);
+    await show.click();
+    await expect(show).toHaveCount(0);
+    const expected = await neighborsOf(request, name);
     expect(expected.in).toHaveLength(2);
-    await expect.poll(async () => (await rowIds(page, 'in')).toSorted()).toEqual(expected.in.toSorted());
+    expect((await rowIds(page, 'in')).toSorted()).toEqual(expected.in.toSorted());
+    expect((await rowIds(page, 'out')).toSorted()).toEqual(expected.out.toSorted());
     expect(asked.filter((n) => expected.in.includes(n))).toEqual([]);
   });
 }
@@ -87,7 +98,7 @@ for (const [kind, name] of Object.entries(HIDDEN_KINDS)) {
 test('opens a symbol outside the map with all its neighbors', async ({ page, request }) => {
   await page.addInitScript((limit) => localStorage.setItem('ckg.nodeLimit', limit), SMALL_MAP);
   await openLink(page, 'F250');
-  const expected = await neighborsOf(request, 'F250', ['calls', 'uses_type']);
+  const expected = await neighborsOf(request, 'F250', SHOWN_BY_DEFAULT);
   expect((await rowIds(page, 'in')).toSorted()).toEqual(expected.in.toSorted());
   expect((await rowIds(page, 'out')).toSorted()).toEqual(expected.out.toSorted());
 });
@@ -96,7 +107,7 @@ test('loads every neighbor of a symbol, also those outside the map', async ({ pa
   await page.addInitScript((limit) => localStorage.setItem('ckg.nodeLimit', limit), SMALL_MAP);
   await page.goto(address('Shared'));
   await expectCenter(page, id('Shared'));
-  const expected = await neighborsOf(request, 'Shared', ['calls', 'uses_type']);
+  const expected = await neighborsOf(request, 'Shared', SHOWN_BY_DEFAULT);
   expect(expected.in.length).toBeGreaterThan(Number(SMALL_MAP));
   expect(await sideTotal(page, 'in')).toBe(expected.in.length);
   expect(await sideTotal(page, 'out')).toBe(expected.out.length);
