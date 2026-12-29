@@ -4,9 +4,11 @@ import { forwardRef, useCallback, useEffect, useMemo, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import { useStore } from '@/store/store';
 import { TRANSPARENT } from '@/lib/theme';
+import { useCanvasText } from '@/lib/useTextSize';
 import { useTheme } from '@/lib/useTheme';
 import { useShallow } from 'zustand/react/shallow';
 import type { GraphNode, NodeId } from '@/types';
+import { buildTooltip } from './graph/graphTooltip';
 import { useGraphData } from './graph/useGraphData';
 import { useGraphCamera, type GraphCanvasHandle } from './graph/useGraphCamera';
 import { useGraphSimulation } from './graph/useGraphSimulation';
@@ -42,13 +44,12 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
   const fgRef = useRef<unknown>(null);
 
   const {
-    viewMode, colorMode, fontSize,
+    viewMode, colorMode,
     edgeTypeWhitelist, hiddenNodeKinds,
     dimmedCommunities, isolatedCommunity,
   } = useStore(useShallow(s => ({
     viewMode: s.viewMode,
     colorMode: s.colorMode,
-    fontSize: s.fontSize,
     edgeTypeWhitelist: s.edgeTypeWhitelist,
     hiddenNodeKinds: s.hiddenNodeKinds,
     dimmedCommunities: s.dimmedCommunities,
@@ -57,6 +58,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
 
   const searchHighlightIds = useStore(s => s.searchHighlightIds);
   const theme = useTheme();
+  const text = useCanvasText();
 
   const { graphData, graphDataRef, visibleIds, layoutMode } = useGraphData();
 
@@ -109,12 +111,11 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     drawNode2D,
     drawMark2D,
     pointerArea2D,
-    tooltip,
     nodeThreeObject,
   } = useGraphRenderers({
     theme,
     colorMode,
-    fontSize,
+    text,
     dimmedCommunities,
     searchHighlightIds,
     markedNode,
@@ -158,7 +159,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
         dagMode={dagMode as never}
         dagLevelDistance={120}
         onDagError={(() => 'remove') as never}
-        nodeLabel={tooltip as never}
+        nodeLabel={buildTooltip as never}
         nodeVisibility={nodeVisibility as never}
         linkVisibility={linkVisibility as never}
         linkColor={linkColor as never}
@@ -194,7 +195,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
       dagMode={dagMode as never}
       dagLevelDistance={120}
       onDagError={(() => 'remove') as never}
-      nodeLabel={tooltip as never}
+      nodeLabel={buildTooltip as never}
       nodeVisibility={nodeVisibility as never}
       linkVisibility={linkVisibility as never}
       linkColor={linkColor as never}

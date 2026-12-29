@@ -7,8 +7,6 @@
   padding: 0 12px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
-  font-family: -apple-system, system-ui, "Apple SD Gothic Neo", Roboto, sans-serif;
-  font-size: 13px;
 }
 
 .brand {
@@ -19,7 +17,10 @@
 }
 
 .tab {
-  padding: 5px 12px;
+  display: flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 12px;
   border-radius: 6px;
   color: var(--sub);
   text-decoration: none;
@@ -35,4 +36,18 @@
 .active {
   background: var(--accent-bg);
   color: var(--accent);
+}
+
+.settings {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.settingName { color: var(--sub); font-size: var(--fs-small); white-space: nowrap; }
+
+/* The letters S, M and L are clear enough where the words have no room. */
+@media (max-width: 860px) {
+  .settingName { display: none; }
 }

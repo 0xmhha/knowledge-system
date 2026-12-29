@@ -71,7 +71,6 @@ interface State {
   // Visual prefs (persisted in localStorage by the components that own them).
   viewMode: ViewMode;
   colorMode: ColorMode;
-  fontSize: number;
   edgeTypeWhitelist: Set<string>;
   // hiddenNodeKinds: node kinds the user does not want to see, persisted by
   // the setters below. It stores the hidden kinds, not the shown ones, so a
@@ -175,7 +174,6 @@ interface State {
   clearSelection: () => void;
   setViewMode: (m: ViewMode) => void;
   setColorMode: (m: ColorMode) => void;
-  setFontSize: (n: number) => void;
   toggleEdgeType: (t: string) => void;
   setEdgeTypeWhitelistBulk: (edgeTypes: ReadonlyArray<string>, on: boolean) => void;
   // setEdgeTypeWhitelistOnlyGroup REPLACES the whitelist with the given
@@ -301,7 +299,6 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   // the old 'lang' default paint every node the same colour. Type-based
   // colour is the mode where the per-type shapes actually read.
   colorMode: 'type',
-  fontSize: 1.0,
   edgeTypeWhitelist: new Set(DEFAULT_EDGE_TYPES),
   // The three slots below are SSR-safe defaults; the real values get
   // applied by hydrateFromStorage() after React commits the static
@@ -441,7 +438,6 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   },
   setViewMode: (m) => set({ viewMode: m }),
   setColorMode: (m) => set({ colorMode: m }),
-  setFontSize: (n) => set({ fontSize: n }),
   toggleEdgeType: (t) => {
     const next = new Set(get().edgeTypeWhitelist);
     if (next.has(t)) next.delete(t); else next.add(t);

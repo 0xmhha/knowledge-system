@@ -59,6 +59,40 @@
   --map-glow: none;
 }
 
+/* The two fonts, and the text sizes in the three steps that the user chooses
+   from. The script in the page head puts the step on <html>. Every text takes
+   one of these sizes, so nothing on the screen is smaller than --fs-min. */
+html {
+  --font-ui: system-ui, -apple-system, 'Apple SD Gothic Neo', sans-serif;
+  /* For code, paths, IDs and signatures. */
+  --font-code: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  /* Page titles and the name of the selected node. */
+  --fs-title: 15px;
+  /* Names of the neighbors in the focus view, which people read the most. */
+  --fs-name: 14px;
+  --fs-body: 13px;
+  --fs-small: 12px;
+  /* Badges and counts. */
+  --fs-min: 11px;
+}
+html[data-text-size='S'] {
+  --fs-title: 14px;
+  --fs-name: 13px;
+  --fs-body: 12px;
+  --fs-small: 11px;
+}
+html[data-text-size='L'] {
+  --fs-title: 17px;
+  --fs-name: 16px;
+  --fs-body: 15px;
+  --fs-small: 14px;
+  --fs-min: 13px;
+}
+
+/* Browsers give controls and code a font and size of their own. */
+button, input, select, textarea { font: inherit; }
+code, pre { font-family: var(--font-code); font-size: var(--fs-small); }
+
 /* Browsers draw it too faint on a dark field. */
 ::placeholder { color: var(--sub); opacity: 1; }
 
@@ -75,7 +109,8 @@ html, body {
      canvas shrink — body scroll only kicks in when even that minimum
      exceeds the viewport. */
   overflow: auto;
-  font-family: -apple-system, system-ui, sans-serif;
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
   background: var(--bg);
   color: var(--text);
 }
@@ -167,7 +202,6 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 3px;
   padding: 4px 10px;
-  font-size: 11px;
   cursor: pointer;
   min-height: 24px;
 }
@@ -185,10 +219,8 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 3px;
   padding: 4px 10px;
-  font-size: 11px;
   cursor: pointer;
   min-height: 24px;
-  font-family: ui-monospace, monospace;
 }
 .topbar-test-toggle.is-on { border-color: var(--warn); color: var(--warn); }
 .topbar-test-toggle:hover { background: var(--accent-bg); }
@@ -206,8 +238,6 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 3px;
   padding: 2px 6px;
-  font-size: 11px;
-  font-family: ui-monospace, monospace;
   min-height: 24px;
   cursor: pointer;
 }
@@ -218,8 +248,6 @@ html, body {
   border: none;
   outline: none;
   cursor: pointer;
-  font-family: inherit;
-  font-size: inherit;
   padding: 0;
 }
 /* Re-style the dropdown options in a dark colour (native popup is
@@ -237,9 +265,7 @@ html, body {
   display: flex;
   gap: 6px;
   align-items: center;
-  font-size: 12px;
 }
-.topbar strong { font-size: 12px; }
 .topbar .search-wrap {
   flex: 1;
   display: flex;
@@ -253,7 +279,6 @@ html, body {
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--control);
-  font-size: 11px;
   min-width: 0;
 }
 .topbar .search-clear {
@@ -268,7 +293,6 @@ html, body {
   padding: 4px 8px;
   min-width: 24px;
   min-height: 24px;
-  font-size: 11px;
   line-height: 1;
 }
 .topbar .search-clear:hover { color: var(--text); background: transparent; }
@@ -278,7 +302,6 @@ html, body {
   border: 1px solid var(--border);
   padding: 2px 8px;
   cursor: pointer;
-  font-size: 11px;
 }
 .topbar button:hover, .bottombar button:hover { background: var(--accent-bg); }
 .topbar button.topbar-home {
@@ -291,7 +314,7 @@ html, body {
 }
 .topbar button.topbar-home:hover { background: var(--accent-bg); color: var(--accent); }
 .topbar .src-info {
-  font-size: 11px;
+  font-size: var(--fs-small);
   color: var(--sub);
   max-width: 280px;
   overflow: hidden;
@@ -437,15 +460,13 @@ html, body {
   padding: 4px 5px;
   border-bottom: 1px solid var(--border);
   cursor: pointer;
-  font-family: ui-monospace, monospace;
-  font-size: 10.5px;
 }
 .node-list .item:hover { background: var(--raised); }
 .node-list .item.selected { background: var(--accent-bg); }
 .node-list .item .head { color: var(--text); }
 .node-list .item .head .type { color: var(--accent); }
-.node-list .item .qname { color: var(--sub); font-size: 10px; word-break: break-all; }
-.node-list .item .file { color: var(--sub); font-size: 9.5px; }
+.node-list .item .qname { color: var(--sub); font-family: var(--font-code); font-size: var(--fs-small); word-break: break-all; }
+.node-list .item .file { color: var(--sub); font-family: var(--font-code); font-size: var(--fs-small); }
 .node-list .listmeta {
   padding: 6px 8px;
   border-bottom: 1px solid var(--border);
@@ -454,21 +475,21 @@ html, body {
   background: var(--bg);
   z-index: 1;
 }
-.node-list .listmeta .title { font-size: 11.5px; color: var(--text); font-weight: 600; }
+.node-list .listmeta .title { color: var(--text); font-weight: 600; }
 .node-list .listmeta:hover { background: var(--raised); }
 .node-list .section-arrow {
   display: inline-block;
   width: 10px;
-  font-size: 9px;
+  font-size: var(--fs-min);
   color: var(--sub);
   margin-right: 2px;
 }
 .node-list .listmeta .count { color: var(--accent); }
 .node-list .listmeta .ctx {
-  font-size: 10px;
+  font-family: var(--font-code);
+  font-size: var(--fs-small);
   color: var(--sub);
   margin-top: 2px;
-  font-family: ui-monospace, monospace;
   word-break: break-all;
 }
 
@@ -477,12 +498,12 @@ html, body {
   max-height: 20vh;
   overflow-y: auto;
   padding: 8px 10px;
-  font-size: 12px;
   min-height: 0;
 }
-.node-detail h3 { font-size: 13px; margin: 0 0 6px 0; }
-.node-detail h4 { font-size: 11px; margin: 8px 0 3px 0; }
-.node-detail pre { font-size: 10.5px; max-height: 200px; }
+.node-detail h3 { font-size: var(--fs-title); margin: 0 0 6px 0; }
+.node-detail h4 { font-size: var(--fs-small); margin: 8px 0 3px 0; }
+.node-detail pre { max-height: 200px; }
+.node-detail code { overflow-wrap: anywhere; }
 
 /* Empty state — shown when no node is selected. Centered flex column with
    a large glyph so the panel never reads as blank on first paint. The
@@ -502,19 +523,18 @@ html, body {
   min-height: 180px;
 }
 .node-detail-empty-glyph {
-  font-size: 36px;
+  font-size: calc(2 * var(--fs-title));
   line-height: 1;
   opacity: 0.85;
 }
 .node-detail .node-detail-empty-title {
-  font-size: 13px;
   font-weight: 600;
   color: var(--accent);
   margin: 0;
 }
 .node-detail-empty-hint {
   margin: 0;
-  font-size: 11px;
+  font-size: var(--fs-small);
   line-height: 1.5;
   color: var(--sub);
   max-width: 280px;
@@ -528,10 +548,8 @@ html, body {
   color: var(--text);
   border: 1px solid var(--border);
   padding: 3px 9px;
-  font-size: 11px;
   cursor: pointer;
   border-radius: 3px;
-  font-family: ui-monospace, monospace;
 }
 .node-detail .impact-btn:hover:not(:disabled) {
   background: var(--accent-bg);
@@ -547,7 +565,7 @@ html, body {
   color: var(--danger);
   border: 1px solid var(--danger);
   border-radius: 3px;
-  font-size: 10.5px;
+  font-size: var(--fs-small);
 }
 
 .node-detail .impact-panel {
@@ -563,11 +581,10 @@ html, body {
   text-transform: uppercase;
   letter-spacing: 0.05em;
 }
-.node-detail .impact-empty { color: var(--sub); font-size: 11px; }
+.node-detail .impact-empty { color: var(--sub); font-size: var(--fs-small); }
 .node-detail .impact-totals {
-  font-size: 10px;
+  font-size: var(--fs-small);
   color: var(--sub);
-  font-family: ui-monospace, monospace;
   margin-bottom: 4px;
 }
 .node-detail .impact-group { margin-top: 6px; }
@@ -575,7 +592,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 10.5px;
+  font-size: var(--fs-small);
   color: var(--text);
   font-weight: 600;
   padding: 2px 0;
@@ -583,7 +600,6 @@ html, body {
 }
 .node-detail .impact-group-count {
   color: var(--accent);
-  font-family: ui-monospace, monospace;
 }
 .node-detail .impact-list {
   list-style: none;
@@ -594,20 +610,20 @@ html, body {
   padding: 3px 4px;
   cursor: pointer;
   border-bottom: 1px solid var(--border);
-  font-family: ui-monospace, monospace;
 }
 .node-detail .impact-item:hover { background: var(--accent-bg); }
-.node-detail .impact-item-head { font-size: 10.5px; color: var(--text); }
+.node-detail .impact-item-head { color: var(--text); }
 .node-detail .impact-item-name { color: var(--text); }
-.node-detail .impact-item-type { color: var(--sub); font-size: 10px; }
+.node-detail .impact-item-type { color: var(--sub); font-size: var(--fs-small); }
 .node-detail .impact-item-cite {
   color: var(--sub);
-  font-size: 9.5px;
+  font-family: var(--font-code);
+  font-size: var(--fs-small);
   word-break: break-all;
 }
 .node-detail .impact-more {
   color: var(--sub);
-  font-size: 9.5px;
+  font-size: var(--fs-small);
   padding: 2px 4px;
   font-style: italic;
 }
@@ -619,14 +635,14 @@ html, body {
   border-radius: 3px;
 }
 .node-detail .impact-warnings-title {
-  font-size: 10.5px;
+  font-size: var(--fs-small);
   color: var(--warn);
   margin-bottom: 2px;
 }
 .node-detail .impact-warning-row {
-  font-size: 9.5px;
+  font-family: var(--font-code);
+  font-size: var(--fs-small);
   color: var(--sub);
-  font-family: ui-monospace, monospace;
   word-break: break-all;
 }
 .node-detail .impact-warning-code {
@@ -640,17 +656,15 @@ html, body {
   overflow-y: auto;
   border-top: 1px solid var(--border);
   padding: 6px 8px;
-  font-size: 11px;
   min-height: 0;
 }
-.legend h4 { font-size: 11px; margin: 0 0 4px 0; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; }
+.legend h4 { font-size: var(--fs-small); margin: 0 0 4px 0; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; }
 .legend .legend-item {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 2px 0;
   cursor: pointer;
-  font-size: 11px;
 }
 .legend .legend-item:hover { background: var(--raised); padding-left: 4px; }
 .legend .legend-item.dimmed { color: var(--sub); }
@@ -668,17 +682,16 @@ html, body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.legend .count { color: var(--sub); font-size: 10px; }
+.legend .count { color: var(--sub); font-size: var(--fs-min); }
 
 .edge-filters {
   padding: 6px 8px;
   border-top: 1px solid var(--border);
-  font-size: 11px;
   max-height: 12vh;
   overflow-y: auto;
   flex: 0 0 auto;
 }
-.edge-filters h4 { font-size: 11px; margin: 0 0 4px 0; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; }
+.edge-filters h4 { font-size: var(--fs-small); margin: 0 0 4px 0; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; }
 
 /* Header row hosts the section heading + the Solo-mode toggle so they
    share one line on the 360px panel without forcing a second row. */
@@ -694,8 +707,7 @@ html, body {
   border: 1px solid var(--border);
   padding: 2px 7px;
   cursor: pointer;
-  font-size: 10px;
-  font-family: ui-monospace, monospace;
+  font-size: var(--fs-small);
   border-radius: 3px;
   line-height: 1.4;
 }
@@ -711,7 +723,6 @@ html, body {
   gap: 4px;
   margin-right: 8px;
   cursor: pointer;
-  font-family: ui-monospace, monospace;
 }
 
 /* ── 6-graph pill strip (V2-2): always-visible group toggles ────────── */
@@ -731,8 +742,7 @@ html, body {
   background: var(--raised);
   color: var(--text);
   cursor: pointer;
-  font-family: ui-monospace, monospace;
-  font-size: 10px;
+  font-size: var(--fs-small);
   line-height: 1.2;
   transition: background 100ms ease;
 }
@@ -764,8 +774,7 @@ html, body {
   background: var(--panel);
   color: var(--sub);
   border-radius: 999px;
-  font-size: 9px;
-  font-family: ui-monospace, monospace;
+  font-size: var(--fs-min);
 }
 /* Empty-axis warning state — rendered on pills whose group has zero
    edges in the current graph. The ⚠ + amber tint communicates "this
@@ -794,16 +803,15 @@ html, body {
   padding: 4px 0;
   cursor: pointer;
   user-select: none;
-  font-size: 11px;
 }
 .edge-filters .graph-group-header:hover { background: var(--raised); }
-.edge-filters .graph-group-arrow { font-size: 9px; color: var(--sub); width: 10px; text-align: center; }
+.edge-filters .graph-group-arrow { font-size: var(--fs-min); color: var(--sub); width: 10px; text-align: center; }
 .edge-filters .graph-group-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
 .edge-filters .graph-group-label { flex: 1; color: var(--text); font-weight: 500; }
-.edge-filters .graph-group-count { color: var(--accent); font-size: 10px; font-family: ui-monospace, monospace; }
+.edge-filters .graph-group-count { color: var(--accent); font-size: var(--fs-min); }
 .edge-filters .graph-group-toggle {
   background: var(--raised); color: var(--text); border: 1px solid var(--border);
-  padding: 1px 5px; cursor: pointer; font-size: 10px;
+  padding: 1px 5px; cursor: pointer; font-size: var(--fs-small);
   border-radius: 2px; min-width: 36px; text-align: center;
 }
 .edge-filters .graph-group-toggle:hover { background: var(--accent-bg); }
@@ -819,14 +827,13 @@ html, body {
 .node-type-filters {
   padding: 6px 8px;
   border-top: 1px solid var(--border);
-  font-size: 11px;
   max-height: 10vh;
   overflow-y: auto;
   flex: 0 0 auto;
 }
 .node-type-filters:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
 .node-type-filters h4 {
-  font-size: 11px;
+  font-size: var(--fs-small);
   margin: 0 0 4px 0;
   color: var(--sub);
   text-transform: uppercase;
@@ -844,7 +851,6 @@ html, body {
   gap: 4px;
   margin-right: 8px;
   cursor: pointer;
-  font-family: ui-monospace, monospace;
 }
 .node-type-filters .node-type-group {
   border-bottom: 1px solid var(--border);
@@ -859,11 +865,10 @@ html, body {
   padding: 4px 0;
   cursor: pointer;
   user-select: none;
-  font-size: 11px;
 }
 .node-type-filters .node-type-group-header:hover { background: var(--raised); }
 .node-type-filters .node-type-group-arrow {
-  font-size: 9px;
+  font-size: var(--fs-min);
   color: var(--sub);
   width: 10px;
   text-align: center;
@@ -875,8 +880,7 @@ html, body {
 }
 .node-type-filters .node-type-group-count {
   color: var(--accent);
-  font-size: 10px;
-  font-family: ui-monospace, monospace;
+  font-size: var(--fs-min);
 }
 .node-type-filters .node-type-group-toggle {
   background: var(--raised);
@@ -884,7 +888,7 @@ html, body {
   border: 1px solid var(--border);
   padding: 1px 5px;
   cursor: pointer;
-  font-size: 10px;
+  font-size: var(--fs-small);
   border-radius: 2px;
   min-width: 36px;
   text-align: center;
@@ -932,7 +936,6 @@ html, body {
 }
 .node-list .pkg-section-header {
   padding: 4px 8px;
-  font-size: 10.5px;
   font-weight: 600;
   color: var(--text);
   display: flex;
@@ -942,14 +945,13 @@ html, body {
 }
 .node-list .pkg-section-header .pkg-section-count {
   color: var(--accent);
-  font-family: ui-monospace, monospace;
-  font-size: 10px;
+  font-size: var(--fs-min);
 }
 .node-list .pkg-item {
   padding: 3px 8px;
   cursor: pointer;
-  font-family: ui-monospace, monospace;
-  font-size: 10.5px;
+  font-family: var(--font-code);
+  font-size: var(--fs-small);
   color: var(--text);
   display: flex;
   align-items: baseline;
@@ -960,7 +962,6 @@ html, body {
 .node-list .pkg-item.selected { background: var(--accent-bg); }
 .node-list .pkg-item .pkg-glyph {
   flex-shrink: 0;
-  font-size: 11px;
 }
 .node-list .pkg-item .pkg-name {
   flex: 1;
@@ -969,12 +970,11 @@ html, body {
 }
 .node-list .pkg-item .pkg-qname {
   color: var(--sub);
-  font-size: 9.5px;
   word-break: break-all;
 }
 .node-list .pkg-section-more {
   padding: 4px 8px;
-  font-size: 10px;
+  font-size: var(--fs-small);
   color: var(--accent);
   cursor: pointer;
   font-style: italic;
@@ -986,7 +986,7 @@ html, body {
 }
 .node-list .pkg-section-empty {
   padding: 4px 8px;
-  font-size: 10px;
+  font-size: var(--fs-small);
   color: var(--sub);
   font-style: italic;
 }
@@ -994,7 +994,6 @@ html, body {
 .trace-controls {
   padding: 6px 8px;
   border-top: 1px solid var(--border);
-  font-size: 11px;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -1004,7 +1003,7 @@ html, body {
   flex: 0 0 auto;
 }
 .trace-controls h4 {
-  font-size: 11px;
+  font-size: var(--fs-small);
   margin: 0 6px 0 0;
   color: var(--sub);
   text-transform: uppercase;
@@ -1033,7 +1032,6 @@ html, body {
   border: 1px solid var(--border);
   padding: 2px 8px;
   cursor: pointer;
-  font-size: 11px;
 }
 .trace-controls button.active { background: var(--accent-bg); border-color: var(--accent); }
 
@@ -1044,7 +1042,7 @@ html, body {
   z-index: 20;
   background: var(--panel);
   padding: 3px 8px;
-  font-size: 11px;
+  font-size: var(--fs-small);
   display: flex;
   gap: 12px;
   align-items: center;
@@ -1061,7 +1059,6 @@ html, body {
   background: var(--warn-bg);
   color: var(--warn);
   padding: 4px 8px;
-  font-size: 11px;
 }
 .load-error-banner {
   display: flex;
@@ -1071,7 +1068,6 @@ html, body {
   background: var(--danger-bg);
   color: var(--danger);
   padding: 4px 8px;
-  font-size: 11px;
 }
 .load-error-banner button {
   background: transparent;
@@ -1100,8 +1096,6 @@ html, body {
   min-width: 300px;
   max-width: 420px;
   color: var(--text);
-  font-family: ui-monospace, monospace;
-  font-size: 12px;
   outline: none;
 }
 
@@ -1113,7 +1107,7 @@ html, body {
 }
 
 .ho-title {
-  font-size: 13px;
+  font-size: var(--fs-title);
   font-weight: 600;
   color: var(--text);
 }
@@ -1123,7 +1117,6 @@ html, body {
   border: none;
   color: var(--sub);
   cursor: pointer;
-  font-size: 14px;
   padding: 2px 4px;
   line-height: 1;
 }
@@ -1135,7 +1128,7 @@ html, body {
 .ho-section:last-child { margin-bottom: 0; }
 
 .ho-section-title {
-  font-size: 10px;
+  font-size: var(--fs-small);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--accent);
@@ -1156,8 +1149,7 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 3px;
   padding: 1px 5px;
-  font-family: ui-monospace, monospace;
-  font-size: 10.5px;
+  font-size: var(--fs-small);
   color: var(--text);
   text-align: center;
   white-space: nowrap;
@@ -1165,7 +1157,6 @@ html, body {
 
 .ho-desc {
   color: var(--sub);
-  font-size: 11px;
 }
 
 /* ── FirstTimeOverlay (V3-3) ─────────────────────────────────────────── */
@@ -1198,13 +1189,12 @@ html, body {
   cursor: pointer;
 }
 .first-time-title {
-  font-size: 16px;
+  font-size: var(--fs-title);
   font-weight: 600;
   color: var(--accent);
   margin-bottom: 6px;
 }
 .first-time-subtitle {
-  font-size: 12px;
   color: var(--sub);
   margin-bottom: 14px;
   line-height: 1.4;
@@ -1226,13 +1216,10 @@ html, body {
   display: inline-block;
   min-width: 56px;
   color: var(--accent);
-  font-family: ui-monospace, monospace;
-  font-size: 12px;
   font-weight: 600;
 }
 .first-time-desc {
   color: var(--text);
-  font-size: 12px;
 }
 .first-time-close {
   display: block;
@@ -1242,14 +1229,13 @@ html, body {
   border: 1px solid var(--accent);
   border-radius: 3px;
   padding: 6px 18px;
-  font-size: 12px;
   cursor: pointer;
 }
 .first-time-close:hover { background: var(--raised); }
 .first-time-dismiss {
   text-align: center;
   color: var(--sub);
-  font-size: 10.5px;
+  font-size: var(--fs-small);
   font-style: italic;
 }
 
@@ -1275,7 +1261,6 @@ html, body {
   height: max-content;
   z-index: 5;
   pointer-events: none;
-  font-size: 12px;
   color: var(--text);
   background: var(--panel);
   border: 1px solid var(--border);
@@ -1283,7 +1268,7 @@ html, body {
   padding: 5px 12px;
   white-space: nowrap;
 }
-.dag-axis-hint .dag-axis-sub { color: var(--sub); font-size: 11px; }
+.dag-axis-hint .dag-axis-sub { color: var(--sub); font-size: var(--fs-small); }
 
 /* Bottom-right tip box. width/height come from inline style (state) so
    the user-driven resize wins over the rule. The corner resizer is at
@@ -1300,8 +1285,7 @@ html, body {
   border: 1px solid var(--accent);
   border-radius: 4px;
   color: var(--text);
-  font-family: ui-monospace, monospace;
-  font-size: 10.5px;
+  font-size: var(--fs-small);
   box-shadow: 0 4px 12px var(--shadow);
   display: flex;
   flex-direction: column;
@@ -1342,8 +1326,6 @@ html, body {
   border: 1px solid var(--accent);
   border-radius: 4px;
   padding: 4px 10px;
-  font-size: 10.5px;
-  font-family: ui-monospace, monospace;
   cursor: pointer;
   pointer-events: auto;
 }
@@ -1355,7 +1337,6 @@ html, body {
   gap: 6px;
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
-  font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--accent);
@@ -1369,7 +1350,6 @@ html, body {
   border: none;
   color: var(--sub);
   cursor: pointer;
-  font-size: 12px;
   padding: 0 4px;
   line-height: 1;
 }
@@ -1381,7 +1361,7 @@ html, body {
   min-height: 0;
 }
 .canvas-legend h5 {
-  font-size: 10px;
+  font-size: var(--fs-small);
   margin: 8px 0 3px 0;
   color: var(--sub);
   text-transform: uppercase;
@@ -1393,7 +1373,6 @@ html, body {
   align-items: center;
   gap: 6px;
   padding: 1px 0;
-  font-size: 10px;
 }
 .canvas-legend .legend-icon {
   flex-shrink: 0;
@@ -1412,7 +1391,7 @@ html, body {
 }
 .canvas-legend .legend-tag {
   color: var(--accent);
-  font-size: 9.5px;
+  font-size: var(--fs-min);
   flex-shrink: 0;
 }
 
@@ -1445,20 +1424,19 @@ html, body {
   padding: 6px 8px;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
-  font-size: 11px;
   color: var(--text);
 }
 .call-flow .cf-header-title {
-  font-size: 10px;
+  font-size: var(--fs-small);
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--accent);
   margin-bottom: 2px;
 }
 .call-flow .cf-header-anchor {
-  font-family: ui-monospace, monospace;
+  font-family: var(--font-code);
+  font-size: var(--fs-small);
   color: var(--text);
-  font-size: 11px;
   word-break: break-all;
 }
 .call-flow .cf-list {
@@ -1470,8 +1448,7 @@ html, body {
 .call-flow .cf-row {
   padding: 2px 6px;
   cursor: pointer;
-  font-family: ui-monospace, monospace;
-  font-size: 10.5px;
+  font-size: var(--fs-small);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: baseline;
@@ -1481,7 +1458,7 @@ html, body {
 .call-flow .cf-row.selected { background: var(--accent-bg); }
 .call-flow .cf-connector {
   color: var(--sub);
-  font-size: 10px;
+  font-family: var(--font-code);
   white-space: pre;
   flex-shrink: 0;
 }
@@ -1493,7 +1470,7 @@ html, body {
 .call-flow .cf-name .cf-type { color: var(--accent); }
 .call-flow .cf-sig {
   color: var(--sub);
-  font-size: 9.5px;
+  font-family: var(--font-code);
   font-style: italic;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1501,12 +1478,12 @@ html, body {
 }
 .call-flow .cf-file {
   color: var(--sub);
-  font-size: 9.5px;
+  font-family: var(--font-code);
 }
 .call-flow .cf-empty {
   padding: 12px;
   color: var(--sub);
-  font-size: 11px;
+  font-size: var(--fs-small);
   text-align: center;
   font-style: italic;
 }
@@ -1520,7 +1497,6 @@ html, body {
   border: 1px solid var(--warn);
   background: var(--warn-bg);
   border-radius: 6px;
-  font-size: 11px;
   max-height: 8vh;
   overflow-y: auto;
   flex: 0 0 auto;
@@ -1533,7 +1509,6 @@ html, body {
   border: none;
   padding: 2px 0;
   font-weight: 600;
-  font-size: 11px;
   cursor: pointer;
   display: flex;
   gap: 6px;
@@ -1542,14 +1517,14 @@ html, body {
 .recovery-header:hover { color: var(--text); }
 .recovery-arrow { width: 10px; }
 .recovery-title { flex: 1; }
-.recovery-meta { color: var(--sub); font-weight: 400; font-size: 10px; }
+.recovery-meta { color: var(--sub); font-weight: 400; font-size: var(--fs-small); }
 .recovery-disclaimer {
   margin: 6px 0 4px;
   padding: 4px 6px;
   background: var(--panel);
   border-left: 2px solid var(--warn);
   color: var(--sub);
-  font-size: 10px;
+  font-size: var(--fs-small);
   line-height: 1.4;
 }
 .recovery-list {
@@ -1572,11 +1547,10 @@ html, body {
   padding: 4px 0;
   cursor: pointer;
   text-align: left;
-  font-size: 11px;
 }
 .recovery-commit-row:hover { color: var(--warn); }
 .recovery-sha {
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-code);
   color: var(--warn);
   flex-shrink: 0;
 }
@@ -1588,7 +1562,7 @@ html, body {
 }
 .recovery-hunk-count {
   color: var(--sub);
-  font-size: 10px;
+  font-size: var(--fs-small);
   flex-shrink: 0;
 }
 .recovery-hunks {
@@ -1607,7 +1581,7 @@ html, body {
   padding: 1px 0;
   cursor: pointer;
   text-align: left;
-  font-size: 10px;
+  font-size: var(--fs-small);
 }
 .recovery-hunk-row:hover { color: var(--warn); }
 .recovery-file {
@@ -1615,7 +1589,7 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-code);
 }
 .recovery-line {
   color: var(--sub);
@@ -1629,9 +1603,9 @@ html, body {
   border-radius: 3px;
   max-height: 200px;
   overflow: auto;
-  font-size: 10px;
+  font-family: var(--font-code);
+  font-size: var(--fs-small);
   white-space: pre;
-  font-family: ui-monospace, Menlo, monospace;
 }
 .recovery-empty { color: var(--sub); font-style: italic; padding: 2px 0; }
 
@@ -1644,7 +1618,6 @@ html, body {
   border: 1px solid var(--accent);
   background: var(--accent-bg);
   border-radius: 6px;
-  font-size: 11px;
   max-height: 8vh;
   overflow-y: auto;
   flex: 0 0 auto;
@@ -1657,7 +1630,6 @@ html, body {
   border: none;
   padding: 2px 0;
   font-weight: 600;
-  font-size: 11px;
   cursor: pointer;
   display: flex;
   gap: 6px;
@@ -1666,7 +1638,7 @@ html, body {
 .ticket-header:hover { color: var(--text); }
 .ticket-arrow { width: 10px; }
 .ticket-title { flex: 1; }
-.ticket-meta { color: var(--sub); font-weight: 400; font-size: 10px; }
+.ticket-meta { color: var(--sub); font-weight: 400; font-size: var(--fs-small); }
 .ticket-list {
   list-style: none;
   margin: 0;
@@ -1687,17 +1659,16 @@ html, body {
   padding: 4px 0;
   cursor: pointer;
   text-align: left;
-  font-size: 11px;
 }
 .ticket-row-button:hover { color: var(--accent); }
 .ticket-id {
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-code);
   color: var(--accent);
   flex: 1;
 }
 .ticket-counts {
   color: var(--sub);
-  font-size: 10px;
+  font-size: var(--fs-small);
   flex-shrink: 0;
 }
 .ticket-commits {
@@ -1710,7 +1681,7 @@ html, body {
   flex-direction: column;
   gap: 2px;
   padding: 1px 0;
-  font-size: 10px;
+  font-size: var(--fs-small);
   color: var(--sub);
 }
 .ticket-commit-line {
@@ -1729,15 +1700,15 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 2px;
   padding: 0 4px;
-  font-size: 9px;
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-code);
+  font-size: var(--fs-min);
   white-space: nowrap;
   max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .ticket-sha {
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: var(--font-code);
   color: var(--sub);
   flex-shrink: 0;
 }
@@ -1762,8 +1733,7 @@ html, body {
   border-radius: 3px;
   color: var(--accent);
   cursor: pointer;
-  font-family: inherit;
-  font-size: 10px;
+  font-size: var(--fs-small);
   margin-left: 14px;
   padding: 2px 8px;
 }
@@ -1774,13 +1744,13 @@ html, body {
 .ticket-patches-loading,
 .ticket-patches-empty {
   color: var(--sub);
-  font-size: 10px;
+  font-size: var(--fs-small);
   font-style: italic;
   padding: 2px 0 2px 14px;
 }
 .ticket-patches-error {
   color: var(--danger);
-  font-size: 10px;
+  font-size: var(--fs-small);
   padding: 2px 0 2px 14px;
 }
 .ticket-patches {
@@ -1796,7 +1766,7 @@ html, body {
 .ticket-patches-commit-header {
   display: flex;
   gap: 6px;
-  font-size: 10px;
+  font-size: var(--fs-small);
   color: var(--text);
   font-weight: 500;
   padding-bottom: 2px;
@@ -1812,17 +1782,17 @@ html, body {
 .ticket-patches-hunk-header {
   display: flex;
   gap: 6px;
-  font-size: 9px;
+  font-family: var(--font-code);
+  font-size: var(--fs-min);
   color: var(--sub);
-  font-family: ui-monospace, Menlo, monospace;
 }
 .ticket-patches-file { color: var(--accent); }
 .ticket-patches-lines { color: var(--sub); }
 .ticket-patches-pre {
   margin: 0;
   padding: 4px 6px;
-  font-family: ui-monospace, Menlo, monospace;
-  font-size: 10px;
+  font-family: var(--font-code);
+  font-size: var(--fs-small);
   line-height: 1.4;
   color: var(--text);
   background: var(--code-bg);
@@ -1891,8 +1861,6 @@ html, body {
   align-items: center;
   justify-content: center;
   padding: 8px 0;
-  font-size: 13px;
-  font-family: inherit;
   line-height: 1.2;
 }
 .side-nav-btn:hover { background: var(--raised); color: var(--accent); }
@@ -1901,7 +1869,7 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 16px;
+  font-size: var(--fs-title);
   width: 24px;
   height: 20px;
   flex-shrink: 0;
@@ -1923,7 +1891,7 @@ html, body {
   border: 1px solid var(--accent);
   border-radius: 3px;
   padding: 3px 8px;
-  font-size: 11px;
+  font-size: var(--fs-small);
   white-space: nowrap;
   pointer-events: none;
   opacity: 0;

@@ -65,8 +65,8 @@ export default function GovernanceView() {
   }, []);
 
   return (
-    <div style={{ padding: '20px 24px', height: '100%', overflow: 'auto', fontFamily: 'system-ui, sans-serif' }}>
-      <h1 style={{ margin: '0 0 12px 0', fontSize: 18 }}>Governance &amp; Audit Log (Read-Only)</h1>
+    <div style={{ padding: '20px 24px', height: '100%', overflow: 'auto' }}>
+      <h1 style={{ margin: '0 0 12px 0', fontSize: 'var(--fs-title)' }}>Governance &amp; Audit Log (Read-Only)</h1>
       {!audit && !error ? <p>Loading audit log...</p> : null}
       {error ? <p style={{ color: 'var(--danger)' }}>Error: {error}</p> : null}
       {audit ? <ChainStatus audit={audit} /> : null}
@@ -82,7 +82,7 @@ function ChainStatus({ audit }: { audit: GovernanceAuditLogDTO }) {
   return (
     <div
       role="status"
-      style={{ marginBottom: 16, padding: 12, borderRadius: 8, color: banner.color, background: banner.background, fontSize: 13 }}
+      style={{ marginBottom: 16, padding: 12, borderRadius: 8, color: banner.color, background: banner.background }}
     >
       Audit Chain Verification: <b>{banner.text}</b>
     </div>
@@ -119,8 +119,8 @@ function DecisionProposals({ query }: { query: string }) {
   return (
     <section style={{ marginBottom: 24 }}>
       <div style={{ display: 'flex', alignItems: 'baseline', gap: 12 }}>
-        <h2 style={{ fontSize: 15, margin: '16px 0 0' }}>Decision Proposals</h2>
-        <label style={{ fontSize: 13 }}>
+        <h2 style={{ fontSize: 'var(--fs-title)', margin: '16px 0 0' }}>Decision Proposals</h2>
+        <label>
           Status{' '}
           <select value={status} onChange={(e) => setStatus(e.target.value as DecisionStatusFilter)}>
             {[ANY_DECISION_STATUS, ...DECISION_STATUSES].map((s) => <option key={s} value={s}>{s}</option>)}
@@ -143,7 +143,7 @@ function DecisionTable({ loaded: { status, page }, query }: { loaded: LoadedDeci
   return (
     <>
       <RowCount found={found} />
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
         <thead>
           <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Decision ID</th>
@@ -181,9 +181,9 @@ function AuditLog({ audit, query }: { audit: GovernanceAuditLogDTO; query: strin
   ]);
   return (
     <section>
-      <h2 style={{ fontSize: 15, margin: 0 }}>Audit Log</h2>
+      <h2 style={{ fontSize: 'var(--fs-title)', margin: 0 }}>Audit Log</h2>
       <RowCount found={found} />
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
         <thead>
           <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Audit ID</th>
@@ -221,7 +221,7 @@ function AuditLog({ audit, query }: { audit: GovernanceAuditLogDTO; query: strin
 function EntryHash({ hash, auditId }: { hash: string; auditId: number }) {
   return (
     <>
-      <span
+      <code
         title={hash}
         style={{
           display: 'inline-block',
@@ -230,12 +230,10 @@ function EntryHash({ hash, auditId }: { hash: string; auditId: number }) {
           textOverflow: 'ellipsis',
           verticalAlign: 'middle',
           userSelect: 'all',
-          fontFamily: 'monospace',
-          fontSize: 11,
         }}
       >
         {hash}
-      </span>
+      </code>
       <CopyButton value={hash} name={`entry hash of audit entry ${auditId}`} />
     </>
   );

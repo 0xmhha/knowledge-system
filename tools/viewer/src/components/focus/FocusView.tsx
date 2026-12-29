@@ -11,12 +11,13 @@ import { layoutFocus, type Area, type Picture, type Transform } from '@/lib/focu
 import { nodeKindText } from '@/lib/nodeKinds';
 import { fileReference } from '@/lib/symbolLabel';
 import { usePersistedBool } from '@/lib/usePersistedState';
+import { useCanvasText } from '@/lib/useTextSize';
 import type { FocusState } from '@/lib/walk';
 import { useStore } from '@/store/store';
 import type { GraphNode, NodeId, TraceDirection } from '@/types';
 import type { GraphCanvasHandle } from '../GraphCanvas';
 import FocusPicture, { type Hover } from './FocusPicture';
-import { measures } from './measures';
+import { measuresIn } from './measures';
 import { useFocusState } from './useFocusState';
 import { usePanZoom } from './usePanZoom';
 import { useWalkKeys } from './useWalkKeys';
@@ -199,7 +200,7 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
   const { focus, error, retry } = useFocusState(api);
   useWalkKeys(focus, error !== null);
   const direction = useStore(s => s.traceDirection);
-  const fontScale = useStore(s => s.fontSize);
+  const text = useCanvasText();
   const walkTo = useStore(s => s.walkTo);
   const highlightNeighbor = useStore(s => s.highlightNeighbor);
   const setEdgeTypes = useStore(s => s.setEdgeTypeWhitelistBulk);
@@ -216,8 +217,10 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
     self: focus.neighborhood?.self ?? [],
     candidates: focus.candidates,
     cameFrom: focus.cameFrom,
-    area, fontScale, measures,
-  }), [focus, centerNode, direction, area, fontScale]);
+    area,
+    textSizes: { name: text.name, detail: text.small, title: text.title },
+    measures: measuresIn(text.ui),
+  }), [focus, centerNode, direction, area, text]);
 
   const svgRef = useRef<SVGSVGElement>(null);
   const fit = picture?.fit ?? { x: 0, y: 0, k: 1 };

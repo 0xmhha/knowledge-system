@@ -21,6 +21,7 @@ import {
 } from '@/lib/api';
 import { clipLabel, fileReference, shortSymbolName } from '@/lib/symbolLabel';
 import { categoryColor, clusterColor, domColor, mix, withAlpha, type ThemedColor } from '@/lib/theme';
+import { useCanvasText, type CanvasText } from '@/lib/useTextSize';
 import { useTheme, type CanvasTheme } from '@/lib/useTheme';
 import styles from './Atlas.module.css';
 
@@ -58,6 +59,7 @@ interface Box { left: number; right: number; top: number; bottom: number; }
 // 단일 ref 에 모은다.
 interface RenderState {
   theme: CanvasTheme;
+  text: CanvasText;
   N: number;
   XYZ: Float32Array | null;
   META: Meta[];
@@ -167,8 +169,9 @@ export default function Atlas() {
   const timerRef = useRef<number | null>(null);
 
   const theme = useTheme();
+  const text = useCanvasText();
   const stateRef = useRef<RenderState>({
-    theme,
+    theme, text,
     N: 0, XYZ: null, META: [], byChunk: new Map(), CLUSTER_LABELS: [], AXES: null,
     PBUF: null, ORD: null, VMODE: 'space', QRES: null, SGEO: [], MGEO: null,
     yaw: CAM0.yaw, pitch: CAM0.pitch, dist: CAM0.dist,
@@ -178,9 +181,9 @@ export default function Atlas() {
     rotTimer: null, seq: 0, DPR: 1, k: '20', lang: '',
   });
   useEffect(() => {
-    stateRef.current.theme = theme;
+    Object.assign(stateRef.current, { theme, text });
     drawRef.current?.();
-  }, [theme]);
+  }, [theme, text]);
 
   // ---- 컨트롤 위젯 state (JSX 재렌더용; draw 는 stateRef 를 읽는다) ----
   const [vmode, setVmode] = useState<ViewMode>('space');
@@ -281,6 +284,10 @@ export default function Atlas() {
       return [r.width, r.height];
     };
 
+    function setFont(size: 'body' | 'small' | 'min', weight: 'normal' | 'bold' = 'normal') {
+      ctx!.font = `${weight} ${st.text[size]}px ${st.text.ui}`;
+    }
+
     // ---- 3D → 2D ----
     function rot(x: number, y: number, z: number): [number, number, number] {
       const { yaw, pitch } = st;
@@ -319,7 +326,7 @@ export default function Atlas() {
 
     function pill(x: number, y: number, txt: string, color: string) {
       const { ui } = st.theme;
-      ctx!.font = 'bold 10.5px sans-serif';
+      setFont('min', 'bold');
       const w = ctx!.measureText(txt).width;
       ctx!.fillStyle = withAlpha(ui.panel, LABEL_ALPHA); ctx!.strokeStyle = ui.border; ctx!.lineWidth = 1;
       ctx!.beginPath();
@@ -378,16 +385,16 @@ export default function Atlas() {
       const X = (s: number) => x0 + (Math.max(smin, Math.min(smax, s)) - smin) / (smax - smin) * (x1 - x0);
       ctx!.strokeStyle = ui.border; ctx!.lineWidth = 1.5;
       ctx!.beginPath(); ctx!.moveTo(x0, yAxis); ctx!.lineTo(x1, yAxis); ctx!.stroke();
-      ctx!.font = '11px sans-serif'; ctx!.textAlign = 'center';
+      setFont('min'); ctx!.textAlign = 'center';
       for (let s = smin; s <= smax + 1e-9; s += 0.1) {
         const x = X(s);
         ctx!.strokeStyle = ui.border; ctx!.beginPath(); ctx!.moveTo(x, yAxis); ctx!.lineTo(x, yAxis + 6); ctx!.stroke();
         ctx!.fillStyle = ui.sub; ctx!.fillText(s.toFixed(1), x, yAxis + 20);
       }
-      ctx!.fillStyle = ui.text; ctx!.font = 'bold 12px sans-serif';
+      ctx!.fillStyle = ui.text; setFont('small', 'bold');
       ctx!.fillText('종합 점수 →', (x0 + x1) / 2, yAxis + 42);
       if (!arr.length) {
-        ctx!.fillStyle = ui.sub; ctx!.font = '13px sans-serif'; ctx!.textAlign = 'center';
+        ctx!.fillStyle = ui.sub; setFont('body'); ctx!.textAlign = 'center';
         ctx!.fillText('검색하면 히트가 이 축 위에 배치됩니다', W / 2, H / 2);
         return;
       }
@@ -400,7 +407,7 @@ export default function Atlas() {
         st.SGEO.push({ x, y: yAxis - 34 - lane * 36, r: idx < 5 ? 11 : 8, idx, cid: h.chunk_id });
       });
       // 라벨은 모든 원의 자리를 정한 뒤에 놓는다. 원이나 다른 라벨과 겹치면 위로 올리고 선으로 잇는다.
-      ctx!.font = 'bold 11px sans-serif'; ctx!.textAlign = 'left';
+      setFont('small', 'bold'); ctx!.textAlign = 'left';
       const taken: Box[] = st.SGEO.map(({ x, y, r }) => ({ left: x - r, right: x + r, top: y - r, bottom: y + r }));
       const labels = st.SGEO.slice(0, 5).map(({ x, y, r, idx }) => {
         const text = `#${idx + 1} ${canvasLabel(hitName(arr[idx]))} · ${arr[idx].score.normalized.toFixed(3)}`;
@@ -427,7 +434,7 @@ export default function Atlas() {
         ctx!.beginPath(); ctx!.arc(x, y, rr, 0, 7);
         ctx!.fillStyle = color.fill;
         ctx!.fill(); ctx!.strokeStyle = color.edge; ctx!.lineWidth = 1.5; ctx!.stroke();
-        ctx!.fillStyle = color.text; ctx!.font = `bold ${top5 ? 11 : 9}px sans-serif`; ctx!.textAlign = 'center';
+        ctx!.fillStyle = color.text; setFont('min', 'bold'); ctx!.textAlign = 'center';
         ctx!.fillText(String(idx + 1), x, y + (top5 ? 4 : 3));
       }
     }
@@ -439,14 +446,14 @@ export default function Atlas() {
       const arr = st.QRES && st.QRES.hits ? st.QRES.hits : [];
       const S = st.QRES ? st.QRES.sim : null;
       if (!arr.length || !S) {
-        ctx!.fillStyle = ui.sub; ctx!.font = '13px sans-serif'; ctx!.textAlign = 'center';
+        ctx!.fillStyle = ui.sub; setFont('body'); ctx!.textAlign = 'center';
         ctx!.fillText('검색하면 히트 간 유사도 행렬이 표시됩니다', W / 2, H / 2);
         return;
       }
       const K = arr.length;
       const cell = Math.max(10, Math.min(32, Math.floor(Math.min(W - 200, H - 160) / K)));
       const ox = 120, oy = 70;
-      ctx!.font = '10px sans-serif';
+      setFont('min');
       for (let i = 0; i < K; i++) {
         if (cell >= 13 || i % 5 === 0) {
           ctx!.fillStyle = i < 5 ? ui.danger : ui.sub; ctx!.textAlign = 'center';
@@ -460,7 +467,7 @@ export default function Atlas() {
           ctx!.fillRect(ox + j * cell, oy + i * cell, cell - 1, cell - 1);
         }
       }
-      ctx!.fillStyle = ui.text; ctx!.font = 'bold 12px sans-serif'; ctx!.textAlign = 'left';
+      ctx!.fillStyle = ui.text; setFont('small', 'bold'); ctx!.textAlign = 'left';
       const title = '히트 간 코사인 유사도 — 붉을수록 서로 비슷(중복), 덜 붉을수록 다양';
       // 좁은 화면에서는 끝이 잘리지 않게 왼쪽으로 당긴다.
       ctx!.fillText(title, Math.max(6, Math.min(ox, W - ctx!.measureText(title).width - 6)), oy - 28);
@@ -470,7 +477,7 @@ export default function Atlas() {
         ctx!.fillRect(lx, ly + lh * (1 - t), 14, lh * 0.021 + 1);
       }
       ctx!.strokeStyle = ui.border; ctx!.strokeRect(lx, ly, 14, lh);
-      ctx!.fillStyle = ui.sub; ctx!.font = '10px sans-serif';
+      ctx!.fillStyle = ui.sub; setFont('min');
       ctx!.fillText('1.0', lx + 18, ly + 8); ctx!.fillText('0.3', lx + 18, ly + lh);
       st.MGEO = { ox, oy, cell, K };
     }
@@ -564,17 +571,17 @@ export default function Atlas() {
           ctx!.lineWidth = top5 ? 1.5 : 1; ctx!.strokeStyle = color.edge; ctx!.stroke();
           ctx!.textAlign = 'center';
           if (top5) {
-            ctx!.fillStyle = color.text; ctx!.font = 'bold 11px sans-serif';
+            ctx!.fillStyle = color.text; setFont('min', 'bold');
             ctx!.fillText(String(h.rank), p[0], p[1] + 4);
             if (st.labelMode !== 'none') {
-              ctx!.fillStyle = ui.danger; ctx!.font = 'bold 12px sans-serif';
+              ctx!.fillStyle = ui.danger; setFont('small', 'bold');
               ctx!.fillText(`${canvasLabel(st.META[i][1])} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 5);
             }
           } else {
-            ctx!.fillStyle = color.text; ctx!.font = 'bold 9px sans-serif';
+            ctx!.fillStyle = color.text; setFont('min', 'bold');
             ctx!.fillText(String(h.rank), p[0], p[1] + 3);
             if (st.labelMode === 'hits10' && h.rank <= 10) {
-              ctx!.fillStyle = ui.danger; ctx!.font = '11px sans-serif';
+              ctx!.fillStyle = ui.danger; setFont('small');
               ctx!.fillText(`${canvasLabel(st.META[i][1])} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 4);
             }
           }
@@ -587,7 +594,7 @@ export default function Atlas() {
         ctx!.moveTo(qp[0], qp[1] - 9); ctx!.lineTo(qp[0] + 9, qp[1]); ctx!.lineTo(qp[0], qp[1] + 9); ctx!.lineTo(qp[0] - 9, qp[1]);
         ctx!.closePath(); ctx!.fill(); ctx!.stroke();
         const txt = `질의 “${st.curQuery.slice(0, 18)}${st.curQuery.length > 18 ? '…' : ''}”`;
-        ctx!.font = 'bold 12px sans-serif';
+        setFont('small', 'bold');
         const tw = ctx!.measureText(txt).width;
         const bx = qp[0] - tw / 2 - 7, by = qp[1] - 32;
         ctx!.fillStyle = withAlpha(ui.panel, LABEL_ALPHA); ctx!.strokeStyle = ui.text; ctx!.lineWidth = 1;
@@ -741,7 +748,7 @@ export default function Atlas() {
             {(m[8] != null && m[8] >= 0)
               ? <><span className={styles.dot} style={{ background: domColor(clusterColor(m[8])) }} />군집: {st.CLUSTER_LABELS[m[8]] || ('c' + m[8])}<br /></>
               : null}
-            <span style={{ color: 'var(--sub)', fontSize: '11px' }}>chunk {m[0].slice(0, 16)}…</span>
+            <span style={{ color: 'var(--sub)' }}>chunk {m[0].slice(0, 16)}…</span>
           </>,
         );
       } else {
@@ -921,10 +928,10 @@ export default function Atlas() {
           </div>
 
           <h3>좌표축 (PC1 · PC2 · PC3)</h3>
-          <div className={styles.kv} style={{ fontSize: '11.5px' }}>
+          <div className={styles.kv}>
             PCA <b>주성분</b> 축 — {dimText}임베딩을 분산이 가장 큰 세 방향으로 투영.
           </div>
-          <div className={styles.kv} style={{ fontSize: '11px', color: 'var(--sub)', marginTop: 4 }}>
+          <div className={styles.kv} style={{ marginTop: 4 }}>
             축에 고정된 의미는 없으며 축 끝의 이름은 <b>그쪽 끝에 있는 청크의 이름</b>.
             검색 순위는 화면 거리가 아니라 오른쪽 목록이 기준.
           </div>
@@ -989,7 +996,7 @@ export default function Atlas() {
                 <b>질의 임베딩 위치</b> — 검색어를 임베딩해 같은 공간에 투영{config?.model ? ` (${config.model})` : ''}
               </div>
             ) : null}
-            <div style={{ color: 'var(--sub)', fontSize: 11, marginTop: 2 }}>
+            <div style={{ color: 'var(--sub)', marginTop: 2 }}>
               화면 거리 = PCA 3D <b>근사</b>{evrText ? `(${evrText})` : ''} — 검색 순위(오른쪽 목록)와 다를 수 있음.
               연결선은 질의→히트 관계 표시.
             </div>

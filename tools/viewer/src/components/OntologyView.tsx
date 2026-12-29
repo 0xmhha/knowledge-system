@@ -51,9 +51,9 @@ export default function OntologyView() {
   }, []);
 
   return (
-    <div style={{ padding: '20px 24px', height: '100%', overflow: 'auto', fontFamily: 'system-ui, sans-serif' }}>
+    <div style={{ padding: '20px 24px', height: '100%', overflow: 'auto' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-        <h1 style={{ margin: 0, fontSize: 18 }}>Ontology Explorer (Read-Only)</h1>
+        <h1 style={{ margin: 0, fontSize: 'var(--fs-title)' }}>Ontology Explorer (Read-Only)</h1>
         {(['concepts', 'requirements', 'assertions', 'drift'] as Tab[]).map((t) => (
           <button
             key={t}
@@ -66,7 +66,6 @@ export default function OntologyView() {
               background: tab === t ? 'var(--accent)' : 'var(--panel)',
               color: tab === t ? 'var(--on-accent)' : 'var(--text)',
               cursor: 'pointer',
-              fontSize: 13,
             }}
           >
             {t}
@@ -99,7 +98,7 @@ function ConceptTable({ page, query }: { page: RecordPage<OntologyConceptDTO>; q
   return (
     <>
       <RowCount found={found} />
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
         <thead>
           <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Concept ID</th>
@@ -137,7 +136,7 @@ function RequirementTable({ page, query }: { page: RecordPage<OntologyRequiremen
   return (
     <>
       <RowCount found={found} />
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
         <thead>
           <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Requirement ID</th>
@@ -172,7 +171,7 @@ function AssertionTable({ page, query }: { page: RecordPage<OntologyAssertionDTO
   return (
     <>
       <RowCount found={found} />
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
         <thead>
           <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Assertion</th>
@@ -211,13 +210,13 @@ function DriftTable({ drift, query }: { drift: OntologyDriftDTO; query: string }
   ]);
   return (
     <div>
-      <p style={{ fontSize: 13, color: 'var(--sub)' }}>
+      <p style={{ color: 'var(--sub)' }}>
         Drifted assertions: <b>{rows.length}</b> · Drifted vector chunks:{' '}
         <b>{drift.drifted_chunks.length}</b> · Pending governance decisions:{' '}
         <b>{drift.pending_decisions}</b>
       </p>
       <RowCount found={found} />
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
         <thead>
           <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Assertion ID</th>

@@ -5,10 +5,10 @@ import {
 } from '@/lib/encoding';
 import { edgeColor, edgeDash, edgeWidth } from '@/lib/edges';
 import { withAlpha } from '@/lib/theme';
+import type { CanvasText } from '@/lib/useTextSize';
 import type { CanvasTheme } from '@/lib/useTheme';
 import { drawShape } from './graphShapes';
 import { createMark, drawMark, paintMark } from './selectionMark';
-import { buildTooltip } from './graphTooltip';
 
 // Edges fade as their number grows. At full strength thousands of them merge
 // into one bright area that covers the nodes.
@@ -21,6 +21,10 @@ const EDGE_ALPHA_SCALE = 12;
 const BASE_RADIUS = 3;
 const MIN_SCREEN_RADIUS = 2.2;
 
+// Names on the 2D map keep their size on screen, but never get smaller than this
+// in graph units, so they grow with the nodes when the user zooms in.
+const MIN_LABEL_SIZE = 8;
+
 function radius2D(node: GraphNode, globalScale: number): number {
   const r = BASE_RADIUS + Math.log10(nodeSizeScore(node) + 1) * 1.5;
   return r * Math.max(1, MIN_SCREEN_RADIUS / (BASE_RADIUS * globalScale));
@@ -29,7 +33,7 @@ function radius2D(node: GraphNode, globalScale: number): number {
 interface UseGraphRenderersOptions {
   theme: CanvasTheme;
   colorMode: ColorMode;
-  fontSize: number;
+  text: CanvasText;
   dimmedCommunities: Set<number>;
   searchHighlightIds: Set<NodeId>;
   // markedNode is the node with a ring, when it is drawn.
@@ -42,7 +46,7 @@ interface UseGraphRenderersOptions {
 export function useGraphRenderers({
   theme,
   colorMode,
-  fontSize,
+  text,
   dimmedCommunities,
   searchHighlightIds,
   markedNode,
@@ -111,13 +115,13 @@ export function useGraphRenderers({
     const isMarked = node === markedNode;
     const deg = (node.in_degree ?? 0) + (node.out_degree ?? 0);
     if (isMarked || (globalScale > 1.5 && deg > 5)) {
-      const fontPx = Math.max(8, (10 * fontSize) / globalScale);
-      ctx.font = `${fontPx}px ui-monospace, monospace`;
+      const fontPx = Math.max(MIN_LABEL_SIZE, text.small / globalScale);
+      ctx.font = `${fontPx}px ${text.ui}`;
       ctx.fillStyle = isMarked ? theme.ui.text : theme.ui.sub;
       ctx.textAlign = 'center';
       ctx.fillText(node.name ?? '', node.x ?? 0, (node.y ?? 0) - r - 2);
     }
-  }, [colorMode, fontSize, dimmedCommunities, markedNode, searchHighlightIds, theme]);
+  }, [colorMode, text, dimmedCommunities, markedNode, searchHighlightIds, theme]);
 
   const drawMark2D = useCallback((ctx: CanvasRenderingContext2D, globalScale: number) => {
     if (markedNode) drawMark(ctx, markedNode, radius2D(markedNode, globalScale), globalScale, theme);
@@ -132,11 +136,6 @@ export function useGraphRenderers({
     ctx.arc(node.x ?? 0, node.y ?? 0, r + 3 / globalScale, 0, 2 * Math.PI);
     ctx.fill();
   }, []);
-
-  const tooltip = useCallback(
-    (node: GraphNode): string => buildTooltip(node, fontSize),
-    [fontSize],
-  );
 
   const mark = useMemo(() => createMark(), []);
   useEffect(() => paintMark(mark, theme), [mark, theme]);
@@ -165,7 +164,6 @@ export function useGraphRenderers({
     drawNode2D,
     drawMark2D,
     pointerArea2D,
-    tooltip,
     nodeThreeObject,
   };
 }

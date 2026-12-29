@@ -12,18 +12,13 @@ import { clipMiddle, describePlace, neighborLabels, wrapName, type Measure, type
 
 const MAX_ROWS = 8;
 
-// Sizes in pixels at the medium font size.
-const NAME_SIZE = 14;
-const DETAIL_SIZE = 12;
-const TITLE_SIZE = 15;
-const ROW_HEIGHT = 50;
+// The empty space of a row, around its two lines of text.
+const ROW_SPACE = 24;
+const HEADER_SPACE = 20;
 // A side with pages has a second line in its header, for the page buttons.
-const HEADER_HEIGHT = 40;
-const PAGED_HEADER_HEIGHT = 58;
 const PAGE_BUTTON_SIZE = 24;
 const PAGE_BUTTON_GAP = 6;
-// No text gets smaller than this, whatever font size the user picks.
-const MIN_TEXT_SIZE = 12;
+const PAGED_HEADER_SPACE = 2 * PAGE_BUTTON_GAP + PAGE_BUTTON_SIZE;
 
 const MARGIN = 14;
 const MIN_LINE_WIDTH = 44;
@@ -58,6 +53,8 @@ export interface Measures {
   bold: (size: number) => Measure;
 }
 
+// TextSizes holds the size in pixels of a neighbor's name, of the second line below
+// it, and of the headings and the selected node.
 export interface TextSizes { name: number; detail: number; title: number }
 
 export interface FocusInput {
@@ -72,7 +69,7 @@ export interface FocusInput {
   candidates: BySide<number>;
   cameFrom: NodeId | null;
   area: Area;
-  fontScale: number;
+  textSizes: TextSizes;
   measures: Measures;
 }
 
@@ -137,24 +134,19 @@ export interface Picture {
 }
 
 export function layoutFocus(input: FocusInput): Picture {
-  const { area, fontScale, measures } = input;
-  const textSizes: TextSizes = {
-    name: Math.max(MIN_TEXT_SIZE, NAME_SIZE * fontScale),
-    detail: Math.max(MIN_TEXT_SIZE, DETAIL_SIZE * fontScale),
-    title: Math.max(MIN_TEXT_SIZE, TITLE_SIZE * fontScale),
-  };
-  const center = placeCard(input, textSizes);
+  const { area, textSizes, measures } = input;
+  const center = placeCard(input);
   const inset = 2 * (GLYPH_RADIUS + ROW_PADDING) + LABEL_GAP;
   const room = (area.width - center.width) / 2 - MARGIN;
-  const headerWidth = Math.max(...SIDES.map(side => headerRoom(input, side, textSizes)));
+  const headerWidth = Math.max(...SIDES.map(side => headerRoom(input, side)));
   const labelWidth = Math.max(
     headerWidth - inset, clamp(MIN_LABEL_WIDTH, room - MIN_LINE_WIDTH - inset, MAX_LABEL_WIDTH));
   const lineWidth = clamp(MIN_LINE_WIDTH, room - labelWidth - inset, MAX_LINE_WIDTH);
 
-  const rowHeight = ROW_HEIGHT * fontScale;
-  const pageSize = clamp(1, Math.floor((area.height - PAGED_HEADER_HEIGHT * fontScale) / rowHeight), MAX_ROWS);
+  const rowHeight = textSizes.name + textSizes.detail + ROW_SPACE;
+  const pageSize = clamp(1, Math.floor((area.height - headerHeight(input, true)) / rowHeight), MAX_ROWS);
   const columns = SIDES.map(side => placeColumn(input, side, {
-    distance: center.width / 2 + lineWidth, width: labelWidth + inset, rowHeight, pageSize, textSizes,
+    distance: center.width / 2 + lineWidth, width: labelWidth + inset, rowHeight, pageSize,
   }));
   const rows = columns.flatMap(c => c.rows);
   const labels = neighborLabels(
@@ -194,8 +186,8 @@ function fitWidth(area: Area, needed: number): Transform {
   return { x: cx * (1 - k), y: cy * (1 - k), k };
 }
 
-function placeCard(input: FocusInput, sizes: TextSizes): CenterCard {
-  const { center: node, area, self } = input;
+function placeCard(input: FocusInput): CenterCard {
+  const { center: node, area, self, textSizes: sizes } = input;
   const bold = input.measures.bold(sizes.title);
   const detail = input.measures.regular(sizes.detail);
   const maxWidth = clamp(CARD_MIN_WIDTH, area.width * CARD_WIDTH_SHARE, CARD_MAX_WIDTH);
@@ -223,9 +215,12 @@ function placeCard(input: FocusInput, sizes: TextSizes): CenterCard {
 const titleOf = ({ sides, offSide }: FocusInput, side: Side): string =>
   `${SIDE_TITLES[side]} ${side === offSide ? 'off' : sides[side].length}`;
 
+const headerHeight = ({ textSizes }: FocusInput, hasPages: boolean): number =>
+  textSizes.title * LINE_HEIGHT + (hasPages ? PAGED_HEADER_SPACE : HEADER_SPACE);
+
 // headerRoom is the width a heading and the page buttons need.
-function headerRoom(input: FocusInput, side: Side, sizes: TextSizes): number {
-  const { sides, measures } = input;
+function headerRoom(input: FocusInput, side: Side): number {
+  const { sides, measures, textSizes: sizes } = input;
   const total = sides[side].length;
   const title = measures.bold(sizes.title)(titleOf(input, side) + ACTIVE_SIGN);
   const range = measures.regular(sizes.detail)(rangeText(total, total, total));
@@ -241,11 +236,10 @@ interface ColumnSize {
   width: number;
   rowHeight: number;
   pageSize: number;
-  textSizes: TextSizes;
 }
 
 function placeColumn(input: FocusInput, side: Side, size: ColumnSize) {
-  const { area, fontScale } = input;
+  const { area } = input;
   const { distance, width, rowHeight, pageSize } = size;
   const all = input.sides[side];
   const candidate = input.candidates[side];
@@ -257,7 +251,7 @@ function placeColumn(input: FocusInput, side: Side, size: ColumnSize) {
   // A side with pages keeps its height on the last one, so that the page
   // buttons stay under the pointer.
   const hasPages = all.length > pageSize;
-  const header = (hasPages ? PAGED_HEADER_HEIGHT : HEADER_HEIGHT) * fontScale;
+  const header = headerHeight(input, hasPages);
   const height = header + (hasPages ? pageSize : shown.length) * rowHeight;
   const y = area.y + (area.height - height) / 2;
   const box = { x, y, width, height };
@@ -266,14 +260,15 @@ function placeColumn(input: FocusInput, side: Side, size: ColumnSize) {
     isCameFrom: neighbor.node.id === input.cameFrom,
     box: { x, y: y + header + i * rowHeight, width, height: rowHeight },
   }));
-  return { view: placeHeader(input, side, box, first, size), rows };
+  return { view: placeHeader(input, side, box, first, pageSize), rows };
 }
 
 // placeHeader puts the heading next to the card, and below it the page in view
 // with the buttons at the other end of the line.
 function placeHeader(
-  input: FocusInput, side: Side, box: Area, first: number, { pageSize, textSizes }: ColumnSize,
+  input: FocusInput, side: Side, box: Area, first: number, pageSize: number,
 ): SideView {
+  const { textSizes } = input;
   const total = input.sides[side].length;
   const x = innerEdge(box, side) + outwardOf(side) * ROW_PADDING;
   const title = { text: titleOf(input, side), x, y: box.y + textSizes.title };

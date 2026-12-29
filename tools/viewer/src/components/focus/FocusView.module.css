@@ -46,7 +46,7 @@
 .activeTitle { fill: var(--accent); font-weight: 600; }
 
 .pageButton rect { fill: var(--raised); stroke: var(--accent); }
-.pageButton text { fill: var(--accent); }
+.pageButton text { fill: var(--accent); font-size: var(--fs-min); }
 .pageButton:hover rect { fill: var(--accent-bg); }
 .pageButton:focus-visible rect { stroke: var(--text); stroke-width: 2; }
 .pageButton[aria-disabled='true'] { cursor: default; opacity: 0.35; }
@@ -84,16 +84,15 @@
   flex: 0 1 260px;
   min-width: 0;
   padding: 0 12px;
-  font-size: 13px;
 }
 .walkOut { flex-direction: row-reverse; }
 .topStrip .walkActive { border-color: var(--accent); }
 .topStrip .walk[aria-disabled='true'] { color: var(--sub); cursor: default; background: var(--bg); }
-.walkArrow { font-size: 20px; color: var(--accent); }
+.walkArrow { font-size: var(--fs-title); color: var(--accent); }
 .walk[aria-disabled='true'] .walkArrow { color: var(--sub); }
 .walkName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.mapButton { flex: none; height: 30px; padding: 0 14px; font-size: 12px; }
+.mapButton { flex: none; height: 30px; padding: 0 14px; }
 
 .message {
   position: absolute;
@@ -103,7 +102,6 @@
   width: max-content;
   max-width: 80%;
   text-align: center;
-  font-size: 13px;
   color: var(--text);
 }
 .message button, .hiddenNote button {
@@ -122,15 +120,15 @@
 .bottomStrip {
   position: absolute;
   inset: auto 100px 8px 14px;
-  font-size: 12px;
-  line-height: 18px;
+  font-size: var(--fs-small);
+  line-height: 1.5;
   color: var(--sub);
   pointer-events: none;
 }
 .bottomStrip > div, .hiddenNote > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bottomStrip > .hiddenNote { display: flex; align-items: center; overflow: visible; }
 .hiddenNote > * { pointer-events: auto; }
-.hiddenNote button { flex: none; height: 24px; padding: 0 8px; font-size: 12px; }
+.hiddenNote button { flex: none; height: 24px; padding: 0 8px; }
 
 .tooltip {
   position: absolute;
@@ -140,7 +138,7 @@
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 5px;
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.45;
   color: var(--text);
   overflow-wrap: anywhere;

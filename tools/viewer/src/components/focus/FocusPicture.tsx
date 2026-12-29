@@ -128,7 +128,7 @@ function PageButton({ button, symbol, label, onPress }: {
     >
       <title>{label}</title>
       <rect x={x} y={y} width={width} height={height} rx={5} />
-      <text x={x + width / 2} y={y + height / 2 + 4} fontSize={12} textAnchor="middle">{symbol}</text>
+      <text x={x + width / 2} y={y + height / 2 + 4} textAnchor="middle">{symbol}</text>
     </g>
   );
 }

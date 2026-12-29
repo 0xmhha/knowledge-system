@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import TextSizeSwitch from './TextSizeSwitch';
 import ThemeSwitch from './ThemeSwitch';
 import styles from './AppNav.module.css';
 
@@ -33,7 +34,11 @@ export default function AppNav() {
           {t.label}
         </Link>
       ))}
-      <ThemeSwitch />
+      <div className={styles.settings}>
+        <span className={styles.settingName} aria-hidden="true">Text size</span>
+        <TextSizeSwitch />
+        <ThemeSwitch />
+      </div>
     </nav>
   );
 }

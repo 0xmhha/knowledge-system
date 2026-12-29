@@ -31,7 +31,6 @@ import TicketIndex from './TicketIndex';
 import { DEFAULT_EDGE_TYPES } from '@/lib/edges';
 import type { NodeId, ViewMode, ColorMode, TraceDirection } from '@/types';
 
-const FONT_SIZES: Record<string, number> = { S: 0.85, M: 1.0, L: 1.2 };
 const TRACE_DIR_CYCLE: TraceDirection[] = ['callers', 'both', 'callees'];
 
 const SIDENAV_WIDTH = 52;
@@ -189,7 +188,6 @@ export default function App() {
   }, [hydrateFromStorage]);
   const loadError = useStore(s => s.loadError);
   const setLoadError = useStore(s => s.setLoadError);
-  const setFontSize = useStore(s => s.setFontSize);
   const setTraceDirection = useStore(s => s.setTraceDirection);
   const onListPick = useStore(s => s.selectNode);
   const onShowMap = useStore(s => s.showMap);
@@ -217,8 +215,6 @@ export default function App() {
         if (cm === 'lang' || cm === 'community' || cm === 'type') setColorMode(cm);
         const lm = typeof localStorage !== 'undefined' ? localStorage.getItem('ckg.layoutMode') : null;
         if (lm === 'force' || lm === 'dag') setLayoutMode(lm);
-        const fs = typeof localStorage !== 'undefined' ? localStorage.getItem('ckg.fontSize') : null;
-        if (fs && FONT_SIZES[fs]) setFontSize(FONT_SIZES[fs]);
       } catch { /* localStorage may be blocked */ }
 
       setSrcInfo(manifest?.src_root ?? '');
@@ -250,7 +246,7 @@ export default function App() {
       }
     })();
     return () => { cancelled = true; };
-  }, [commit, setColorMode, setFontSize, setLastRenderMs, setViewMode, setLayoutMode]);
+  }, [commit, setColorMode, setLastRenderMs, setViewMode, setLayoutMode]);
 
   const navigate = useCallback(async (mutator: () => Promise<void>) => {
     if (!api) return;
@@ -318,7 +314,7 @@ export default function App() {
     // Home = "reset to initial state". Wipe exploration + filter state
     // (selection, search, trace direction, edge-type whitelist,
     // graph-isolation, community dim/isolate) but preserve
-    // the user's display preferences (viewMode, colorMode, fontSize,
+    // the user's display preferences (viewMode, colorMode, text size,
     // panel open state, edgeFiltersCollapsed) and one-shot flags
     // (firstTimeSeen). Zustand setState merges partials atomically so
     // subscribers re-render once instead of N times across individual

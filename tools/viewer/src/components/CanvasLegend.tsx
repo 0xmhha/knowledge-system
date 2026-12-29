@@ -165,7 +165,7 @@ export default function CanvasLegend({ inFocusView, onFocusWidth }: Props) {
       </div>
       <div className="canvas-legend-body">
         <h5>Node Shapes</h5>
-        <div style={{ color: 'var(--sub)', fontSize: 10, margin: '0 0 4px 2px' }}>
+        <div style={{ color: 'var(--sub)', margin: '0 0 4px 2px' }}>
           모양 = 2D 기준 (3D는 대응 입체) · 색 = TYPE 색 모드
         </div>
         {NODE_KINDS.map(k => (

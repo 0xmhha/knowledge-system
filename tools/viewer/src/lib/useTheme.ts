@@ -2,6 +2,7 @@
 
 import { useEffect } from 'react';
 import { create } from 'zustand';
+import { onSettingFromOtherTab, readSetting, saveSetting } from './savedSetting';
 import { THEME_KEY, type Theme } from './theme';
 
 export type ThemeChoice = 'system' | Theme;
@@ -57,15 +58,12 @@ function show(choice: ThemeChoice): void {
 }
 
 function savedChoice(): ThemeChoice {
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === 'light' || saved === 'dark') return saved;
-  } catch { /* localStorage may be blocked */ }
-  return 'system';
+  const saved = readSetting(THEME_KEY);
+  return saved === 'light' || saved === 'dark' ? saved : 'system';
 }
 
 export function chooseTheme(choice: ThemeChoice): void {
-  try { localStorage.setItem(THEME_KEY, choice); } catch { /* localStorage may be blocked */ }
+  saveSetting(THEME_KEY, choice);
   show(choice);
 }
 
@@ -75,16 +73,13 @@ export function useFollowTheme(): void {
   useEffect(() => {
     const system = lightSystem();
     const onSystem = () => show(useThemeStore.getState().choice);
-    // The key is null when a tab clears the whole storage.
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key === THEME_KEY || ev.key === null) show(savedChoice());
-    };
-    show(savedChoice());
+    const showSaved = () => show(savedChoice());
+    showSaved();
     system.addEventListener('change', onSystem);
-    window.addEventListener('storage', onStorage);
+    const stopFollowing = onSettingFromOtherTab(THEME_KEY, showSaved);
     return () => {
       system.removeEventListener('change', onSystem);
-      window.removeEventListener('storage', onStorage);
+      stopFollowing();
     };
   }, []);
 }

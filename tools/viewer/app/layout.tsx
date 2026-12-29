@@ -1,6 +1,7 @@
 import './globals.css';
 import type { Metadata } from 'next';
 import AppNav from '@/components/AppNav';
+import { TEXT_SIZE_SCRIPT } from '@/lib/textSize';
 import { THEME_SCRIPT } from '@/lib/theme';
 
 export const metadata: Metadata = {
@@ -10,10 +11,11 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    // The script changes <html> before React compares it with its own output.
+    // The scripts change <html> before React compares it with its own output.
     <html lang="en" suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+        <script dangerouslySetInnerHTML={{ __html: TEXT_SIZE_SCRIPT }} />
       </head>
       {/* Flex column: the shared nav takes a fixed strip and the routed viewer
           fills the rest. The viewers size against this height:100% content

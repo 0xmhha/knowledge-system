@@ -9,6 +9,8 @@ import { focusStateOf, pick, startWalk, stepTo } from '../src/lib/walk.ts';
 const measureAt = (size) => (text) => text.length * size * 0.6;
 const measures = { regular: measureAt, bold: measureAt };
 const AREA = { x: 0, y: 60, width: 730, height: 680 };
+const MEDIUM = { name: 14, detail: 12, title: 15 };
+const LARGE = { name: 16, detail: 14, title: 17 };
 
 const callable = (id, extra = {}) => ({
   id, name: id, qualified_name: `example.com/pkg:${id}`, type: 'callable', in_degree: 0, out_degree: 0, ...extra,
@@ -146,10 +148,10 @@ test('walking back keeps the heading, a step to a new node sets it', () => {
   expect(sideOf(stepTo(climbed, 'out', 'c'))).toBe('in');
 });
 
-function pictureOf(state, g, { area = AREA, fontScale = 1 } = {}) {
+function pictureOf(state, g, { area = AREA, textSizes = MEDIUM } = {}) {
   return layoutFocus({
     center: g.nodes.get(state.centerId), sides: state.neighborhood.sides, self: state.neighborhood.self,
-    candidates: state.candidates, cameFrom: state.cameFrom, area, fontScale, measures,
+    candidates: state.candidates, cameFrom: state.cameFrom, area, textSizes, measures,
   });
 }
 
@@ -185,9 +187,9 @@ for (const total of [9, 166, 1234]) {
     const callers = Array.from({ length: total }, (_, i) => callable(`c${i}`));
     const g = graph([callable('hub'), ...callers], callers.map((c) => [c.id, 'hub']));
     const state = focusStateOf({ ...g, walk: startWalk('hub') });
-    for (const fontScale of [1, 1.2]) {
-      const picture = pictureOf(state, g, { area: { ...AREA, width: 612, height: 552 }, fontScale });
-      const { textSizes, sides: { in: { box, title, pages } } } = picture;
+    for (const textSizes of [MEDIUM, LARGE]) {
+      const picture = pictureOf(state, g, { area: { ...AREA, width: 612, height: 552 }, textSizes });
+      const { sides: { in: { box, title, pages } } } = picture;
       const titleWidth = measures.bold(textSizes.title)(`${title.text} ↑↓`);
       const rangeWidth = measures.regular(textSizes.detail)(pages.range.text);
       expect(title.x - titleWidth).toBeGreaterThanOrEqual(box.x);
