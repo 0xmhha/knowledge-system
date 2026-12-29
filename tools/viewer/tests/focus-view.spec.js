@@ -291,6 +291,30 @@ test.describe('Walk', () => {
     await expectCenter(page, id('F250'));
     expect(await sideTotal(page, 'out')).toBe(3);
   });
+
+  test('keys pressed before or after a failure do nothing once loading works', async ({ page }) => {
+    await boot(page, { storage: { 'ckg.nodeLimit': '100' } });
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    await page.route(EDGES_URL, async (route) => {
+      await held;
+      await route.fulfill({ status: 500, body: 'no' });
+    });
+    await search(page, 'F250', `${PACKAGE}:F250`);
+    await expect(center(page)).toHaveAttribute('data-focus-center', id('F250'));
+    await press(page, 'ArrowRight');
+    answer();
+    await expect(page.getByText('Could not load the connections')).toBeVisible();
+    await press(page, 'ArrowRight');
+    await page.unroute(EDGES_URL);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expectCenter(page, id('F250'));
+    await page.waitForTimeout(300);
+    await expectCenter(page, id('F250'));
+
+    await press(page, 'ArrowRight');
+    await expectCenter(page, id('F251'));
+  });
 });
 
 test.describe('Keys', () => {
@@ -311,6 +335,18 @@ test.describe('Keys', () => {
     await expectCenter(page, id('F5'));
     await press(page, 'Escape');
     await expect(center(page)).toHaveCount(0);
+  });
+
+  test('arrows move on after a click on a filter', async ({ page }) => {
+    await boot(page);
+    await open(page, 'F5');
+    const members = page.locator('.node-type-group', { hasText: 'Members' });
+    await members.locator('.node-type-group-label').click();
+    const checkbox = members.getByRole('checkbox', { name: 'Field' });
+    await checkbox.click();
+    await expect(checkbox).toBeFocused();
+    await press(page, 'ArrowRight');
+    await expectCenter(page, id('F6'));
   });
 
   test('Tab reaches the nodes and Enter opens one', async ({ page }) => {

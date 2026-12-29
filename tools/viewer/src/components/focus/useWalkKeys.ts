@@ -12,9 +12,10 @@ const MOVES: Readonly<Record<string, Move>> = {
   ArrowDown: { highlight: 1 },
 };
 
-// Elements that use the arrow keys themselves.
+// Elements that use the arrow keys themselves. A checkbox does not, and it keeps
+// the keyboard focus after the user has clicked a filter.
 const OWN_ARROW_KEYS =
-  'input, textarea, select, [contenteditable="true"], [role="listbox"], .node-list, .call-flow';
+  'input:not([type="checkbox"]), textarea, select, [contenteditable="true"], [role="listbox"], .node-list, .call-flow';
 const OPEN_DIALOG = 'dialog[open], [role="dialog"]';
 
 function moveFor(ev: KeyboardEvent): Move | null {
@@ -38,23 +39,27 @@ function apply(move: Move, focus: FocusState): void {
 
 // useWalkKeys moves the focus view with the arrow keys. A key pressed while
 // neighbors are loading waits for them, so quick presses end where slow ones
-// do. Any other selection drops the waiting keys. focus is the state on screen;
-// each change of it is a chance to go on.
-export function useWalkKeys(focus: FocusState | null): void {
+// do. Any other selection drops the waiting keys, and so does a failed load: the
+// user reads the message and would not expect an old key to act afterwards.
+// focus is the state on screen; each change of it is a chance to go on.
+export function useWalkKeys(focus: FocusState | null, hasFailed: boolean): void {
   const waitingRef = useRef<{ walk: Walk | null; moves: Move[] }>({ walk: null, moves: [] });
+  const hasFailedRef = useRef(hasFailed);
+  hasFailedRef.current = hasFailed;
 
   const proceedRef = useRef(() => {
     const waiting = waitingRef.current;
     while (waiting.moves.length > 0) {
       const state = useStore.getState();
       const current = state.walk === waiting.walk ? focusStateOf(state) : null;
-      if (!current) { waiting.moves = []; return; }
+      const isStuck = !current?.neighborhood && hasFailedRef.current;
+      if (!current || isStuck) { waiting.moves = []; return; }
       if (!current.neighborhood) return;
       apply(waiting.moves.shift()!, current);
       waiting.walk = useStore.getState().walk;
     }
   });
-  useEffect(() => proceedRef.current(), [focus]);
+  useEffect(() => proceedRef.current(), [focus, hasFailed]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {

@@ -164,7 +164,7 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
   { api, width, height, onShowMap }, ref,
 ) {
   const { focus, error, retry } = useFocusState(api);
-  useWalkKeys(focus);
+  useWalkKeys(focus, error !== null);
   const direction = useStore(s => s.traceDirection);
   const fontScale = useStore(s => s.fontSize);
   const walkTo = useStore(s => s.walkTo);
