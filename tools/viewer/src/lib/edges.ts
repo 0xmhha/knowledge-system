@@ -115,6 +115,38 @@ export function edgeWidth(type: string): number {
   return EDGE_KINDS[resolveEdgeType(type)].width;
 }
 
+// edgeLabel is the edge kind in plain words: "uses type".
+export function edgeLabel(type: string): string {
+  return type.replaceAll('_', ' ');
+}
+
+// Execution, concurrency and distributed calls: what happens when the program
+// runs, as opposed to how it is built.
+const RUNTIME_GROUPS: ReadonlySet<GraphID> = new Set(['G3', 'G4', 'G5']);
+
+export function isRuntimeEdge(type: string): boolean {
+  return RUNTIME_GROUPS.has(edgeToGroup(type));
+}
+
+const EDGE_ORDER = Object.keys(EDGE_KINDS);
+
+// compareEdgeTypes orders edge kinds for reading: calls first, then what else
+// happens at run time, then the order of the table.
+export function compareEdgeTypes(a: string, b: string): number {
+  return Number(b === 'calls') - Number(a === 'calls') ||
+    Number(isRuntimeEdge(b)) - Number(isRuntimeEdge(a)) ||
+    EDGE_ORDER.indexOf(resolveEdgeType(a)) - EDGE_ORDER.indexOf(resolveEdgeType(b)) ||
+    (a < b ? -1 : Number(a > b));
+}
+
+const DASH_BY_GROUP: Partial<Record<GraphID, ReadonlyArray<number>>> = {
+  G2: [6, 3], G4: [2, 2], G5: [6, 2, 2, 2],
+};
+
+export function edgeDash(type: string): ReadonlyArray<number> | null {
+  return DASH_BY_GROUP[edgeToGroup(type)] ?? null;
+}
+
 export const DEFAULT_EDGE_TYPES: ReadonlyArray<string> =
   Object.keys(EDGE_KINDS).filter(t => EDGE_KINDS[t].defaultVisible);
 
@@ -171,11 +203,6 @@ export function groupTotals(counts: Readonly<Record<string, number>>): ReadonlyM
 
 export function edgeToGroup(type: string): GraphID {
   return EDGE_KINDS[resolveEdgeType(type)].group;
-}
-
-export function edgeGroup(type: string): GraphGroupSpec {
-  const id = edgeToGroup(type);
-  return GRAPH_GROUPS.find(g => g.id === id) ?? OTHER_GROUP;
 }
 
 // groupHasAllEdges: returns true if every edge in the group is in the

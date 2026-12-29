@@ -52,17 +52,8 @@ export default function SearchBox({ api }: Props) {
     setSearchResults([]);
     setSearchHighlightIds(new Set());
     const cur = useStore.getState();
-    // Search clear is part of the "leave search context" reset — wipe
-    // the dim set so a stale impact spotlight from before the search
-    // doesn't linger on the reverted root view.
-    cur.clearDimmedNodes();
     commit({
       visibleIds: new Set(cur.visibleRootIds),
-      // Preserve the trace's focus distances if any — clearing search reverts
-      // to the pre-search view, which may be a trace; we want its anchor halo
-      // to come back too. When the pre-search view was a fresh boot (no
-      // trace), focusDistance is already empty so this is a no-op.
-      focusDistance: cur.focusDistance,
       reason: 'search-pick',
     });
     inputRef.current?.focus();
@@ -147,7 +138,6 @@ export default function SearchBox({ api }: Props) {
         for (const id of ids) next.add(id);
         commit({
           visibleIds: next,
-          focusDistance: cur.focusDistance,
           reason: 'search-pick',
         });
       } catch (e) {

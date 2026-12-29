@@ -3,11 +3,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { API, StaticAPI, detectMode } from '@/lib/api';
 import type { IAPI } from '@/lib/api';
-import { useStore, computeFocusDistance } from '@/store/store';
+import { useStore } from '@/store/store';
 import { recomputeVisible } from '@/lib/depth';
-import { describeError, loadEdges } from '@/lib/loadEdges';
+import { describeError } from '@/lib/loadEdges';
 import GraphCanvas from './GraphCanvas';
 import type { GraphCanvasHandle, RenderedCounts } from './GraphCanvas';
+import FocusView from './focus/FocusView';
 import SideNav from './SideNav';
 import HelpOverlay from './HelpOverlay';
 import FirstTimeOverlay from './FirstTimeOverlay';
@@ -23,13 +24,23 @@ import CanvasLegend from './CanvasLegend';
 import CallFlow from './CallFlow';
 import RecoveryPanel from './RecoveryPanel';
 import TicketIndex from './TicketIndex';
-import { DEFAULT_EDGE_TYPES, edgeGroup, resolveEdgeType } from '@/lib/edges';
-import type { NodeId, ViewMode, ColorMode, TraceDirection } from '@/types';
-import type { HistorySnapshot } from '@/store/store';
+import { DEFAULT_EDGE_TYPES } from '@/lib/edges';
+import type { ViewMode, ColorMode, TraceDirection } from '@/types';
 
-const DEPTH_MAX = 6;
 const FONT_SIZES: Record<string, number> = { S: 0.85, M: 1.0, L: 1.2 };
 const TRACE_DIR_CYCLE: TraceDirection[] = ['callers', 'both', 'callees'];
+
+const SIDENAV_WIDTH = 52;
+// The call flow column, as clamp(min, share of the window, max).
+const CALLFLOW_MIN = 220;
+const CALLFLOW_MAX = 300;
+const CALLFLOW_SHARE = 0.22;
+// The focus view needs this width for readable names on both sides. In a
+// narrower window it takes the place of the call flow column.
+const MIN_FOCUS_WIDTH = 520;
+
+const sameKinds = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
+  a.size === b.size && [...a].every(k => b.has(k));
 
 const reportGraphLoadError = (e: unknown): void => {
   useStore.getState().setLoadError(`Could not load the graph (${describeError(e)}).`);
@@ -67,6 +78,7 @@ export default function App() {
   const [helpOpen, setHelpOpen] = useState(false);
 
   const forceGraphRef = useRef<GraphCanvasHandle>(null);
+  const focusViewRef = useRef<GraphCanvasHandle>(null);
   // canvasHostRef + canvasSize: ResizeObserver on .canvas-host feeds
   // explicit width/height props into GraphCanvas → ForceGraph. Without
   // this, the canvas measured its parent only on mount; subsequent
@@ -74,6 +86,10 @@ export default function App() {
   // canvas at its original dimensions, clipping nodes near the edges.
   const canvasHostRef = useRef<HTMLDivElement>(null);
   const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  // mapSize follows canvasSize only while the map is shown. A covered map keeps
+  // its size, and with it the camera the user comes back to.
+  const [mapSize, setMapSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [legendWidth, setLegendWidth] = useState(0);
   // H: viewerReady — hide the canvas until ForceGraph's simulation has
   // settled (onEngineStop). Without this the user sees the camera
   // animate from its default frustum to the zoom-to-fit framing, which
@@ -114,38 +130,35 @@ export default function App() {
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+  const anchorId = useStore(s => s.anchorId);
+  const isMapCovered = anchorId !== null;
+  const measureCanvas = useCallback(() => {
+    const el = canvasHostRef.current;
+    if (!el) return;
+    const size = { w: el.clientWidth, h: el.clientHeight };
+    // Keep the object when nothing changed, so ForceGraph does not resize.
+    const update = (prev: typeof size) =>
+      (prev.w === size.w && prev.h === size.h ? prev : size);
+    setCanvasSize(update);
+    if (useStore.getState().anchorId === null) setMapSize(update);
+  }, []);
   useEffect(() => {
     const el = canvasHostRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(entries => {
-      for (const ent of entries) {
-        const cr = ent.contentRect;
-        setCanvasSize(prev => {
-          // Skip identical updates so we don't churn ForceGraph on every
-          // sub-pixel sub-RO firing (e.g. devicePixelRatio changes during
-          // window drag between displays).
-          if (prev.w === cr.width && prev.h === cr.height) return prev;
-          return { w: cr.width, h: cr.height };
-        });
-      }
-    });
+    const ro = new ResizeObserver(measureCanvas);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [measureCanvas]);
+  // The call flow column comes and goes with the focus view. Measure before the
+  // next paint, so the map never shows at the narrower size.
+  useLayoutEffect(measureCanvas, [measureCanvas, isMapCovered]);
 
-  const setAnchor = useStore(s => s.setAnchor);
-  const setSelected = useStore(s => s.setSelected);
-  // selectedId drives the re-center effect: when the canvas dimensions
-  // change (browser resize or panel toggle) we pull the currently selected
-  // node back to centre so it isn't left clipped or stuck off-screen.
-  const selectedId = useStore(s => s.selectedId);
   const commit = useStore(s => s.commit);
   const setLastRenderMs = useStore(s => s.setLastRenderMs);
   const setViewMode = useStore(s => s.setViewMode);
   const setColorMode = useStore(s => s.setColorMode);
   const setLayoutMode = useStore(s => s.setLayoutMode);
   const layoutMode = useStore(s => s.layoutMode);
-  const anchorIdLive = useStore(s => s.anchorId);
   const hydrateFromStorage = useStore(s => s.hydrateFromStorage);
 
   // Apply persisted preferences (graphModeIsolation, firstTimeSeen,
@@ -161,28 +174,10 @@ export default function App() {
   const setLoadError = useStore(s => s.setLoadError);
   const setFontSize = useStore(s => s.setFontSize);
   const setTraceDirection = useStore(s => s.setTraceDirection);
-  const setTraceDepth = useStore(s => s.setTraceDepth);
-  const pushHistory = useStore(s => s.pushHistory);
-  const popHistory = useStore(s => s.popHistory);
-  const clearDimmedNodes = useStore(s => s.clearDimmedNodes);
+  const onListPick = useStore(s => s.selectNode);
+  const onShowMap = useStore(s => s.showMap);
+  const onBack = useStore(s => s.goBack);
   const historyDepth = useStore(s => s.historyStack.length);
-
-  // snapshotCurrent: build a HistorySnapshot from the live store. Called
-  // BEFORE each navigation that should be undoable. Captured by value
-  // (Set/Map copies) so the popped snapshot can't be mutated by later
-  // navigation that happens to share the same reference.
-  const snapshotCurrent = useCallback((): HistorySnapshot => {
-    const s = useStore.getState();
-    return {
-      anchorId: s.anchorId,
-      depth: s.depth,
-      selectedId: s.selectedId,
-      visibleRootIds: new Set(s.visibleRootIds),
-      dimmedNodes: new Set(s.dimmedNodes),
-      searchQuery: s.searchQuery,
-      focusDistance: new Map(s.focusDistance),
-    };
-  }, []);
 
   // Boot: detect mode, restore prefs, fetch manifest, push initial commit.
   useEffect(() => {
@@ -295,161 +290,21 @@ export default function App() {
     };
   }, [api, commit]);
 
-  const traceAndCommit = useCallback(async (id: NodeId) => {
-    if (!api) return;
-    const s = useStore.getState();
-    // History push BEFORE the navigation mutates state, so ← Back can
-    // restore the pre-click view. Clicking a graph node also clears the
-    // dim set — the user is starting a new exploration arc and the
-    // previous Impact spotlight is no longer the relevant context.
-    pushHistory(snapshotCurrent());
-    clearDimmedNodes();
-    setSelected(id);
-    await navigate(async () => {
-      // New post-2026-05-22 navigation model:
-      // The boot seed pre-loads the entire production node set, so node
-      // clicks NO LONGER replace visibleIds. Instead we lazy-fetch any
-      // missing edges around `id`, then update focusDistance so the
-      // halo highlights the trace neighbourhood without removing the
-      // wider context. This eliminates the "튀는" jump and makes Back
-      // navigation feel continuous.
-      //
-      // edgeTypes intentionally omitted on the edge fetch: we want all
-      // incident edges in the cache so the renderer can apply the
-      // user's current edgeTypeWhitelist at draw time without re-fetching.
-      const cached = useStore.getState();
-      const hasEdges =
-        (cached.edgesBySrc.get(id)?.length ?? 0) > 0 ||
-        (cached.edgesByDst.get(id)?.length ?? 0) > 0;
-      if (!hasEdges) {
-        await loadEdges(api, [id]);
-      }
-      setAnchor(id, s.traceDepth);
-      // Recompute focusDistance from the current edge cache. depth=2
-      // matches the existing list-pick semantics — dist 0/1/2/∞ buckets
-      // drive the FOCUS / direct / 2-hop / far rings in the renderer.
-      const after = useStore.getState();
-      const focus = computeFocusDistance(
-        id, after.edgesBySrc, after.edgesByDst,
-        Math.min(s.traceDepth, 2),
-      );
-      commit({
-        visibleIds: after.visibleIds,  // unchanged → no jump
-        focusDistance: focus,
-        reason: 'navigate',
-      });
-      forceGraphRef.current?.centerOnNode(id);
-
-      // Empty-edge auto-recover: same idea as before, but checks the
-      // local neighbourhood (visible nodes whose edge endpoint is the
-      // anchor or in the focusDistance ball) instead of the full visible
-      // set. Keeps the auto-enable scoped to the trace context.
-      let visibleAllowedEdges = 0;
-      const typeFreq = new Map<string, number>();
-      for (const src of focus.keys()) {
-        const outs = after.edgesBySrc.get(src);
-        if (!outs) continue;
-        for (const e of outs) {
-          if (!after.visibleIds.has(e.dst)) continue;
-          if (!focus.has(e.dst)) continue;
-          const type = resolveEdgeType(e.type);
-          if (after.edgeTypeWhitelist.has(type)) visibleAllowedEdges++;
-          typeFreq.set(type, (typeFreq.get(type) ?? 0) + 1);
-        }
-      }
-      if (visibleAllowedEdges === 0 && typeFreq.size > 0) {
-        let dominant: string | null = null;
-        let dominantCount = 0;
-        for (const [t, c] of typeFreq) {
-          if (c > dominantCount) {
-            dominant = t;
-            dominantCount = c;
-          }
-        }
-        if (dominant) {
-          const group = edgeGroup(dominant);
-          useStore.getState().setEdgeTypeWhitelistBulk(group.edges, true);
-          console.info(
-            `[ckg] auto-enabled ${group.id} ${group.label} ` +
-            `(${dominantCount} edges) — trace had hidden edges only.`,
-          );
-        }
-      }
-    });
-  }, [api, navigate, commit, setAnchor, setSelected, pushHistory, snapshotCurrent, clearDimmedNodes]);
-
-  // Re-trace when traceDirection / traceDepth change while an anchor is
-  // active. Without this effect, the TraceControls buttons updated the
-  // store but the canvas only reflected the change at the next
-  // node-click — users perceived the controls as inert. Now flipping
-  // direction or depth on an anchored view immediately re-runs trace
-  // BFS and commits the new visible set.
-  const traceDirection = useStore(s => s.traceDirection);
-  const traceDepth = useStore(s => s.traceDepth);
-  useEffect(() => {
-    if (!api) return;
-    const s = useStore.getState();
-    if (!s.anchorId) return;
-    // Re-derive focusDistance only (visibleIds stays at the boot seed
-    // so the wider context survives trace-control changes too). The
-    // direction is currently advisory — focusDistance is undirected
-    // BFS; turning it into a directed read here is future work.
-    const focus = computeFocusDistance(
-      s.anchorId, s.edgesBySrc, s.edgesByDst, Math.min(traceDepth, 2),
-    );
-    setAnchor(s.anchorId, traceDepth);
-    commit({
-      visibleIds: s.visibleIds,
-      focusDistance: focus,
-      reason: 'navigate',
-    });
-  }, [api, traceDirection, traceDepth, commit, setAnchor]);
-
-  const onDepthIn = useCallback(async () => {
-    if (!api) return;
-    const s = useStore.getState();
-    if (!s.anchorId || s.depth >= DEPTH_MAX) return;
-    setAnchor(s.anchorId, s.depth + 1);
-    await navigate(async () => {
-      const g = await recomputeVisible(api);
-      commit(g);
-    });
-  }, [api, navigate, commit, setAnchor]);
-
-  const onDepthOut = useCallback(async () => {
-    if (!api) return;
-    const s = useStore.getState();
-    if (!s.anchorId) return;
-    if (s.depth <= 0) {
-      setAnchor(null, 0);
-      setSelected(null);
-    } else {
-      setAnchor(s.anchorId, s.depth - 1);
-    }
-    await navigate(async () => {
-      const g = await recomputeVisible(api);
-      commit(g);
-    });
-  }, [api, navigate, commit, setAnchor, setSelected]);
-
   const onHome = useCallback(async () => {
     if (!api) return;
-    // Push the current navigation slice so ← Back can return to it.
-    // Home is one of the most aggressive resets in the UI; without
-    // history capture the user has no recourse if they hit it by
-    // accident on a deep exploration.
-    pushHistory(snapshotCurrent());
+    // Leaving the focus view keeps the ring around the node on the map. Home on
+    // the map itself clears it.
+    if (useStore.getState().walk) onShowMap();
+    else useStore.setState({ markedId: null });
     // Home = "reset to initial state". Wipe exploration + filter state
-    // (anchor, selection, search, trace settings, edge-type whitelist,
-    // graph-isolation, community dim/isolate, dimmedNodes) but preserve
+    // (selection, search, trace direction, edge-type whitelist,
+    // graph-isolation, community dim/isolate) but preserve
     // the user's display preferences (viewMode, colorMode, fontSize,
     // panel open state, edgeFiltersCollapsed) and one-shot flags
     // (firstTimeSeen). Zustand setState merges partials atomically so
     // subscribers re-render once instead of N times across individual
     // setters.
     useStore.setState({
-      anchorId: null,
-      depth: 0,
       selectedId: null,
       searchQuery: '',
       searchResults: [],
@@ -457,92 +312,36 @@ export default function App() {
       graphModeIsolation: false,
       dimmedCommunities: new Set<number>(),
       isolatedCommunity: null,
-      dimmedNodes: new Set<NodeId>(),
       traceDirection: 'both',
-      traceDepth: 2,
     });
+    // The loaded map is still right unless the hidden kinds changed or loading
+    // it failed. Showing it again keeps the layout.
+    const s = useStore.getState();
+    if (s.visibleRootIds.size > 0 && !s.loadError &&
+        sameKinds(s.hiddenNodeKinds, s.seedHiddenKinds)) {
+      commit({ visibleIds: s.visibleRootIds, reason: 'boot' });
+      return;
+    }
     await navigate(async () => {
       const g = await recomputeVisible(api);
       commit(g);
     });
-  }, [api, navigate, commit, pushHistory, snapshotCurrent]);
-
-  // Sidebar list pick — keep the anchor + visible set, but make the
-  // canvas highlight the picked node so the user can actually see what
-  // they selected.
-  //
-  // Three steps in order:
-  //   1. Update detail panel via setSelected (cheap, immediate).
-  //   2. Lazy-fetch edges for the picked node so computeFocusDistance
-  //      can BFS its 1-hop / 2-hop neighbours within the visible set.
-  //      Skip the fetch when the edges are already cached.
-  //   3. Commit a 'list-pick' graph with the SAME visibleIds and a
-  //      fresh focusDistance map. The store excludes 'list-pick' from
-  //      visibleRootIds updates, so a subsequent search-clear still
-  //      reverts to the trace/boot view that was active before this
-  //      pick — not to the single-node halo state.
-  //   4. Tell GraphCanvas to centerOnNode so an off-screen pick is
-  //      pulled into view; the focus halo alone wouldn't help if the
-  //      picked dot is far outside the camera frustum.
-  const onListPick = useCallback(async (id: NodeId) => {
-    // List-pick is undoable too: capture the pre-click slice so ← Back
-    // returns to whatever was selected (or root view) before this pick.
-    pushHistory(snapshotCurrent());
-    setSelected(id);
-    if (!api) return;
-    const s = useStore.getState();
-    if (!s.edgesBySrc.has(id) && !s.edgesByDst.has(id)) {
-      await loadEdges(api, [id]);
-    }
-    const after = useStore.getState();
-    const focus = computeFocusDistance(id, after.edgesBySrc, after.edgesByDst, 2);
-    commit({ visibleIds: after.visibleIds, focusDistance: focus, reason: 'list-pick' });
-    forceGraphRef.current?.centerOnNode(id);
-  }, [api, setSelected, commit, pushHistory, snapshotCurrent]);
-
-  // onBack: pop the last history snapshot and apply it. Disabled when
-  // the stack is empty (TopBar gates on historyStack.length). The
-  // navigate() wrapper ensures the bottom-bar render-time meter
-  // updates so users see latency feedback on Back too.
-  const onBack = useCallback(async () => {
-    const snap = popHistory();
-    if (!snap) return;
-    if (!api) return;
-    await navigate(async () => {
-      // Restore the captured slice atomically. We deliberately do NOT
-      // restore searchResults here — search results were a transient
-      // derived view; restoring them without re-querying would surface
-      // stale GraphNode entries. The searchQuery comes back so users
-      // can re-fire the search if they want.
-      useStore.setState({
-        anchorId: snap.anchorId,
-        depth: snap.depth,
-        selectedId: snap.selectedId,
-        visibleIds: new Set(snap.visibleRootIds),
-        visibleRootIds: new Set(snap.visibleRootIds),
-        focusDistance: new Map(snap.focusDistance),
-        dimmedNodes: new Set(snap.dimmedNodes),
-        searchQuery: snap.searchQuery,
-        searchResults: [],
-        lastCommitReason: 'navigate',
-      });
-    });
-  }, [api, navigate, popHistory]);
+  }, [api, navigate, commit, onShowMap]);
 
   // Keyboard shortcuts.
   useEffect(() => {
     const handler = (ev: KeyboardEvent) => {
-      // Skip when typing into any text-input surface — INPUT today, but
-      // also TEXTAREA and contenteditable so future UI (notes, comments)
-      // can't get its keys hijacked.
+      // Skip when a field has the focus: its keys belong to it.
       const ae = document.activeElement as HTMLElement | null;
-      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return;
+      if (ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return;
 
-      // Escape: close help overlay first; otherwise SearchBox's handler runs.
+      // Escape: close help overlay first, then leave the focus view.
       if (ev.key === 'Escape') {
         if (helpOpen) {
           setHelpOpen(false);
           ev.preventDefault();
+        } else if (!document.querySelector('dialog[open], [role="dialog"]')) {
+          onShowMap();
         }
         return;
       }
@@ -554,9 +353,6 @@ export default function App() {
         return;
       }
 
-      // Existing depth / home shortcuts.
-      if (ev.key === ']') { onDepthIn(); return; }
-      if (ev.key === '[') { onDepthOut(); return; }
       if (ev.key === 'Home') { onHome(); return; }
 
       // Back navigation. Backspace is the natural fit (matches browser
@@ -589,7 +385,7 @@ export default function App() {
         return;
       }
 
-      // Cycle trace direction: callers → both → callees → callers.
+      // Cycle trace direction: incoming → both → outgoing → incoming.
       if (ev.key === 't') {
         const cur = useStore.getState().traceDirection;
         const idx = TRACE_DIR_CYCLE.indexOf(cur);
@@ -598,23 +394,18 @@ export default function App() {
         return;
       }
 
-      // Trace depth 1–4.
-      if (ev.key === '1') { setTraceDepth(1); return; }
-      if (ev.key === '2') { setTraceDepth(2); return; }
-      if (ev.key === '3') { setTraceDepth(3); return; }
-      if (ev.key === '4') { setTraceDepth(4); return; }
-
-      // Zoom shortcuts.
+      // Zoom shortcuts act on whatever is in view.
+      const view = focusViewRef.current ?? forceGraphRef.current;
       if (ev.key === '+' || ev.key === '=') {
-        forceGraphRef.current?.zoomIn();
+        view?.zoomIn();
         return;
       }
       if (ev.key === '-') {
-        forceGraphRef.current?.zoomOut();
+        view?.zoomOut();
         return;
       }
       if (ev.key === '0') {
-        forceGraphRef.current?.zoomReset();
+        view?.zoomReset();
         return;
       }
     };
@@ -622,8 +413,8 @@ export default function App() {
     return () => window.removeEventListener('keydown', handler);
   }, [
     helpOpen,
-    onDepthIn, onDepthOut, onHome, onBack,
-    setColorMode, setViewMode, setTraceDirection, setTraceDepth,
+    onHome, onBack, onShowMap,
+    setColorMode, setViewMode, setTraceDirection,
   ]);
 
   const apiBox = useMemo(() => api, [api]);
@@ -661,44 +452,15 @@ export default function App() {
     window.addEventListener('mouseup', onUp);
   }, []);
 
-  // F: when there's no selection, frame the whole graph to the canvas
-  // on every resize. Without this the camera keeps its old position
-  // even after the canvas-host column has shrunk or grown — nodes drift
-  // off-centre or vanish off the right edge. selectedId ≠ null skips
-  // this effect because the centerOnNode path below already pulls the
-  // camera to the chosen node, which we want to win over a global fit.
+  // F: frame the whole graph to the canvas on every resize. Without this
+  // the camera keeps its old position even after the canvas-host column
+  // has shrunk or grown — nodes drift off-centre or vanish off the right
+  // edge.
   useEffect(() => {
-    if (canvasSize.w === 0 || canvasSize.h === 0) return;
-    if (selectedId) return;
+    if (mapSize.w === 0 || mapSize.h === 0) return;
     const t = setTimeout(() => forceGraphRef.current?.zoomReset(), 120);
     return () => clearTimeout(t);
-  }, [canvasSize.w, canvasSize.h, panelHidden, selectedId]);
-
-  // R1-c + B1: re-center the camera on the selected node whenever the
-  // canvas resizes (browser resize or panel toggle changes the column
-  // width) OR the panel toggles. ForceGraph itself doesn't re-frame on
-  // resize, so without this the selected node can drift off-centre or
-  // fall outside the visible frustum after a layout shift.
-  //
-  // Two timers — B1 fix: on a fresh trace commit the force simulation
-  // hasn't filled the new node's x/y yet, so centerOnNode hits its own
-  // "no coords" guard and the camera stays put. Fire once early (80ms)
-  // for resize/panel cases where positions are already settled, and
-  // once after the simulation has had a chance to place the new neighbours
-  // (700ms — cooldownTicks=80 at ~16ms per tick lands around there).
-  useEffect(() => {
-    if (!selectedId) return;
-    const t1 = setTimeout(() => forceGraphRef.current?.centerOnNode(selectedId), 80);
-    const t2 = setTimeout(() => forceGraphRef.current?.centerOnNode(selectedId), 700);
-    return () => { clearTimeout(t1); clearTimeout(t2); };
-  }, [selectedId, canvasSize.w, canvasSize.h, panelHidden]);
-
-  // anchorId drives the .has-callflow class so the grid expands col 1
-  // only when the CallFlow component has something to render. Reading
-  // it via the store keeps the grid in lockstep with the trace state
-  // without prop drilling.
-  const anchorId = useStore(s => s.anchorId);
-  const hasCallflow = anchorId !== null;
+  }, [mapSize.w, mapSize.h]);
 
   // 4-column grid layout — each side surface (SideNav, CallFlow,
   // Panel) takes a real column so the canvas-host cell occupies
@@ -710,15 +472,17 @@ export default function App() {
   // effectivePanelWidth caps at half the viewport so an absurd
   // stored value (saved from a wide monitor) can't hog more than 50%
   // when the panel reopens on a small monitor.
-  const SIDENAV_W = 52;
-  const CALLFLOW_W = 'clamp(220px, 22vw, 300px)';
   const effectivePanelWidth = Math.min(panelWidth, Math.max(240, Math.floor(windowSize.w * 0.5)));
+  const callflowWidth = Math.round(
+    Math.min(CALLFLOW_MAX, Math.max(CALLFLOW_MIN, windowSize.w * CALLFLOW_SHARE)));
+  const spareWidth = windowSize.w - SIDENAV_WIDTH - (panelHidden ? 0 : effectivePanelWidth) - callflowWidth;
+  const hasCallflow = isMapCovered && spareWidth >= MIN_FOCUS_WIDTH;
   // Each entry maps 1:1 to col 1/2/3/4 in globals.css. Setting a col
   // to 0px collapses it without unmounting its children — panel state
   // and editor focus survive a close/reopen toggle.
   const gridTemplateColumns = [
-    `${SIDENAV_W}px`,
-    hasCallflow ? CALLFLOW_W : '0px',
+    `${SIDENAV_WIDTH}px`,
+    hasCallflow ? `${callflowWidth}px` : '0px',
     'minmax(0, 1fr)',
     panelHidden ? '0px' : `${effectivePanelWidth}px`,
   ].join(' ');
@@ -774,42 +538,47 @@ export default function App() {
       <SideNav />
       {hasCallflow && <CallFlow onPick={onListPick} />}
       <div
-        className={`canvas-host${viewerReady ? ' viewer-ready' : ''}`}
+        className={`canvas-host${viewerReady || isMapCovered ? ' viewer-ready' : ''}`}
         ref={canvasHostRef}
         data-rendered-nodes={rendered.nodes}
         data-rendered-edges={rendered.edges}
       >
         {apiBox && (
-          <GraphCanvas
-            ref={forceGraphRef}
-            // width/height come from the ResizeObserver on .canvas-host
-            // (see canvasSize state above). force-graph defaults to
-            // window.innerWidth/Height at construction and never reacts
-            // to parent resize — so the canvas would freeze at the
-            // viewport size of the very first frame and overflow its
-            // grid cell. Forwarding the live container dimensions keeps
-            // it in sync with browser resize, panel toggles, and any
-            // future grid-template changes.
-            width={canvasSize.w}
+          <div className={`map-layer${isMapCovered ? ' is-covered' : ''}`}>
+            <GraphCanvas
+              ref={forceGraphRef}
+              // force-graph defaults to the window size at construction and
+              // never reacts to its parent, so the measured size is passed on.
+              width={mapSize.w}
+              height={mapSize.h}
+              covered={isMapCovered}
+              onNodeClick={onListPick}
+              onRendered={setRendered}
+              onEngineStop={() => {
+                // Idempotent: only the first stop transitions the canvas
+                // from invisible → fading-in. Later layouts leave it on.
+                if (!viewerReady) setViewerReady(true);
+              }}
+            />
+          </div>
+        )}
+        {apiBox && isMapCovered && (
+          <FocusView
+            ref={focusViewRef}
+            api={apiBox}
+            width={Math.max(0, canvasSize.w - legendWidth)}
             height={canvasSize.h}
-            onNodeClick={traceAndCommit}
-            onRendered={setRendered}
-            onEngineStop={() => {
-              // Idempotent: only the first stop transitions the canvas
-              // from invisible → fading-in. Subsequent simulation stops
-              // (after user clicks adjust the visible set) leave it on.
-              if (!viewerReady) setViewerReady(true);
-            }}
+            onShowMap={onShowMap}
           />
         )}
         {/* CanvasLegend mounts after the canvas so it overlays correctly
             in the natural DOM order. Self-gates open/closed via
             localStorage; renders nothing structural when api is still
             booting (cheap to mount unconditionally). */}
-        <CanvasLegend />
+        <CanvasLegend inFocusView={isMapCovered} onFocusWidth={setLegendWidth} />
         {/* 계층(흐름) 레이아웃 축 라벨 — "레이아웃 = 던지는 질문"을 화면에
-            명시한다. 전역 흐름 모드 또는 앵커 내비게이션(국소 DAG) 시 표시. */}
-        {(layoutMode === 'dag' || anchorIdLive != null) && (
+            명시한다. 지도가 보이는 흐름 모드에서만 표시. */}
+        {layoutMode === 'dag' && !isMapCovered && (
           <div className="dag-axis-hint">
             → 호출·의존 방향 — 왼쪽: 진입점·상위 호출자 / 오른쪽: 말단
             <span className="dag-axis-sub"> (엣지 필터로 calls만 남기면 순수 호출 계층)</span>
@@ -837,11 +606,7 @@ export default function App() {
         <TicketIndex api={apiBox} />
         <RecoveryPanel api={apiBox} />
       </div>
-      <BottomBar
-        onDepthIn={onDepthIn}
-        onDepthOut={onDepthOut}
-        onHome={onHome}
-      />
+      <BottomBar onHome={onHome} />
     </div>
   );
 }

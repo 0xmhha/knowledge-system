@@ -134,12 +134,7 @@ export function nodeMesh(n: GraphNode, mode: ColorMode, crowd: number): THREE.Me
   const mat = nodeMaterial(nodeColorHex(n, mode), ALPHA_BY_CONF[n.confidence ?? ''] ?? 1.0);
   const mesh = new THREE.Mesh(g, mat);
   const scale = 1 + Math.log10(nodeSizeScore(n) + 1) * 0.8;
-  const clamped = Math.min(4, scale) * crowd;
-  mesh.scale.setScalar(clamped);
-  // baseScale lets animation code (BFS ripple) multiply and then restore
-  // the usage-derived size. The previous ripple reset to setScalar(1),
-  // silently flattening every node to uniform size after the first pulse.
-  mesh.userData.baseScale = clamped;
+  mesh.scale.setScalar(Math.min(4, scale) * crowd);
   return mesh;
 }
 

@@ -11,9 +11,8 @@ interface Props {
 
 // CallFlow walks the callee tree (downward flow) from the active anchor
 // using already-cached edges in the store. It does NOT call the API: the
-// trace that anchored the user's attention has already loaded the
-// neighbouring nodes & edges via traceFromNode, so a synchronous BFS is
-// enough for the first cut.
+// focus view has already loaded the neighbouring nodes & edges of the
+// selected node, so a synchronous BFS is enough for the first cut.
 //
 // Bounds:
 //   - DEPTH_MAX = 3 layers below the anchor.

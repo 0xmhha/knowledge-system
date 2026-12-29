@@ -31,6 +31,9 @@ export interface NodeKindSpec {
 
 export const MODULE_KIND = 'module';
 
+// EXTERNAL_KIND marks a symbol of another project that this one uses.
+export const EXTERNAL_KIND = 'external';
+
 // Fields, constants, and variables start hidden: they are more than half of
 // the symbols of a typical repository and hide the structure of the rest.
 export const NODE_KINDS: ReadonlyArray<NodeKindSpec> = [
@@ -41,7 +44,7 @@ export const NODE_KINDS: ReadonlyArray<NodeKindSpec> = [
   { id: 'constant',  label: 'Constant',  color: 0xc0fc57, shape: 'diamond',       primitive: 'octahedron',  group: 'members',      defaultVisible: false },
   { id: 'variable',  label: 'Variable',  color: 0xa57906, shape: 'triangle-down', primitive: 'tetrahedron', group: 'members',      defaultVisible: false },
   { id: MODULE_KIND, label: 'Module',    color: 0x99f7ff, shape: 'hexagon',       primitive: 'hex-prism',   group: 'modules',      defaultVisible: true },
-  { id: 'external',  label: 'External',  color: 0xc245b2, shape: 'triangle',      primitive: 'cone',        group: 'modules',      defaultVisible: true },
+  { id: EXTERNAL_KIND, label: 'External',  color: 0xc245b2, shape: 'triangle',      primitive: 'cone',        group: 'modules',      defaultVisible: true },
 ];
 
 // FALLBACK_KIND draws every kind the table does not know. Such nodes are

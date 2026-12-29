@@ -15,6 +15,8 @@ const unwrapArray = <T,>(v: unknown, key: string): T[] => {
 // pkg/viewerapi/graph_handlers.go).
 const MAX_IDS_PER_REQUEST = 256;
 const MAX_REQUESTS_IN_FLIGHT = 4;
+// The server cuts an edge response at this many rows without saying so.
+const EDGE_RESPONSE_LIMIT = 50_000;
 
 // postInBatches runs post over the distinct ids in server-sized batches and
 // joins the rows in batch order. The first failure stops the remaining
@@ -383,15 +385,19 @@ export class API implements IAPI {
   }
 
   async edges(nodeIds: NodeId[]): Promise<GraphEdge[]> {
-    const rows = await postInBatches(nodeIds, async batch => {
+    const fetchEdges = async (batch: NodeId[]): Promise<GraphEdge[]> => {
       const r = await fetch(`${this.base}/api/v2/graph/edges`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ node_ids: batch }),
       });
       if (!r.ok) throw new Error(`/api/v2/graph/edges ${r.status}`);
-      return unwrapArray<GraphEdge>(await r.json(), 'edges');
-    });
+      const found = unwrapArray<GraphEdge>(await r.json(), 'edges');
+      if (found.length < EDGE_RESPONSE_LIMIT || batch.length === 1) return found;
+      const half = Math.ceil(batch.length / 2);
+      return [...await fetchEdges(batch.slice(0, half)), ...await fetchEdges(batch.slice(half))];
+    };
+    const rows = await postInBatches(nodeIds, fetchEdges);
     // An edge between two batches comes back with both of them.
     const seen = new Set<string>();
     return rows.filter(e => {

@@ -15,8 +15,6 @@ interface UseRenderedGraphOptions {
   dimmedCommunities: ReadonlySet<number>;
   isolatedCommunity: number | null;
   visibleIds: ReadonlySet<NodeId>;
-  focusDistance: ReadonlyMap<NodeId, number>;
-  anchorId: NodeId | null;
 }
 
 // useRenderedGraph decides which nodes and edges of the dataset are drawn.
@@ -29,21 +27,17 @@ export function useRenderedGraph({
   dimmedCommunities,
   isolatedCommunity,
   visibleIds,
-  focusDistance,
-  anchorId,
 }: UseRenderedGraphOptions) {
   const renderedNodeIds = useMemo(() => {
-    const focusOnly = !anchorId && focusDistance.size > 0;
     const ids = new Set<NodeId>();
     for (const n of graphData.nodes) {
       if (isolatedCommunity != null && n.community_id !== isolatedCommunity) continue;
       if (n.community_id != null && dimmedCommunities.has(n.community_id)) continue;
       if (n.type && hiddenNodeKinds.has(n.type)) continue;
-      if (focusOnly ? focusDistance.has(n.id) : visibleIds.has(n.id)) ids.add(n.id);
+      if (visibleIds.has(n.id)) ids.add(n.id);
     }
     return ids;
-  }, [graphData, isolatedCommunity, dimmedCommunities, hiddenNodeKinds,
-      visibleIds, focusDistance, anchorId]);
+  }, [graphData, isolatedCommunity, dimmedCommunities, hiddenNodeKinds, visibleIds]);
 
   const nodeVisibility = useCallback(
     (node: GraphNode): boolean => renderedNodeIds.has(node.id),

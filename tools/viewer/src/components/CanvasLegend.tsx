@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { GRAPH_GROUPS } from '@/lib/edges';
 import { FALLBACK_KIND, NODE_KINDS } from '@/lib/nodeKinds';
 import { usePersistedBool } from '@/lib/usePersistedState';
@@ -47,6 +47,8 @@ const LS_H = 'ckg.canvasLegend.h2';
 const DEFAULT_W = 180, DEFAULT_H = 350;
 const MIN_W = 160, MAX_W = 480;
 const MIN_H = 120, MAX_H = 680;
+// Distance to the edges of the canvas, as in globals.css.
+const MARGIN = 12;
 
 // CanvasLegend renders in the bottom-right corner of the canvas-host as
 // a tip overlay — small enough to leave the graph visible, draggable
@@ -59,12 +61,22 @@ const MIN_H = 120, MAX_H = 680;
 // corner of the box hosts the resize grip — diagonally opposite the
 // box's anchor (bottom-right) so dragging it grows toward the canvas
 // centre, the natural expansion direction.
-export default function CanvasLegend() {
+interface Props {
+  // inFocusView is true while the focus view covers the map. The legend then
+  // starts closed: open, it would take the room of the names on the right.
+  inFocusView: boolean;
+  // onFocusWidth reports the width an open legend takes from the focus view.
+  onFocusWidth: (width: number) => void;
+}
+
+export default function CanvasLegend({ inFocusView, onFocusWidth }: Props) {
   // SSR-safe defaults so the build-time HTML matches the client's
   // first render. The hooks / effects below pull saved values after
   // mount so a returning user gets the previously-resized box on
   // their second render — one frame after the default size.
-  const [open, setOpen] = usePersistedBool(LS_OPEN, true);
+  const [openOnMap, setOpenOnMap] = usePersistedBool(LS_OPEN, true);
+  const [openInFocus, setOpenInFocus] = useState(false);
+  const open = inFocusView ? openInFocus : openOnMap;
   const [width, setWidth] = useState<number>(DEFAULT_W);
   const [height, setHeight] = useState<number>(DEFAULT_H);
   useEffect(() => {
@@ -79,7 +91,11 @@ export default function CanvasLegend() {
   const wRef = useRef(width); wRef.current = width;
   const hRef = useRef(height); hRef.current = height;
 
-  const toggle = () => setOpen(!open);
+  const toggle = () => (inFocusView ? setOpenInFocus(!open) : setOpenOnMap(!open));
+  // Before the next paint, so the legend never shows over the names.
+  useLayoutEffect(() => {
+    onFocusWidth(open && inFocusView ? width + 2 * MARGIN : 0);
+  }, [open, inFocusView, width, onFocusWidth]);
 
   // Resize handle drag — anchored at the bottom-right, the grip is at
   // the top-left of the box. Dragging the grip up/left grows the box

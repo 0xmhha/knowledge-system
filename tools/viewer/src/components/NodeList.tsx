@@ -37,7 +37,6 @@ function NodeListImpl({ onPick, apiReady }: Props) {
   const nodes = useStore(s => s.nodes);
   const selectedId = useStore(s => s.selectedId);
   const anchorId = useStore(s => s.anchorId);
-  const depth = useStore(s => s.depth);
 
   // Packages list — the module nodes, fetched once on mount. Few modules rank
   // high enough for the boot seed or the 200 rows below, so the explicit fetch
@@ -100,11 +99,11 @@ function NodeListImpl({ onPick, apiReady }: Props) {
 
   let ctxText = '';
   if (!isSearch) {
-    if (!anchorId) ctxText = 'root view · click a node to set anchor';
+    if (!anchorId) ctxText = 'map · click a node to see its connections';
     else {
       const a = nodes.get(anchorId);
       const aName = a?.qualified_name || a?.name || anchorId;
-      ctxText = `anchor: ${aName} · depth ${depth}`;
+      ctxText = `selected: ${aName}`;
     }
   }
 

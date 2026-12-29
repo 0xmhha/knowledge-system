@@ -52,15 +52,12 @@ export interface HierarchyRow {
 }
 
 // CommitReason classifies why a commit fired so the store can decide whether
-// to update visibleRootIds (the snapshot search reverts to). 'list-pick',
-// 'search-pick', and 'filter' are all transient view changes — none of them
-// should redefine "root", because reverting after one of these means going
-// back to the prior trace/boot view, not to the list-picked node.
-export type CommitReason = 'navigate' | 'trace' | 'list-pick' | 'search-pick' | 'filter' | 'boot';
+// to update visibleRootIds, the set that clearing a search goes back to.
+// 'search-pick' and 'filter' are transient and leave it alone.
+export type CommitReason = 'search-pick' | 'filter' | 'boot';
 
 export interface CommitGraph {
   visibleIds: Set<NodeId>;
-  focusDistance: Map<NodeId, number>;
   reason: CommitReason;
 }
 

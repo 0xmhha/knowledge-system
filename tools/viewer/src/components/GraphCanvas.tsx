@@ -9,6 +9,7 @@ import { useGraphData } from './graph/useGraphData';
 import { useGraphCamera, type GraphCanvasHandle } from './graph/useGraphCamera';
 import { useGraphSimulation } from './graph/useGraphSimulation';
 import { useGraphRenderers } from './graph/useGraphRenderers';
+import { useIdleWhenCovered } from './graph/useIdleWhenCovered';
 import { useRenderedGraph, type RenderedCounts } from './graph/useRenderedGraph';
 
 const ForceGraph2D = dynamic(() => import('react-force-graph-2d'), { ssr: false });
@@ -23,6 +24,8 @@ interface Props {
   onNodeClick: (id: NodeId) => void;
   width: number;
   height: number;
+  // covered is true while the focus view hides the map.
+  covered: boolean;
   // onEngineStop fires when a layout has settled, never for an empty graph.
   onEngineStop?: () => void;
   // onRendered reports how many nodes and edges pass every filter, each time
@@ -31,7 +34,7 @@ interface Props {
 }
 
 const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
-  { onNodeClick, onEngineStop, onRendered, width, height },
+  { onNodeClick, onEngineStop, onRendered, width, height, covered },
   ref,
 ) {
   const fgRef = useRef<unknown>(null);
@@ -39,7 +42,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
   const {
     viewMode, colorMode, fontSize,
     edgeTypeWhitelist, hiddenNodeKinds,
-    dimmedCommunities, isolatedCommunity, dimmedNodes,
+    dimmedCommunities, isolatedCommunity,
   } = useStore(useShallow(s => ({
     viewMode: s.viewMode,
     colorMode: s.colorMode,
@@ -48,15 +51,11 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     hiddenNodeKinds: s.hiddenNodeKinds,
     dimmedCommunities: s.dimmedCommunities,
     isolatedCommunity: s.isolatedCommunity,
-    dimmedNodes: s.dimmedNodes,
   })));
 
-  const focusDistance = useStore(s => s.focusDistance);
   const searchHighlightIds = useStore(s => s.searchHighlightIds);
 
-  const {
-    graphData, graphDataRef, nodeByIdRef, visibleIds, anchorId, layoutMode,
-  } = useGraphData();
+  const { graphData, graphDataRef, visibleIds, layoutMode } = useGraphData();
 
   const { renderedNodeIds, nodeVisibility, linkVisibility, counts } = useRenderedGraph({
     graphData,
@@ -65,8 +64,6 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     dimmedCommunities,
     isolatedCommunity,
     visibleIds,
-    focusDistance,
-    anchorId,
   });
 
   useEffect(() => { onRendered?.(counts); }, [onRendered, counts]);
@@ -82,24 +79,22 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     mountKey: key,
     viewMode,
     layoutMode,
-    anchorId,
-    focusDistance,
     renderedNodeIds,
     graphDataRef,
-    nodeByIdRef,
   });
 
-  const { rippleStartRef } = useGraphSimulation({
+  useGraphSimulation({
     fgRef,
     viewMode,
     colorMode,
     layoutMode,
     nodeCount: graphData.nodes.length,
-    focusDistance,
-    dimmedNodes,
     searchHighlightIds,
     meshIndex,
   });
+
+  const markedNode = useStore(s =>
+    (s.markedId && renderedNodeIds.has(s.markedId) ? s.nodes.get(s.markedId) ?? null : null));
 
   const {
     linkColor,
@@ -108,6 +103,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     linkCanvasObjectMode,
     linkCanvasObject,
     drawNode2D,
+    drawMark2D,
     pointerArea2D,
     tooltip,
     nodeThreeObject,
@@ -115,13 +111,11 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     colorMode,
     fontSize,
     dimmedCommunities,
-    dimmedNodes,
     searchHighlightIds,
-    focusDistance,
+    markedNode,
     nodeCount: graphData.nodes.length,
     edgeCount: counts.edges,
     meshIndex,
-    rippleStartRef,
   });
 
   const onClick = useCallback((n: GraphNode | { id?: NodeId }) => {
@@ -129,21 +123,22 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     if (id) onNodeClick(id);
   }, [onNodeClick]);
 
+  const setSettled = useIdleWhenCovered(fgRef, covered, [graphData, key, layoutMode]);
   const hasNodes = graphData.nodes.length > 0;
   const handleEngineStop = useCallback(() => {
     // The engine also runs, and stops, on the empty canvas while data loads.
     if (!hasNodes) return;
     fitAfterLayout();
+    setSettled();
     onEngineStop?.();
-  }, [hasNodes, fitAfterLayout, onEngineStop]);
+  }, [hasNodes, fitAfterLayout, setSettled, onEngineStop]);
 
-  const dagMode = (anchorId || layoutMode === 'dag') ? 'lr' : undefined;
+  const dagMode = layoutMode === 'dag' ? 'lr' : undefined;
   const isLargeGraph = graphData.nodes.length > 8000;
   const cooldownTicks = isLargeGraph ? 250 : 80;
   const cooldownTime = isLargeGraph ? 6000 : 2500;
   const arrowLength = 6;
   const arrowRelPos = 0.92;
-  const rich3D = !!anchorId && graphData.links.length <= 4000;
 
   if (viewMode === '2d') {
     return (
@@ -170,6 +165,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
         linkCanvasObjectMode={linkCanvasObjectMode}
         nodeCanvasObject={drawNode2D as never}
         nodePointerAreaPaint={pointerArea2D as never}
+        onRenderFramePost={drawMark2D}
         backgroundColor="rgba(0,0,0,0)"
         maxZoom={MAX_ZOOM_2D}
         cooldownTicks={cooldownTicks}
@@ -197,9 +193,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
       nodeVisibility={nodeVisibility as never}
       linkVisibility={linkVisibility as never}
       linkColor={linkColor as never}
-      linkWidth={rich3D ? (linkWidth as never) : 0}
-      linkDirectionalArrowLength={rich3D ? arrowLength : 0}
-      linkDirectionalArrowRelPos={arrowRelPos}
+      linkWidth={0}
       linkOpacity={1}
       backgroundColor="rgba(0,0,0,0)"
       onEngineStop={handleEngineStop as never}
