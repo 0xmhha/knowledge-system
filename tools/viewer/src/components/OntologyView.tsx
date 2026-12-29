@@ -8,6 +8,7 @@ import {
   type OntologyDriftDTO,
   type OntologyRequirementDTO,
 } from '@/lib/api';
+import EmptyRow from './EmptyRow';
 
 type Tab = 'concepts' | 'requirements' | 'assertions' | 'drift';
 
@@ -85,6 +86,7 @@ export default function OntologyView() {
             </tr>
           </thead>
           <tbody>
+            {concepts.length === 0 ? <EmptyRow colSpan={6} text="No concepts in this database." /> : null}
             {concepts.map((c) => (
               <tr key={c.concept_id} style={{ borderBottom: '1px solid #eee' }}>
                 <td style={{ padding: 8, fontWeight: 600 }}>{c.concept_id}</td>
@@ -112,6 +114,7 @@ export default function OntologyView() {
             </tr>
           </thead>
           <tbody>
+            {requirements.length === 0 ? <EmptyRow colSpan={4} text="No requirements in this database." /> : null}
             {requirements.map((r) => (
               <tr key={r.requirement_id} style={{ borderBottom: '1px solid #eee' }}>
                 <td style={{ padding: 8, fontWeight: 600 }}>{r.requirement_id}</td>
@@ -137,6 +140,7 @@ export default function OntologyView() {
             </tr>
           </thead>
           <tbody>
+            {assertions.length === 0 ? <EmptyRow colSpan={6} text="No assertions in this database." /> : null}
             {assertions.map((a) => (
               <tr key={a.assertion_id} style={{ borderBottom: '1px solid #eee' }}>
                 <td style={{ padding: 8, fontWeight: 600 }}>{a.assertion_id}</td>
@@ -168,6 +172,7 @@ export default function OntologyView() {
               </tr>
             </thead>
             <tbody>
+              {drift.drifted_assertions.length === 0 ? <EmptyRow colSpan={4} text="No drifted assertions." /> : null}
               {drift.drifted_assertions.map((a) => (
                 <tr key={a.assertion_id} style={{ borderBottom: '1px solid #eee' }}>
                   <td style={{ padding: 8, fontWeight: 600 }}>{a.assertion_id}</td>

@@ -265,9 +265,13 @@ export interface GovernanceAuditLogDTO {
   entries: GovernanceAuditEntryDTO[];
   chain_valid: boolean;
   chain_error?: string;
+  chain_status?: 'verified' | 'invalid' | 'empty' | 'unavailable';
+  chain_entries?: number;
   total: number;
 }
 
+// [chunk_id, sym, file, category, lang, kind, line, isTest, cluster]; line is 0
+// when it is unknown.
 export type VectorAtlasMetaTuple = [string, string, string, string, string, string, number, number, number];
 
 export interface VectorAtlasAxisDTO {
@@ -291,8 +295,10 @@ export interface VectorAtlasProjectionDTO {
 export interface VectorSearchHitDTO {
   chunk_id: string;
   symbol?: string;
-  score: { normalized: number };
-  citation: { file: string; start_line: number; end_line: number };
+  // normalized mixes the rank score with the cosine similarity; dense is the
+  // cosine similarity itself, absent when the hit was found by words only.
+  score: { normalized: number; dense?: number };
+  citation: { file: string; start_line?: number; end_line?: number };
   snippet?: string;
   category?: string;
 }
@@ -301,7 +307,7 @@ export interface VectorSearchResultDTO {
   hits?: VectorSearchHitDTO[];
   query_xyz?: [number, number, number] | null;
   sim?: (number | null)[][] | null;
-  metadata?: { tokens_used?: number };
+  metadata?: { mode?: string; tokens_used?: number };
   error?: string;
   stderr?: string;
 }
