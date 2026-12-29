@@ -1,21 +1,23 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useStore } from '@/store/store';
 import type { IAPI } from '@/lib/api';
 import { loadEdges } from '@/lib/loadEdges';
 import type { NodeId } from '@/types';
 
-interface Props { api: IAPI; }
+interface Props {
+  api: IAPI;
+  inputRef: RefObject<HTMLInputElement>;
+}
 
-export default function SearchBox({ api }: Props) {
+export default function SearchBox({ api, inputRef }: Props) {
   const [q, setQ] = useState('');
   const setSearchResults = useStore(s => s.setSearchResults);
   const setSearchQuery = useStore(s => s.setSearchQuery);
   const setSearchHighlightIds = useStore(s => s.setSearchHighlightIds);
   const loadNodes = useStore(s => s.loadNodes);
   const commit = useStore(s => s.commit);
-  const inputRef = useRef<HTMLInputElement>(null);
 
   // Instant highlight (projector-style): every keystroke substring-
   // matches the ALREADY-LOADED nodes and tints them on the canvas —
@@ -57,7 +59,7 @@ export default function SearchBox({ api }: Props) {
       reason: 'search-pick',
     });
     inputRef.current?.focus();
-  }, [setSearchResults, setSearchQuery, setSearchHighlightIds, commit]);
+  }, [setSearchResults, setSearchQuery, setSearchHighlightIds, commit, inputRef]);
 
   useEffect(() => {
     const handler = (ev: KeyboardEvent) => {
@@ -71,7 +73,7 @@ export default function SearchBox({ api }: Props) {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, []);
+  }, [inputRef]);
 
   // Mirror the input value into the store so other components (NodeList
   // empty state) can show the actual query the user typed.

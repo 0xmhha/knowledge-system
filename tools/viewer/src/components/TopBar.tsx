@@ -1,11 +1,13 @@
 'use client';
 
+import type { RefObject } from 'react';
 import { useStore } from '@/store/store';
 import SearchBox from './SearchBox';
 import type { IAPI } from '@/lib/api';
 
 interface Props {
   api: IAPI;
+  searchRef: RefObject<HTMLInputElement>;
   srcInfo: string;
   onTogglePanel: () => void;
   onHome: () => void;
@@ -19,7 +21,7 @@ interface Props {
 }
 
 export default function TopBar({
-  api, srcInfo, onTogglePanel, onHome, onBack, onHelpClick,
+  api, searchRef, srcInfo, onTogglePanel, onHome, onBack, onHelpClick,
   panelOpen, canGoBack,
 }: Props) {
   const viewMode = useStore(s => s.viewMode);
@@ -36,7 +38,7 @@ export default function TopBar({
   return (
     <div className="topbar">
       <strong>ckg</strong>
-      <SearchBox api={api} />
+      <SearchBox api={api} inputRef={searchRef} />
       {/* ← Back is between SearchBox and Home. Disabled when no history
           is captured. Amber accent distinguishes it from Home (blue):
           Home resets EVERYTHING while Back unwinds the most recent

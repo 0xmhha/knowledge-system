@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { connectBackend } from '@/lib/api';
 import type { IAPI } from '@/lib/api';
 import { useStore } from '@/store/store';
@@ -75,7 +76,20 @@ export default function App() {
   }, []);
   const panelWidthRef = useRef(panelWidth);
   panelWidthRef.current = panelWidth;
+  const setPanelOpen = useCallback((open: boolean) => {
+    setPanelHidden(!open);
+    try { localStorage.setItem('ckg.panelOpen', open ? '1' : '0'); } catch { /* ignore */ }
+  }, []);
   const [helpOpen, setHelpOpen] = useState(false);
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  const nodeTypesRef = useRef<HTMLDivElement>(null);
+  const showFilters = useCallback(() => {
+    // A closed panel has no width, so it has to be open before the focus can
+    // scroll the section into view.
+    flushSync(() => setPanelOpen(true));
+    nodeTypesRef.current?.focus();
+  }, [setPanelOpen]);
 
   const forceGraphRef = useRef<GraphCanvasHandle>(null);
   const focusViewRef = useRef<GraphCanvasHandle>(null);
@@ -513,24 +527,17 @@ export default function App() {
       {apiBox && (
         <TopBar
           api={apiBox}
+          searchRef={searchRef}
           srcInfo={srcInfo}
           panelOpen={!panelHidden}
           canGoBack={historyDepth > 0}
-          onTogglePanel={() => {
-            setPanelHidden(p => {
-              const nextHidden = !p;
-              try {
-                localStorage.setItem('ckg.panelOpen', nextHidden ? '0' : '1');
-              } catch { /* ignore */ }
-              return nextHidden;
-            });
-          }}
+          onTogglePanel={() => setPanelOpen(panelHidden)}
           onHome={onHome}
           onBack={onBack}
           onHelpClick={() => setHelpOpen(true)}
         />
       )}
-      <SideNav />
+      <SideNav onSearch={() => searchRef.current?.focus()} onFilters={showFilters} />
       {hasCallflow && <CallFlow onPick={onListPick} />}
       <div
         className={`canvas-host${viewerReady || isMapCovered ? ' viewer-ready' : ''}`}
@@ -595,7 +602,7 @@ export default function App() {
         <NodeList onPick={onListPick} apiReady={apiBox !== null} />
         {apiBox && <NodeDetail api={apiBox} />}
         <TraceControls />
-        <NodeTypeFilters />
+        <NodeTypeFilters rootRef={nodeTypesRef} />
         <EdgeTypeFilters />
         <Legend />
         <TicketIndex api={apiBox} />

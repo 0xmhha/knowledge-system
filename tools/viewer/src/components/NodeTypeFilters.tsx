@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type RefObject } from 'react';
 import { useStore } from '@/store/store';
 import {
   NODE_KINDS, NODE_KIND_GROUPS, nodeKindLabel, nodeKindSpec, type NodeKindGroup,
@@ -93,7 +93,12 @@ function GroupSection({ group, kinds, collapsed, onToggleCollapse }: GroupSectio
   );
 }
 
-export default function NodeTypeFilters() {
+interface Props {
+  // rootRef lets the navigation strip move the focus to this section.
+  rootRef: RefObject<HTMLDivElement>;
+}
+
+export default function NodeTypeFilters({ rootRef }: Props) {
   const nodes = useStore(s => s.nodes);
   const hidden = useStore(s => s.hiddenNodeKinds);
   // SSR-safe initial value (all groups collapsed). A useEffect on mount
@@ -139,9 +144,15 @@ export default function NodeTypeFilters() {
   }, []);
 
   return (
-    <div className="node-type-filters">
+    <div
+      ref={rootRef}
+      className="node-type-filters"
+      role="group"
+      aria-labelledby="node-types-heading"
+      tabIndex={-1}
+    >
       <div className="node-type-filters-header">
-        <h4>Node Types</h4>
+        <h4 id="node-types-heading">Node Types</h4>
       </div>
       {NODE_KIND_GROUPS.filter(g => kindsByGroup.has(g.id)).map(g => (
         <GroupSection
