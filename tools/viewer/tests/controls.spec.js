@@ -6,7 +6,7 @@
 // (tickets, recovery, communities), answer the requests themselves.
 import { test, expect } from '@playwright/test';
 import { seedFirstTimeSeen } from './_lib.js';
-import { expectCenter, rowIds, settledMap } from './_focus.js';
+import { expectCenter, mapState, rowIds, settledMap } from './_focus.js';
 
 // ---------------------------------------------------------------------------
 // A small graph whose connections can be worked out by hand.
@@ -413,6 +413,119 @@ test.describe('Trace', () => {
     await expect(page.locator('.node-detail h3')).toHaveText('service');
     expect(await rowIds(page, 'in')).toEqual([]);
     expect(await rowIds(page, 'out')).toEqual(CALLEES);
+    expectNoErrors();
+  });
+});
+
+test.describe('Shortcuts', () => {
+  const view = (page) => page.locator('[data-focus-view]');
+  const viewButton = (page) => page.locator('.topbar').getByRole('button', { name: /^(2D|3D)$/ });
+
+  test.beforeEach(async ({ page }) => {
+    await mockGraph(page);
+    await boot(page);
+    await listItem(page, 'service').click();
+    await expectCenter(page, 'service');
+  });
+
+  test('work after a click on a filter, which keeps only its own key', async ({ page }) => {
+    const declarations = page.locator('.node-type-group', { hasText: 'Declarations' });
+    await declarations.locator('.node-type-group-label').click();
+    const checkbox = declarations.getByRole('checkbox', { name: 'Callable' });
+    await checkbox.click();
+    await expect(checkbox).toBeFocused();
+    await expect(checkbox).not.toBeChecked();
+
+    await page.keyboard.press('t');
+    await expect(traceButton(page, 'Outgoing')).toHaveClass('active');
+    await page.keyboard.press('m');
+    await expect(colorButton(page)).toHaveText('LANG');
+    await page.keyboard.press('Space');
+    await expect(checkbox).toBeChecked();
+    await expect(view(page)).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(view(page)).toHaveCount(0);
+    await expect(page.locator('.map-layer')).toBeVisible();
+
+    await checkbox.focus();
+    await page.keyboard.press('/');
+    await expect(page.locator('.search')).toBeFocused();
+    expectNoErrors();
+  });
+
+  test('do nothing while the user types in the search box', async ({ page }) => {
+    const search = page.locator('.search');
+    await search.focus();
+    await page.keyboard.type('tmv/?0');
+    await expect(search).toHaveValue('tmv/?0');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('ArrowRight');
+    await expect(search).toHaveValue('tmv/?');
+    await page.waitForTimeout(300);
+    await expect(traceButton(page, 'Both')).toHaveClass('active');
+    await expect(colorButton(page)).toHaveText('TYPE');
+    await expect(viewButton(page)).toHaveText('2D');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expectCenter(page, 'service');
+
+    // Escape leaves the box first, and the selected node after that.
+    await page.keyboard.press('Escape');
+    await expect(search).not.toBeFocused();
+    await page.waitForTimeout(300);
+    await expectCenter(page, 'service');
+    await page.keyboard.press('Escape');
+    await expect(view(page)).toHaveCount(0);
+    expectNoErrors();
+  });
+
+  test('leave key combinations to the browser', async ({ page }) => {
+    for (const key of ['Meta+ArrowRight', 'Alt+ArrowLeft', 'Shift+ArrowRight', 'Control+Backspace', 'Alt+Escape']) {
+      await page.keyboard.press(key);
+    }
+    await page.waitForTimeout(300);
+    await expectCenter(page, 'service');
+
+    await page.keyboard.press('Escape');
+    await expect(view(page)).toHaveCount(0);
+    // Shift is part of typing "+" and "?". Zooming in also gives "0" something to do.
+    const start = (await settledMap(page)).camera;
+    await page.keyboard.press('Shift+Equal');
+    const { camera } = await settledMap(page);
+    expect(camera).not.toEqual(start);
+
+    const COMBINATIONS = [
+      'Control+v', 'Meta+v', 'Control+m', 'Meta+m', 'Alt+t', 'Meta+0', 'Control+0', 'Meta+Equal', 'Control+Minus',
+    ];
+    for (const key of COMBINATIONS) await page.keyboard.press(key);
+    expect((await settledMap(page)).camera).toEqual(camera);
+    await expect(viewButton(page)).toHaveText('2D');
+    await expect(colorButton(page)).toHaveText('TYPE');
+    await expect(traceButton(page, 'Both')).toHaveClass('active');
+
+    await page.keyboard.press('0');
+    await expect.poll(async () => (await mapState(page)).camera).not.toEqual(camera);
+    await page.keyboard.press('Shift+Slash');
+    await expect(page.getByRole('dialog')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await page.keyboard.press('v');
+    await expect(viewButton(page)).toHaveText('3D');
+    expectNoErrors();
+  });
+
+  test('leave a select its letters and arrows, but not Escape', async ({ page }) => {
+    await page.locator('.topbar-node-limit select').focus();
+    for (const key of ['t', 'm', 'v', 'ArrowRight']) await page.keyboard.press(key);
+    await page.waitForTimeout(300);
+    await expect(traceButton(page, 'Both')).toHaveClass('active');
+    await expect(colorButton(page)).toHaveText('TYPE');
+    await expect(viewButton(page)).toHaveText('2D');
+    await expectCenter(page, 'service');
+
+    await page.keyboard.press('Escape');
+    await expect(view(page)).toHaveCount(0);
     expectNoErrors();
   });
 });

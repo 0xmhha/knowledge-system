@@ -8,6 +8,7 @@ import { useStore } from '@/store/store';
 import { cycleColorMode, leaveEmptyCommunityMode } from '@/lib/colorMode';
 import { recomputeVisible } from '@/lib/depth';
 import { describeError } from '@/lib/loadEdges';
+import { isKeyTaken } from '@/lib/ownKeys';
 import GraphCanvas from './GraphCanvas';
 import type { GraphCanvasHandle, RenderedCounts } from './GraphCanvas';
 import FocusView from './focus/FocusView';
@@ -342,9 +343,7 @@ export default function App() {
   // Keyboard shortcuts.
   useEffect(() => {
     const handler = (ev: KeyboardEvent) => {
-      // Skip when a field has the focus: its keys belong to it.
-      const ae = document.activeElement as HTMLElement | null;
-      if (ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return;
+      if (isKeyTaken(ev)) return;
 
       // Escape: close help overlay first, then leave the focus view.
       if (ev.key === 'Escape') {
@@ -367,7 +366,7 @@ export default function App() {
       if (ev.key === 'Home') { onHome(); return; }
 
       // Back navigation. Backspace is the natural fit (matches browser
-      // behaviour) and we already early-returned on input focus above
+      // behaviour) and we already early-returned for text fields above
       // so it can't intercept text editing. preventDefault() keeps
       // some browsers from also navigating the embedding window's
       // history stack on top of our own pop.

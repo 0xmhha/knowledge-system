@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { useStore } from '@/store/store';
 import type { IAPI } from '@/lib/api';
 import { describeError, loadEdges } from '@/lib/loadEdges';
+import { isKeyTaken } from '@/lib/ownKeys';
 import type { NodeId } from '@/types';
 
 interface Props {
@@ -63,7 +64,7 @@ export default function SearchBox({ api, inputRef }: Props) {
 
   useEffect(() => {
     const handler = (ev: KeyboardEvent) => {
-      if (ev.key === '/' && document.activeElement?.tagName !== 'INPUT') {
+      if (ev.key === '/' && !isKeyTaken(ev)) {
         ev.preventDefault();
         inputRef.current?.focus();
       }

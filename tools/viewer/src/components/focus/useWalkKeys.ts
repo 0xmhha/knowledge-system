@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { Side } from '@/lib/focusGraph';
+import { isKeyTaken } from '@/lib/ownKeys';
 import { focusStateOf, type FocusState, type Walk } from '@/lib/walk';
 import { useStore } from '@/store/store';
 
@@ -12,15 +13,10 @@ const MOVES: Readonly<Record<string, Move>> = {
   ArrowDown: { highlight: 1 },
 };
 
-// Elements that use the arrow keys themselves. A checkbox does not, and it keeps
-// the keyboard focus after the user has clicked a filter.
-const OWN_ARROW_KEYS =
-  'input:not([type="checkbox"]), textarea, select, [contenteditable="true"], [role="listbox"], .node-list, .call-flow';
 const OPEN_DIALOG = 'dialog[open], [role="dialog"]';
 
 function moveFor(ev: KeyboardEvent): Move | null {
-  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return null;
-  if (ev.target instanceof Element && ev.target.closest(OWN_ARROW_KEYS)) return null;
+  if (ev.shiftKey || isKeyTaken(ev)) return null;
   if (document.querySelector(OPEN_DIALOG)) return null;
   return MOVES[ev.key] ?? null;
 }
