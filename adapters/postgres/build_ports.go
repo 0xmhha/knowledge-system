@@ -81,6 +81,59 @@ func (s *Store) AbortViewGen(viewGen int64) error {
 	return tx.Commit(s.ctx)
 }
 
+// ListFileBlobMeta returns file_blobs metadata ordered by file_id ascending without content payload.
+func (s *Store) ListFileBlobMeta(viewGen int64) ([]model.FileBlob, error) {
+	rows, err := s.pool.Query(s.ctx,
+		`SELECT file_id, view_gen, file_path, language, layer, sha256, byte_len, line_count
+		 FROM file_blobs WHERE view_gen = $1 ORDER BY file_id ASC`,
+		viewGen,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list file_blobs meta view_gen=%d: %w", viewGen, err)
+	}
+	defer rows.Close()
+
+	var out []model.FileBlob
+	for rows.Next() {
+		var fb model.FileBlob
+		var layer string
+		if err := rows.Scan(&fb.FileID, &fb.ViewGen, &fb.FilePath, &fb.Language, &layer, &fb.SHA256, &fb.ByteLen, &fb.LineCount); err != nil {
+			return nil, fmt.Errorf("postgres: scan file_blob meta: %w", err)
+		}
+		fb.Layer = model.Layer(layer)
+		out = append(out, fb)
+	}
+	return out, rows.Err()
+}
+
+// ListReachEntries returns all precomputed reach_index rows for viewGen.
+func (s *Store) ListReachEntries(viewGen int64) ([]model.ReachEntry, error) {
+	rows, err := s.pool.Query(s.ctx,
+		`SELECT view_gen, target_pk, d1_pks, d2_pks, d3_count, truncated, landmark_fwd, landmark_rev
+		 FROM reach_index WHERE view_gen = $1 ORDER BY target_pk ASC`,
+		viewGen,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list reach_index view_gen=%d: %w", viewGen, err)
+	}
+	defer rows.Close()
+
+	var out []model.ReachEntry
+	for rows.Next() {
+		var e model.ReachEntry
+		var d1, d2, lFwd, lRev []byte
+		if err := rows.Scan(&e.ViewGen, &e.TargetPK, &d1, &d2, &e.D3Count, &e.Truncated, &lFwd, &lRev); err != nil {
+			return nil, fmt.Errorf("postgres: scan reach_index: %w", err)
+		}
+		e.D1PKs = decodeInt64Slice(d1)
+		e.D2PKs = decodeInt64Slice(d2)
+		e.LandmarkFwd = decodeUint16Slice(lFwd)
+		e.LandmarkRev = decodeUint16Slice(lRev)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // ListStmtFacts returns all stmt_facts owned by symbols in viewGen.
 func (s *Store) ListStmtFacts(viewGen int64) ([]model.StmtFact, error) {
 	rows, err := s.pool.Query(s.ctx,

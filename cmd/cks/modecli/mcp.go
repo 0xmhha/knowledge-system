@@ -24,7 +24,7 @@ import (
 	pkgmcp "github.com/0xmhha/knowledge-system/pkg/mcp"
 	pkgmcpserver "github.com/0xmhha/knowledge-system/pkg/mcpserver"
 	"github.com/0xmhha/knowledge-system/pkg/security/httpguard"
-	pkgsqlite "github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 )
 
 // V2ServeOptions configures a v2 MCP server instance.
@@ -302,18 +302,12 @@ func InitV2Server(opts V2ServeOptions) (*mcpgoServer.MCPServer, func() error, er
 		return nil, nil, fmt.Errorf("v2 db path %q is a directory, expected graph_v2.db file", dbPath)
 	}
 
-	var v2Store *pkgsqlite.Store
-	if opts.EnableGovernanceTools {
-		v2Store, err = pkgsqlite.Open(dbPath)
-		if err == nil {
-			if merr := v2Store.Migrate(); merr != nil {
-				_ = v2Store.Close()
-				return nil, nil, fmt.Errorf("migrate graph_v2.db for governance: %w", merr)
-			}
-		}
-	} else {
-		v2Store, err = pkgsqlite.OpenReadOnly(dbPath)
-	}
+	cksEngine, err := cks.Open(context.Background(), cks.Config{
+		Mode:            mode,
+		DBPath:          dbPath,
+		ReadOnly:        !opts.EnableGovernanceTools,
+		EmbedderBackend: "hash",
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("open graph_v2.db: %w", err)
 	}
@@ -323,9 +317,9 @@ func InitV2Server(opts V2ServeOptions) (*mcpgoServer.MCPServer, func() error, er
 		embClose func() error
 	)
 	if mode != cks.ModeGraphOnly {
-		emb, embClose, err = BuildV2Embedder(v2Store, opts)
+		emb, embClose, err = BuildV2Embedder(cksEngine.VectorStore(), opts)
 		if err != nil {
-			_ = v2Store.Close()
+			_ = cksEngine.Close()
 			return nil, nil, err
 		}
 	}
@@ -337,7 +331,7 @@ func InitV2Server(opts V2ServeOptions) (*mcpgoServer.MCPServer, func() error, er
 				errs = append(errs, cerr)
 			}
 		}
-		if cerr := v2Store.Close(); cerr != nil {
+		if cerr := cksEngine.Close(); cerr != nil {
 			errs = append(errs, cerr)
 		}
 		return errors.Join(errs...)
@@ -353,10 +347,12 @@ func InitV2Server(opts V2ServeOptions) (*mcpgoServer.MCPServer, func() error, er
 
 	var bridge *v2vector.Bridge
 	if mode != cks.ModeGraphOnly {
-		bridge = v2vector.NewBridge(v2Store, emb)
+		bridge = v2vector.NewBridge(cksEngine.VectorStore(), emb)
 	}
-	engine, err := v2composer.NewEngine(v2Store, bridge, v2composer.Options{
-		ConfigName: instanceName,
+	engine, err := v2composer.NewEngine(cksEngine.GraphStore(), bridge, v2composer.Options{
+		ConfigName:  instanceName,
+		VectorStore: cksEngine.VectorStore(),
+		Ontology:    cksEngine.OntologyStore(),
 	})
 	if err != nil {
 		_ = cleanup()
@@ -375,7 +371,13 @@ func InitV2Server(opts V2ServeOptions) (*mcpgoServer.MCPServer, func() error, er
 		facade.RegisterCompatV1Tools(srv, engine, facade.Options{Mode: mode})
 	}
 	if opts.EnableGovernanceTools {
-		gov, gerr := knowledge.NewGovernanceEngine(v2Store, bridge, knowledge.GovernanceOptions{})
+		gov, gerr := knowledge.NewGovernanceEngineFromPorts(
+			cksEngine.GovernanceStore(),
+			cksEngine.GraphStore(),
+			cksEngine.VectorStore(),
+			bridge,
+			knowledge.GovernanceOptions{},
+		)
 		if gerr != nil {
 			_ = cleanup()
 			return nil, nil, fmt.Errorf("init v2 governance engine: %w", gerr)
@@ -383,7 +385,7 @@ func InitV2Server(opts V2ServeOptions) (*mcpgoServer.MCPServer, func() error, er
 		facade.RegisterGovernanceTools(srv, gov)
 	}
 	if opts.EnableOntologyTools {
-		facade.RegisterOntologyTools(srv, v2Store.Ontology(), facade.Options{Mode: mode})
+		facade.RegisterOntologyTools(srv, cksEngine.OntologyStore(), facade.Options{Mode: mode})
 	}
 	return srv, cleanup, nil
 }
@@ -412,7 +414,7 @@ func modeInstructions(mode cks.EngineMode, compatV1, governance, ontologyTools b
 
 // BuildV2Embedder constructs the v2 vector embedder according to opts and
 // optionally inspects store metadata when --embedder=auto.
-func BuildV2Embedder(store *pkgsqlite.Store, opts V2ServeOptions) (v2vector.Embedder, func() error, error) {
+func BuildV2Embedder(store spi.VectorReader, opts V2ServeOptions) (v2vector.Embedder, func() error, error) {
 	kind := strings.ToLower(strings.TrimSpace(opts.Embedder))
 	if kind == "" {
 		kind = "hash"

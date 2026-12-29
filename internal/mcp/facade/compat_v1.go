@@ -383,7 +383,8 @@ func reconcileItemsBeforeUnix(
 		return constraints, history, false
 	}
 
-	store := engine.Store()
+	graphStore := engine.GraphStore()
+	vecStore := engine.VectorStore()
 	bridge := engine.Bridge()
 
 	// Collect IDs from existing items to check vector_chunks bi-temporal bounds.
@@ -404,8 +405,8 @@ func reconcileItemsBeforeUnix(
 
 	chunkValidAt := make(map[string]bool)
 	isChunk := make(map[string]bool)
-	if store != nil && len(chunkIDs) > 0 {
-		if chunks, err := store.GetVectorChunksByIDs(chunkIDs); err == nil {
+	if vecStore != nil && len(chunkIDs) > 0 {
+		if chunks, err := vecStore.GetVectorChunksByIDs(chunkIDs); err == nil {
 			for _, ch := range chunks {
 				isChunk[ch.ChunkID] = true
 				valid := ch.ValidFrom <= beforeUnix && (ch.ValidUntil == nil || *ch.ValidUntil > beforeUnix)
@@ -415,9 +416,9 @@ func reconcileItemsBeforeUnix(
 	}
 
 	allowedCR := make(map[string]bool)
-	if filterCRs && store != nil {
+	if filterCRs && graphStore != nil {
 		for _, sym := range coreSyms {
-			if changes, err := store.GetSymbolChanges(sym.SymbolID, beforeUnix, 5); err == nil {
+			if changes, err := graphStore.GetSymbolChanges(sym.SymbolID, beforeUnix, 5); err == nil {
 				for _, ch := range changes {
 					allowedCR[ch.Request.CRID] = true
 				}

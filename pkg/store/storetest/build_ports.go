@@ -97,6 +97,12 @@ func seedActiveBuildGen(t *testing.T, g spi.GraphStore) int64 {
 	}}); err != nil {
 		t.Fatalf("InsertSafetyFindings: %v", err)
 	}
+	if err := g.InsertReachEntries([]model.ReachEntry{{
+		ViewGen: activeGen, TargetPK: symPK, D1PKs: []int64{symPK}, D2PKs: []int64{symPK + 1},
+		D3Count: 2, Truncated: false, LandmarkFwd: []uint16{1, 2}, LandmarkRev: []uint16{3, 4},
+	}}); err != nil {
+		t.Fatalf("InsertReachEntries: %v", err)
+	}
 	if err := g.PublishViewGen(activeGen); err != nil {
 		t.Fatalf("PublishViewGen: %v", err)
 	}
@@ -105,6 +111,12 @@ func seedActiveBuildGen(t *testing.T, g spi.GraphStore) int64 {
 
 func assertBatchBuildListings(t *testing.T, gbp spi.GraphBuildPort, activeGen, symPK int64) {
 	t.Helper()
+	if meta, err := gbp.ListFileBlobMeta(activeGen); err != nil || len(meta) != 1 || meta[0].FilePath != "main.go" {
+		t.Fatalf("ListFileBlobMeta = (%v, %v), want 1 row for main.go", meta, err)
+	}
+	if reach, err := gbp.ListReachEntries(activeGen); err != nil || len(reach) != 1 || reach[0].TargetPK != symPK || len(reach[0].D1PKs) != 1 || len(reach[0].LandmarkFwd) != 2 {
+		t.Fatalf("ListReachEntries = (%v, %v), want 1 row for symPK", reach, err)
+	}
 	if facts, err := gbp.ListStmtFacts(activeGen); err != nil || len(facts) != 1 || facts[0].OwnerPK != symPK {
 		t.Fatalf("ListStmtFacts = (%v, %v), want 1 row", facts, err)
 	}

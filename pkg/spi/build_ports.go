@@ -11,6 +11,8 @@ import (
 type GraphBuildPort interface {
 	GetBuildConfig(configBit int) (model.BuildConfig, bool, error)
 	AbortViewGen(viewGen int64) error
+	ListFileBlobMeta(viewGen int64) ([]model.FileBlob, error)
+	ListReachEntries(viewGen int64) ([]model.ReachEntry, error)
 	ListStmtFacts(viewGen int64) ([]model.StmtFact, error)
 	ListUnresolvedRefs(viewGen int64) ([]model.UnresolvedRef, error)
 	ListSafetyFindings(viewGen int64) ([]model.SafetyFinding, error)

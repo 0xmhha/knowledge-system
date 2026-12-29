@@ -54,7 +54,7 @@ func (t *mockAuditTx) CopyFrom(context.Context, pgx.Identifier, []string, pgx.Co
 	return 0, nil
 }
 func (t *mockAuditTx) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { return nil }
-func (t *mockAuditTx) LargeObjects() pgx.LargeObjects                       { return pgx.LargeObjects{} }
+func (t *mockAuditTx) LargeObjects() pgx.LargeObjects                         { return pgx.LargeObjects{} }
 func (t *mockAuditTx) Prepare(context.Context, string, string) (*pgconn.StatementDescription, error) {
 	return nil, nil
 }

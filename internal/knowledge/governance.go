@@ -8,6 +8,7 @@ import (
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/governance"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
@@ -69,10 +70,31 @@ func NewGovernanceEngine(store *sqlite.Store, bridge *vector.Bridge, opts Govern
 	if store == nil {
 		return nil, errors.New("knowledge.NewGovernanceEngine: nil sqlite store")
 	}
-	if bridge == nil {
-		bridge = vector.NewBridge(store, nil)
+	eng, err := NewGovernanceEngineFromPorts(store.Governance(), store.Graph(), store.Vector(), bridge, opts)
+	if err != nil {
+		return nil, err
 	}
-	mgr, err := governance.NewManager(store.Governance(), store.Graph(), store.Vector(), governance.Options{
+	eng.store = store
+	return eng, nil
+}
+
+// NewGovernanceEngineFromPorts constructs a GovernanceEngine directly over
+// narrow SPI ports so callers (such as unified pkg/cks.Open) need not depend
+// on *sqlite.Store.
+func NewGovernanceEngineFromPorts(
+	gov spi.GovernanceStore,
+	graph spi.GraphReader,
+	vec spi.VectorStore,
+	bridge *vector.Bridge,
+	opts GovernanceOptions,
+) (*GovernanceEngine, error) {
+	if gov == nil || graph == nil || vec == nil {
+		return nil, errors.New("knowledge.NewGovernanceEngineFromPorts: governance, graph, and vector stores are required")
+	}
+	if bridge == nil {
+		bridge = vector.NewBridge(vec, nil)
+	}
+	mgr, err := governance.NewManager(gov, graph, vec, governance.Options{
 		MaxPerSession:    opts.MaxPendingPerProposer,
 		MaxTotalPending:  opts.MaxTotalPending,
 		MinSoakSeconds:   opts.MinSoakSeconds,
@@ -83,7 +105,7 @@ func NewGovernanceEngine(store *sqlite.Store, bridge *vector.Bridge, opts Govern
 	if err != nil {
 		return nil, fmt.Errorf("knowledge.NewGovernanceEngine: %w", err)
 	}
-	return &GovernanceEngine{store: store, bridge: bridge, mgr: mgr}, nil
+	return &GovernanceEngine{bridge: bridge, mgr: mgr}, nil
 }
 
 // Store returns the underlying SQLite v2 store.

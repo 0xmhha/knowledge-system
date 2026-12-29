@@ -65,7 +65,7 @@ CKS 의도 정확도는 qwen3-embedding:4b가 0/100, bge-m3가 14/100이다. 대
 
 ## 5. 아직 판단하지 않은 것
 
-- 의도 분류기의 `unknown` 기준값 0.55는 bge-m3에 맞춘 값이다(v1 classifier.go; v2에서는 `internal/retrieval/router`). qwen3에서 거의 모두 `unknown`인 것이 이 기준값 때문인지, 한국어 질문과 영어 기준 문장의 거리 때문인지는 재지 않았다.
+- 의도 분류기의 `unknown` 기준값 0.55는 bge-m3에 맞춘 값이다(v1 classifier.go; v2에서는 `pkg/retrieval/router`). qwen3에서 거의 모두 `unknown`인 것이 이 기준값 때문인지, 한국어 질문과 영어 기준 문장의 거리 때문인지는 재지 않았다.
 - 스냅샷 커밋 판정을 어떻게 고칠지(색인을 전체로 다시 만들지, v1 cks eval이 바뀌지 않은 파일의 인용을 받아들이게 할지)는 정하지 않았다.
 - 그래프 낱말 검색이 한국어 질문을 처리하지 못하는 문제는 고치지 않았다.
 
