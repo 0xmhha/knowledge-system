@@ -259,6 +259,19 @@ for (const path of ['/ontology/', '/governance/']) {
   });
 }
 
+for (const tab of ['Atlas', 'Ontology', 'Governance']) {
+  test(`the ${tab} tab does not reload the page when it is clicked early`, async ({ page }) => {
+    // The files that the router prefetches for the tabs never arrive.
+    await page.route(/__next.*\.txt/, () => {});
+    await page.goto('/');
+    await page.evaluate(() => { window.isSamePage = true; });
+    await page.getByRole('link', { name: tab, exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(`/${tab.toLowerCase()}/$`));
+    await expect(page.locator('.canvas-host')).toHaveCount(0);
+    expect(await page.evaluate(() => window.isSamePage)).toBe(true);
+  });
+}
+
 test.describe('Symbol link', () => {
   const address = (id) => `/?symbol=${encodeURIComponent(id)}`;
 
