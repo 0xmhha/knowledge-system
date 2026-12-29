@@ -10,6 +10,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/ontology"
+	"github.com/0xmhha/knowledge-system/pkg/retrieval/router"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/vector"
 	"github.com/0xmhha/knowledge-system/pkg/wire"
@@ -46,6 +47,7 @@ type LocateRequest struct {
 type LocateResult struct {
 	EngineMode EngineMode
 	LocateMode LocateMode
+	QueryKind  router.QueryKind
 	Symbols    []model.Symbol
 	RegexHits  []graph.RegexHit
 	VectorHits []vector.SearchHit
@@ -108,23 +110,33 @@ func (e *Engine) Locate(ctx context.Context, req LocateRequest) (LocateResult, e
 		limit = 20
 	}
 
+	cls := router.Classify(req.Query)
+	if locMode == LocateAuto && cls.IsRegex && e.mode != ModeVectorOnly {
+		locMode = LocateRegex
+	}
+	effectiveReq := req
+	if locMode == LocateRegex && cls.IsRegex && cls.RegexPattern != "" && req.Mode == LocateAuto {
+		effectiveReq.Query = cls.RegexPattern
+	}
+
 	res := LocateResult{
 		EngineMode: e.mode,
 		LocateMode: locMode,
+		QueryKind:  cls.Kind,
 	}
 	trace := locateTrace{expand: locMode != LocateRegex && e.ontologyExpansionEnabled()}
 
 	switch e.mode {
 	case ModeGraphOnly:
-		if err := e.locateGraphOnly(ctx, req, locMode, limit, &res, &trace); err != nil {
+		if err := e.locateGraphOnly(ctx, effectiveReq, locMode, cls, limit, &res, &trace); err != nil {
 			return LocateResult{}, err
 		}
 	case ModeVectorOnly:
-		if err := e.locateVectorOnly(ctx, req, locMode, limit, &res); err != nil {
+		if err := e.locateVectorOnly(ctx, effectiveReq, locMode, limit, &res); err != nil {
 			return LocateResult{}, err
 		}
 	default:
-		if err := e.locateHybrid(ctx, req, locMode, limit, &res, &trace); err != nil {
+		if err := e.locateHybrid(ctx, effectiveReq, locMode, cls, limit, &res, &trace); err != nil {
 			return LocateResult{}, err
 		}
 	}
@@ -183,7 +195,7 @@ func (e *Engine) SearchSemantic(ctx context.Context, query string, opts vector.S
 	return e.vectorBuilder.SearchHybrid(ctx, query, opts)
 }
 
-func (e *Engine) locateGraphOnly(ctx context.Context, req LocateRequest, locMode LocateMode, limit int, res *LocateResult, trace *locateTrace) error {
+func (e *Engine) locateGraphOnly(ctx context.Context, req LocateRequest, locMode LocateMode, cls router.Classification, limit int, res *LocateResult, trace *locateTrace) error {
 	if locMode == LocateSemantic {
 		return fmt.Errorf("%w: semantic locate is unavailable in %s (graph-only) mode; reopen with mode %q (cks) or %q (ckv)",
 			ErrModeUnsupported, e.mode, ModeHybrid, ModeVectorOnly)
@@ -209,7 +221,7 @@ func (e *Engine) locateGraphOnly(ctx context.Context, req LocateRequest, locMode
 		}
 		res.Symbols = syms
 	case LocateAuto:
-		syms, err := e.locateGraphAuto(ctx, req.Query, req.Layer, limit, trace)
+		syms, err := e.locateGraphAuto(ctx, req.Query, cls, req.Layer, limit, trace)
 		if err != nil {
 			return err
 		}
@@ -243,7 +255,7 @@ func (e *Engine) locateVectorOnly(ctx context.Context, req LocateRequest, locMod
 	return nil
 }
 
-func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode LocateMode, limit int, res *LocateResult, trace *locateTrace) error {
+func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode LocateMode, cls router.Classification, limit int, res *LocateResult, trace *locateTrace) error {
 	switch locMode {
 	case LocateExact:
 		syms, err := e.graphQuerier.LocateExact(ctx, req.Query, limit)
@@ -280,7 +292,7 @@ func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode Lo
 		}
 		res.VectorHits = vHits
 	case LocateAuto:
-		syms, err := e.locateGraphAuto(ctx, req.Query, req.Layer, limit, trace)
+		syms, err := e.locateGraphAuto(ctx, req.Query, cls, req.Layer, limit, trace)
 		if err != nil {
 			return err
 		}
@@ -298,12 +310,28 @@ func (e *Engine) locateHybrid(ctx context.Context, req LocateRequest, locMode Lo
 	return nil
 }
 
-func (e *Engine) locateGraphAuto(ctx context.Context, query string, layer model.Layer, limit int, trace *locateTrace) ([]model.Symbol, error) {
+func (e *Engine) locateGraphAuto(ctx context.Context, query string, cls router.Classification, layer model.Layer, limit int, trace *locateTrace) ([]model.Symbol, error) {
 	exact, err := e.graphQuerier.LocateExact(ctx, query, limit)
 	if err != nil {
 		return nil, err
 	}
 	exact = filterSymbolsByLayer(exact, layer)
+	if len(exact) == 0 && cls.Kind == router.KindExact && len(cls.ExtractedSymbols) > 0 {
+		for _, cand := range cls.ExtractedSymbols {
+			if strings.EqualFold(cand, strings.TrimSpace(query)) {
+				continue
+			}
+			hits, cErr := e.graphQuerier.LocateExact(ctx, cand, limit)
+			if cErr != nil {
+				return nil, cErr
+			}
+			hits = filterSymbolsByLayer(hits, layer)
+			exact = append(exact, hits...)
+			if len(exact) >= limit {
+				break
+			}
+		}
+	}
 	trace.exactResolved = len(exact) > 0
 	if len(exact) >= limit {
 		return exact[:limit], nil

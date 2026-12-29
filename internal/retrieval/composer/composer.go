@@ -12,7 +12,6 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/0xmhha/knowledge-system/internal/retrieval/router"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/analysis/rules"
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
@@ -20,6 +19,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/ontology"
+	"github.com/0xmhha/knowledge-system/pkg/retrieval/router"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
@@ -31,13 +31,15 @@ type Options struct {
 	ViewGen             int64
 	DefaultBudgetTokens int
 	ConfigName          string
+	VectorStore         spi.VectorStore
 	Ontology            spi.OntologyStore
 }
 
 // Engine executes Single-Turn retrieval, graph walks, safety diagnostics,
-// rationale joins, and budgeted CKX1 rendering over SQLite v2 + Vector Bridge.
+// rationale joins, and budgeted CKX1 rendering over SPI Graph/Vector stores.
 type Engine struct {
-	store               *sqlite.Store
+	store               spi.GraphStore
+	vecStore            spi.VectorStore
 	bridge              *vector.Bridge
 	ontology            spi.OntologyStore
 	defaultBudgetTokens int
@@ -175,11 +177,20 @@ func computeImpactPagination(totalRels, reqOffset, reqLimit int) (offset, end in
 
 // NewEngine constructs a Composer Engine backed by store and optional vector bridge.
 // Passing bridge == nil disables vector/semantic queries (graph-only offline mode).
-func NewEngine(store *sqlite.Store, bridge *vector.Bridge, opts Options) (*Engine, error) {
+func NewEngine(store spi.GraphStore, bridge *vector.Bridge, opts Options) (*Engine, error) {
 	if store == nil {
-		return nil, fmt.Errorf("composer.NewEngine: nil sqlite store")
+		return nil, fmt.Errorf("composer.NewEngine: nil graph store")
 	}
 	budget := normalizeBudget(opts.DefaultBudgetTokens, defaultBudgetTokens)
+	vecStore := opts.VectorStore
+	if vecStore == nil && bridge != nil {
+		vecStore = bridge.VectorStore()
+	}
+	if vecStore == nil {
+		if vs, ok := any(store).(spi.VectorStore); ok {
+			vecStore = vs
+		}
+	}
 	onto := opts.Ontology
 	if onto == nil {
 		if os, ok := any(store).(spi.OntologyStore); ok {
@@ -188,6 +199,7 @@ func NewEngine(store *sqlite.Store, bridge *vector.Bridge, opts Options) (*Engin
 	}
 	return &Engine{
 		store:               store,
+		vecStore:            vecStore,
 		bridge:              bridge,
 		ontology:            onto,
 		defaultBudgetTokens: budget,
@@ -196,8 +208,17 @@ func NewEngine(store *sqlite.Store, bridge *vector.Bridge, opts Options) (*Engin
 	}, nil
 }
 
-// Store returns the underlying SQLite v2 store.
-func (e *Engine) Store() *sqlite.Store { return e.store }
+// GraphStore returns the underlying spi.GraphStore port.
+func (e *Engine) GraphStore() spi.GraphStore { return e.store }
+
+// VectorStore returns the underlying spi.VectorStore port, or nil in graph-only mode.
+func (e *Engine) VectorStore() spi.VectorStore { return e.vecStore }
+
+// Store returns the underlying SQLite v2 store when backed by *sqlite.Store, or nil.
+func (e *Engine) Store() *sqlite.Store {
+	s, _ := e.store.(*sqlite.Store)
+	return s
+}
 
 // Bridge returns the underlying Vector-Graph bridge.
 func (e *Engine) Bridge() *vector.Bridge { return e.bridge }
@@ -460,7 +481,7 @@ type WorkspaceResult struct {
 	Card       wire.Card            `json:"card"`
 	ViewGen    int64                `json:"view_gen"`
 	Generation model.ViewGeneration `json:"generation"`
-	Stats      sqlite.StoreStats    `json:"stats"`
+	Stats      spi.StoreStats       `json:"stats"`
 	Manifest   map[string]string    `json:"manifest,omitempty"`
 	UsedTokens int                  `json:"used_tokens"`
 }
@@ -1565,7 +1586,9 @@ func (e *Engine) WorkspaceInfo(ctx context.Context) (*WorkspaceResult, error) {
 	var embedDims int
 	if vc.viewGen == 0 {
 		vg = model.ViewGeneration{ViewGen: 0, State: "vector_only"}
-		embedModel, embedDims, _, _ = e.store.DetectVectorEmbedConfig()
+		if e.vecStore != nil {
+			embedModel, embedDims, _, _ = e.vecStore.DetectVectorEmbedConfig()
+		}
 		if embedModel == "" && e.bridge != nil && e.bridge.Embedder() != nil {
 			embedModel = e.bridge.Embedder().ModelName()
 			embedDims = e.bridge.Embedder().Dims()
@@ -2704,7 +2727,7 @@ func stripGenericParams(s string) string {
 func scoreTokenOverlap(
 	ctx context.Context,
 	vc *viewCache,
-	store *sqlite.Store,
+	store spi.GraphReader,
 	query string,
 	cls router.Classification,
 	layer model.Layer,
@@ -2995,7 +3018,7 @@ type relCand struct {
 
 func newRelCand(
 	vc *viewCache,
-	store *sqlite.Store,
+	store spi.GraphReader,
 	dir string,
 	edge model.Edge,
 	srcQ, dstQ string,
@@ -3022,7 +3045,7 @@ func newRelCand(
 
 func collectNeighborhood(
 	vc *viewCache,
-	store *sqlite.Store,
+	store spi.GraphReader,
 	coreSyms []model.Symbol,
 	pprScores map[int64]float64,
 	safetyOrRootCause bool,
@@ -3204,7 +3227,7 @@ func collectNeighborhood(
 
 func walkFlowGraph(
 	vc *viewCache,
-	store *sqlite.Store,
+	store spi.GraphReader,
 	seeds []model.Symbol,
 	dir string,
 	maxDepth int,
@@ -4730,10 +4753,10 @@ func (e *Engine) searchStandaloneVectorChunks(
 }
 
 func (e *Engine) searchVectorChunksFTSOnly(query string, limit int, asOfUnix int64, includeSuperseded bool) ([]standaloneVectorHit, error) {
-	if e.store == nil || strings.TrimSpace(query) == "" {
+	if e.vecStore == nil || strings.TrimSpace(query) == "" {
 		return nil, nil
 	}
-	ftsHits, err := e.store.SearchVectorChunksFTS(query, sqlite.VectorChunkSearchFilter{
+	ftsHits, err := e.vecStore.SearchVectorChunksFTS(query, spi.VectorChunkSearchFilter{
 		AsOfUnix:          asOfUnix,
 		IncludeSuperseded: includeSuperseded,
 		Limit:             limit,
@@ -4755,7 +4778,7 @@ func (e *Engine) searchVectorChunksFTSOnly(query string, limit int, asOfUnix int
 		return nil, nil
 	}
 
-	chunks, err := e.store.GetVectorChunksByIDs(ids)
+	chunks, err := e.vecStore.GetVectorChunksByIDs(ids)
 	if err != nil {
 		return nil, err
 	}

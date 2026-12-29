@@ -67,7 +67,7 @@ Implemented in `internal/storage/vector` and `internal/retrieval`:
    - **Stage 2**: Exact FP32 cosine rescore against SQLite `vec_f32` restores `Recall@10 = 1.0000` vs brute-force FP32.
 2. **Multilingual Code+CJK Tokenization (`pkg/bm25`)**:
    - Splits `Latin <-> Hangul / Han / Kana` script transitions, strips Korean particles/endings deterministically, emits CJK bi-grams, and splits camelCase/snake_case code identifiers.
-3. **Continuous Code-Switching Routing (`internal/retrieval/router`)**:
+3. **Continuous Code-Switching Routing (`pkg/retrieval/router`)**:
    - Computes ASCII code-identifier ratio dynamically so pure symbol/regex queries keep lexical/exact priority (`alpha = 0.85`) while CJK/natural-language rationale queries weight dense semantics appropriately (`0.22..0.85`), with explicit negation detection (`NegatedTerms`).
 4. **Reference-Anchor Calibrated Fusion & Dual-Gate Abstention**:
    - Replaces brittle min-max normalization with absolute cosine and saturation-bounded BM25 calibration.

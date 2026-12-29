@@ -29,6 +29,17 @@ func (s *Store) AbortViewGen(viewGen int64) error {
 	return buildsql.AbortViewGen(s.db, viewGen)
 }
 
+// ListFileBlobMeta returns file_blobs metadata for viewGen ordered by file_id ascending
+// without decompressing file contents.
+func (s *Store) ListFileBlobMeta(viewGen int64) ([]model.FileBlob, error) {
+	return buildsql.ListFileBlobMeta(s.db, viewGen)
+}
+
+// ListReachEntries returns all precomputed reach_index entries for viewGen.
+func (s *Store) ListReachEntries(viewGen int64) ([]model.ReachEntry, error) {
+	return buildsql.ListReachEntries(s.db, viewGen)
+}
+
 // ListStmtFacts returns all stmt_facts owned by symbols in viewGen.
 func (s *Store) ListStmtFacts(viewGen int64) ([]model.StmtFact, error) {
 	return buildsql.ListStmtFacts(s.db, viewGen)

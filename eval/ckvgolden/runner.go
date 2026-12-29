@@ -15,10 +15,10 @@ import (
 
 	"github.com/0xmhha/knowledge-system/internal/core/merge"
 	"github.com/0xmhha/knowledge-system/internal/knowledge"
-	"github.com/0xmhha/knowledge-system/internal/retrieval/router"
 	"github.com/0xmhha/knowledge-system/internal/storage/vector"
 	"github.com/0xmhha/knowledge-system/pkg/bm25"
 	"github.com/0xmhha/knowledge-system/pkg/model"
+	"github.com/0xmhha/knowledge-system/pkg/retrieval/router"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 

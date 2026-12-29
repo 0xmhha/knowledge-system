@@ -94,6 +94,50 @@ func (s *Store) AbortViewGen(viewGen int64) error {
 	return nil
 }
 
+// ListFileBlobMeta returns file_blobs metadata for viewGen ordered by file_id ascending.
+func (s *Store) ListFileBlobMeta(viewGen int64) ([]model.FileBlob, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var out []model.FileBlob
+	for k, fb := range s.fileBlobs {
+		if k.viewGen == viewGen {
+			out = append(out, model.FileBlob{
+				FileID:    fb.FileID,
+				ViewGen:   fb.ViewGen,
+				FilePath:  fb.FilePath,
+				Language:  fb.Language,
+				Layer:     fb.Layer,
+				SHA256:    fb.SHA256,
+				ByteLen:   fb.ByteLen,
+				LineCount: fb.LineCount,
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].FileID < out[j].FileID })
+	return out, nil
+}
+
+// ListReachEntries returns all precomputed reach_index entries for viewGen.
+func (s *Store) ListReachEntries(viewGen int64) ([]model.ReachEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var out []model.ReachEntry
+	for k, re := range s.reachEntries {
+		if k.viewGen == viewGen {
+			cp := re
+			cp.D1PKs = append([]int64(nil), re.D1PKs...)
+			cp.D2PKs = append([]int64(nil), re.D2PKs...)
+			cp.LandmarkFwd = append([]uint16(nil), re.LandmarkFwd...)
+			cp.LandmarkRev = append([]uint16(nil), re.LandmarkRev...)
+			out = append(out, cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].TargetPK < out[j].TargetPK })
+	return out, nil
+}
+
 // ListStmtFacts returns all stmt_facts owned by symbols in viewGen.
 func (s *Store) ListStmtFacts(viewGen int64) ([]model.StmtFact, error) {
 	s.mu.RLock()

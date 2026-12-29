@@ -1,7 +1,7 @@
 # 남은 작업 리스트 및 잔류 P2 8건 의사결정 가이드
 
-> **기준 시점**: `main@05715b58` (Wave 5.6~5.9 완료 후, 위험 등록부 75건 중 **67건 완료**, `P0 = 0`, `P1 = 0`, **잔류·보류 P2 = 8건**)  
-> **범위**: Wave 5.6~5.9에서 종결된 67건(`PR #179`, `PR #180`, `PR #181`, `PR #182`) 이후 별도의 아키텍처·운영·정책 결정이 필요한 잔류 8건의 실측 현황, 선택지, 리스크, 권장 결정 및 검증 기준을 정리합니다.  
+> **기준 시점**: Wave 6A~6D 완료 기준 (위험 등록부 75건 중 **73건 완료**, `P0 = 0`, `P1 = 0`, **정책 보류 P2 = 2건**: `RR-E1`, `RR-E3`)  
+> **범위**: Wave 5.6~5.9(`PR #179`~`#182`, 67건) 및 Wave 6A~6D(`PR #184`~`#188`, 6건) 종결 현황과 최종 보류 2건(`RR-E1`, `RR-E3`)의 실측 근거·재개 트리거를 정리합니다.  
 > **연관 문서**: [CKS v2 인덱스](./README.md), [아키텍처 및 스키마](./ARCHITECTURE-AND-SCHEMA.md), [평가 및 검증 결과](./EVALUATION-AND-VERIFICATION.md), [현재 리팩토링 작업표](../spec-driven/REFACTORING-REMAINING-WORKLIST.md), [남은 작업 (운영 원장)](../REMAINING-WORK.md)
 
 ---
@@ -10,8 +10,8 @@
 
 | 분류 | ID (원래 ID) | 요약 | 현재 위험도 | 예상 공수 | 권장 결정 | 핵심 재개/착수 트리거 |
 |---|---|---|---|---|---|---|
-| **대규모 아키텍처 (4건)** | **RR-C1** (`F2`) | 제품(`internal/`)·SDK(`pkg/`) 빌드·검색 엔진 이원화 | 중 (이중 유지보수) | 2~4주 | **전용 Wave 6으로 분리 검토** | 외부 프로젝트가 `pkg/cks` 검색 품질을 제품급으로 요구할 때 |
-| | **RR-C2** (`F3`) | 제품 엔진의 SPI 우회 해소 (Wave 6C 1단계 완료: `pkg/spi` 빌드/유지보수 포트 4종 신설 및 `sqlite`/`memory`/`postgres` 구현, `internal/` 비테스트 `.DB()` `19 → 2`건 감축; Wave 6D에서 잔여 읽기/캐시 2건 및 통합 엔진 연결 예정) | 낮음 (1단계 완료, 2단계 진행 예정) | Wave 6D 마무리 | **Wave 6C 1단계 완료 → Wave 6D 2단계 진행** | Wave 6D에서 읽기 경로 통합 완료 |
+| **대규모 아키텍처 (4건)** | **RR-C1** (`F2`) | 제품(`internal/`)·SDK(`pkg/`) 엔진 통합 완료: `pkg/retrieval/router` 승격·공유, `pkg/cks.Engine` 의도 분류·`OntologyStore()` 노출, `cmd/cks/modecli` `cks.Open(...)` 단일 경로 전환, SQLite/Memory/PostgreSQL 3-백엔드 E2E 검증 | 해소 (Wave 6C~6D 완료) | 완료 | **완료 (단계적 승격 + `cks.Open` 통합)** | — |
+| | **RR-C2** (`F3`) | 제품 엔진의 SPI 전면 전환 완료: `pkg/spi/build_ports.go` 포트 4종(`ListFileBlobMeta`/`ListReachEntries` 포함) `sqlite`/`memory`/`postgres` 구현, `merge`/`verify`/`vector.Bridge`/`knowledge`/`composer`/`mcp/facade` 전면 SPI 이관 (`internal/` 비테스트 `.DB()` `19 → 0`건) | 해소 (Wave 6C~6D 완료) | 완료 | **완료 (`internal/` `.DB()` 0건 + 3-백엔드 계약 통과)** | — |
 | | **RR-C11** (`F12`) | `scripts/` 평면 디렉터리 정리 완료 (`516`개 `scripts/archive/` 격리, 최상위 `.py` `563 → 70` 88% 감소, [scripts/README.md](../../scripts/README.md) 신설) | 해소 (Wave 6A PR 2 완료) | 완료 | **완료 (후속: 버전 고정 `ruff` 도입)** | Tier 1 스크립트 `ruff` 린트 추가 시 별도 후속 PR 진행 |
 | | **RR-C12** (`F13`) | `tools/viewer` `GraphCanvas.tsx` 분할 완료 (`1,448 → 187 LOC`, `components/graph/` 6모듈) + `Atlas.tsx` 직접 `fetch` 2곳 `api.ts` 이관 + 번들 재빌드 | 해소 (Wave 6B 완료) | 완료 | **완료 (Playwright E2E 7/7 + 7/7 PASS)** | — |
 | **외부 환경 검증 (1건)** | **RR-D7** (W6 후속) | 실 `clangd 21.0.0` 양성/음성 대조군 로컬 실증 + 4대 서버 opt-in CI 매트릭스(`.github/workflows/lsp-security-matrix.yml`) 구축 및 버전 매트릭스 문서화 | 해소 (Wave 6B 완료) | 완료 | **완료 (`--lsp=off` 기본 유지 + 수동 CI 매트릭스)** | 언어 서버 버전 업그레이드 시 `lsp-security-matrix` 수동 재실행 |

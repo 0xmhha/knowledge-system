@@ -8,8 +8,12 @@ import (
 	"testing"
 
 	"github.com/0xmhha/knowledge-system/adapters/postgres"
+	"github.com/0xmhha/knowledge-system/pkg/graph"
+	"github.com/0xmhha/knowledge-system/pkg/identity"
+	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/storetest"
+	"github.com/0xmhha/knowledge-system/pkg/vector"
 )
 
 func TestValidateDSN(t *testing.T) {
@@ -126,4 +130,96 @@ func TestStore_ContractSuite_Postgres_TS04(t *testing.T) {
 	t.Run("ConcurrentAuditChain", func(t *testing.T) {
 		storetest.RunConcurrentAuditChainContract(t, newPGStore)
 	})
+}
+
+func TestGraphAndVectorEngines_Postgres_E2E(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("CKS_TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("CKS_TEST_POSTGRES_DSN not set; skipping live PostgreSQL engine E2E")
+	}
+
+	ctx := context.Background()
+	st, err := postgres.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("postgres.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("postgres.Migrate: %v", err)
+	}
+
+	vg, err := st.BeginViewGen(0, "pg-e2e-sha", false)
+	if err != nil {
+		t.Fatalf("BeginViewGen: %v", err)
+	}
+	src := "package pgdemo\n\nfunc DispatchJob(id string) error {\n\treturn executeJob(id)\n}\n\nfunc executeJob(id string) error {\n\treturn nil\n}\n"
+	fid := identity.FileID(vg, "pgdemo/service.go")
+	if err := st.InsertFileBlobs([]model.FileBlob{{
+		FileID: fid, ViewGen: vg, FilePath: "pgdemo/service.go", Language: "go",
+		Layer: model.LayerProduction, SHA256: "sha-pg-service", ByteLen: len(src), LineCount: 9,
+		Content: []byte(src),
+	}}); err != nil {
+		t.Fatalf("InsertFileBlobs: %v", err)
+	}
+	dispatchID := "go:example.com/pgdemo:DispatchJob"
+	execID := "go:example.com/pgdemo:executeJob"
+	dispatchPK := identity.SymPK(dispatchID)
+	execPK := identity.SymPK(execID)
+	if err := st.InsertSymbols([]model.Symbol{
+		{
+			SymPK: dispatchPK, ViewGen: vg, SymbolID: dispatchID, Language: "go",
+			Kind: "function", LangKind: "func", Name: "DispatchJob", SimpleName: "DispatchJob",
+			QualifiedName: "pgdemo.DispatchJob", FileID: fid, FilePath: "pgdemo/service.go",
+			StartLine: 3, EndLine: 5, Layer: model.LayerProduction, ConfigMask: 1,
+			Signature: "func DispatchJob(id string) error", SearchTokens: "dispatch job execute",
+			Provenance: model.TierCompilerVerified, IsReachable: true,
+		},
+		{
+			SymPK: execPK, ViewGen: vg, SymbolID: execID, Language: "go",
+			Kind: "function", LangKind: "func", Name: "executeJob", SimpleName: "executeJob",
+			QualifiedName: "pgdemo.executeJob", FileID: fid, FilePath: "pgdemo/service.go",
+			StartLine: 7, EndLine: 9, Layer: model.LayerProduction, ConfigMask: 1,
+			Signature: "func executeJob(id string) error", SearchTokens: "execute job",
+			Provenance: model.TierCompilerVerified, IsReachable: true,
+		},
+	}); err != nil {
+		t.Fatalf("InsertSymbols: %v", err)
+	}
+	if err := st.InsertEdges([]model.Edge{{
+		ViewGen: vg, SrcPK: dispatchPK, DstPK: execPK, KindID: model.EdgeCalls,
+		Line: 4, Count: 1, Provenance: model.TierCompilerVerified, ConfigMask: 1,
+	}}); err != nil {
+		t.Fatalf("InsertEdges: %v", err)
+	}
+	if err := st.PublishViewGen(vg); err != nil {
+		t.Fatalf("PublishViewGen: %v", err)
+	}
+
+	gq := graph.NewQuerier(st.Graph())
+	exact, err := gq.LocateExact(ctx, "DispatchJob", 5)
+	if err != nil || len(exact) == 0 || exact[0].SymbolID != dispatchID {
+		t.Fatalf("postgres LocateExact = (%+v, %v), want %s", exact, err, dispatchID)
+	}
+	flow, err := gq.Flow(ctx, dispatchID, execID, 3)
+	if err != nil || !flow.Found || len(flow.Symbols) != 2 {
+		t.Fatalf("postgres Flow = (%+v, %v), want 2-node path", flow, err)
+	}
+
+	vb, err := vector.NewBuilder(
+		vector.WithVectorStore(st.Vector()),
+		vector.WithGraphReader(st.Graph()),
+		vector.WithEmbedder(vector.NewLocalHashEmbedder(128)),
+		vector.WithChunker(vector.NewDefaultGraphChunker()),
+	)
+	if err != nil {
+		t.Fatalf("vector.NewBuilder: %v", err)
+	}
+	vRep, err := vb.ProjectFromGraph(ctx, vg)
+	if err != nil || vRep.ChunksWritten < 2 {
+		t.Fatalf("postgres ProjectFromGraph = (%+v, %v), want >=2 chunks", vRep, err)
+	}
+	hits, err := vb.SearchHybrid(ctx, "DispatchJob", vector.SearchOptions{TopK: 5})
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("postgres SearchHybrid = (%d hits, %v), want >=1 hit", len(hits), err)
+	}
 }

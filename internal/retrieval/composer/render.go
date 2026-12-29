@@ -11,6 +11,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/frontend/treesitter"
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/security/sanitizer"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 	"github.com/0xmhha/knowledge-system/pkg/wire"
 )
@@ -302,7 +303,7 @@ func trimOneLowAlert(card *wire.Card) bool {
 	return false
 }
 
-func buildAnchoredBody(vc *viewCache, store *sqlite.Store, sym model.Symbol, maxLines int) (wire.BodyBlock, bool) {
+func buildAnchoredBody(vc *viewCache, store spi.GraphReader, sym model.Symbol, maxLines int) (wire.BodyBlock, bool) {
 	if sym.FileID == 0 || sym.StartLine <= 0 {
 		return wire.BodyBlock{}, false
 	}
@@ -324,7 +325,7 @@ func buildAnchoredBody(vc *viewCache, store *sqlite.Store, sym model.Symbol, max
 	return wire.AnchorBody(sym.FilePath, sym.StartLine, src), true
 }
 
-func buildElidedSummary(vc *viewCache, store *sqlite.Store, sym model.Symbol, salientLine int) string {
+func buildElidedSummary(vc *viewCache, store spi.GraphReader, sym model.Symbol, salientLine int) string {
 	if sym.FileID == 0 || sym.StartLine <= 0 {
 		if sym.Signature != "" {
 			return sym.Signature

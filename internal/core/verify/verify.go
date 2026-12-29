@@ -10,7 +10,6 @@ import (
 
 	"github.com/0xmhha/knowledge-system/pkg/model"
 	"github.com/0xmhha/knowledge-system/pkg/spi"
-	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
 )
 
 // VerifyReport summarizes declaration completeness and static call resolution
@@ -43,7 +42,7 @@ type ColdDiff struct {
 // resulting declarations and static/interface calls against store at viewGen.
 func VerifyGeneration(
 	ctx context.Context,
-	store *sqlite.Store,
+	store spi.GraphReader,
 	viewGen int64,
 	scope spi.BuildScope,
 	verifier spi.LanguageVerifier,
@@ -124,7 +123,7 @@ func VerifyGeneration(
 // CompareCold canonicalizes both (incStore, incGen) and (coldStore, coldGen)
 // by (SymbolID, Kind, Layer, StartLine, EndLine) and (SrcSymbolID, EdgeKind,
 // DstSymbolID, Line, DispatchKind) and returns any discrepancies.
-func CompareCold(incStore *sqlite.Store, incGen int64, coldStore *sqlite.Store, coldGen int64) (ColdDiff, error) {
+func CompareCold(incStore spi.GraphReader, incGen int64, coldStore spi.GraphReader, coldGen int64) (ColdDiff, error) {
 	if incStore == nil || coldStore == nil {
 		return ColdDiff{}, fmt.Errorf("verify: incStore and coldStore must be non-nil")
 	}
@@ -182,76 +181,45 @@ type canonicalSnapshot struct {
 	rawEdges []canonicalEdge
 }
 
-func loadCanonicalSnapshot(store *sqlite.Store, viewGen int64) (canonicalSnapshot, error) {
+func loadCanonicalSnapshot(store spi.GraphReader, viewGen int64) (canonicalSnapshot, error) {
 	snap := canonicalSnapshot{
 		symIDs:   make(map[string]bool),
 		symKeys:  make(map[string]bool),
 		edgeKeys: make(map[string]bool),
 	}
-	db := store.DB()
 
-	symIDByPK := make(map[int64]string)
-	symRows, err := db.Query(
-		`SELECT sym_pk, symbol_id, kind, layer, start_line, end_line FROM symbols WHERE view_gen = ?`,
-		viewGen,
-	)
+	syms, err := store.ListSymbols(viewGen)
 	if err != nil {
-		return snap, fmt.Errorf("verify: query symbols view_gen=%d: %w", viewGen, err)
+		return snap, fmt.Errorf("verify: list symbols view_gen=%d: %w", viewGen, err)
 	}
-	for symRows.Next() {
-		var pk int64
-		var id, kind, layer string
-		var startLine, endLine int
-		if err := symRows.Scan(&pk, &id, &kind, &layer, &startLine, &endLine); err != nil {
-			_ = symRows.Close()
-			return snap, fmt.Errorf("verify: scan symbol: %w", err)
-		}
-		symIDByPK[pk] = id
-		snap.symIDs[id] = true
-		key := fmt.Sprintf("%s|%s|%s|%d|%d", id, kind, layer, startLine, endLine)
+	symIDByPK := make(map[int64]string, len(syms))
+	for _, s := range syms {
+		symIDByPK[s.SymPK] = s.SymbolID
+		snap.symIDs[s.SymbolID] = true
+		key := fmt.Sprintf("%s|%s|%s|%d|%d", s.SymbolID, s.Kind, string(s.Layer), s.StartLine, s.EndLine)
 		snap.symKeys[key] = true
 	}
-	if err := symRows.Err(); err != nil {
-		_ = symRows.Close()
-		return snap, fmt.Errorf("verify: iterate symbols: %w", err)
-	}
-	_ = symRows.Close()
 
-	edgeRows, err := db.Query(
-		`SELECT src_pk, kind_id, dst_pk, line, dispatch_kind FROM edges WHERE view_gen = ?`,
-		viewGen,
-	)
+	edges, err := store.ListEdges(viewGen)
 	if err != nil {
-		return snap, fmt.Errorf("verify: query edges view_gen=%d: %w", viewGen, err)
+		return snap, fmt.Errorf("verify: list edges view_gen=%d: %w", viewGen, err)
 	}
-	for edgeRows.Next() {
-		var srcPK, dstPK int64
-		var kindID, line int
-		var dk string
-		if err := edgeRows.Scan(&srcPK, &kindID, &dstPK, &line, &dk); err != nil {
-			_ = edgeRows.Close()
-			return snap, fmt.Errorf("verify: scan edge: %w", err)
-		}
-		srcID := symIDByPK[srcPK]
-		dstID := symIDByPK[dstPK]
+	for _, e := range edges {
+		srcID := symIDByPK[e.SrcPK]
+		dstID := symIDByPK[e.DstPK]
 		if srcID == "" || dstID == "" {
 			continue
 		}
-		ek := fmt.Sprintf("%s|%s|%s|%d|%s", srcID, model.EdgeKindID(kindID).String(), dstID, line, dk)
+		ek := fmt.Sprintf("%s|%s|%s|%d|%s", srcID, e.KindID.String(), dstID, e.Line, e.DispatchKind)
 		snap.edgeKeys[ek] = true
 		snap.rawEdges = append(snap.rawEdges, canonicalEdge{
 			srcID:        srcID,
-			kindID:       model.EdgeKindID(kindID),
+			kindID:       e.KindID,
 			dstID:        dstID,
-			line:         line,
-			dispatchKind: dk,
+			line:         e.Line,
+			dispatchKind: e.DispatchKind,
 		})
 	}
-	if err := edgeRows.Err(); err != nil {
-		_ = edgeRows.Close()
-		return snap, fmt.Errorf("verify: iterate edges: %w", err)
-	}
-	_ = edgeRows.Close()
 
 	return snap, nil
 }

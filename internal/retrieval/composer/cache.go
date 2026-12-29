@@ -19,7 +19,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/graph"
 	"github.com/0xmhha/knowledge-system/pkg/identity"
 	"github.com/0xmhha/knowledge-system/pkg/model"
-	"github.com/0xmhha/knowledge-system/pkg/store/sqlite"
+	"github.com/0xmhha/knowledge-system/pkg/spi"
 	"github.com/0xmhha/knowledge-system/pkg/trigram"
 )
 
@@ -55,8 +55,13 @@ type viewCache struct {
 	rawBlobs map[int64]model.FileBlob
 }
 
-func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, configOverride string) (*viewCache, error) {
-	db := store.DB()
+func loadViewCache(ctx context.Context, store spi.GraphStore, viewGen int64, configOverride string) (*viewCache, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	vc := &viewCache{
 		viewGen:         viewGen,
 		configName:      configOverride,
@@ -77,71 +82,82 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 		rawBlobs:        make(map[int64]model.FileBlob),
 	}
 
+	gbp, hasBuildPort := store.(spi.GraphBuildPort)
 	if vc.configName == "" {
-		var cfgID string
-		if err := db.QueryRowContext(ctx, `SELECT config_id FROM build_configs ORDER BY config_bit ASC LIMIT 1`).Scan(&cfgID); err == nil && cfgID != "" {
-			vc.configName = cfgID
-		} else {
+		if hasBuildPort {
+			if cfg, ok, err := gbp.GetBuildConfig(0); err == nil && ok && cfg.ConfigID != "" {
+				vc.configName = cfg.ConfigID
+			}
+		}
+		if vc.configName == "" {
 			vc.configName = "default"
 		}
 	}
 
-	// Load file_blobs metadata ordered by file_id ASC so trigram docIDs map O(1).
-	fRows, err := db.QueryContext(ctx,
-		`SELECT file_id, view_gen, file_path, language, layer, sha256, byte_len, line_count
-		 FROM file_blobs WHERE view_gen = ? ORDER BY file_id ASC`, viewGen)
-	if err != nil {
-		return nil, fmt.Errorf("load file_blobs metadata: %w", err)
+	if err := vc.loadFileBlobMetadata(ctx, store, gbp, hasBuildPort, viewGen); err != nil {
+		return nil, err
 	}
-	for fRows.Next() {
-		var fb model.FileBlob
-		var layer string
-		if err := fRows.Scan(&fb.FileID, &fb.ViewGen, &fb.FilePath, &fb.Language, &layer, &fb.SHA256, &fb.ByteLen, &fb.LineCount); err != nil {
-			_ = fRows.Close()
-			return nil, fmt.Errorf("scan file_blob meta: %w", err)
-		}
-		fb.Layer = model.Layer(layer)
-		vc.filesByID[fb.FileID] = fb
-		vc.filesByPath[fb.FilePath] = fb
-		if li := fb.Layer.Int(); li >= 0 && li < 4 {
-			vc.layerFileIDs[li] = append(vc.layerFileIDs[li], fb.FileID)
+	if err := vc.loadViewSymbols(ctx, store, viewGen); err != nil {
+		return nil, err
+	}
+	if err := vc.loadViewEdges(ctx, store, viewGen); err != nil {
+		return nil, err
+	}
+	vc.buildProdOutAdj()
+	vc.hits = graph.ComputeHITSWithOptions(vc.allSymbols, vc.edges, graph.DefaultHITSOptions())
+	if hasBuildPort {
+		if err := vc.loadBuildPortData(ctx, gbp, viewGen); err != nil {
+			return nil, err
 		}
 	}
-	if err := fRows.Err(); err != nil {
-		_ = fRows.Close()
-		return nil, fmt.Errorf("iterate file_blobs meta: %w", err)
-	}
-	_ = fRows.Close()
+	return vc, nil
+}
 
-	// Load all symbols for viewGen.
-	sRows, err := db.QueryContext(ctx,
-		`SELECT s.sym_pk, s.view_gen, s.symbol_id, s.language, s.kind, s.lang_kind, s.sub_kind,
-		        s.name, s.simple_name, s.qualified_name, COALESCE(s.file_id, 0), COALESCE(fb.file_path, ''),
-		        s.start_line, s.end_line, s.start_byte, s.end_byte, s.layer, s.config_mask,
-		        s.visibility, s.signature, s.doc_summary, s.search_tokens, s.provenance,
-		        s.in_degree, s.out_degree, s.authority, s.hub, s.is_reachable, COALESCE(s.attrs_json, '')
-		 FROM symbols s LEFT JOIN file_blobs fb ON fb.file_id = s.file_id
-		 WHERE s.view_gen = ?`, viewGen)
-	if err != nil {
-		return nil, fmt.Errorf("load symbols: %w", err)
+func (vc *viewCache) loadFileBlobMetadata(ctx context.Context, store spi.GraphStore, gbp spi.GraphBuildPort, hasBuildPort bool, viewGen int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	for sRows.Next() {
-		var sym model.Symbol
-		var layer string
-		var prov, reachable int
-		if err := sRows.Scan(
-			&sym.SymPK, &sym.ViewGen, &sym.SymbolID, &sym.Language, &sym.Kind, &sym.LangKind, &sym.SubKind,
-			&sym.Name, &sym.SimpleName, &sym.QualifiedName, &sym.FileID, &sym.FilePath,
-			&sym.StartLine, &sym.EndLine, &sym.StartByte, &sym.EndByte, &layer, &sym.ConfigMask,
-			&sym.Visibility, &sym.Signature, &sym.DocSummary, &sym.SearchTokens, &prov,
-			&sym.InDegree, &sym.OutDegree, &sym.Authority, &sym.Hub, &reachable, &sym.AttrsJSON,
-		); err != nil {
-			_ = sRows.Close()
-			return nil, fmt.Errorf("scan symbol: %w", err)
+	var (
+		fileBlobs []model.FileBlob
+		err       error
+	)
+	if hasBuildPort {
+		fileBlobs, err = gbp.ListFileBlobMeta(viewGen)
+	} else {
+		fileBlobs, err = store.ListFileBlobs(viewGen)
+	}
+	if err != nil {
+		return fmt.Errorf("load file_blobs metadata: %w", err)
+	}
+	for _, fb := range fileBlobs {
+		meta := model.FileBlob{
+			FileID:    fb.FileID,
+			ViewGen:   fb.ViewGen,
+			FilePath:  fb.FilePath,
+			Language:  fb.Language,
+			Layer:     fb.Layer,
+			SHA256:    fb.SHA256,
+			ByteLen:   fb.ByteLen,
+			LineCount: fb.LineCount,
 		}
-		sym.Layer = model.Layer(layer)
-		sym.Provenance = model.ProvenanceTier(prov)
-		sym.IsReachable = reachable != 0
+		vc.filesByID[meta.FileID] = meta
+		vc.filesByPath[meta.FilePath] = meta
+		if li := meta.Layer.Int(); li >= 0 && li < 4 {
+			vc.layerFileIDs[li] = append(vc.layerFileIDs[li], meta.FileID)
+		}
+	}
+	return nil
+}
+
+func (vc *viewCache) loadViewSymbols(ctx context.Context, store spi.GraphStore, viewGen int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	syms, err := store.ListSymbols(viewGen)
+	if err != nil {
+		return fmt.Errorf("load symbols: %w", err)
+	}
+	for _, sym := range syms {
 		vc.allSymbols = append(vc.allSymbols, sym)
 		vc.byPK[sym.SymPK] = sym
 		vc.byID[sym.SymbolID] = sym
@@ -167,32 +183,18 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 			vc.prodSymbols = append(vc.prodSymbols, sym)
 		}
 	}
-	if err := sRows.Err(); err != nil {
-		_ = sRows.Close()
-		return nil, fmt.Errorf("iterate symbols: %w", err)
-	}
-	_ = sRows.Close()
+	return nil
+}
 
-	// Load all edges for viewGen.
-	eRows, err := db.QueryContext(ctx,
-		`SELECT view_gen, src_pk, dst_pk, kind_id, line, count, provenance, dispatch_kind, config_mask, is_cross_layer
-		 FROM edges WHERE view_gen = ?`, viewGen)
-	if err != nil {
-		return nil, fmt.Errorf("load edges: %w", err)
+func (vc *viewCache) loadViewEdges(ctx context.Context, store spi.GraphStore, viewGen int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	for eRows.Next() {
-		var e model.Edge
-		var kindID, prov, cross int
-		if err := eRows.Scan(
-			&e.ViewGen, &e.SrcPK, &e.DstPK, &kindID, &e.Line, &e.Count,
-			&prov, &e.DispatchKind, &e.ConfigMask, &cross,
-		); err != nil {
-			_ = eRows.Close()
-			return nil, fmt.Errorf("scan edge: %w", err)
-		}
-		e.KindID = model.EdgeKindID(kindID)
-		e.Provenance = model.ProvenanceTier(prov)
-		e.IsCrossLayer = cross != 0
+	edges, err := store.ListEdges(viewGen)
+	if err != nil {
+		return fmt.Errorf("load edges: %w", err)
+	}
+	for _, e := range edges {
 		vc.edges = append(vc.edges, e)
 		vc.edgesBySrc[e.SrcPK] = append(vc.edgesBySrc[e.SrcPK], e)
 		vc.edgesByDst[e.DstPK] = append(vc.edgesByDst[e.DstPK], e)
@@ -200,19 +202,13 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 			vc.prodEdges = append(vc.prodEdges, e)
 		}
 	}
-	if err := eRows.Err(); err != nil {
-		_ = eRows.Close()
-		return nil, fmt.Errorf("iterate edges: %w", err)
-	}
-	_ = eRows.Close()
+	return nil
+}
 
-	// Build VTA/DI-filtered production forward adjacency for ALTSearchPath.
+func (vc *viewCache) buildProdOutAdj() {
 	adjSeen := make(map[[2]int64]struct{})
 	for _, e := range vc.prodEdges {
-		if e.SrcPK == 0 || e.DstPK == 0 || e.SrcPK == e.DstPK {
-			continue
-		}
-		if e.KindID == model.EdgeImports {
+		if e.SrcPK == 0 || e.DstPK == 0 || e.SrcPK == e.DstPK || e.KindID == model.EdgeImports {
 			continue
 		}
 		if e.KindID == model.EdgeContains {
@@ -229,85 +225,45 @@ func loadViewCache(ctx context.Context, store *sqlite.Store, viewGen int64, conf
 			vc.prodOutAdj[e.SrcPK] = append(vc.prodOutAdj[e.SrcPK], e.DstPK)
 		}
 	}
-
-	// Compute Provenance-Weighted HITS on production graph.
-	vc.hits = graph.ComputeHITSWithOptions(vc.allSymbols, vc.edges, graph.DefaultHITSOptions())
-
-	// Load precomputed reach_index entries for sub-ms Impact & ALT path search.
-	rRows, err := db.QueryContext(ctx,
-		`SELECT view_gen, target_pk, d1_pks, d2_pks, d3_count, truncated, landmark_fwd, landmark_rev
-		 FROM reach_index WHERE view_gen = ?`, viewGen)
-	if err != nil {
-		return nil, fmt.Errorf("load reach_index: %w", err)
-	}
-	for rRows.Next() {
-		var re model.ReachEntry
-		var d1, d2, lmFwd, lmRev []byte
-		var trunc int
-		if err := rRows.Scan(&re.ViewGen, &re.TargetPK, &d1, &d2, &re.D3Count, &trunc, &lmFwd, &lmRev); err != nil {
-			_ = rRows.Close()
-			return nil, fmt.Errorf("scan reach_index: %w", err)
-		}
-		re.D1PKs = graph.UnpackPKs(d1)
-		re.D2PKs = graph.UnpackPKs(d2)
-		re.Truncated = trunc != 0
-		re.LandmarkFwd = graph.UnpackLandmarkDists(lmFwd)
-		re.LandmarkRev = graph.UnpackLandmarkDists(lmRev)
-		vc.reachByPK[re.TargetPK] = re
-	}
-	if err := rRows.Err(); err != nil {
-		_ = rRows.Close()
-		return nil, fmt.Errorf("iterate reach_index: %w", err)
-	}
-	_ = rRows.Close()
-
-	// Load safety_findings.
-	sfRows, err := db.QueryContext(ctx,
-		`SELECT finding_id, view_gen, sym_pk, category, rule_id, severity, file_line, evidence_json, provenance
-		 FROM safety_findings WHERE view_gen = ?`, viewGen)
-	if err != nil {
-		return nil, fmt.Errorf("load safety_findings: %w", err)
-	}
-	for sfRows.Next() {
-		var sf model.SafetyFinding
-		var prov int
-		if err := sfRows.Scan(&sf.FindingID, &sf.ViewGen, &sf.SymPK, &sf.Category, &sf.RuleID, &sf.Severity, &sf.FileLine, &sf.EvidenceJSON, &prov); err != nil {
-			_ = sfRows.Close()
-			return nil, fmt.Errorf("scan safety_finding: %w", err)
-		}
-		sf.Provenance = model.ProvenanceTier(prov)
-		vc.findings[sf.SymPK] = append(vc.findings[sf.SymPK], sf)
-	}
-	if err := sfRows.Err(); err != nil {
-		_ = sfRows.Close()
-		return nil, fmt.Errorf("iterate safety_findings: %w", err)
-	}
-	_ = sfRows.Close()
-
-	// Load unresolved_refs.
-	urRows, err := db.QueryContext(ctx,
-		`SELECT view_gen, src_pk, line, written_target, reason FROM unresolved_refs WHERE view_gen = ?`, viewGen)
-	if err != nil {
-		return nil, fmt.Errorf("load unresolved_refs: %w", err)
-	}
-	for urRows.Next() {
-		var ur model.UnresolvedRef
-		if err := urRows.Scan(&ur.ViewGen, &ur.SrcPK, &ur.Line, &ur.WrittenTarget, &ur.Reason); err != nil {
-			_ = urRows.Close()
-			return nil, fmt.Errorf("scan unresolved_ref: %w", err)
-		}
-		vc.unresolved[ur.SrcPK] = append(vc.unresolved[ur.SrcPK], ur)
-	}
-	if err := urRows.Err(); err != nil {
-		_ = urRows.Close()
-		return nil, fmt.Errorf("iterate unresolved_refs: %w", err)
-	}
-	_ = urRows.Close()
-
-	return vc, nil
 }
 
-func (vc *viewCache) getFileBlob(store *sqlite.Store, fileID int64) (model.FileBlob, bool, error) {
+func (vc *viewCache) loadBuildPortData(ctx context.Context, gbp spi.GraphBuildPort, viewGen int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reaches, err := gbp.ListReachEntries(viewGen)
+	if err != nil {
+		return fmt.Errorf("load reach_index: %w", err)
+	}
+	for _, re := range reaches {
+		vc.reachByPK[re.TargetPK] = re
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	findings, err := gbp.ListSafetyFindings(viewGen)
+	if err != nil {
+		return fmt.Errorf("load safety_findings: %w", err)
+	}
+	for _, sf := range findings {
+		vc.findings[sf.SymPK] = append(vc.findings[sf.SymPK], sf)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	refs, err := gbp.ListUnresolvedRefs(viewGen)
+	if err != nil {
+		return fmt.Errorf("load unresolved_refs: %w", err)
+	}
+	for _, ur := range refs {
+		vc.unresolved[ur.SrcPK] = append(vc.unresolved[ur.SrcPK], ur)
+	}
+	return nil
+}
+
+func (vc *viewCache) getFileBlob(store spi.GraphReader, fileID int64) (model.FileBlob, bool, error) {
 	if fileID == 0 {
 		return model.FileBlob{}, false, nil
 	}
@@ -489,7 +445,7 @@ type RegexMatch struct {
 // matchRegexViaTrigrams uses file_trigrams (lowercased ASCII trigrams, sorted by
 // file_id ASC) to prefilter candidate file_ids, then runs regexp verification on
 // exact lines. Achieves zero false negatives.
-func (vc *viewCache) matchRegexViaTrigrams(ctx context.Context, store *sqlite.Store, pattern string, layer model.Layer, maxMatches int) ([]RegexMatch, error) {
+func (vc *viewCache) matchRegexViaTrigrams(ctx context.Context, store spi.GraphReader, pattern string, layer model.Layer, maxMatches int) ([]RegexMatch, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -567,7 +523,7 @@ func (vc *viewCache) matchRegexViaTrigrams(ctx context.Context, store *sqlite.St
 	return matches, nil
 }
 
-func (vc *viewCache) prefilterFileIDsFromTrigrams(ctx context.Context, store *sqlite.Store, layerInt int, pattern string, allLayerFileIDs []int64) ([]int64, error) {
+func (vc *viewCache) prefilterFileIDsFromTrigrams(ctx context.Context, store spi.GraphReader, layerInt int, pattern string, allLayerFileIDs []int64) ([]int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -707,7 +663,7 @@ func lowerStringToTriAND(s string) sqlTriNode {
 	return sqlTriNode{kind: sqlTriAnd, sub: subs}
 }
 
-func evalSQLiteTrigramAST(ctx context.Context, store *sqlite.Store, viewGen int64, layerInt int, n sqlTriNode) ([]uint32, bool, error) {
+func evalSQLiteTrigramAST(ctx context.Context, store spi.GraphReader, viewGen int64, layerInt int, n sqlTriNode) ([]uint32, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
