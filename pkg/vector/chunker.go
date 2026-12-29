@@ -21,6 +21,10 @@ const (
 	defaultMaxDocSummaryBytes = 256
 )
 
+// CodeChunkIDPrefix starts the ID of a chunk built from a code symbol; the
+// symbol ID follows it.
+const CodeChunkIDPrefix = "code:"
+
 // ChunkerOption configures a DefaultGraphChunker.
 type ChunkerOption func(*DefaultGraphChunker)
 
@@ -117,7 +121,7 @@ func (c *DefaultGraphChunker) ChunkSymbol(ctx context.Context, in spi.ChunkInput
 	}, " ")))
 
 	chunk := model.VectorChunk{
-		ChunkID:        "code:" + sym.SymbolID,
+		ChunkID:        CodeChunkIDPrefix + sym.SymbolID,
 		SourceKind:     "code",
 		Language:       lang,
 		Title:          qname,

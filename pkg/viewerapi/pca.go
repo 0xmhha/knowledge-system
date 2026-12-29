@@ -21,6 +21,7 @@ type axisPole struct {
 
 // atlasMetaTuple matches the 9-element Atlas point metadata tuple:
 // [chunk_id, sym, file, category, lang, kind, line, isTest, cluster].
+// line is the first line of the symbol, or 0 when it is unknown.
 type atlasMetaTuple [9]any
 
 type cachedPCA struct {
@@ -108,7 +109,11 @@ func (s *Server) getOrComputePCA() (*cachedPCA, error) {
 		}
 	}
 
-	computed, err := s.computeAtlasPCA(viewGen, sampled, len(slabs), fp)
+	locations, err := s.listSymbolLocations(viewGen)
+	if err != nil {
+		return nil, err
+	}
+	computed, err := s.computeAtlasPCA(viewGen, sampled, len(slabs), fp, locations)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +137,7 @@ func fingerprintSlabs(slabs []spi.VectorChunkSlab) [32]byte {
 	return out
 }
 
-func (s *Server) computeAtlasPCA(viewGen int64, slabs []spi.VectorChunkSlab, totalSlabCount int, fp [32]byte) (*cachedPCA, error) {
+func (s *Server) computeAtlasPCA(viewGen int64, slabs []spi.VectorChunkSlab, totalSlabCount int, fp [32]byte, locations symbolLocations) (*cachedPCA, error) {
 	mName, embedDims, _, _ := s.cfg.Vector.DetectVectorEmbedConfig()
 	if mName == "" && s.cfg.QueryEmbedder != nil {
 		mName = s.cfg.QueryEmbedder.ModelName()
@@ -394,7 +399,7 @@ func (s *Server) computeAtlasPCA(viewGen int64, slabs []spi.VectorChunkSlab, tot
 			category,
 			lang,
 			kind,
-			1,
+			locations.linesOf(it.slab.ChunkID, filePath).start,
 			isTest,
 			cl,
 		}
