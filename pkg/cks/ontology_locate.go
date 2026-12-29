@@ -11,9 +11,7 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/vector"
 )
 
-// codeChunkIDPrefix prefixes the VectorChunk ID that pkg/vector projects from
-// a code symbol ("code:<SymbolID>").
-const codeChunkIDPrefix = "code:"
+const codeChunkIDPrefix = vector.CodeChunkIDPrefix
 
 // Lexical scale of a graph FTS hit, the same as the `cks mcp` composer's FTS
 // channel. Ontology boosts are on this scale, so an IMPLEMENTED_BY anchor

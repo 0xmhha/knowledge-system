@@ -109,6 +109,7 @@
   border-radius: 6px;
   display: none;
   max-width: 340px;
+  overflow-wrap: anywhere;
   z-index: 5;
   line-height: 1.5;
 }
@@ -133,19 +134,21 @@
   padding: 8px 12px;
   font-size: 12px;
   line-height: 1.8;
-  white-space: nowrap;
+  max-width: calc(100% - 20px);
 }
 
 /* 우측 결과 패널 */
 .right { width: 360px; flex: none; overflow-y: auto; background: var(--panel); border-left: 1px solid var(--line); }
+.basis { padding: 8px 14px; border-bottom: 1px solid var(--line); color: var(--sub); font-size: 12px; line-height: 1.5; }
 .hit { padding: 8px 14px; border-bottom: 1px solid #f1f3f4; cursor: pointer; }
 .hit:hover,
 .hit.sel { background: #e8f0fe; }
-.top { display: flex; gap: 8px; align-items: center; }
-.rank { color: var(--sub); font-size: 12px; width: 20px; }
-.sym { font-weight: 700; }
-.score { margin-left: auto; color: var(--hl); font-size: 12px; font-variant-numeric: tabular-nums; }
-.file { color: var(--sub); font-size: 12px; margin: 2px 0 0 28px; }
+.top { display: flex; gap: 8px; align-items: flex-start; }
+.rank { color: var(--sub); font-size: 12px; width: 20px; flex: none; }
+.sym { font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
+.score { flex: none; margin-left: auto; color: var(--hl); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.cosine { display: block; color: var(--sub); font-size: 11px; }
+.file { color: var(--sub); font-size: 12px; margin: 2px 0 0 28px; overflow-wrap: anywhere; }
 .hit pre {
   margin: 5px 0 0 28px;
   padding: 5px 8px;

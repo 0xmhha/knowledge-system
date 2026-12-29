@@ -163,7 +163,7 @@ jobs:
               fi
               sleep 0.25
             done
-            (cd tools/viewer && VIEWER_BASE_URL="http://127.0.0.1:${port}" npx playwright test v2-e2e.spec.js smoke.spec.js --reporter=list)
+            (cd tools/viewer && VIEWER_BASE_URL="http://127.0.0.1:${port}" npx playwright test v2-e2e.spec.js smoke.spec.js displayed-data.spec.js --reporter=list)
           }
 
           run_e2e "./bin/cks viewer" 18787

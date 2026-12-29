@@ -19,6 +19,7 @@ import {
   type VectorSearchHitDTO,
   type VectorSearchResultDTO,
 } from '@/lib/api';
+import { clipLabel, fileReference, shortSymbolName } from '@/lib/symbolLabel';
 import styles from './Atlas.module.css';
 
 // ---- 데이터 형상 (serve.py + index.html 사용처와 일치) ----
@@ -48,6 +49,8 @@ interface HitEntry { score: number; rank: number; h: Hit; }
 interface SGeo { x: number; y: number; r: number; idx: number; cid: string; }
 // matrix 뷰 지오메트리 (hover 판정용)
 interface MGeo { ox: number; oy: number; cell: number; K: number; }
+// 캔버스에서 라벨이나 원이 차지하는 영역 (겹침 판정용)
+interface Box { left: number; right: number; top: number; bottom: number; }
 
 // 렌더 루프가 읽는 전체 가변 상태 — 명령형 클로저가 항상 최신 값을 보도록
 // 단일 ref 에 모은다.
@@ -93,9 +96,24 @@ const FIXED: Record<string, string> = {
 
 const HINTS: Record<ViewMode, string> = {
   space: '드래그=회전 · 휠=줌 · 클릭=선택',
-  score: '가로축 = 질의와의 유사도 · 컷라인 왼쪽은 ckv가 제외한 영역',
+  score: '가로축 = 종합 점수 · 원 안 숫자 = 검색 순위',
   matrix: '셀(i,j) = i위·j위 히트 간 코사인 유사도 — 진하면 중복, 옅으면 다양',
 };
+
+// 검색 순위를 정한 방법 (응답 metadata.mode)
+const SEARCH_MODES: Record<string, string> = {
+  hybrid: '벡터 검색 + 단어 검색',
+  fts: '단어 검색',
+};
+
+// 결과 목록의 순서와 점수가 무엇인지 알리는 문구
+const SCORE_NOTES: Record<string, string> = {
+  hybrid: '검색 순위 순서입니다. 종합 점수는 순위 점수와 코사인 유사도를 섞은 값이라 순서와 다를 수 있습니다.',
+  fts: '검색 순위 순서입니다. 종합 점수는 1위를 1로 환산한 순위 점수입니다.',
+};
+
+const CANVAS_LABEL_MAX = 24;
+const LABEL_ROW = 16;
 
 const SAFE_COLOR_RE =
   /^(?:#[0-9a-fA-F]{3,8}|hsl\(\s*\d+(?:\.\d+)?\s+\d+(?:\.\d+)?%\s+\d+(?:\.\d+)?%\s*\))$/;
@@ -138,7 +156,28 @@ function simColor(v: number): string {
   return `rgb(${r},${g},${b})`;
 }
 
-function shortDir(s: string | undefined): string { return (s || '').split(',')[0].trim(); }
+// 축 끝 라벨은 양 끝 점의 이름을 쉼표로 이은 값이다. 첫 이름만 짧게 쓴다.
+function poleLabel(s: string | undefined): string { return canvasLabel((s || '').split(',')[0].trim()); }
+
+function canvasLabel(name: string): string { return clipLabel(shortSymbolName(name), CANVAS_LABEL_MAX); }
+
+function hitName(h: Hit): string { return h.symbol || h.citation.file.split('/').pop() || ''; }
+
+function hitReference(h: Hit): string {
+  return fileReference(h.citation.file, h.citation.start_line, h.citation.end_line);
+}
+
+// 라벨을 box 위치에서 시작해 이미 놓인 영역과 겹치지 않을 때까지 한 줄씩 올린다.
+function placeLabel(box: Box, taken: Box[]): Box {
+  const overlaps = (b: Box) => taken.some(
+    (o) => b.left < o.right && b.right > o.left && b.top < o.bottom && b.bottom > o.top,
+  );
+  let placed = box;
+  while (placed.top > LABEL_ROW && overlaps(placed)) {
+    placed = { ...placed, top: placed.top - LABEL_ROW, bottom: placed.bottom - LABEL_ROW };
+  }
+  return placed;
+}
 
 const LEGEND_NAMES: Record<number, string> = { 3: 'category', 4: 'language', 5: 'kind', 7: 'test', 8: 'cluster' };
 
@@ -172,28 +211,24 @@ export default function Atlas() {
 
   const [dataLoaded, setDataLoaded] = useState(false);
   const [statusNode, setStatusNode] = useState<ReactNode>('데이터 로딩중…');
-  const [infoNode, setInfoNode] = useState<ReactNode>('—');
+  const [config, setConfig] = useState<Config | null>(null);
+  const [languages, setLanguages] = useState<string[]>([]);
   const [detailNode, setDetailNode] = useState<ReactNode>(null);
   // undefined = 초기(검색 전) · null = 검색어 비움 · QueryResult = 결과
   const [panelData, setPanelData] = useState<QueryResult | null | undefined>(undefined);
   const [hoverHit, setHoverHit] = useState<string | null>(null);
   const [cvLegendVisible, setCvLegendVisible] = useState(false);
 
-  // ---- 검색: 타이핑 → 디바운스 → 진짜 ckv ----
+  // ---- 검색: 타이핑 → 디바운스 → /api/v2/vector/search ----
   const runSearch = useCallback(async (q: string) => {
     const st = stateRef.current;
     const my = ++st.seq;
-    setStatusNode(<>검색중… &quot;<b>{q}</b>&quot; → ckv(bge-m3)</>);
+    setStatusNode(<>검색중… &quot;<b>{q}</b>&quot;</>);
     try {
       const d: QueryResult = await atlasApi.vectorSearch(q, st.k, st.lang);
       if (my !== st.seq) return;
       if (d.error) {
-        setStatusNode(
-          <>
-            <span className={styles.err}>에러: {d.error}</span>{' '}
-            <span style={{ color: 'var(--sub)' }}>(ollama/ckv 확인)</span>
-          </>,
-        );
+        setStatusNode(<span className={styles.err}>에러: {d.error}</span>);
         return;
       }
       st.hits = new Map();
@@ -206,11 +241,10 @@ export default function Atlas() {
       setPanelData(d);
       drawRef.current?.();
       const inCloud = [...st.hits.keys()].filter((c) => st.byChunk.has(c)).length;
+      const mode = SEARCH_MODES[d.metadata?.mode ?? ''];
       setStatusNode(
         <>
-          &quot;<b>{q}</b>&quot; → <b>{st.hits.size}</b> hits (공간 표시 {inCloud}) · tokens{' '}
-          {d.metadata?.tokens_used ?? '-'} ·{' '}
-          <span style={{ color: 'var(--sub)' }}>실제 ckv engine.Search 결과</span>
+          &quot;<b>{q}</b>&quot; → <b>{st.hits.size}</b> hits (공간 표시 {inCloud}){mode ? ` · ${mode}` : ''}
         </>,
       );
     } catch (e) {
@@ -239,6 +273,13 @@ export default function Atlas() {
     }
     timerRef.current = window.setTimeout(() => runSearch(q), 350);
   }, [runSearch]);
+
+  // 결과 수나 언어를 바꾸면 현재 질의를 바로 다시 검색한다.
+  const rerunSearch = () => {
+    if (timerRef.current != null) clearTimeout(timerRef.current);
+    const q = query.trim();
+    if (q) runSearch(q);
+  };
 
   // ---- 명령형 캔버스 렌더링/인터랙션 (원본 index.html 을 그대로 포팅) ----
   useEffect(() => {
@@ -330,19 +371,20 @@ export default function Atlas() {
         ctx!.lineTo(p1[0] - ux * 9 + uy * 4, p1[1] - uy * 9 - ux * 4);
         ctx!.closePath(); ctx!.fillStyle = c; ctx!.fill();
         ctx!.globalAlpha = 1;
-        const pos = st.AXES ? shortDir(st.AXES[a].pos) : '';
-        const neg = st.AXES ? shortDir(st.AXES[a].neg) : '';
+        const pos = st.AXES ? poleLabel(st.AXES[a].pos) : '';
+        const neg = st.AXES ? poleLabel(st.AXES[a].neg) : '';
         pill(p1[0], p1[1] - 14, pos ? `${name}+ · ${pos}` : `${name}+`, c);
         pill(p0[0], p0[1] + 16, neg ? `${name}− · ${neg}` : `${name}−`, '#5f6368');
       }
     }
 
-    // ---- 점수 축 뷰: beeswarm + threshold 컷라인 ----
+    // ---- 점수 축 뷰: beeswarm ----
     function drawScore(W: number, H: number) {
       st.SGEO = [];
       const arr = st.QRES && st.QRES.hits ? st.QRES.hits : [];
       const x0 = 80, x1 = W - 50, yAxis = H - 90;
-      const smin = 0.3, smax = 1.0;
+      const lowest = Math.min(...arr.map((h) => h.score.normalized));
+      const smin = Math.max(0, Math.min(0.3, Math.floor(lowest * 10) / 10)), smax = 1.0;
       const X = (s: number) => x0 + (Math.max(smin, Math.min(smax, s)) - smin) / (smax - smin) * (x1 - x0);
       ctx!.strokeStyle = '#dadce0'; ctx!.lineWidth = 1.5;
       ctx!.beginPath(); ctx!.moveTo(x0, yAxis); ctx!.lineTo(x1, yAxis); ctx!.stroke();
@@ -353,12 +395,7 @@ export default function Atlas() {
         ctx!.fillStyle = '#5f6368'; ctx!.fillText(s.toFixed(1), x, yAxis + 20);
       }
       ctx!.fillStyle = '#202124'; ctx!.font = 'bold 12px sans-serif';
-      ctx!.fillText('질의와의 코사인 유사도 (normalized score) →', (x0 + x1) / 2, yAxis + 42);
-      const xt = X(0.4);
-      ctx!.strokeStyle = '#d93025'; ctx!.setLineDash([5, 4]); ctx!.lineWidth = 1.5;
-      ctx!.beginPath(); ctx!.moveTo(xt, 60); ctx!.lineTo(xt, yAxis); ctx!.stroke(); ctx!.setLineDash([]);
-      ctx!.fillStyle = '#d93025'; ctx!.font = 'bold 11px sans-serif'; ctx!.textAlign = 'left';
-      ctx!.fillText('임계값 0.4 — 미만은 ckv가 제외(응답에 없음)', xt + 8, 74);
+      ctx!.fillText('종합 점수 →', (x0 + x1) / 2, yAxis + 42);
       if (!arr.length) {
         ctx!.fillStyle = '#80868b'; ctx!.font = '13px sans-serif'; ctx!.textAlign = 'center';
         ctx!.fillText('검색하면 히트가 이 축 위에 배치됩니다', W / 2, H / 2);
@@ -366,13 +403,34 @@ export default function Atlas() {
       }
       const placed: { x: number; lane: number }[] = [];
       arr.forEach((h, idx) => {
-        const sc = h.score.normalized, x = X(sc);
+        const x = X(h.score.normalized);
         let lane = 0;
         while (placed.some((p) => p.lane === lane && Math.abs(p.x - x) < 18)) lane++;
         placed.push({ x, lane });
-        const y = yAxis - 34 - lane * 36;
+        st.SGEO.push({ x, y: yAxis - 34 - lane * 36, r: idx < 5 ? 11 : 8, idx, cid: h.chunk_id });
+      });
+      // 라벨은 모든 원의 자리를 정한 뒤에 놓는다. 원이나 다른 라벨과 겹치면 위로 올리고 선으로 잇는다.
+      ctx!.font = 'bold 11px sans-serif'; ctx!.textAlign = 'left';
+      const taken: Box[] = st.SGEO.map(({ x, y, r }) => ({ left: x - r, right: x + r, top: y - r, bottom: y + r }));
+      const labels = st.SGEO.slice(0, 5).map(({ x, y, r, idx }) => {
+        const text = `#${idx + 1} ${canvasLabel(hitName(arr[idx]))} · ${arr[idx].score.normalized.toFixed(3)}`;
+        const width = ctx!.measureText(text).width;
+        const left = Math.max(6, Math.min(W - width - 6, x - width / 2));
+        const box = placeLabel({ left, right: left + width, top: y - r - LABEL_ROW - 1, bottom: y - r - 1 }, taken);
+        taken.push(box);
+        ctx!.strokeStyle = 'rgba(165,14,14,.45)'; ctx!.lineWidth = 1;
+        ctx!.beginPath(); ctx!.moveTo(x, y - r); ctx!.lineTo(x, box.bottom); ctx!.stroke();
+        return { text, box };
+      });
+      for (const { text, box } of labels) {
+        ctx!.fillStyle = 'rgba(255,255,255,.93)';
+        ctx!.fillRect(box.left - 2, box.top, box.right - box.left + 4, box.bottom - box.top);
+        ctx!.fillStyle = '#a50e0e';
+        ctx!.fillText(text, box.left, box.bottom - 4);
+      }
+      for (const { x, y, r: rr, idx } of st.SGEO) {
+        const h = arr[idx];
         const top5 = idx < 5;
-        const rr = top5 ? 11 : 8;
         ctx!.strokeStyle = 'rgba(217,48,37,.18)'; ctx!.lineWidth = 1;
         ctx!.beginPath(); ctx!.moveTo(x, y + rr); ctx!.lineTo(x, yAxis); ctx!.stroke();
         ctx!.beginPath(); ctx!.arc(x, y, rr, 0, 7);
@@ -380,13 +438,7 @@ export default function Atlas() {
         ctx!.fill(); ctx!.strokeStyle = '#fff'; ctx!.lineWidth = 1.5; ctx!.stroke();
         ctx!.fillStyle = top5 ? '#fff' : '#8c3b35'; ctx!.font = `bold ${top5 ? 11 : 9}px sans-serif`; ctx!.textAlign = 'center';
         ctx!.fillText(String(idx + 1), x, y + (top5 ? 4 : 3));
-        if (top5) {
-          const sym = (h.symbol || h.citation.file.split('/').pop() || '').slice(0, 16);
-          ctx!.fillStyle = '#a50e0e'; ctx!.font = 'bold 11px sans-serif';
-          ctx!.fillText(`${sym} · ${sc.toFixed(3)}`, x, y - rr - 6);
-        }
-        st.SGEO.push({ x, y, r: rr, idx, cid: h.chunk_id });
-      });
+      }
     }
 
     // ---- 유사도 행렬 뷰 ----
@@ -417,7 +469,9 @@ export default function Atlas() {
         }
       }
       ctx!.fillStyle = '#202124'; ctx!.font = 'bold 12px sans-serif'; ctx!.textAlign = 'left';
-      ctx!.fillText('히트 간 코사인 유사도 — 진할수록 서로 비슷(중복), 옅을수록 다양', ox, oy - 28);
+      const title = '히트 간 코사인 유사도 — 진할수록 서로 비슷(중복), 옅을수록 다양';
+      // 좁은 화면에서는 끝이 잘리지 않게 왼쪽으로 당긴다.
+      ctx!.fillText(title, Math.max(6, Math.min(ox, W - ctx!.measureText(title).width - 6)), oy - 28);
       const lx = ox + K * cell + 24, ly = oy, lh = Math.min(160, K * cell);
       for (let t = 0; t <= 1; t += 0.02) {
         ctx!.fillStyle = simColor(0.3 + t * 0.7);
@@ -520,14 +574,14 @@ export default function Atlas() {
             ctx!.fillText(String(h.rank), p[0], p[1] + 4);
             if (st.labelMode !== 'none') {
               ctx!.fillStyle = '#a50e0e'; ctx!.font = 'bold 12px sans-serif';
-              ctx!.fillText(`${st.META[i][1].slice(0, 18)} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 5);
+              ctx!.fillText(`${canvasLabel(st.META[i][1])} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 5);
             }
           } else {
             ctx!.fillStyle = '#8c3b35'; ctx!.font = 'bold 9px sans-serif';
             ctx!.fillText(String(h.rank), p[0], p[1] + 3);
             if (st.labelMode === 'hits10' && h.rank <= 10) {
               ctx!.fillStyle = '#b3564e'; ctx!.font = '11px sans-serif';
-              ctx!.fillText(`${st.META[i][1].slice(0, 16)} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 4);
+              ctx!.fillText(`${canvasLabel(st.META[i][1])} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 4);
             }
           }
         }
@@ -616,13 +670,13 @@ export default function Atlas() {
           const h = st.QRES.hits[g.idx];
           st.selChunk = h.chunk_id;
           tip.style.display = 'block'; tip.style.left = (mx + 14) + 'px'; tip.style.top = (my + 10) + 'px';
-          const title = h.symbol || h.citation.file.split('/').pop() || '';
           tip.replaceChildren(
-            createTipElement('b', `#${g.idx + 1} ${title}`),
-            ' ',
-            createTipElement('span', h.score.normalized.toFixed(3), 'var(--hl)'),
+            createTipElement('b', `#${g.idx + 1} ${hitName(h)}`),
             document.createElement('br'),
-            `${h.citation.file}:${h.citation.start_line}-${h.citation.end_line}`,
+            createTipElement('span', `종합 점수 ${h.score.normalized.toFixed(3)}`, 'var(--hl)'),
+            h.score.dense != null ? ` · 코사인 유사도 ${h.score.dense.toFixed(3)}` : '',
+            document.createElement('br'),
+            hitReference(h),
           );
         } else { st.selChunk = null; tip.style.display = 'none'; }
         draw(); return;
@@ -635,14 +689,12 @@ export default function Atlas() {
             const v = st.QRES.sim[i] ? st.QRES.sim[i][j] : null;
             const a = st.QRES.hits[i], b = st.QRES.hits[j];
             tip.style.display = 'block'; tip.style.left = (mx + 14) + 'px'; tip.style.top = (my + 10) + 'px';
-            const labelA = a.symbol || a.citation.file.split('/').pop() || '';
-            const labelB = b.symbol || b.citation.file.split('/').pop() || '';
             tip.replaceChildren(
               createTipElement('b', `#${i + 1} × #${j + 1}`),
               ' = ',
               createTipElement('b', v == null ? '-' : v.toFixed(3), 'var(--hl)'),
               document.createElement('br'),
-              `${labelA} ↔ ${labelB}`,
+              `${hitName(a)} ↔ ${hitName(b)}`,
             );
             return;
           }
@@ -660,7 +712,7 @@ export default function Atlas() {
           ' ',
           createTipElement('span', String(m[5] ?? ''), 'var(--sub)'),
           document.createElement('br'),
-          `${m[2] ?? ''}:${m[6] ?? ''}`,
+          fileReference(m[2] ?? '', m[6]),
           document.createElement('br'),
           createTipElement('span', `${m[3] || '-'} · ${m[4] ?? ''}${m[7] === 1 ? ' · test' : ''}`, 'var(--sub)'),
         ];
@@ -680,7 +732,7 @@ export default function Atlas() {
     };
 
     const onCanvasClick = (e: MouseEvent) => {
-      if (moved || !st.XYZ) return;
+      if (moved || !st.XYZ || st.VMODE !== 'space') return;
       const r = canvas!.getBoundingClientRect();
       const best = pick(e.clientX - r.left, e.clientY - r.top);
       st.selIdx = best;
@@ -689,7 +741,7 @@ export default function Atlas() {
         setDetailNode(
           <>
             <b>{m[1]}</b> <span style={{ color: 'var(--sub)' }}>{m[5]}</span><br />
-            {m[2]}:{m[6]}<br />
+            {fileReference(m[2], m[6])}<br />
             category: {m[3] || '-'} · lang: {m[4]}
             {m[7] === 1 ? <> · <span style={{ color: 'var(--hl)' }}>test</span></> : null}<br />
             {(m[8] != null && m[8] >= 0)
@@ -730,15 +782,8 @@ export default function Atlas() {
           projection: Boolean(payload.projection),
           axes: payload.axes ?? null,
         };
-        const evr = (cfg.evr || []).map((v) => (v * 100).toFixed(1) + '%').join(' / ');
-        setInfoNode(
-          <>
-            points <b>{st.N.toLocaleString()}</b> · dim <b>{cfg.dim || 256}</b><br />
-            PCA EVR: <b>{evr || '-'}</b><br />
-            db: {cfg.db.split('/').slice(-2).join('/')}<br />
-            model: <b>{cfg.model || 'n/a'}</b> · query projection {cfg.projection ? 'ON' : 'OFF'}
-          </>,
-        );
+        setConfig(cfg);
+        setLanguages([...new Set(st.META.map((m) => m[4]).filter(Boolean))].sort());
         st.AXES = (cfg.axes && cfg.axes.length === 3) ? cfg.axes : null;
         setDataLoaded(true);
         setStatusNode(<>{st.N.toLocaleString()} chunks loaded — type to query /api/v2/vector/search</>);
@@ -818,6 +863,10 @@ export default function Atlas() {
     ));
   };
 
+  const dimText = config?.dim ? `${config.dim}차원 ` : '';
+  const evrSum = (config?.evr || []).reduce((sum, v) => sum + v, 0);
+  const evrText = evrSum > 0 ? `설명분산 ${(evrSum * 100).toFixed(1)}%` : '';
+
   return (
     <div className={styles.atlas}>
       <header className={styles.header}>
@@ -826,19 +875,26 @@ export default function Atlas() {
           className={styles.q}
           value={query}
           onChange={(e) => onQueryInput(e.target.value)}
-          placeholder={'자연어 질의 — 예: "0번 블록" · "gasTip 복원 시 tx 정체" (타이핑 즉시 실검색)'}
+          aria-label="검색 질의"
+          placeholder={'자연어 질의 — 예: "설정 파일을 읽는 함수" · "입력값 검증" (입력하면 바로 검색)'}
           autoFocus
         />
-        <select value={kValue} onChange={(e) => { setKValue(e.target.value); stateRef.current.k = e.target.value; }}>
+        <select
+          aria-label="결과 수"
+          value={kValue}
+          onChange={(e) => { setKValue(e.target.value); stateRef.current.k = e.target.value; rerunSearch(); }}
+        >
           <option>10</option>
           <option>20</option>
           <option>30</option>
         </select>
-        <select value={langValue} onChange={(e) => { setLangValue(e.target.value); stateRef.current.lang = e.target.value; }}>
+        <select
+          aria-label="언어"
+          value={langValue}
+          onChange={(e) => { setLangValue(e.target.value); stateRef.current.lang = e.target.value; rerunSearch(); }}
+        >
           <option value="">전체 언어</option>
-          <option>go</option>
-          <option>solidity</option>
-          <option>markdown</option>
+          {languages.map((lang) => <option key={lang}>{lang}</option>)}
         </select>
         <span style={{ display: 'flex', gap: 4 }}>
           <button
@@ -849,7 +905,7 @@ export default function Atlas() {
           <button
             className={`${styles.btn} ${vmode === 'score' ? styles.on : ''}`}
             onClick={() => onMode('score')}
-            title="검색 결과의 유사도 축 — '왜 선택/탈락됐나'"
+            title="검색 결과의 종합 점수 분포 — '점수 차이가 얼마나 나나'"
           >점수 축</button>
           <button
             className={`${styles.btn} ${vmode === 'matrix' ? styles.on : ''}`}
@@ -864,21 +920,30 @@ export default function Atlas() {
       <div className={styles.wrap}>
         <div className={styles.side}>
           <h3>DATA</h3>
-          <div className={styles.kv}>{infoNode}</div>
+          <div className={styles.kv}>
+            {config ? (
+              <>
+                points <b>{stateRef.current.N.toLocaleString()}</b> · dim <b>{config.dim || 'n/a'}</b><br />
+                PCA EVR: <b>{(config.evr || []).map((v) => (v * 100).toFixed(1) + '%').join(' / ') || '-'}</b><br />
+                db: {config.db.split('/').slice(-2).join('/')}<br />
+                model: <b>{config.model || 'n/a'}</b> · query projection {config.projection ? 'ON' : 'OFF'}
+              </>
+            ) : '—'}
+          </div>
 
           <h3>좌표축 (PC1 · PC2 · PC3)</h3>
           <div className={styles.kv} style={{ fontSize: '11.5px' }}>
-            PCA <b>주성분</b> 축 — 1024차원 임베딩을 분산이 가장 큰 세 방향으로 투영.
+            PCA <b>주성분</b> 축 — {dimText}임베딩을 분산이 가장 큰 세 방향으로 투영.
           </div>
           <div className={styles.kv} style={{ fontSize: '11px', color: 'var(--sub)', marginTop: 4 }}>
-            축에 고정된 의미는 없으며 위 요약은 <b>축 양끝에 몰린 코드의 경험적 해석</b>.
-            실제 유사도 순위는 1024차원 코사인(오른쪽 패널)이 기준.
+            축에 고정된 의미는 없으며 축 끝의 이름은 <b>그쪽 끝에 있는 청크의 이름</b>.
+            검색 순위는 화면 거리가 아니라 오른쪽 목록이 기준.
           </div>
 
           <h3>표시 설정</h3>
           <div className={styles.row}>
-            <label>색 기준</label>
-            <select value={colorBy} onChange={(e) => onColorBy(+e.target.value)}>
+            <label htmlFor="atlas-color-by">색 기준</label>
+            <select id="atlas-color-by" value={colorBy} onChange={(e) => onColorBy(+e.target.value)}>
               <option value={8}>cluster (의미 군집)</option>
               <option value={3}>category</option>
               <option value={4}>language</option>
@@ -887,23 +952,23 @@ export default function Atlas() {
             </select>
           </div>
           <div className={styles.row}>
-            <label>점 크기</label>
+            <label htmlFor="atlas-point-size">점 크기</label>
             <input
-              type="range" min={1} max={6} step={0.5} value={psize}
+              id="atlas-point-size" type="range" min={1} max={6} step={0.5} value={psize}
               onChange={(e) => onPsize(+e.target.value)} style={{ flex: 1 }}
             />
           </div>
           <div className={styles.row}>
-            <label>라벨</label>
-            <select value={labelMode} onChange={(e) => onLabels(e.target.value)}>
+            <label htmlFor="atlas-labels">라벨</label>
+            <select id="atlas-labels" value={labelMode} onChange={(e) => onLabels(e.target.value)}>
               <option value="hits">히트 상위 5</option>
               <option value="none">없음</option>
               <option value="hits10">히트 상위 10</option>
             </select>
           </div>
           <div className={styles.row}>
-            <label>검색 시 배경 dim</label>
-            <input type="checkbox" checked={dimBg} onChange={(e) => onDimBg(e.target.checked)} />
+            <label htmlFor="atlas-dim">검색 시 배경 dim</label>
+            <input id="atlas-dim" type="checkbox" checked={dimBg} onChange={(e) => onDimBg(e.target.checked)} />
           </div>
 
           <h3>카메라</h3>
@@ -916,7 +981,9 @@ export default function Atlas() {
           <div className={styles.legend}>{legendItems()}</div>
 
           <h3>선택한 점</h3>
-          {detailNode ? <div className={styles.detail} style={{ display: 'block' }}>{detailNode}</div> : null}
+          {detailNode
+            ? <div className={styles.detail} style={{ display: 'block' }}>{detailNode}</div>
+            : <div className={styles.kv}>공간 3D 화면에서 점을 클릭하면 여기에 정보가 표시됩니다.</div>}
         </div>
 
         <div className={styles.center} ref={centerRef}>
@@ -925,14 +992,16 @@ export default function Atlas() {
           <div className={styles.cvLegend} style={{ display: cvLegendVisible ? 'block' : 'none' }}>
             <div>
               <span style={{ display: 'inline-block', width: 10, height: 10, borderRadius: '50%', background: '#d93025', border: '1.5px solid #fff', boxShadow: '0 0 0 1px #d93025', marginRight: 6, verticalAlign: 'middle' }} />
-              <b>검색 히트</b> — 질의와 <b>코사인 유사도</b> 상위 결과 · <span style={{ color: '#d93025' }}><b>원(1~5)</b></span> = top-5, <span style={{ color: '#f3a29b' }}><b>원</b></span> = 6위 이하 (크기 = 점수)
+              <b>검색 히트</b> — 숫자 = 검색 순위 · <span style={{ color: '#d93025' }}><b>원(1~5)</b></span> = top-5, <span style={{ color: '#f3a29b' }}><b>원</b></span> = 6위 이하 (크기 = 종합 점수)
             </div>
-            <div>
-              <span style={{ display: 'inline-block', width: 9, height: 9, background: '#202124', transform: 'rotate(45deg)', margin: '0 7px 0 1px', verticalAlign: 'middle' }} />
-              <b>질의 임베딩 위치</b> — 검색어를 bge-m3로 임베딩해 같은 공간에 투영
-            </div>
+            {panelData?.query_xyz ? (
+              <div>
+                <span style={{ display: 'inline-block', width: 9, height: 9, background: '#202124', transform: 'rotate(45deg)', margin: '0 7px 0 1px', verticalAlign: 'middle' }} />
+                <b>질의 임베딩 위치</b> — 검색어를 임베딩해 같은 공간에 투영{config?.model ? ` (${config.model})` : ''}
+              </div>
+            ) : null}
             <div style={{ color: 'var(--sub)', fontSize: 11, marginTop: 2 }}>
-              화면 거리 = PCA 3D <b>근사</b>(설명분산 ~11%) — 실제 순위는 1024차원 유사도(오른쪽 패널).
+              화면 거리 = PCA 3D <b>근사</b>{evrText ? `(${evrText})` : ''} — 검색 순위(오른쪽 목록)와 다를 수 있음.
               연결선은 질의→히트 관계 표시.
             </div>
           </div>
@@ -941,13 +1010,13 @@ export default function Atlas() {
 
         <div className={styles.right}>
           {panelData === undefined ? (
-            <div className={styles.empty}>질의를 입력하면 <b>실제 ckv</b>(bge-m3 + sqlite-vec)가 검색하고, 히트가 공간에서 붉게 표시됩니다.</div>
+            <div className={styles.empty}>질의를 입력하면 {config ? <b>{config.db}</b> : '이 DB'}에서 검색하고, 히트가 공간에서 붉게 표시됩니다.</div>
           ) : panelData === null ? (
-            <div className={styles.empty}>질의를 입력하면 실제 ckv가 검색합니다.</div>
+            <div className={styles.empty}>질의를 입력하면 검색합니다.</div>
           ) : (panelData.hits && panelData.hits.length > 0) ? (
-            panelData.hits.map((h, i) => {
-              const sym = h.symbol || h.citation.file.split('/').pop();
-              return (
+            <>
+              <div className={styles.basis}>{SCORE_NOTES[panelData.metadata?.mode ?? ''] ?? SCORE_NOTES.hybrid}</div>
+              {panelData.hits.map((h, i) => (
                 <div
                   key={h.chunk_id}
                   className={`${styles.hit} ${hoverHit === h.chunk_id ? styles.sel : ''}`}
@@ -956,18 +1025,21 @@ export default function Atlas() {
                 >
                   <div className={styles.top}>
                     <span className={styles.rank}>{i + 1}</span>
-                    <span className={styles.sym}>{sym}</span>
-                    <span className={styles.score}>{h.score.normalized.toFixed(3)}</span>
+                    <span className={styles.sym} title={hitName(h)}>{shortSymbolName(hitName(h))}</span>
+                    <span className={styles.score}>
+                      종합 {h.score.normalized.toFixed(3)}
+                      {h.score.dense != null ? <span className={styles.cosine}>코사인 {h.score.dense.toFixed(3)}</span> : null}
+                    </span>
                   </div>
                   <div className={styles.file}>
-                    {h.citation.file}:{h.citation.start_line}-{h.citation.end_line}{h.category ? ` · ${h.category}` : ''}
+                    {hitReference(h)}{h.category ? ` · ${h.category}` : ''}
                   </div>
                   {h.snippet ? <pre>{h.snippet}</pre> : null}
                 </div>
-              );
-            })
+              ))}
+            </>
           ) : (
-            <div className={styles.empty}>결과 없음 (threshold 0.4 미만은 ckv가 버림)</div>
+            <div className={styles.empty}>결과 없음</div>
           )}
         </div>
       </div>

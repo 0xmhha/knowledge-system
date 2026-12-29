@@ -276,7 +276,7 @@ test.describe('Unified v2 viewer E2E', () => {
     assertCleanRun(trackers);
   });
 
-  test('/governance/ Governance & Audit Log verifies hash chain', async ({ page }) => {
+  test('/governance/ Governance & Audit Log reports the hash chain state', async ({ page }) => {
     const trackers = attachTrackers(page);
 
     const pendingPromise = page.waitForResponse(
@@ -290,7 +290,8 @@ test.describe('Unified v2 viewer E2E', () => {
     await Promise.all([pendingPromise, auditPromise]);
 
     await expect(page.locator('h1')).toHaveText('Governance & Audit Log (Read-Only)');
-    await expect(page.locator('text=VALID (SHA-256 hash chain verified)')).toBeVisible();
+    // The fixture database has no audit entries.
+    await expect(page.getByText('NOTHING TO VERIFY')).toBeVisible();
     await expect(page.locator('h2', { hasText: 'Decision Proposals' })).toBeVisible();
     await expect(page.locator('h2', { hasText: 'Audit Log' })).toBeVisible();
 

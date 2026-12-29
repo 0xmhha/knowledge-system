@@ -1,6 +1,8 @@
 package viewerapi
 
 import (
+	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -104,6 +106,41 @@ type governanceAuditEntryDTO struct {
 	PrevHash      string `json:"prev_hash,omitempty"`
 	EntryHash     string `json:"entry_hash,omitempty"`
 	PayloadSHA256 string `json:"payload_sha256,omitempty"`
+}
+
+// auditChainStatus says what the verification of the audit log hash chain found.
+type auditChainStatus string
+
+const (
+	// auditChainVerified means that every hash-chained entry was verified.
+	auditChainVerified auditChainStatus = "verified"
+	// auditChainInvalid means that verification failed.
+	auditChainInvalid auditChainStatus = "invalid"
+	// auditChainEmpty means that the log has no hash-chained entry to verify.
+	auditChainEmpty auditChainStatus = "empty"
+	// auditChainUnavailable means that the server has no audit log.
+	auditChainUnavailable auditChainStatus = "unavailable"
+)
+
+const (
+	// auditChainUnavailableMessage tells clients that only read chain_valid why
+	// it is false when there is no audit log.
+	auditChainUnavailableMessage = "no audit log is configured, nothing was verified"
+	// wholeAuditLog is a ListAuditLog limit that no log reaches.
+	wholeAuditLog = math.MaxInt32
+)
+
+type governanceAuditLogDTO struct {
+	Entries []governanceAuditEntryDTO `json:"entries"`
+	Total   int                       `json:"total"`
+	// ChainValid is true when verification ran and found no error, also for an
+	// empty log. ChainStatus tells these two cases apart.
+	ChainValid  bool             `json:"chain_valid"`
+	ChainStatus auditChainStatus `json:"chain_status"`
+	// ChainEntries counts the verified entries of the whole log, regardless of
+	// the filter and limit that apply to Entries.
+	ChainEntries int    `json:"chain_entries"`
+	ChainError   string `json:"chain_error,omitempty"`
 }
 
 func (s *Server) handleOntologyConcepts(w http.ResponseWriter, r *http.Request) {
@@ -351,10 +388,10 @@ func (s *Server) handleGovernancePending(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleGovernanceAuditLog(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Governance == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"entries":     []governanceAuditEntryDTO{},
-			"chain_valid": true,
-			"total":       0,
+		writeJSON(w, http.StatusOK, governanceAuditLogDTO{
+			Entries:     []governanceAuditEntryDTO{},
+			ChainStatus: auditChainUnavailable,
+			ChainError:  auditChainUnavailableMessage,
 		})
 		return
 	}
@@ -366,9 +403,6 @@ func (s *Server) handleGovernanceAuditLog(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "governance_audit_log", err)
 		return
 	}
-	chainErr := s.cfg.Governance.VerifyAuditChain()
-	chainValid := chainErr == nil
-
 	out := make([]governanceAuditEntryDTO, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, governanceAuditEntryDTO{
@@ -385,15 +419,41 @@ func (s *Server) handleGovernanceAuditLog(w http.ResponseWriter, r *http.Request
 		})
 	}
 
-	resp := map[string]any{
-		"entries":     out,
-		"chain_valid": chainValid,
-		"total":       len(out),
+	resp := governanceAuditLogDTO{Entries: out, Total: len(out)}
+	chained, err := s.countChainedAuditEntries()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "governance_audit_log", err)
+		return
 	}
-	if !chainValid {
-		resp["chain_error"] = redact.SanitizeError("verify_audit_chain", chainErr).Message
+	if err := s.cfg.Governance.VerifyAuditChain(); err != nil {
+		resp.ChainStatus = auditChainInvalid
+		resp.ChainError = redact.SanitizeError("verify_audit_chain", err).Message
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp.ChainValid = true
+	resp.ChainEntries = chained
+	resp.ChainStatus = auditChainVerified
+	if chained == 0 {
+		resp.ChainStatus = auditChainEmpty
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// countChainedAuditEntries counts the entries that a chain verification covers.
+// Entries written before the log had hashes are part of the log, not the chain.
+func (s *Server) countChainedAuditEntries() (int, error) {
+	entries, err := s.cfg.Governance.ListAuditLog("", wholeAuditLog)
+	if err != nil {
+		return 0, fmt.Errorf("count audit entries: %w", err)
+	}
+	chained := 0
+	for _, e := range entries {
+		if e.EntryHash != "" {
+			chained++
+		}
+	}
+	return chained, nil
 }
 
 func assertionToDTO(a spi.OntologyAssertion) ontologyAssertionDTO {

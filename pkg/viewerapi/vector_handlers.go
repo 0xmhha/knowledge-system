@@ -14,6 +14,9 @@ import (
 	"github.com/0xmhha/knowledge-system/pkg/vector"
 )
 
+// maxSnippetBytes is the length at which the text of a hit is cut.
+const maxSnippetBytes = 320
+
 type vectorHitScore struct {
 	Normalized float64 `json:"normalized"`
 	Raw        float64 `json:"raw"`
@@ -21,10 +24,12 @@ type vectorHitScore struct {
 	FTS        float64 `json:"fts,omitempty"`
 }
 
+// vectorHitCitation points at the source of a hit. The lines are left out when
+// they are unknown, for example for commits and documents.
 type vectorHitCitation struct {
 	File      string `json:"file"`
-	StartLine int    `json:"start_line"`
-	EndLine   int    `json:"end_line"`
+	StartLine int    `json:"start_line,omitempty"`
+	EndLine   int    `json:"end_line,omitempty"`
 }
 
 type vectorSearchHitDTO struct {
@@ -46,6 +51,12 @@ func (s *Server) dbDisplayLabel() string {
 	return "knowledge.db"
 }
 
+// projectsQueries reports whether searches return a query position in the PCA
+// space: it needs both indexed points and an embedder for the query text.
+func (s *Server) projectsQueries(pca *cachedPCA) bool {
+	return pca.n > 0 && s.cfg.QueryEmbedder != nil
+}
+
 func (s *Server) handleAtlasProjection(w http.ResponseWriter, _ *http.Request) {
 	pca, err := s.getOrComputePCA()
 	if err != nil {
@@ -63,7 +74,7 @@ func (s *Server) handleAtlasProjection(w http.ResponseWriter, _ *http.Request) {
 		"dim":            pca.dims,
 		"model":          modelName,
 		"db":             s.dbDisplayLabel(),
-		"projection":     pca.n > 0,
+		"projection":     s.projectsQueries(pca),
 		"evr":            pca.evr[:],
 		"axes":           pca.axes,
 		"axis_poles":     pca.axes,
@@ -102,7 +113,7 @@ func (s *Server) handleLegacyConfig(w http.ResponseWriter, _ *http.Request) {
 		"evr":        pca.evr[:],
 		"db":         s.dbDisplayLabel(),
 		"model":      modelName,
-		"projection": pca.n > 0 && s.cfg.QueryEmbedder != nil,
+		"projection": s.projectsQueries(pca),
 		"axes":       pca.axes,
 	})
 }
@@ -349,6 +360,10 @@ func (s *Server) searchVectorChunks(
 		}
 	}
 
+	viewGen, err := s.activeViewGen()
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
 	hits := make([]vectorSearchHitDTO, 0, len(ranked))
 	chunks := make([]model.VectorChunk, 0, len(ranked))
 	for _, item := range ranked {
@@ -361,41 +376,50 @@ func (s *Server) searchVectorChunks(
 			// Keep normalized score bounded in [0, 1] combining RRF rank and cosine affinity.
 			norm = 0.5*norm + 0.5*max(0, min(1, item.dense))
 		}
-		snippet := ch.BodyText
-		if len(snippet) > 320 {
-			snippet = snippet[:320] + "..."
+		lines, err := s.findChunkLines(viewGen, ch)
+		if err != nil {
+			return nil, nil, nil, "", err
 		}
-		sym := ch.Title
-		if sym == "" {
-			sym = ch.ChunkID
-		}
-		cat := ch.RationaleSlot
-		if cat == "" {
-			cat = ch.SourceKind
-		}
-		hits = append(hits, vectorSearchHitDTO{
-			ChunkID:    ch.ChunkID,
-			Symbol:     sym,
-			Title:      ch.Title,
-			Language:   ch.Language,
-			SourceKind: ch.SourceKind,
-			Category:   cat,
-			Score: vectorHitScore{
-				Normalized: norm,
-				Raw:        item.raw,
-				Dense:      item.dense,
-				FTS:        item.fts,
-			},
-			Citation: vectorHitCitation{
-				File:      ch.SourcePath,
-				StartLine: 1,
-				EndLine:   1,
-			},
-			Snippet: snippet,
-		})
+		hits = append(hits, newVectorSearchHit(ch, lines, vectorHitScore{
+			Normalized: norm,
+			Raw:        item.raw,
+			Dense:      item.dense,
+			FTS:        item.fts,
+		}))
 		chunks = append(chunks, ch)
 	}
 	return hits, chunks, queryXYZ, mode, nil
+}
+
+// newVectorSearchHit describes ch as a search result.
+func newVectorSearchHit(ch model.VectorChunk, lines lineRange, score vectorHitScore) vectorSearchHitDTO {
+	snippet := ch.BodyText
+	if len(snippet) > maxSnippetBytes {
+		snippet = snippet[:maxSnippetBytes] + "..."
+	}
+	sym := ch.Title
+	if sym == "" {
+		sym = ch.ChunkID
+	}
+	cat := ch.RationaleSlot
+	if cat == "" {
+		cat = ch.SourceKind
+	}
+	return vectorSearchHitDTO{
+		ChunkID:    ch.ChunkID,
+		Symbol:     sym,
+		Title:      ch.Title,
+		Language:   ch.Language,
+		SourceKind: ch.SourceKind,
+		Category:   cat,
+		Score:      score,
+		Citation: vectorHitCitation{
+			File:      ch.SourcePath,
+			StartLine: lines.start,
+			EndLine:   lines.end,
+		},
+		Snippet: snippet,
+	}
 }
 
 func (s *Server) handleSimilarityMatrix(w http.ResponseWriter, r *http.Request) {

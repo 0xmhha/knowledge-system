@@ -6,6 +6,36 @@ import {
   type GovernanceAuditLogDTO,
   type GovernanceProposalDTO,
 } from '@/lib/api';
+import EmptyRow from './EmptyRow';
+
+interface ChainBanner { text: string; color: string; background: string }
+
+// chainBanner states what the audit chain verification found. Text and
+// background are set together, so the contrast does not depend on the page.
+function chainBanner(audit: GovernanceAuditLogDTO | null): ChainBanner {
+  const entries = audit?.chain_entries ?? audit?.entries.length ?? 0;
+  // Servers without chain_status report an empty log as valid.
+  const status = audit?.chain_status
+    ?? (audit?.chain_valid ? (entries > 0 ? 'verified' : 'empty') : 'invalid');
+  switch (status) {
+    case 'verified':
+      return {
+        text: `VALID (SHA-256 hash chain verified, ${entries} ${entries === 1 ? 'entry' : 'entries'})`,
+        color: '#8ce99a',
+        background: '#132a1c',
+      };
+    case 'empty':
+      return {
+        text: 'NOTHING TO VERIFY (the audit log has no hash-chained entries)',
+        color: '#d7dae0',
+        background: '#2a2d33',
+      };
+    case 'unavailable':
+      return { text: 'NOTHING TO VERIFY (this server has no audit log)', color: '#d7dae0', background: '#2a2d33' };
+    default:
+      return { text: `INVALID (${audit?.chain_error || 'tamper detected'})`, color: '#ffb4ab', background: '#3a1a1a' };
+  }
+}
 
 export default function GovernanceView() {
   const [decisions, setDecisions] = useState<GovernanceProposalDTO[]>([]);
@@ -34,6 +64,8 @@ export default function GovernanceView() {
     return () => { cancelled = true; };
   }, []);
 
+  const banner = chainBanner(audit);
+
   return (
     <div style={{ padding: '20px 24px', height: '100%', overflow: 'auto', fontFamily: 'system-ui, sans-serif' }}>
       <h1 style={{ margin: '0 0 12px 0', fontSize: 18 }}>Governance &amp; Audit Log (Read-Only)</h1>
@@ -42,9 +74,11 @@ export default function GovernanceView() {
 
       {!loading && !error ? (
         <>
-          <div style={{ marginBottom: 16, padding: 12, borderRadius: 8, background: audit?.chain_valid ? '#e6f4ea' : '#fce8e6', fontSize: 13 }}>
-            Audit Chain Verification:{' '}
-            <b>{audit?.chain_valid ? 'VALID (SHA-256 hash chain verified)' : `INVALID (${audit?.chain_error || 'tamper detected'})`}</b>
+          <div
+            role="status"
+            style={{ marginBottom: 16, padding: 12, borderRadius: 8, color: banner.color, background: banner.background, fontSize: 13 }}
+          >
+            Audit Chain Verification: <b>{banner.text}</b>
           </div>
 
           <h2 style={{ fontSize: 15, marginTop: 16 }}>Decision Proposals ({decisions.length})</h2>
@@ -59,6 +93,7 @@ export default function GovernanceView() {
               </tr>
             </thead>
             <tbody>
+              {decisions.length === 0 ? <EmptyRow colSpan={5} text="No decision proposals." /> : null}
               {decisions.map((d) => (
                 <tr key={d.decision_id} style={{ borderBottom: '1px solid #eee' }}>
                   <td style={{ padding: 8, fontWeight: 600 }}>{d.decision_id}</td>
@@ -84,6 +119,7 @@ export default function GovernanceView() {
               </tr>
             </thead>
             <tbody>
+              {(audit?.entries.length || 0) === 0 ? <EmptyRow colSpan={6} text="No audit entries." /> : null}
               {(audit?.entries || []).map((e) => (
                 <tr key={e.audit_id} style={{ borderBottom: '1px solid #eee' }}>
                   <td style={{ padding: 8 }}>{e.audit_id}</td>
