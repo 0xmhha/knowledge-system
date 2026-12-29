@@ -4,7 +4,7 @@ import {
   forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
 } from 'react';
 import type { IAPI } from '@/lib/api';
-import { edgeLabel } from '@/lib/edges';
+import { edgeLabel, resolveEdgeType } from '@/lib/edges';
 import { SIDE_OFF, SIDE_TITLES, focusName, type Neighborhood, type Side } from '@/lib/focusGraph';
 import { relationText } from '@/lib/focusLabels';
 import { layoutFocus, type Area, type Picture, type Transform } from '@/lib/focusLayout';
@@ -75,16 +75,49 @@ function WalkButton({ side, focus, direction, onWalk }: {
   );
 }
 
-// centerMessage explains a selected node without visible neighbors.
-function centerMessage(
-  { sides, hidden, hiddenBy }: Neighborhood, direction: TraceDirection,
-): string {
-  if (sides.in.length + sides.out.length > 0) return '';
+// hiddenText says how many neighbors the filters hide, and which filters. With
+// two groups each says how many it is about; the one the button shows is last.
+function hiddenText({ hidden, offKinds, hiddenBy }: Neighborhood, isAll: boolean): string {
   const count = sum(hidden);
-  if (count === 0) {
-    return direction === 'both' ? 'No connections to other symbols' : 'No connections in this direction';
-  }
-  return `Filters hide ${count === 1 ? 'its only connection' : `all ${count} connections`}: ${hiddenBy.join(', ')}`;
+  const all = count === 1 ? 'its only connection' : `all ${count} connections`;
+  const lead = isAll ? `Filters hide ${all}` : `${count} more hidden by filters`;
+  const groups = [
+    { count: count - offKinds.count, names: hiddenBy },
+    { count: offKinds.count, names: offKinds.types.map(edgeLabel) },
+  ].filter(g => g.count > 0);
+  const texts = groups.map(g => (groups.length > 1 ? `${g.count} by ` : '') + g.names.join(', '));
+  return `${lead}: ${texts.join('; ')}`;
+}
+
+// HiddenNote names what the filters hide. Where the edge filter is the only
+// reason, a button switches on the edge kinds in question.
+function HiddenNote({ neighborhood, isAll, onShow }: {
+  neighborhood: Neighborhood; isAll: boolean; onShow: (edgeTypes: string[]) => void;
+}) {
+  const { count, types } = neighborhood.offKinds;
+  const text = hiddenText(neighborhood, isAll);
+  return (
+    <>
+      <span data-focus-note="" title={text}>{text}</span>
+      {count > 0 && (
+        <button
+          type="button" data-focus-note="" onClick={() => onShow(types)}
+          title={`Switch on in the edge filter: ${types.map(edgeLabel).join(', ')}`}
+        >
+          {count === 1 ? 'Show it' : 'Show them'}
+        </button>
+      )}
+    </>
+  );
+}
+
+// emptyMessage explains a selected node without any neighbors.
+function emptyMessage(
+  neighborhood: Neighborhood | null, error: string | null, direction: TraceDirection,
+): string {
+  if (error) return `Could not load the connections (${error}).`;
+  if (!neighborhood) return 'Loading connections…';
+  return direction === 'both' ? 'No connections to other symbols' : 'No connections in this direction';
 }
 
 interface TooltipContent {
@@ -169,6 +202,7 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
   const fontScale = useStore(s => s.fontSize);
   const walkTo = useStore(s => s.walkTo);
   const highlightNeighbor = useStore(s => s.highlightNeighbor);
+  const setEdgeTypes = useStore(s => s.setEdgeTypeWhitelistBulk);
   const centerId = focus?.centerId ?? null;
   const centerNode = useStore(s => (centerId ? s.nodes.get(centerId) : undefined));
 
@@ -209,13 +243,22 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
     if (target) highlightNeighbor(side, target.node.id);
   }, [sides, highlightNeighbor]);
 
+  const showEdgeTypes = (types: string[]) => {
+    setEdgeTypes(types.map(resolveEdgeType), true);
+    // The button that had the focus goes away.
+    centerRef.current?.focus({ preventScroll: true });
+  };
+
   if (!focus || !picture) return null;
   const { neighborhood, walk } = focus;
   const slide = walk.arrived === null ? '' : walk.arrived === 'out' ? styles.fromRight : styles.fromLeft;
   const tooltip = tooltipFor(hover, picture);
   const { center } = picture;
-  const message = neighborhood && centerMessage(neighborhood, direction);
-  const hiddenCount = neighborhood && !message ? sum(neighborhood.hidden) : 0;
+  const hiddenCount = neighborhood ? sum(neighborhood.hidden) : 0;
+  const isEmpty = neighborhood?.sides.in.length === 0 && neighborhood.sides.out.length === 0;
+  const hiddenNote = neighborhood && hiddenCount > 0 && (
+    <HiddenNote neighborhood={neighborhood} isAll={isEmpty} onShow={showEdgeTypes} />
+  );
 
   return (
     <section
@@ -243,16 +286,16 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
         <WalkButton side="out" focus={focus} direction={direction} onWalk={walkTo} />
       </div>
 
-      {(message || !neighborhood) && (
+      {(isEmpty || !neighborhood) && (
         <div className={styles.message} style={{ top: center.y + center.height + 10 }} role="status">
-          {message || (error ? `Could not load the connections (${error}).` : 'Loading connections…')}
+          {hiddenNote || emptyMessage(neighborhood, error, direction)}
           {error && <button type="button" onClick={retry}>Try again</button>}
         </div>
       )}
 
       <div className={styles.bottomStrip}>
-        <div data-focus-hidden={hiddenCount}>
-          {hiddenCount > 0 && `${hiddenCount} more hidden by filters: ${neighborhood?.hiddenBy.join(', ')}`}
+        <div className={styles.hiddenNote} data-focus-hidden={isEmpty ? 0 : hiddenCount}>
+          {!isEmpty && hiddenNote}
         </div>
         {!isHintDone && <div>← → move along the graph · ↑ ↓ choose · Esc map</div>}
       </div>

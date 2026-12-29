@@ -4,14 +4,13 @@
 import { test, expect } from '@playwright/test';
 import { seedFirstTimeSeen } from './_lib.js';
 import {
-  boot, candidateId, center, centerId, EDGES_URL, expectCenter, expectReadable, loneliestNode, mapState,
-  readPicture, rowIds, rows, search, settledMap, sideTotal,
+  boot, candidateId, center, centerId, EDGES_URL, expectCenter, expectNoteClear, expectReadable, hasRing,
+  loneliestNode, mapState, readPicture, rowIds, rows, search, settledMap, sideTotal,
 } from './_focus.js';
 
 const PACKAGE = 'example.com/many';
 const CALLERS_OF_SHARED = 300;
 const PAGE_SIZE = 8;
-const RING_RGB = [0x00, 0xdd, 0xff];
 
 const id = (name) => `go:${PACKAGE}:${name}`;
 const open = async (page, name) => {
@@ -348,6 +347,79 @@ test.describe('Walk', () => {
   });
 });
 
+test.describe('Hidden connections', () => {
+  const NOTHING_HIDDEN = { 'ckg.hiddenNodeKinds.v1': '[]' };
+  const note = (page) => page.locator('[data-focus-view] span[data-focus-note]');
+  const showButton = (page) => page.locator('[data-focus-view]').getByRole('button', { name: /^Show (it|them)$/ });
+  const edgeKind = (page, kind) => page.locator('.graph-group-edges').getByRole('checkbox', { name: kind, exact: true });
+  const openGroup = (page, group) => page.locator('.graph-group-header', { hasText: group }).click();
+
+  test('a button shows them, also with the keyboard, and the filter panel follows', async ({ page }) => {
+    await boot(page, { storage: NOTHING_HIDDEN });
+    await open(page, 'Shared');
+    await expect(note(page)).toHaveText('1 more hidden by filters: reads field');
+    const before = await sideTotal(page, 'out');
+    for (let i = 0; i < 30 && !(await showButton(page).evaluate((b) => b === document.activeElement)); i++) {
+      await press(page, 'Tab');
+    }
+    await expect(showButton(page)).toBeFocused();
+    await expect(showButton(page)).toHaveCSS('outline-style', 'solid');
+    await press(page, 'Enter');
+
+    await expect(showButton(page)).toHaveCount(0);
+    await expect(note(page)).toHaveCount(0);
+    expect(await sideTotal(page, 'out')).toBe(before + 1);
+    expect(await rowIds(page, 'out')).toContain(id('Item.Name'));
+    await expect(center(page)).toBeFocused();
+    await openGroup(page, 'G2');
+    await expect(edgeKind(page, 'reads_field')).toBeChecked();
+    await expect(edgeKind(page, 'references')).not.toBeChecked();
+  });
+
+  test('offers no button where a node filter hides them too', async ({ page }) => {
+    await boot(page);
+    await open(page, 'Shared');
+    await expect(note(page)).toHaveText('1 more hidden by filters: Field, reads field');
+    await expect(showButton(page)).toHaveCount(0);
+  });
+
+  test('says how many the button shows when there are two reasons', async ({ page }) => {
+    await boot(page, { storage: { 'ckg.hiddenNodeKinds.v1': '["constant"]' } });
+    await open(page, 'Show');
+    await expect(note(page)).toHaveText('Filters hide all 2 connections: 1 by Constant, references; 1 by references');
+    await showButton(page).click();
+    await expect.poll(() => rowIds(page, 'out')).toEqual([id('Latest')]);
+    await expect(note(page)).toHaveText('1 more hidden by filters: Constant');
+    await expect(showButton(page)).toHaveCount(0);
+  });
+
+  test('the note stays clear of the legend at 1024 px', async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await boot(page, { storage: NOTHING_HIDDEN });
+    for (const legend of ['closed', 'open']) {
+      if (legend === 'open') await page.locator('.canvas-legend-trigger').click();
+      for (const name of ['Shared', 'Show']) {
+        await open(page, name);
+        await expect(showButton(page)).toBeVisible();
+        await expectNoteClear(page);
+      }
+    }
+  });
+
+  test('the filter panel shows the state in Solo mode too', async ({ page }) => {
+    await boot(page, { storage: NOTHING_HIDDEN });
+    const pill = (group) => page.locator('.graph-pill', { hasText: group });
+    await page.locator('.graph-mode-toggle').click();
+    await pill('G3').click();
+    await expect(pill('G3')).toHaveClass(/pill-active/);
+    await expect(pill('G2')).toHaveClass(/pill-off/);
+    await open(page, 'Show');
+    await showButton(page).click();
+    await expect(pill('G2')).toHaveClass(/pill-partial/);
+    await expect(pill('G3')).toHaveClass(/pill-on/);
+  });
+});
+
 test.describe('Keys', () => {
   test('arrows stay with a field, a select and an open dialog', async ({ page }) => {
     await boot(page);
@@ -466,30 +538,3 @@ test.describe('Map', () => {
     await expect(page.locator('.panel')).not.toContainText('No node selected');
   });
 });
-
-// hasRing looks for the ring that marks the last selected node on the map.
-function hasRing(page, nodeId) {
-  return page.evaluate(([wanted, [r, g, b]]) => {
-    const canvas = document.querySelector('.map-layer canvas');
-    const context = canvas.getContext('2d');
-    if (context) {
-      const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
-      for (let i = 0; i < data.length; i += 4) {
-        if (data[i] === r && data[i + 1] === g && data[i + 2] === b) return true;
-      }
-      return false;
-    }
-    const host = document.querySelector('.canvas-host');
-    const fibers = [host[Object.keys(host).find((k) => k.startsWith('__reactFiber'))]];
-    while (fibers.length > 0) {
-      const fiber = fibers.pop();
-      for (let hook = fiber.memoizedState; hook && 'next' in Object(hook); hook = hook.next) {
-        const node = hook.memoizedState?.current?.nodes?.find?.((n) => n.id === wanted);
-        if (node) return node.__threeObj.children.some((c) => c.isSprite && c.visible);
-      }
-      if (fiber.sibling) fibers.push(fiber.sibling);
-      if (fiber.child) fibers.push(fiber.child);
-    }
-    return false;
-  }, [nodeId, RING_RGB]);
-}

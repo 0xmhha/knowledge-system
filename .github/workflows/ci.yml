@@ -154,7 +154,8 @@ jobs:
           # A second index with more symbols than the viewer may ask about in one
           # edge request, so that request batching is covered. Every F calls the
           # next one and Shared, which gives a long path and a symbol with many
-          # callers. The Python file adds a module and an external symbol.
+          # callers. The Python file adds a module and an external symbol. Limit,
+          # Latest and Item.Name are of kinds that the viewer hides by default.
           LARGE_DB="${{ runner.temp }}/viewer-e2e-large.db"
           LARGE_SRC="${{ runner.temp }}/viewer-e2e-large-src"
           LARGE_FUNCS=300
@@ -171,6 +172,9 @@ jobs:
             printf 'func Again(n int) int {\n\tif n == 0 {\n\t\treturn n\n\t}\n\treturn Again(n - 1)\n}\n'
             echo 'func Ping(n int) int { return Pong(n) }'
             echo 'func Pong(n int) int { return Ping(n) }'
+            printf 'const Limit = 2\n\nvar Latest int\n\n'
+            echo 'func Keep(n int) int { Latest = n; return Limit }'
+            echo 'func Show() int { return Latest + Limit }'
           } > "$LARGE_SRC/many.go"
           ./bin/cks build --src "$LARGE_SRC" --db "$LARGE_DB" --embedder=hash --json
 
@@ -191,9 +195,9 @@ jobs:
             (cd tools/viewer && VIEWER_BASE_URL="http://127.0.0.1:${port}" npx playwright test "$@" --reporter=list)
           }
 
-          run_e2e "./bin/cks viewer" 18787 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js controls.spec.js
-          run_e2e "./bin/cks-viewer" 18788 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js controls.spec.js
-          VIEWER_MIN_NODES=257 run_e2e "./bin/cks viewer" 18791 "$LARGE_DB" graph-render.spec.js focus-view.spec.js focus-layout.spec.js
+          run_e2e "./bin/cks viewer" 18787 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js controls.spec.js record-tables.spec.js
+          run_e2e "./bin/cks-viewer" 18788 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js controls.spec.js record-tables.spec.js
+          VIEWER_MIN_NODES=257 run_e2e "./bin/cks viewer" 18791 "$LARGE_DB" graph-render.spec.js focus-view.spec.js focus-layout.spec.js symbol-links.spec.js
 
           run_auth_e2e() {
             local bin_cmd="$1"

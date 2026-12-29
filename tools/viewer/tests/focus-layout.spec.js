@@ -88,6 +88,26 @@ test('filters neighbors, not the selected node, and says what it hides', () => {
   expect(hiddenBy).toEqual(['Type']);
 });
 
+test('tells the neighbors that edge kinds alone hide from the others', () => {
+  const g = graph([
+    callable('mid'), callable('a'), callable('b'),
+    callable('f', { type: 'field' }), callable('s', { type: 'type' }), callable('t', { file_path: 'pkg/a_test.go' }),
+  ], [
+    ['a', 'mid', 'references'], ['mid', 'b', 'contains'],
+    ['mid', 'f', 'reads_field'], ['mid', 's', 'uses_type'], ['t', 'mid', 'references'],
+  ], { hiddenNodeKinds: new Set(['field', 'type']), excludeTests: true });
+  const { sides, hidden, offKinds, hiddenBy } = hood('mid', g);
+  expect([ids(sides.in), ids(sides.out)]).toEqual([[], []]);
+  expect(hidden).toEqual({ in: 2, out: 3 });
+  expect(offKinds).toEqual({ count: 2, types: ['contains', 'references'] });
+  expect(hiddenBy).toEqual(['Field', 'Type', 'reads field', 'references', 'tests']);
+
+  const edgeTypeWhitelist = new Set([...g.edgeTypeWhitelist, ...offKinds.types]);
+  const after = hood('mid', { ...g, edgeTypeWhitelist });
+  expect([ids(after.sides.in), ids(after.sides.out)]).toEqual([['a'], ['b']]);
+  expect(after.offKinds).toEqual({ count: 0, types: [] });
+});
+
 test('gives no numbers while a neighbor or the edges are missing', () => {
   const g = graph([callable('mid')], [['mid', 'later']]);
   expect(hood('mid', g)).toBeNull();

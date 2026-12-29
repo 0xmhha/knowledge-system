@@ -1,7 +1,6 @@
 package viewerapi
 
 import (
-	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -126,13 +125,16 @@ const (
 	// auditChainUnavailableMessage tells clients that only read chain_valid why
 	// it is false when there is no audit log.
 	auditChainUnavailableMessage = "no audit log is configured, nothing was verified"
-	// wholeAuditLog is a ListAuditLog limit that no log reaches.
-	wholeAuditLog = math.MaxInt32
+	// wholeTable is a list limit that no table reaches.
+	wholeTable = math.MaxInt32
 )
 
 type governanceAuditLogDTO struct {
 	Entries []governanceAuditEntryDTO `json:"entries"`
-	Total   int                       `json:"total"`
+	// Total counts Entries. TotalMatching also counts the entries that the
+	// filter matches but the limit left out.
+	Total         int `json:"total"`
+	TotalMatching int `json:"total_matching"`
 	// ChainValid is true when verification ran and found no error, also for an
 	// empty log. ChainStatus tells these two cases apart.
 	ChainValid  bool             `json:"chain_valid"`
@@ -143,15 +145,31 @@ type governanceAuditLogDTO struct {
 	ChainError   string `json:"chain_error,omitempty"`
 }
 
+// firstRows returns the rows that limit allows in a response. Handlers read the
+// whole table and cut it here, because the stores cannot count without listing.
+func firstRows[T any](rows []T, limit int) []T {
+	return rows[:min(limit, len(rows))]
+}
+
+// writeRows sends rows under key. "total" counts them; "total_matching" also
+// counts the rows that the filter matches but the limit left out.
+func writeRows[T any](w http.ResponseWriter, key string, rows []T, matching int) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		key:              rows,
+		"total":          len(rows),
+		"total_matching": matching,
+	})
+}
+
 func (s *Server) handleOntologyConcepts(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Ontology == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"concepts": []ontologyConceptDTO{}, "total": 0})
+		writeRows(w, "concepts", []ontologyConceptDTO{}, 0)
 		return
 	}
 	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	limit := parsePositiveInt(r.URL.Query().Get("limit"), 500, 5000)
 
-	concepts, err := s.cfg.Ontology.ListConcepts(kind, limit)
+	concepts, err := s.cfg.Ontology.ListConcepts(kind, wholeTable)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "ontology_concepts", err)
 		return
@@ -172,8 +190,9 @@ func (s *Server) handleOntologyConcepts(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 
-	out := make([]ontologyConceptDTO, 0, len(concepts))
-	for _, c := range concepts {
+	page := firstRows(concepts, limit)
+	out := make([]ontologyConceptDTO, 0, len(page))
+	for _, c := range page {
 		tList := termsByConcept[c.ConceptID]
 		if tList == nil {
 			tList = []ontologyTermDTO{}
@@ -194,27 +213,25 @@ func (s *Server) handleOntologyConcepts(w http.ResponseWriter, r *http.Request) 
 			Terms:       tList,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"concepts": out,
-		"total":    len(out),
-	})
+	writeRows(w, "concepts", out, len(concepts))
 }
 
 func (s *Server) handleOntologyRequirements(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Ontology == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"requirements": []ontologyRequirementDTO{}, "total": 0})
+		writeRows(w, "requirements", []ontologyRequirementDTO{}, 0)
 		return
 	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	limit := parsePositiveInt(r.URL.Query().Get("limit"), 500, 5000)
 
-	reqs, err := s.cfg.Ontology.ListRequirements(status, limit)
+	reqs, err := s.cfg.Ontology.ListRequirements(status, wholeTable)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "ontology_requirements", err)
 		return
 	}
-	out := make([]ontologyRequirementDTO, 0, len(reqs))
-	for _, req := range reqs {
+	page := firstRows(reqs, limit)
+	out := make([]ontologyRequirementDTO, 0, len(page))
+	for _, req := range page {
 		out = append(out, ontologyRequirementDTO{
 			RequirementID:  req.RequirementID,
 			PackID:         req.PackID,
@@ -227,15 +244,12 @@ func (s *Server) handleOntologyRequirements(w http.ResponseWriter, r *http.Reque
 			CreatedAt:      req.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"requirements": out,
-		"total":        len(out),
-	})
+	writeRows(w, "requirements", out, len(reqs))
 }
 
 func (s *Server) handleOntologyAssertions(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Ontology == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"assertions": []ontologyAssertionDTO{}, "total": 0})
+		writeRows(w, "assertions", []ontologyAssertionDTO{}, 0)
 		return
 	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
@@ -249,18 +263,16 @@ func (s *Server) handleOntologyAssertions(w http.ResponseWriter, r *http.Request
 	if symbolID != "" {
 		list, err = s.cfg.Ontology.ListAssertionsForSymbol(symbolID)
 	} else {
-		list, err = s.cfg.Ontology.ListAssertions(status, limit)
+		list, err = s.cfg.Ontology.ListAssertions(status, wholeTable)
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "ontology_assertions", err)
 		return
 	}
-	if len(list) > limit {
-		list = list[:limit]
-	}
 
-	out := make([]ontologyAssertionDTO, 0, len(list))
-	for _, a := range list {
+	page := firstRows(list, limit)
+	out := make([]ontologyAssertionDTO, 0, len(page))
+	for _, a := range page {
 		dto := assertionToDTO(a)
 		if a.EvidenceID != "" {
 			if sp, ok, spErr := s.cfg.Ontology.GetEvidenceSpan(a.EvidenceID); spErr == nil && ok {
@@ -269,10 +281,7 @@ func (s *Server) handleOntologyAssertions(w http.ResponseWriter, r *http.Request
 		}
 		out = append(out, dto)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"assertions": out,
-		"total":      len(out),
-	})
+	writeRows(w, "assertions", out, len(list))
 }
 
 func (s *Server) handleOntologyDrift(w http.ResponseWriter, _ *http.Request) {
@@ -289,7 +298,7 @@ func (s *Server) handleOntologyDrift(w http.ResponseWriter, _ *http.Request) {
 	pendingCount := 0
 
 	if s.cfg.Ontology != nil {
-		all, err := s.cfg.Ontology.ListAssertions("", 5000)
+		all, err := s.cfg.Ontology.ListAssertions("", wholeTable)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "ontology_drift", err)
 			return
@@ -329,7 +338,7 @@ func (s *Server) handleOntologyDrift(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	if s.cfg.Governance != nil {
-		if pending, err := s.cfg.Governance.ListPendingDecisions("pending", 1000); err == nil {
+		if pending, err := s.cfg.Governance.ListPendingDecisions("pending", wholeTable); err == nil {
 			pendingCount = len(pending)
 		}
 	}
@@ -345,7 +354,7 @@ func (s *Server) handleOntologyDrift(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleGovernancePending(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Governance == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"decisions": []governanceProposalDTO{}, "total": 0})
+		writeRows(w, "decisions", []governanceProposalDTO{}, 0)
 		return
 	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
@@ -354,13 +363,14 @@ func (s *Server) handleGovernancePending(w http.ResponseWriter, r *http.Request)
 	}
 	limit := parsePositiveInt(r.URL.Query().Get("limit"), 200, 2000)
 
-	list, err := s.cfg.Governance.ListPendingDecisions(status, limit)
+	list, err := s.cfg.Governance.ListPendingDecisions(status, wholeTable)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "governance_pending", err)
 		return
 	}
-	out := make([]governanceProposalDTO, 0, len(list))
-	for _, p := range list {
+	page := firstRows(list, limit)
+	out := make([]governanceProposalDTO, 0, len(page))
+	for _, p := range page {
 		out = append(out, governanceProposalDTO{
 			DecisionID:           p.DecisionID,
 			Title:                p.Title,
@@ -380,10 +390,7 @@ func (s *Server) handleGovernancePending(w http.ResponseWriter, r *http.Request)
 			ReviewNote:           p.ReviewNote,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"decisions": out,
-		"total":     len(out),
-	})
+	writeRows(w, "decisions", out, len(list))
 }
 
 func (s *Server) handleGovernanceAuditLog(w http.ResponseWriter, r *http.Request) {
@@ -398,13 +405,22 @@ func (s *Server) handleGovernanceAuditLog(w http.ResponseWriter, r *http.Request
 	decisionID := strings.TrimSpace(r.URL.Query().Get("decision_id"))
 	limit := parsePositiveInt(r.URL.Query().Get("limit"), 200, 2000)
 
-	entries, err := s.cfg.Governance.ListAuditLog(decisionID, limit)
+	log, err := s.cfg.Governance.ListAuditLog("", wholeTable)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "governance_audit_log", err)
 		return
 	}
-	out := make([]governanceAuditEntryDTO, 0, len(entries))
-	for _, e := range entries {
+	entries := log
+	if decisionID != "" {
+		entries, err = s.cfg.Governance.ListAuditLog(decisionID, wholeTable)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "governance_audit_log", err)
+			return
+		}
+	}
+	page := firstRows(entries, limit)
+	out := make([]governanceAuditEntryDTO, 0, len(page))
+	for _, e := range page {
 		out = append(out, governanceAuditEntryDTO{
 			AuditID:       e.AuditID,
 			DecisionID:    e.DecisionID,
@@ -419,12 +435,7 @@ func (s *Server) handleGovernanceAuditLog(w http.ResponseWriter, r *http.Request
 		})
 	}
 
-	resp := governanceAuditLogDTO{Entries: out, Total: len(out)}
-	chained, err := s.countChainedAuditEntries()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "governance_audit_log", err)
-		return
-	}
+	resp := governanceAuditLogDTO{Entries: out, Total: len(out), TotalMatching: len(entries)}
 	if err := s.cfg.Governance.VerifyAuditChain(); err != nil {
 		resp.ChainStatus = auditChainInvalid
 		resp.ChainError = redact.SanitizeError("verify_audit_chain", err).Message
@@ -432,9 +443,9 @@ func (s *Server) handleGovernanceAuditLog(w http.ResponseWriter, r *http.Request
 		return
 	}
 	resp.ChainValid = true
-	resp.ChainEntries = chained
+	resp.ChainEntries = countChainedAuditEntries(log)
 	resp.ChainStatus = auditChainVerified
-	if chained == 0 {
+	if resp.ChainEntries == 0 {
 		resp.ChainStatus = auditChainEmpty
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -442,18 +453,14 @@ func (s *Server) handleGovernanceAuditLog(w http.ResponseWriter, r *http.Request
 
 // countChainedAuditEntries counts the entries that a chain verification covers.
 // Entries written before the log had hashes are part of the log, not the chain.
-func (s *Server) countChainedAuditEntries() (int, error) {
-	entries, err := s.cfg.Governance.ListAuditLog("", wholeAuditLog)
-	if err != nil {
-		return 0, fmt.Errorf("count audit entries: %w", err)
-	}
+func countChainedAuditEntries(log []spi.GovernanceAuditEntry) int {
 	chained := 0
-	for _, e := range entries {
+	for _, e := range log {
 		if e.EntryHash != "" {
 			chained++
 		}
 	}
-	return chained, nil
+	return chained
 }
 
 func assertionToDTO(a spi.OntologyAssertion) ontologyAssertionDTO {

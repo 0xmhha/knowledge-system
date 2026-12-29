@@ -29,8 +29,10 @@ type FitGraph = {
 };
 
 // fitCore frames the drawn nodes: all of a small graph, the dense middle of a
-// large one.
-function fitCore(fg: FitGraph | null, nodes: ReadonlyArray<PositionedNode>, ms: number): void {
+// large one. New nodes have no position until their layout starts, and framing
+// them would leave the 2D camera without a valid position either.
+function fitCore(fg: FitGraph | null, drawnNodes: ReadonlyArray<PositionedNode>, ms: number): void {
+  const nodes = drawnNodes.filter(n => typeof n.x === 'number');
   if (!fg?.zoomToFit || nodes.length === 0) return;
   const axes = ['x', 'y', 'z'] as const;
   const ranges = axes.map(axis => {

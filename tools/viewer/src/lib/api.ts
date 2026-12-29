@@ -11,6 +11,19 @@ const unwrapArray = <T,>(v: unknown, key: string): T[] => {
   return [];
 };
 
+// RecordPage is one response of a record list. The server sends the newest rows
+// up to a limit; matching counts all rows that the request asked for.
+export interface RecordPage<T> {
+  rows: T[];
+  matching: number;
+}
+
+function recordPage<T>(body: unknown, key: string): RecordPage<T> {
+  const rows = unwrapArray<T>(body, key);
+  const matching = (body as { total_matching?: number } | null)?.total_matching;
+  return { rows, matching: matching ?? rows.length };
+}
+
 // The server rejects a request that names more ids than this (maxPostIDs in
 // pkg/viewerapi/graph_handlers.go).
 const MAX_IDS_PER_REQUEST = 256;
@@ -246,6 +259,7 @@ export interface OntologyConceptDTO {
   pack_version?: string;
   status: string;
   reviewed_by?: string;
+  created_at: number; // Unix seconds, as are all record times
   terms?: OntologyTermDTO[];
 }
 
@@ -257,6 +271,7 @@ export interface OntologyRequirementDTO {
   status: string;
   concept_ids_json?: string;
   reviewed_by?: string;
+  created_at: number;
 }
 
 export interface OntologyAssertionDTO {
@@ -271,6 +286,7 @@ export interface OntologyAssertionDTO {
   evidence_id?: string;
   status: string;
   drift_status: string;
+  created_at: number;
 }
 
 export interface OntologyDriftDTO {
@@ -279,6 +295,11 @@ export interface OntologyDriftDTO {
   pending_decisions: number;
   total: number;
 }
+
+// The statuses that a decision can have, as the database defines them.
+export const DECISION_STATUSES = ['pending', 'approved', 'rejected', 'revoked'] as const;
+export const ANY_DECISION_STATUS = 'all';
+export type DecisionStatusFilter = typeof DECISION_STATUSES[number] | typeof ANY_DECISION_STATUS;
 
 export interface GovernanceProposalDTO {
   decision_id: string;
@@ -289,6 +310,7 @@ export interface GovernanceProposalDTO {
   proposer?: string;
   status: string;
   created_at: number;
+  reviewed_at?: number;
   reviewer?: string;
   review_note?: string;
 }
@@ -311,6 +333,7 @@ export interface GovernanceAuditLogDTO {
   chain_status?: 'verified' | 'invalid' | 'empty' | 'unavailable';
   chain_entries?: number;
   total: number;
+  total_matching?: number;
 }
 
 // [chunk_id, sym, file, category, lang, kind, line, isTest, cluster]; line is 0
@@ -473,22 +496,22 @@ export class API implements IAPI {
     return { intent: v?.intent ?? '', hits: asArray<EvidenceHit>(v?.hits) };
   }
 
-  async ontologyConcepts(): Promise<OntologyConceptDTO[]> {
+  async ontologyConcepts(): Promise<RecordPage<OntologyConceptDTO>> {
     const r = await fetch(`${this.base}/api/v2/ontology/concepts`);
     if (!r.ok) throw new Error(`/api/v2/ontology/concepts ${r.status}`);
-    return unwrapArray<OntologyConceptDTO>(await r.json(), 'concepts');
+    return recordPage<OntologyConceptDTO>(await r.json(), 'concepts');
   }
 
-  async ontologyRequirements(): Promise<OntologyRequirementDTO[]> {
+  async ontologyRequirements(): Promise<RecordPage<OntologyRequirementDTO>> {
     const r = await fetch(`${this.base}/api/v2/ontology/requirements`);
     if (!r.ok) throw new Error(`/api/v2/ontology/requirements ${r.status}`);
-    return unwrapArray<OntologyRequirementDTO>(await r.json(), 'requirements');
+    return recordPage<OntologyRequirementDTO>(await r.json(), 'requirements');
   }
 
-  async ontologyAssertions(): Promise<OntologyAssertionDTO[]> {
+  async ontologyAssertions(): Promise<RecordPage<OntologyAssertionDTO>> {
     const r = await fetch(`${this.base}/api/v2/ontology/assertions`);
     if (!r.ok) throw new Error(`/api/v2/ontology/assertions ${r.status}`);
-    return unwrapArray<OntologyAssertionDTO>(await r.json(), 'assertions');
+    return recordPage<OntologyAssertionDTO>(await r.json(), 'assertions');
   }
 
   async ontologyDrift(): Promise<OntologyDriftDTO> {
@@ -497,10 +520,10 @@ export class API implements IAPI {
     return await r.json() as OntologyDriftDTO;
   }
 
-  async governancePending(status: string = 'all'): Promise<GovernanceProposalDTO[]> {
+  async governancePending(status: DecisionStatusFilter): Promise<RecordPage<GovernanceProposalDTO>> {
     const r = await fetch(`${this.base}/api/v2/governance/pending?status=${encodeURIComponent(status)}`);
     if (!r.ok) throw new Error(`/api/v2/governance/pending ${r.status}`);
-    return unwrapArray<GovernanceProposalDTO>(await r.json(), 'decisions');
+    return recordPage<GovernanceProposalDTO>(await r.json(), 'decisions');
   }
 
   async governanceAuditLog(): Promise<GovernanceAuditLogDTO> {

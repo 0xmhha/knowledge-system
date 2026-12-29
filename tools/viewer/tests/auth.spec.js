@@ -9,10 +9,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import process from 'node:process';
 import { test, expect } from '@playwright/test';
+import { expectCenter } from './_focus.js';
 import { seedFirstTimeSeen } from './_lib.js';
 
 const tokenFile = process.env.VIEWER_AUTH_TOKEN_FILE;
 const pages = ['/', '/atlas/', '/ontology/', '/governance/'];
+const SYMBOL = 'go:example.test/ksfixture:Alpha';
 
 const basic = (user, password) => `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`;
 
@@ -55,6 +57,35 @@ test.describe('Viewer login with --auth-token-file', () => {
       const m = document.querySelector('.bottombar')?.textContent?.match(/(\d+)\s*nodes\s*\/\s*(\d+)\s*edges/);
       return !!m && Number(m[1]) > 0 && Number(m[2]) > 0;
     });
+    expect(failures).toEqual([]);
+    await context.close();
+  });
+
+  test('a symbol link works after the login, clicked or typed', async ({ browser, baseURL }) => {
+    const { context, page } = await openLoggedIn(browser, baseURL, token);
+    const failures = [];
+    page.on('response', (res) => {
+      if (res.status() >= 400) failures.push(`${res.status()} ${new URL(res.url()).pathname}`);
+    });
+    // The index has no assertion with a symbol.
+    await page.route('**/api/v2/ontology/assertions*', (route) => route.fulfill({
+      json: {
+        assertions: [{
+          assertion_id: 'as-1', concept_id: 'c', symbol_id: SYMBOL, predicate: 'IMPLEMENTED_BY',
+          confidence: 1, status: 'verified', drift_status: 'fresh', created_at: 1,
+        }],
+        total: 1, total_matching: 1,
+      },
+    }));
+    await page.goto('/ontology/');
+    await page.getByRole('button', { name: 'assertions' }).click();
+    await page.getByRole('link', { name: SYMBOL }).click();
+    await expectCenter(page, SYMBOL);
+    await page.goto(`/?symbol=${encodeURIComponent(SYMBOL)}`);
+    await expectCenter(page, SYMBOL);
+    await page.goto('/governance/');
+    await page.getByRole('link', { name: 'Graph', exact: true }).click();
+    await expect(page.locator('.canvas-host')).toHaveAttribute('data-rendered-nodes', /^[1-9]/);
     expect(failures).toEqual([]);
     await context.close();
   });

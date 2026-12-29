@@ -8,11 +8,14 @@ import styles from './AppNav.module.css';
 // now live in one app: the code-knowledge Graph and the vector Atlas. It is a
 // slim bar rendered above the routed page in the root layout, so neither
 // full-height viewer has to know about the other.
+//
+// The exported pages are folders. Without the slash at the end the router asks
+// for a file that does not exist, and then loads the whole page anew.
 const TABS = [
   { href: '/', label: 'Graph', match: (p: string) => p === '/' || p === '' },
-  { href: '/atlas', label: 'Atlas', match: (p: string) => p.startsWith('/atlas') },
-  { href: '/ontology', label: 'Ontology', match: (p: string) => p.startsWith('/ontology') },
-  { href: '/governance', label: 'Governance', match: (p: string) => p.startsWith('/governance') },
+  { href: '/atlas/', label: 'Atlas', match: (p: string) => p.startsWith('/atlas') },
+  { href: '/ontology/', label: 'Ontology', match: (p: string) => p.startsWith('/ontology') },
+  { href: '/governance/', label: 'Governance', match: (p: string) => p.startsWith('/governance') },
 ];
 
 export default function AppNav() {

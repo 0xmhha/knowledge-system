@@ -108,12 +108,8 @@ function GraphPillStrip() {
         // matches this group's edge count; allOn already guarantees the
         // forward direction, so equal sizes implies set equality.
         const isolatedActive = isolation && allOn && whitelist.size === g.edges.length;
-        let cls: string;
-        if (isolation) {
-          cls = isolatedActive ? 'pill-on pill-active' : 'pill-off';
-        } else {
-          cls = allOn ? 'pill-on' : (anyOn ? 'pill-partial' : 'pill-off');
-        }
+        const state = allOn ? 'pill-on' : (anyOn ? 'pill-partial' : 'pill-off');
+        const cls = isolatedActive ? `${state} pill-active` : state;
         const onClick = () => {
           if (isolation) {
             setOnly(g);
