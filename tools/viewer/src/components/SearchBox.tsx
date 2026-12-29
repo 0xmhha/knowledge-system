@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useStore } from '@/store/store';
 import type { IAPI } from '@/lib/api';
-import { loadEdges } from '@/lib/loadEdges';
+import { describeError, loadEdges } from '@/lib/loadEdges';
 import type { NodeId } from '@/types';
 
 interface Props {
@@ -51,7 +51,7 @@ export default function SearchBox({ api, inputRef }: Props) {
   const clearSearch = useCallback(() => {
     setQ('');
     setSearchQuery('');
-    setSearchResults([]);
+    setSearchResults(null);
     setSearchHighlightIds(new Set());
     const cur = useStore.getState();
     commit({
@@ -75,8 +75,7 @@ export default function SearchBox({ api, inputRef }: Props) {
     return () => window.removeEventListener('keydown', handler);
   }, [inputRef]);
 
-  // Mirror the input value into the store so other components (NodeList
-  // empty state) can show the actual query the user typed.
+  // Mirror the input value into the store, where Home resets it.
   useEffect(() => { setSearchQuery(q); }, [q, setSearchQuery]);
 
   // External resets (Home button → store.setState({ searchQuery: '' }))
@@ -95,25 +94,25 @@ export default function SearchBox({ api, inputRef }: Props) {
   useEffect(() => {
     if (storeQuery === '' && qRef.current !== '') {
       setQ('');
-      setSearchResults([]);
+      setSearchResults(null);
       setSearchHighlightIds(new Set());
     }
   }, [storeQuery, setSearchResults, setSearchHighlightIds]);
 
   useEffect(() => {
-    if (!q.trim()) {
-      setSearchResults([]);
+    const query = q.trim();
+    if (!query) {
+      setSearchResults(null);
       return;
     }
+    // A slow answer to a former query must not replace the current one.
+    let superseded = false;
     const t = setTimeout(async () => {
       try {
-        const results = await api.search(q.trim());
-        if (!results.length) {
-          setSearchResults([]);
-          return;
-        }
+        const results = await api.search(query);
+        if (superseded) return;
         loadNodes(results);
-        setSearchResults(results);
+        setSearchResults({ query, nodes: results });
 
         // Union backend hits into the live highlight — they can include
         // nodes the instant client-side pass couldn't see (not yet
@@ -134,20 +133,25 @@ export default function SearchBox({ api, inputRef }: Props) {
         // boot/trace context.
         const ids = results.map(n => n.id);
         await loadEdges(api, ids);
+        if (superseded) return;
 
         const cur = useStore.getState();
-        const next = new Set<NodeId>(cur.visibleRootIds);
-        for (const id of ids) next.add(id);
+        // Without hits the set keeps its identity, so the layout does not restart.
         commit({
-          visibleIds: next,
+          visibleIds: ids.length > 0
+            ? new Set([...cur.visibleRootIds, ...ids]) : cur.visibleRootIds,
           reason: 'search-pick',
         });
       } catch (e) {
-        console.error('search failed', e);
-        setSearchResults([]);
+        if (superseded) return;
+        setSearchResults(null);
+        useStore.getState().setLoadError(`Search failed (${describeError(e)}).`);
       }
     }, 200);
-    return () => clearTimeout(t);
+    return () => {
+      superseded = true;
+      clearTimeout(t);
+    };
   }, [q, api, setSearchResults, setSearchHighlightIds, loadNodes, commit]);
 
   return (

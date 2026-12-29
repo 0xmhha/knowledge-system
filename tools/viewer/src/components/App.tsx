@@ -318,7 +318,7 @@ export default function App() {
     useStore.setState({
       selectedId: null,
       searchQuery: '',
-      searchResults: [],
+      searchResults: null,
       edgeTypeWhitelist: new Set(DEFAULT_EDGE_TYPES),
       graphModeIsolation: false,
       dimmedCommunities: new Set<number>(),

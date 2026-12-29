@@ -433,8 +433,9 @@ export class API implements IAPI {
   }
 
   async search(q: string): Promise<GraphNode[]> {
-    const v = await fetch(`${this.base}/api/v2/graph/nodes?q=${encodeURIComponent(q)}`).then(r => r.json());
-    return unwrapArray<GraphNode>(v, 'nodes');
+    const r = await fetch(`${this.base}/api/v2/graph/nodes?q=${encodeURIComponent(q)}`);
+    if (!r.ok) throw new Error(`/api/v2/graph/nodes ${r.status}`);
+    return unwrapArray<GraphNode>(await r.json(), 'nodes');
   }
 
   async impact(seedQname: string, depth: number): Promise<ImpactResult> {

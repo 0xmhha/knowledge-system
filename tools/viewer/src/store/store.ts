@@ -16,6 +16,13 @@ export interface HistorySnapshot {
   selectedId: NodeId | null;
 }
 
+// SearchResults keeps the hits together with the query that produced them, so
+// that a message about a search never names a query still being typed.
+export interface SearchResults {
+  query: string;
+  nodes: GraphNode[];
+}
+
 const HISTORY_MAX = 20;
 
 interface State {
@@ -43,7 +50,9 @@ interface State {
 
   // UX state.
   selectedId: NodeId | null;
-  searchResults: GraphNode[];
+  // searchResults is null when no search is active, and has no nodes when the
+  // search found nothing.
+  searchResults: SearchResults | null;
   searchQuery: string;
   // searchHighlightIds: live as-you-type match set (projector-style).
   // Every keystroke updates it from a client-side substring match over
@@ -152,7 +161,7 @@ interface State {
   commit: (graph: CommitGraph) => void;
 
   setSelected: (id: NodeId | null) => void;
-  setSearchResults: (rs: GraphNode[]) => void;
+  setSearchResults: (rs: SearchResults | null) => void;
   setSearchQuery: (q: string) => void;
   setSearchHighlightIds: (ids: Set<NodeId>) => void;
   setLayoutMode: (m: 'force' | 'dag') => void;
@@ -280,7 +289,7 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   lastCommitReason: 'boot',
   visibleRootIds: new Set(),
   selectedId: null,
-  searchResults: [],
+  searchResults: null,
   searchQuery: '',
   searchHighlightIds: new Set(),
   layoutMode: 'force',
