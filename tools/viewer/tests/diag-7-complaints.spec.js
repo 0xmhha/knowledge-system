@@ -72,33 +72,22 @@ test.describe('Track A: 7 viewer complaints', () => {
     await expect(page.locator('.help-overlay, [class*="help"]').first()).toBeVisible({ timeout: 2000 });
   });
 
-  test('complaint 2b: trace controls render disabled without anchor', async ({ page }) => {
+  test('complaint 2b: direction buttons are disabled until a node is selected', async ({ page }) => {
     await waitForBoot(page);
-    // The active-state portion of the original spec assumed NodeList row
-    // clicks set the anchor. They do not: onListPick (list-pick reason)
-    // only adjusts focusDistance + selected, while setAnchor is reserved
-    // for canvas node clicks (traceAndCommit). Targeting a force-graph
-    // canvas node by coordinate is flaky across runs, so we verify the
-    // contract that is observable here: controls render, three direction
-    // buttons + four depth buttons exist, and each carries the disabled
-    // affordance until something is anchored. The active-state coverage
-    // belongs in a richer suite that drives the store directly.
     const trace = page.locator('.trace-controls');
-    await expect(trace).toBeVisible();
-    const dirButtons = trace.locator('button', { hasText: /(callers|both|callees)/ });
-    expect(await dirButtons.count(), 'trace direction buttons').toBe(3);
-    await expect(dirButtons.filter({ hasText: 'callers' })).toBeDisabled();
-    const depthButtons = trace.locator('button', { hasText: /^[1-4]$/ });
-    expect(await depthButtons.count(), 'trace depth buttons').toBe(4);
-    await expect(depthButtons.filter({ hasText: '3' })).toBeDisabled();
+    const buttons = trace.locator('button');
+    await expect(buttons).toHaveText([/Incoming/, /Both/, /Outgoing/]);
+    for (const button of await buttons.all()) await expect(button).toBeDisabled();
+
+    await page.locator('.node-list .item').first().click();
+    for (const button of await buttons.all()) await expect(button).toBeEnabled();
   });
 
-  test('complaint 2c: bottombar buttons (depth in/out/Home/font) work', async ({ page }) => {
+  test('complaint 2c: bottombar buttons (Home/font) work', async ({ page }) => {
     await waitForBoot(page);
     const bb = page.locator('.bottombar');
     await expect(bb).toBeVisible();
     expect(await bb.locator('button[title="Home"]').count()).toBe(1);
-    expect(await bb.locator('button[title*="Depth"]').count()).toBe(2);
     expect(await bb.locator('button', { hasText: /^[SML]$/ }).count()).toBe(3);
 
     await bb.locator('button', { hasText: 'L' }).click();
@@ -132,32 +121,11 @@ test.describe('Track A: 7 viewer complaints', () => {
     await expect(page.locator('.search-clear')).toBeVisible();
   });
 
-  test('complaint 5: clicking a node sets anchor and grows visible set', async ({ page }) => {
+  test('complaint 5: clicking a node shows it with its neighbors', async ({ page }) => {
     await waitForBoot(page);
-    const beforeStats = await page.evaluate(() => {
-      const t = document.querySelector('.bottombar')?.textContent ?? '';
-      const m = t.match(/(\d+)\s*nodes\s*\/\s*(\d+)\s*edges/);
-      return m ? { n: +m[1], e: +m[2] } : { n: 0, e: 0 };
-    });
-    // Click a node via the sidebar list (DOM-clickable; canvas clicks are
-    // brittle in headless because force-graph hit-testing depends on
-    // simulated positions).
     await page.locator('.node-list .item').first().click();
-    // Wait for the trace-induced commit. The detail panel should switch
-    // away from "No node selected".
-    await page.waitForFunction(() => {
-      return !document.querySelector('.panel')?.textContent?.includes('No node selected');
-    }, null, { timeout: 5000 });
-    const afterStats = await page.evaluate(() => {
-      const t = document.querySelector('.bottombar')?.textContent ?? '';
-      const m = t.match(/(\d+)\s*nodes\s*\/\s*(\d+)\s*edges/);
-      return m ? { n: +m[1], e: +m[2] } : { n: 0, e: 0 };
-    });
-    // Either the visible set changed OR remained the same (list-pick path
-    // preserves visibleIds and only updates focus halo). What we MUST see
-    // is the detail panel reacting — already asserted above.
-    // We additionally assert a non-zero visible count after the click.
-    expect(afterStats.n, 'visible nodes after node click').toBeGreaterThan(0);
+    await expect(page.locator('[data-focus-view="ready"] [data-focus-center]')).toBeVisible();
+    await expect(page.locator('.panel')).not.toContainText('No node selected');
   });
 
   test('complaint 6: Home button visible and resets state', async ({ page }) => {
@@ -167,13 +135,13 @@ test.describe('Track A: 7 viewer complaints', () => {
     await page.locator('.search').fill('Parse');
     await page.waitForTimeout(500);
     await page.locator('.topbar-home').click();
-    // After Home: search query is cleared, anchor null, panel shows root view ctx.
+    // After Home: search query is cleared and the list describes the map.
     await page.waitForFunction(() => {
       const input = document.querySelector('.search');
       return input && input.value === '';
     }, null, { timeout: 5000 });
     const ctx = await page.locator('.node-list .ctx').first().textContent();
-    expect(ctx).toMatch(/root view/);
+    expect(ctx).toMatch(/^map/);
   });
 
   test('complaint 7: 6-graph axis exposes pills + groups (and pills toggle)', async ({ page }) => {

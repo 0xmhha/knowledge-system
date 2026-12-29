@@ -152,8 +152,9 @@ jobs:
           ./bin/cks ontology load --db "$TMP_DB" --pack "$TMP_PACK" --json
 
           # A second index with more symbols than the viewer may ask about in one
-          # edge request, so that request batching is covered. The Python file adds
-          # a module and an external symbol.
+          # edge request, so that request batching is covered. Every F calls the
+          # next one and Shared, which gives a long path and a symbol with many
+          # callers. The Python file adds a module and an external symbol.
           LARGE_DB="${{ runner.temp }}/viewer-e2e-large.db"
           LARGE_SRC="${{ runner.temp }}/viewer-e2e-large-src"
           LARGE_FUNCS=300
@@ -163,9 +164,13 @@ jobs:
           {
             printf 'package many\n\ntype Item struct{ Name string }\n\n'
             for i in $(seq 1 "$LARGE_FUNCS"); do
-              echo "func F$i(it Item) string { return F$((i + 1))(it) }"
+              echo "func F$i(it Item) string { return F$((i + 1))(it) + Shared(it) }"
             done
             echo "func F$((LARGE_FUNCS + 1))(it Item) string { return it.Name }"
+            echo 'func Shared(it Item) string { return it.Name }'
+            printf 'func Again(n int) int {\n\tif n == 0 {\n\t\treturn n\n\t}\n\treturn Again(n - 1)\n}\n'
+            echo 'func Ping(n int) int { return Pong(n) }'
+            echo 'func Pong(n int) int { return Ping(n) }'
           } > "$LARGE_SRC/many.go"
           ./bin/cks build --src "$LARGE_SRC" --db "$LARGE_DB" --embedder=hash --json
 
@@ -188,7 +193,7 @@ jobs:
 
           run_e2e "./bin/cks viewer" 18787 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js
           run_e2e "./bin/cks-viewer" 18788 "$TMP_DB" v2-e2e.spec.js smoke.spec.js displayed-data.spec.js graph-render.spec.js
-          VIEWER_MIN_NODES=257 run_e2e "./bin/cks viewer" 18791 "$LARGE_DB" graph-render.spec.js
+          VIEWER_MIN_NODES=257 run_e2e "./bin/cks viewer" 18791 "$LARGE_DB" graph-render.spec.js focus-view.spec.js focus-layout.spec.js
 
           run_auth_e2e() {
             local bin_cmd="$1"
