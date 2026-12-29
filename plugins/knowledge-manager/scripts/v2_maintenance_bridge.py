@@ -6,6 +6,7 @@ and verifies retained source/identity artifacts without direct DB access.
 """
 import argparse
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -21,6 +22,10 @@ import uuid
 FRAME_LIMIT = 8 * 1024 * 1024
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# How long close() waits for a build to be recorded once its process is gone.
+BUILD_RECORD_SECONDS = 5
+ERROR_DETAIL_LIMIT = 512
 
 BUILD_REQUIRED = [
     "schema_version",
@@ -277,6 +282,9 @@ class MaintenanceServer:
         self.maintenance_mode = "maintenance" in self.config and bool(self.config["maintenance"].get("profiles"))
         self.lock = threading.Lock()
         self.procs: dict[str, subprocess.Popen] = {}
+        self.build_threads: list[threading.Thread] = []
+        self.owner_locks: dict[str, int] = {}
+        self.closing = False
         self.reader_proc: V2ReaderProcess | None = None
         self.jobs_dir = self.state_root / "native-jobs"
 
@@ -291,6 +299,58 @@ class MaintenanceServer:
 
     def _save_jobs(self, profile_id: str, jobs: dict) -> None:
         write_atomic(self._jobs_file(profile_id), jobs)
+
+    def _lock_file(self, job_id: str) -> Path:
+        return self.jobs_dir / f"{job_id}.lock"
+
+    def _own_job(self, job_id: str) -> None:
+        """Hold the job's lock; the build process inherits it, so it outlives a killed bridge."""
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(self._lock_file(job_id), os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        self.owner_locks[job_id] = descriptor
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _disown_job(self, job_id: str) -> None:
+        descriptor = self.owner_locks.pop(job_id, None)
+        if descriptor is not None:
+            self._lock_file(job_id).unlink(missing_ok=True)
+            os.close(descriptor)
+
+    def _owner_is_gone(self, job_id: str) -> bool:
+        try:
+            descriptor = os.open(self._lock_file(job_id), os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return True
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(descriptor)
+        return True
+
+    def _fail_job(self, profile_id: str, job_id: str, code: str, detail: str) -> dict:
+        """Record a failed build unless the job already ended. Call with self.lock held."""
+        jobs = self._load_jobs(profile_id)
+        job = jobs[job_id]
+        if not job["terminal"]:
+            job["revision"] += 1
+            job["terminal"] = True
+            job["build_complete"] = False
+            job["state"] = "failed"
+            job["error"] = {"code": code, "detail": detail[-ERROR_DETAIL_LIMIT:]}
+            self._save_jobs(profile_id, jobs)
+        return job
+
+    def _settle_abandoned(self, profile_id: str, job: dict) -> dict:
+        """End a running job nobody is building any more. Call with self.lock held."""
+        if job["terminal"] or job["job_id"] in self.owner_locks or not self._owner_is_gone(job["job_id"]):
+            return job
+        # The owner records the result before it lets go of the lock, so a job
+        # that still reads as running here really was left behind.
+        settled = self._fail_job(profile_id, job["job_id"], "build_interrupted", "the build stopped before it was recorded")
+        self._lock_file(job["job_id"]).unlink(missing_ok=True)
+        return settled
 
     def _profile_entry(self, args: dict) -> dict:
         if not self.maintenance_mode:
@@ -387,6 +447,17 @@ class MaintenanceServer:
         return {"profile": profile}
 
     def _run_build(self, profile_id: str, job_id: str, p: dict, setup: dict, args: dict) -> None:
+        try:
+            self._build_and_record(profile_id, job_id, p, setup, args)
+        except Exception as err:  # the job must end even when recording its result fails
+            with self.lock:
+                self._fail_job(profile_id, job_id, "build_failed", f"{type(err).__name__}: {err}")
+        finally:
+            with self.lock:
+                self.procs.pop(job_id, None)
+                self._disown_job(job_id)
+
+    def _build_and_record(self, profile_id: str, job_id: str, p: dict, setup: dict, args: dict) -> None:
         version = args["new_version"]
         activation = args["activation"]
         corpora = [str(c) for c in setup.get("document_corpora", [])]
@@ -414,12 +485,20 @@ class MaintenanceServer:
             cmd += ["--document-corpus", c]
         if activation == "hold_for_review":
             cmd.append("--hold-for-review")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         with self.lock:
+            # Starting under the lock lets close() and cancel() see either no
+            # process at all or one they can stop.
+            if self.closing:
+                self._fail_job(profile_id, job_id, "build_interrupted", "the bridge stopped before the build started")
+                return
+            if self._load_jobs(profile_id)[job_id]["terminal"]:
+                return
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(self.owner_locks[job_id],)
+            )
             self.procs[job_id] = proc
         stdout_data, stderr_data = proc.communicate()
         with self.lock:
-            self.procs.pop(job_id, None)
             jobs = self._load_jobs(profile_id)
             job = jobs.get(job_id)
             if not job or job["terminal"]:
@@ -450,7 +529,8 @@ class MaintenanceServer:
             else:
                 job["build_complete"] = False
                 job["state"] = "failed"
-                job["error"] = {"code": "build_failed", "detail": (stderr_data or stdout_data)[-512:]}
+                code = "build_interrupted" if self.closing else "build_failed"
+                job["error"] = {"code": code, "detail": (stderr_data or stdout_data)[-ERROR_DETAIL_LIMIT:]}
             jobs[job_id] = job
             self._save_jobs(profile_id, jobs)
 
@@ -474,7 +554,7 @@ class MaintenanceServer:
             for existing in jobs.values():
                 if existing.get("idempotency_key") == idem:
                     if existing.get("request_digest") == req_digest:
-                        return existing["job"] if "job" in existing else existing
+                        return self._settle_abandoned(p["id"], existing["job"] if "job" in existing else existing)
                     raise BridgeError("invalid_request")
 
         profile, setup = self._compute_profile(p)
@@ -525,11 +605,14 @@ class MaintenanceServer:
             "error": None,
         }
         with self.lock:
+            # Own the job before it is visible, so nobody can take it for abandoned.
+            self._own_job(job_id)
             jobs = self._load_jobs(p["id"])
             jobs[job_id] = job
             self._save_jobs(p["id"], jobs)
 
         thread = threading.Thread(target=self._run_build, args=(p["id"], job_id, p, setup, copy.deepcopy(args)), daemon=True)
+        self.build_threads.append(thread)
         thread.start()
         return job
 
@@ -542,7 +625,7 @@ class MaintenanceServer:
             job = jobs.get(args["job_id"])
             if not job:
                 raise BridgeError("invalid_request")
-            return job
+            return self._settle_abandoned(p["id"], job)
 
     def cancel(self, args: dict) -> dict:
         if set(args) != {"schema_version", "project_id", "profile_id", "job_id"} or args.get("schema_version") != 1:
@@ -724,7 +807,9 @@ class MaintenanceServer:
         raise BridgeError("unknown_tool")
 
     def close(self) -> None:
+        """Stop running builds and wait until each one is recorded as ended."""
         with self.lock:
+            self.closing = True
             procs = list(self.procs.values())
         for proc in procs:
             if proc.poll() is None:
@@ -734,6 +819,11 @@ class MaintenanceServer:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=3)
+        # Build threads are daemons: whatever they have not saved when the
+        # interpreter exits is lost, and the job would read as running forever.
+        for thread in self.build_threads:
+            if thread.ident is not None:
+                thread.join(timeout=BUILD_RECORD_SECONDS)
         if self.reader_proc is not None:
             self.reader_proc.close()
             self.reader_proc = None

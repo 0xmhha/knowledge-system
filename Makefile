@@ -36,6 +36,7 @@ manager-test: build-bins
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_knowledge_manager_update_inputs.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_knowledge_manager_source_check.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_knowledge_manager_update_state.py
+	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_knowledge_manager_bridge_jobs.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_knowledge_manager_update_worker.py
 	PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_knowledge_manager_v2.py
 
