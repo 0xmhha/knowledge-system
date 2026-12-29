@@ -53,6 +53,25 @@ test.describe('Picture', () => {
     await expectReadable(page);
   });
 
+  test('the heading of a side that is off fits in large type', async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await boot(page, { storage: { 'ckg.fontSize': 'L' } });
+    for (const [name, direction, off] of [
+      ['Shared', 'Incoming', 'Outgoing off'], ['F5', 'Outgoing', 'Incoming off'], ['Item', 'Outgoing', 'Incoming off'],
+    ]) {
+      await open(page, name);
+      await page.locator('.trace-controls button', { hasText: direction }).click();
+      await expect(page.locator('[data-focus-side]').filter({ hasText: off })).toHaveCount(1);
+      await expectReadable(page);
+      const outside = await page.locator('[data-focus-side]').evaluateAll((sides) => sides.filter((side) => {
+        const frame = side.querySelector('rect').getBoundingClientRect();
+        const title = side.querySelector('[data-focus-heading]').getBoundingClientRect();
+        return title.left < frame.left || title.right > frame.right;
+      }).map((side) => side.dataset.focusSide));
+      expect(outside, name).toEqual([]);
+    }
+  });
+
   for (const viewport of [{ width: 1440, height: 900 }, { width: 1024, height: 768 }]) {
     test(`shows the whole tooltip of the last row at ${viewport.width}x${viewport.height}`, async ({ page }) => {
       await page.setViewportSize(viewport);

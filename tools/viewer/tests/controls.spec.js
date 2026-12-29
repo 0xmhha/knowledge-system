@@ -108,6 +108,10 @@ async function drawn(page) {
   };
 }
 
+// heading reads the title of a side without its tooltip and the arrows sign.
+const heading = (page, side) => page.locator(`[data-focus-side="${side}"] [data-focus-heading]`).first()
+  .evaluate((el) => el.lastChild.textContent.replace(' ↑↓', ''));
+
 const trace = (page) => page.locator('.trace-controls');
 const traceButton = (page, name) => trace(page).getByRole('button', { name });
 const listItem = (page, name) =>
@@ -385,18 +389,24 @@ test.describe('Trace', () => {
     await clickOnMap(page, 'service');
 
     const CASES = [
-      ['Incoming', CALLERS, [], /what calls, uses, or contains the selected node/],
-      ['Both', CALLERS, CALLEES, /both directions/],
-      ['Outgoing', [], CALLEES, /what the selected node calls, uses, or contains/],
+      ['Incoming', CALLERS, [], ['Incoming 2', 'Outgoing off'], /what calls, uses, or contains the selected node/],
+      ['Both', CALLERS, CALLEES, ['Incoming 2', 'Outgoing 2'], /both directions/],
+      ['Outgoing', [], CALLEES, ['Incoming off', 'Outgoing 2'], /what the selected node calls, uses, or contains/],
     ];
-    for (const [name, incoming, outgoing, title] of CASES) {
+    for (const [name, incoming, outgoing, headings, title] of CASES) {
       await expect(traceButton(page, name)).toHaveAttribute('title', title);
       await traceButton(page, name).click();
       await expect(traceButton(page, name)).toHaveClass('active');
       await expect.poll(() => rowIds(page, 'in'), { message: name }).toEqual(incoming);
       await expect.poll(() => rowIds(page, 'out'), { message: name }).toEqual(outgoing);
+      expect([await heading(page, 'in'), await heading(page, 'out')]).toEqual(headings);
     }
     await expect(trace(page).getByRole('button')).toHaveCount(CASES.length);
+
+    // A side that is on and has no connections still says so with a number.
+    await page.locator('[data-focus-node="Config"]').click();
+    await expectCenter(page, 'Config');
+    expect([await heading(page, 'in'), await heading(page, 'out')]).toEqual(['Incoming off', 'Outgoing 0']);
     expectNoErrors();
   });
 

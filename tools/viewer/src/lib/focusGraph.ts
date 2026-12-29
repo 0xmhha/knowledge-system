@@ -143,6 +143,9 @@ const compareText = (a: string, b: string): number => (a < b ? -1 : Number(a > b
 // every edge kind, not only calls.
 export const SIDE_TITLES: BySide<string> = { in: 'Incoming', out: 'Outgoing' };
 
+// SIDE_OFF is said of a side that the chosen direction leaves out.
+export const SIDE_OFF = 'Turned off in the Trace panel';
+
 // ORDER_RULES says in words what compareOn does. Neighbors that lead on come
 // first: a walk that follows the most connected ones instead soon ends in the
 // helpers that everything calls.

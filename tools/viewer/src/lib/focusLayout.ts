@@ -63,6 +63,9 @@ export interface TextSizes { name: number; detail: number; title: number }
 export interface FocusInput {
   center: GraphNode;
   sides: BySide<ReadonlyArray<Neighbor>>;
+  // offSide is the side the user has turned off. It is empty, which says nothing
+  // about the node.
+  offSide: Side | null;
   self: ReadonlyArray<string>;
   // candidates holds the index of the highlighted neighbor per side. The page
   // it is on is the one in view.
@@ -113,6 +116,7 @@ export interface PageButton extends Area { target: number | null }
 // is in view.
 export interface SideView {
   box: Area;
+  isOff: boolean;
   total: number;
   title: PlacedText;
   // pages is null when everything fits one page.
@@ -216,12 +220,14 @@ function placeCard(input: FocusInput, sizes: TextSizes): CenterCard {
   };
 }
 
-const titleOf = (side: Side, total: number): string => `${SIDE_TITLES[side]} ${total}`;
+const titleOf = ({ sides, offSide }: FocusInput, side: Side): string =>
+  `${SIDE_TITLES[side]} ${side === offSide ? 'off' : sides[side].length}`;
 
 // headerRoom is the width a heading and the page buttons need.
-function headerRoom({ sides, measures }: FocusInput, side: Side, sizes: TextSizes): number {
+function headerRoom(input: FocusInput, side: Side, sizes: TextSizes): number {
+  const { sides, measures } = input;
   const total = sides[side].length;
-  const title = measures.bold(sizes.title)(titleOf(side, total) + ACTIVE_SIGN);
+  const title = measures.bold(sizes.title)(titleOf(input, side) + ACTIVE_SIGN);
   const range = measures.regular(sizes.detail)(rangeText(total, total, total));
   const buttons = 2 * PAGE_BUTTON_SIZE + 2 * PAGE_BUTTON_GAP;
   return 2 * ROW_PADDING + Math.max(title, total > 1 ? range + buttons : 0);
@@ -260,17 +266,19 @@ function placeColumn(input: FocusInput, side: Side, size: ColumnSize) {
     isCameFrom: neighbor.node.id === input.cameFrom,
     box: { x, y: y + header + i * rowHeight, width, height: rowHeight },
   }));
-  return { view: placeHeader(side, box, all.length, first, size), rows };
+  return { view: placeHeader(input, side, box, first, size), rows };
 }
 
 // placeHeader puts the heading next to the card, and below it the page in view
 // with the buttons at the other end of the line.
 function placeHeader(
-  side: Side, box: Area, total: number, first: number, { pageSize, textSizes }: ColumnSize,
+  input: FocusInput, side: Side, box: Area, first: number, { pageSize, textSizes }: ColumnSize,
 ): SideView {
+  const total = input.sides[side].length;
   const x = innerEdge(box, side) + outwardOf(side) * ROW_PADDING;
-  const title = { text: titleOf(side, total), x, y: box.y + textSizes.title };
-  if (total <= pageSize) return { box, total, title, pages: null };
+  const title = { text: titleOf(input, side), x, y: box.y + textSizes.title };
+  const heading = { box, isOff: side === input.offSide, total, title };
+  if (total <= pageSize) return { ...heading, pages: null };
 
   const last = Math.min(total, first + pageSize);
   const top = box.y + textSizes.title * LINE_HEIGHT + PAGE_BUTTON_GAP;
@@ -280,7 +288,7 @@ function placeHeader(
     x: left + offset, y: top, width: PAGE_BUTTON_SIZE, height: PAGE_BUTTON_SIZE, target,
   });
   return {
-    box, total, title,
+    ...heading,
     pages: {
       range: {
         text: rangeText(first + 1, last, total), x,
