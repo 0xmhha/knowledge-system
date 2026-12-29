@@ -229,12 +229,24 @@ func (s *Server) handleManifest(w http.ResponseWriter, _ *http.Request) {
 
 type nodeQueryParams struct {
 	q       string
-	kind    string
+	kinds   map[string]struct{}
 	parent  string
 	top     string
 	limit   int
 	exclude map[string]struct{}
 	ids     []string
+}
+
+// parseKindSet splits a comma-separated list of node kinds. Names are
+// case-insensitive, and empty entries are ignored.
+func parseKindSet(raw string) map[string]struct{} {
+	kinds := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		if k := strings.ToLower(strings.TrimSpace(part)); k != "" {
+			kinds[k] = struct{}{}
+		}
+	}
+	return kinds
 }
 
 func parseNodeQueryParams(r *http.Request) nodeQueryParams {
@@ -251,13 +263,6 @@ func parseNodeQueryParams(r *http.Request) nodeQueryParams {
 	if exclRaw == "" {
 		exclRaw = q.Get("excludeTypes")
 	}
-	exclude := make(map[string]struct{})
-	for _, part := range strings.Split(exclRaw, ",") {
-		p := strings.ToLower(strings.TrimSpace(part))
-		if p != "" {
-			exclude[p] = struct{}{}
-		}
-	}
 	var ids []string
 	if rawIDs := strings.TrimSpace(q.Get("ids")); rawIDs != "" {
 		for _, id := range strings.Split(rawIDs, ",") {
@@ -268,11 +273,11 @@ func parseNodeQueryParams(r *http.Request) nodeQueryParams {
 	}
 	return nodeQueryParams{
 		q:       strings.TrimSpace(q.Get("q")),
-		kind:    strings.TrimSpace(q.Get("kind")),
+		kinds:   parseKindSet(q.Get("kind")),
 		parent:  strings.TrimSpace(q.Get("parent")),
 		top:     top,
 		limit:   limit,
-		exclude: exclude,
+		exclude: parseKindSet(exclRaw),
 		ids:     ids,
 	}
 }
@@ -330,29 +335,16 @@ func (s *Server) queryGraphNodes(p nodeQueryParams) (int64, []graphNodeDTO, erro
 		syms = all
 	}
 
-	kindFilter := make(map[string]struct{})
-	if p.kind != "" {
-		for _, k := range strings.Split(p.kind, ",") {
-			if kt := strings.ToLower(strings.TrimSpace(k)); kt != "" {
-				kindFilter[kt] = struct{}{}
-			}
-		}
-	}
-
 	filtered := make([]model.Symbol, 0, len(syms))
 	for _, sym := range syms {
-		lk := strings.ToLower(sym.Kind)
-		lt := strings.ToLower(sym.LangKind)
-		if _, skip := p.exclude[lk]; skip {
+		// Kind only: LangKind reuses kind names with another meaning, such as
+		// "Variable" for a TypeScript constant.
+		kind := strings.ToLower(sym.Kind)
+		if _, skip := p.exclude[kind]; skip {
 			continue
 		}
-		if _, skip := p.exclude[lt]; skip {
-			continue
-		}
-		if len(kindFilter) > 0 {
-			_, okK := kindFilter[lk]
-			_, okL := kindFilter[lt]
-			if !okK && !okL {
+		if len(p.kinds) > 0 {
+			if _, ok := p.kinds[kind]; !ok {
 				continue
 			}
 		}
