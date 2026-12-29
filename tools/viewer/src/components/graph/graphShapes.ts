@@ -1,9 +1,5 @@
 import { nodeKindSpec, SHAPE_PATHS, type NodeShape } from '@/lib/nodeKinds';
 
-export function hexWithAlpha(hex: number, alpha: number): string {
-  return `rgba(${(hex >> 16) & 0xff},${(hex >> 8) & 0xff},${hex & 0xff},${alpha})`;
-}
-
 // Path2D exists only in the browser, so the paths are built on first use.
 const pathCache = new Map<NodeShape, Path2D>();
 function shapePath(shape: NodeShape): Path2D {

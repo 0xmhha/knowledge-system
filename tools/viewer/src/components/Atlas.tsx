@@ -20,6 +20,8 @@ import {
   type VectorSearchResultDTO,
 } from '@/lib/api';
 import { clipLabel, fileReference, shortSymbolName } from '@/lib/symbolLabel';
+import { categoryColor, clusterColor, domColor, mix, withAlpha, type ThemedColor } from '@/lib/theme';
+import { useTheme, type CanvasTheme } from '@/lib/useTheme';
 import styles from './Atlas.module.css';
 
 // ---- 데이터 형상 (serve.py + index.html 사용처와 일치) ----
@@ -55,6 +57,7 @@ interface Box { left: number; right: number; top: number; bottom: number; }
 // 렌더 루프가 읽는 전체 가변 상태 — 명령형 클로저가 항상 최신 값을 보도록
 // 단일 ref 에 모은다.
 interface RenderState {
+  theme: CanvasTheme;
   N: number;
   XYZ: Float32Array | null;
   META: Meta[];
@@ -82,18 +85,6 @@ interface RenderState {
 // ---- 카메라 초기값 ----
 const CAM0 = { yaw: 0.6, pitch: 0.35, dist: 2.6 };
 
-// ---- 색: 라이트 배경용 팔레트 (진하고 선명한 톤) ----
-const FIXED: Record<string, string> = {
-  // category
-  consensus: '#7b2ff2', state: '#1a73e8', crypto: '#e37400', p2p: '#188038',
-  txpool: '#d01884', vm: '#9334e6', rpc: '#e8710a',
-  // language
-  go: '#00758d', solidity: '#b06000', sol: '#b06000', markdown: '#5f6368',
-  // test 여부
-  '0': '#1a73e8', '1': '#d93025',
-  '': '#80868b',
-};
-
 const HINTS: Record<ViewMode, string> = {
   space: '드래그=회전 · 휠=줌 · 클릭=선택',
   score: '가로축 = 종합 점수 · 원 안 숫자 = 검색 순위',
@@ -113,14 +104,9 @@ const SCORE_NOTES: Record<string, string> = {
 };
 
 const CANVAS_LABEL_MAX = 24;
+// 라벨 바탕의 불투명도. 뒤의 점이 비쳐 보여도 글자는 읽힌다.
+const LABEL_ALPHA = .94;
 const LABEL_ROW = 16;
-
-const SAFE_COLOR_RE =
-  /^(?:#[0-9a-fA-F]{3,8}|hsl\(\s*\d+(?:\.\d+)?\s+\d+(?:\.\d+)?%\s+\d+(?:\.\d+)?%\s*\))$/;
-
-function safeCssColor(color: string, fallback = '#80868b'): string {
-  return SAFE_COLOR_RE.test(color) ? color : fallback;
-}
 
 function createTipElement<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -133,27 +119,19 @@ function createTipElement<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
-function colorOf(v: string | number): string {
-  const key = String(v ?? '');
-  if (Object.prototype.hasOwnProperty.call(FIXED, key)) return FIXED[key];
-  let h = 0;
-  for (const ch of key) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-  return `hsl(${h % 360} 62% 40%)`;
+// 색 기준(colorBy)이 cluster 가 아닐 때 점이 속하는 범례 항목.
+function legendValue(m: Meta, colorBy: number): string {
+  if (colorBy === 7) return m[7] === 1 ? 'test' : 'production';
+  return String(m[colorBy] || '');
 }
 
-// cluster 색: 황금각 HSL — 인접 id 가 시각적으로 확실히 다른 색이 되도록.
-function clusterColor(id: number | null): string {
-  if (typeof id !== 'number' || !Number.isFinite(id) || id < 0) return '#80868b';
-  return `hsl(${(id * 137.508) % 360} 62% 42%)`;
+function pointColor(m: Meta, colorBy: number): ThemedColor {
+  return colorBy === 8 ? clusterColor(m[8]) : categoryColor(legendValue(m, colorBy));
 }
 
-// 유사도 히트맵 색 (흰색 → 붉은색)
-function simColor(v: number): string {
-  const t = Math.max(0, Math.min(1, (v - 0.3) / 0.7));
-  const r = Math.round(255 + (217 - 255) * t);
-  const g = Math.round(255 + (48 - 255) * t);
-  const b = Math.round(255 + (37 - 255) * t);
-  return `rgb(${r},${g},${b})`;
+// 유사도 히트맵 색. 유사도가 0.3 이하이면 바탕색이고 1 에 가까울수록 진하다.
+function simColor(v: number, { ui }: CanvasTheme): string {
+  return mix(ui.panel, ui.hl, Math.max(0, Math.min(1, (v - 0.3) / 0.7)));
 }
 
 // 축 끝 라벨은 양 끝 점의 이름을 쉼표로 이은 값이다. 첫 이름만 짧게 쓴다.
@@ -188,7 +166,9 @@ export default function Atlas() {
   const drawRef = useRef<(() => void) | null>(null);
   const timerRef = useRef<number | null>(null);
 
+  const theme = useTheme();
   const stateRef = useRef<RenderState>({
+    theme,
     N: 0, XYZ: null, META: [], byChunk: new Map(), CLUSTER_LABELS: [], AXES: null,
     PBUF: null, ORD: null, VMODE: 'space', QRES: null, SGEO: [], MGEO: null,
     yaw: CAM0.yaw, pitch: CAM0.pitch, dist: CAM0.dist,
@@ -197,6 +177,10 @@ export default function Atlas() {
     hoverIdx: -1, selIdx: -1, selChunk: null,
     rotTimer: null, seq: 0, DPR: 1, k: '20', lang: '',
   });
+  useEffect(() => {
+    stateRef.current.theme = theme;
+    drawRef.current?.();
+  }, [theme]);
 
   // ---- 컨트롤 위젯 state (JSX 재렌더용; draw 는 stateRef 를 읽는다) ----
   const [vmode, setVmode] = useState<ViewMode>('space');
@@ -320,28 +304,24 @@ export default function Atlas() {
       ctx!.beginPath(); ctx!.moveTo(p1[0], p1[1]); ctx!.lineTo(p2[0], p2[1]); ctx!.stroke();
     }
 
-    function pointColor(i: number): string {
-      if (st.colorBy === 8) return clusterColor(st.META[i][8]);
-      const v = st.META[i][st.colorBy];
-      return colorOf(st.colorBy === 7 ? String(v) : (v || ''));
-    }
-
     // 기준면: 바닥 그리드(y=−1) + 경계 큐브 (단안 깊이 단서).
     function drawCubeGrid(W: number, H: number) {
+      const { ui } = st.theme;
       for (let g = -1; g <= 1.001; g += 0.5) {
-        line3(g, -1, -1, g, -1, 1, W, H, '#eef1f4', 1);
-        line3(-1, -1, g, 1, -1, g, W, H, '#eef1f4', 1);
+        line3(g, -1, -1, g, -1, 1, W, H, ui.raised, 1);
+        line3(-1, -1, g, 1, -1, g, W, H, ui.raised, 1);
       }
       const E = [[-1, -1, -1, 1, -1, -1], [1, -1, -1, 1, -1, 1], [1, -1, 1, -1, -1, 1], [-1, -1, 1, -1, -1, -1],
         [-1, 1, -1, 1, 1, -1], [1, 1, -1, 1, 1, 1], [1, 1, 1, -1, 1, 1], [-1, 1, 1, -1, 1, -1],
         [-1, -1, -1, -1, 1, -1], [1, -1, -1, 1, 1, -1], [1, -1, 1, 1, 1, 1], [-1, -1, 1, -1, 1, 1]];
-      for (const e of E) line3(e[0], e[1], e[2], e[3], e[4], e[5], W, H, '#e4e8ec', 1);
+      for (const e of E) line3(e[0], e[1], e[2], e[3], e[4], e[5], W, H, ui.border, 1);
     }
 
     function pill(x: number, y: number, txt: string, color: string) {
+      const { ui } = st.theme;
       ctx!.font = 'bold 10.5px sans-serif';
       const w = ctx!.measureText(txt).width;
-      ctx!.fillStyle = 'rgba(255,255,255,.93)'; ctx!.strokeStyle = '#e0e0e0'; ctx!.lineWidth = 1;
+      ctx!.fillStyle = withAlpha(ui.panel, LABEL_ALPHA); ctx!.strokeStyle = ui.border; ctx!.lineWidth = 1;
       ctx!.beginPath();
       if (typeof ctx!.roundRect === 'function') ctx!.roundRect(x - w / 2 - 6, y - 9, w + 12, 15, 7);
       else ctx!.rect(x - w / 2 - 6, y - 9, w + 12, 15);
@@ -351,15 +331,16 @@ export default function Atlas() {
     }
 
     function drawAxes(W: number, H: number) {
+      const { ui } = st.theme;
       const AX: [[number, number, number], string, string][] = [
-        [[1, 0, 0], 'PC1', '#c5221f'], [[0, 1, 0], 'PC2', '#188038'], [[0, 0, 1], 'PC3', '#1a73e8'],
+        [[1, 0, 0], 'PC1', ui.danger], [[0, 1, 0], 'PC2', ui.ok], [[0, 0, 1], 'PC3', ui.accent],
       ];
       for (let a = 0; a < 3; a++) {
         const [d, name, c] = AX[a];
         const p0 = projPt(-d[0], -d[1], -d[2], W, H), p1 = projPt(d[0], d[1], d[2], W, H);
         const pm = projPt(0, 0, 0, W, H);
         if (!p0 || !p1 || !pm) continue;
-        ctx!.strokeStyle = '#d5d9dd'; ctx!.lineWidth = 1;
+        ctx!.strokeStyle = ui.border; ctx!.lineWidth = 1;
         ctx!.beginPath(); ctx!.moveTo(p0[0], p0[1]); ctx!.lineTo(pm[0], pm[1]); ctx!.stroke();
         ctx!.strokeStyle = c; ctx!.globalAlpha = .65; ctx!.lineWidth = 1.4;
         ctx!.beginPath(); ctx!.moveTo(pm[0], pm[1]); ctx!.lineTo(p1[0], p1[1]); ctx!.stroke();
@@ -374,30 +355,39 @@ export default function Atlas() {
         const pos = st.AXES ? poleLabel(st.AXES[a].pos) : '';
         const neg = st.AXES ? poleLabel(st.AXES[a].neg) : '';
         pill(p1[0], p1[1] - 14, pos ? `${name}+ · ${pos}` : `${name}+`, c);
-        pill(p0[0], p0[1] + 16, neg ? `${name}− · ${neg}` : `${name}−`, '#5f6368');
+        pill(p0[0], p0[1] + 16, neg ? `${name}− · ${neg}` : `${name}−`, ui.sub);
       }
+    }
+
+    // 히트 원의 색: 상위 5 는 채운 원, 나머지는 테두리 원, 선택한 히트는 글자색 원.
+    function hitColor(top5: boolean, selected: boolean): { fill: string; edge: string; text: string } {
+      const { ui } = st.theme;
+      if (selected) return { fill: ui.text, edge: ui.bg, text: ui.bg };
+      if (top5) return { fill: ui.hl, edge: ui.bg, text: ui['on-accent'] };
+      return { fill: ui['danger-bg'], edge: ui.hl, text: ui.danger };
     }
 
     // ---- 점수 축 뷰: beeswarm ----
     function drawScore(W: number, H: number) {
+      const { ui } = st.theme;
       st.SGEO = [];
       const arr = st.QRES && st.QRES.hits ? st.QRES.hits : [];
       const x0 = 80, x1 = W - 50, yAxis = H - 90;
       const lowest = Math.min(...arr.map((h) => h.score.normalized));
       const smin = Math.max(0, Math.min(0.3, Math.floor(lowest * 10) / 10)), smax = 1.0;
       const X = (s: number) => x0 + (Math.max(smin, Math.min(smax, s)) - smin) / (smax - smin) * (x1 - x0);
-      ctx!.strokeStyle = '#dadce0'; ctx!.lineWidth = 1.5;
+      ctx!.strokeStyle = ui.border; ctx!.lineWidth = 1.5;
       ctx!.beginPath(); ctx!.moveTo(x0, yAxis); ctx!.lineTo(x1, yAxis); ctx!.stroke();
       ctx!.font = '11px sans-serif'; ctx!.textAlign = 'center';
       for (let s = smin; s <= smax + 1e-9; s += 0.1) {
         const x = X(s);
-        ctx!.strokeStyle = '#dadce0'; ctx!.beginPath(); ctx!.moveTo(x, yAxis); ctx!.lineTo(x, yAxis + 6); ctx!.stroke();
-        ctx!.fillStyle = '#5f6368'; ctx!.fillText(s.toFixed(1), x, yAxis + 20);
+        ctx!.strokeStyle = ui.border; ctx!.beginPath(); ctx!.moveTo(x, yAxis); ctx!.lineTo(x, yAxis + 6); ctx!.stroke();
+        ctx!.fillStyle = ui.sub; ctx!.fillText(s.toFixed(1), x, yAxis + 20);
       }
-      ctx!.fillStyle = '#202124'; ctx!.font = 'bold 12px sans-serif';
+      ctx!.fillStyle = ui.text; ctx!.font = 'bold 12px sans-serif';
       ctx!.fillText('종합 점수 →', (x0 + x1) / 2, yAxis + 42);
       if (!arr.length) {
-        ctx!.fillStyle = '#80868b'; ctx!.font = '13px sans-serif'; ctx!.textAlign = 'center';
+        ctx!.fillStyle = ui.sub; ctx!.font = '13px sans-serif'; ctx!.textAlign = 'center';
         ctx!.fillText('검색하면 히트가 이 축 위에 배치됩니다', W / 2, H / 2);
         return;
       }
@@ -418,36 +408,38 @@ export default function Atlas() {
         const left = Math.max(6, Math.min(W - width - 6, x - width / 2));
         const box = placeLabel({ left, right: left + width, top: y - r - LABEL_ROW - 1, bottom: y - r - 1 }, taken);
         taken.push(box);
-        ctx!.strokeStyle = 'rgba(165,14,14,.45)'; ctx!.lineWidth = 1;
+        ctx!.strokeStyle = withAlpha(ui.danger, .45); ctx!.lineWidth = 1;
         ctx!.beginPath(); ctx!.moveTo(x, y - r); ctx!.lineTo(x, box.bottom); ctx!.stroke();
         return { text, box };
       });
       for (const { text, box } of labels) {
-        ctx!.fillStyle = 'rgba(255,255,255,.93)';
+        ctx!.fillStyle = withAlpha(ui.panel, LABEL_ALPHA);
         ctx!.fillRect(box.left - 2, box.top, box.right - box.left + 4, box.bottom - box.top);
-        ctx!.fillStyle = '#a50e0e';
+        ctx!.fillStyle = ui.danger;
         ctx!.fillText(text, box.left, box.bottom - 4);
       }
       for (const { x, y, r: rr, idx } of st.SGEO) {
         const h = arr[idx];
         const top5 = idx < 5;
-        ctx!.strokeStyle = 'rgba(217,48,37,.18)'; ctx!.lineWidth = 1;
+        ctx!.strokeStyle = withAlpha(ui.hl, .18); ctx!.lineWidth = 1;
         ctx!.beginPath(); ctx!.moveTo(x, y + rr); ctx!.lineTo(x, yAxis); ctx!.stroke();
+        const color = hitColor(top5, h.chunk_id === st.selChunk);
         ctx!.beginPath(); ctx!.arc(x, y, rr, 0, 7);
-        ctx!.fillStyle = (h.chunk_id === st.selChunk) ? '#202124' : (top5 ? '#d93025' : '#f3a29b');
-        ctx!.fill(); ctx!.strokeStyle = '#fff'; ctx!.lineWidth = 1.5; ctx!.stroke();
-        ctx!.fillStyle = top5 ? '#fff' : '#8c3b35'; ctx!.font = `bold ${top5 ? 11 : 9}px sans-serif`; ctx!.textAlign = 'center';
+        ctx!.fillStyle = color.fill;
+        ctx!.fill(); ctx!.strokeStyle = color.edge; ctx!.lineWidth = 1.5; ctx!.stroke();
+        ctx!.fillStyle = color.text; ctx!.font = `bold ${top5 ? 11 : 9}px sans-serif`; ctx!.textAlign = 'center';
         ctx!.fillText(String(idx + 1), x, y + (top5 ? 4 : 3));
       }
     }
 
     // ---- 유사도 행렬 뷰 ----
     function drawMatrix(W: number, H: number) {
+      const { ui } = st.theme;
       st.MGEO = null;
       const arr = st.QRES && st.QRES.hits ? st.QRES.hits : [];
       const S = st.QRES ? st.QRES.sim : null;
       if (!arr.length || !S) {
-        ctx!.fillStyle = '#80868b'; ctx!.font = '13px sans-serif'; ctx!.textAlign = 'center';
+        ctx!.fillStyle = ui.sub; ctx!.font = '13px sans-serif'; ctx!.textAlign = 'center';
         ctx!.fillText('검색하면 히트 간 유사도 행렬이 표시됩니다', W / 2, H / 2);
         return;
       }
@@ -457,34 +449,35 @@ export default function Atlas() {
       ctx!.font = '10px sans-serif';
       for (let i = 0; i < K; i++) {
         if (cell >= 13 || i % 5 === 0) {
-          ctx!.fillStyle = i < 5 ? '#a50e0e' : '#80868b'; ctx!.textAlign = 'center';
+          ctx!.fillStyle = i < 5 ? ui.danger : ui.sub; ctx!.textAlign = 'center';
           ctx!.fillText(String(i + 1), ox + i * cell + cell / 2, oy - 6);
           ctx!.textAlign = 'right';
           ctx!.fillText(String(i + 1), ox - 6, oy + i * cell + cell / 2 + 3);
         }
         for (let j = 0; j < K; j++) {
           const v = S[i] && S[i][j] != null ? S[i][j] : null;
-          ctx!.fillStyle = v == null ? '#f1f3f4' : simColor(v);
+          ctx!.fillStyle = v == null ? ui.raised : simColor(v, st.theme);
           ctx!.fillRect(ox + j * cell, oy + i * cell, cell - 1, cell - 1);
         }
       }
-      ctx!.fillStyle = '#202124'; ctx!.font = 'bold 12px sans-serif'; ctx!.textAlign = 'left';
-      const title = '히트 간 코사인 유사도 — 진할수록 서로 비슷(중복), 옅을수록 다양';
+      ctx!.fillStyle = ui.text; ctx!.font = 'bold 12px sans-serif'; ctx!.textAlign = 'left';
+      const title = '히트 간 코사인 유사도 — 붉을수록 서로 비슷(중복), 덜 붉을수록 다양';
       // 좁은 화면에서는 끝이 잘리지 않게 왼쪽으로 당긴다.
       ctx!.fillText(title, Math.max(6, Math.min(ox, W - ctx!.measureText(title).width - 6)), oy - 28);
       const lx = ox + K * cell + 24, ly = oy, lh = Math.min(160, K * cell);
       for (let t = 0; t <= 1; t += 0.02) {
-        ctx!.fillStyle = simColor(0.3 + t * 0.7);
+        ctx!.fillStyle = simColor(0.3 + t * 0.7, st.theme);
         ctx!.fillRect(lx, ly + lh * (1 - t), 14, lh * 0.021 + 1);
       }
-      ctx!.strokeStyle = '#dadce0'; ctx!.strokeRect(lx, ly, 14, lh);
-      ctx!.fillStyle = '#5f6368'; ctx!.font = '10px sans-serif';
+      ctx!.strokeStyle = ui.border; ctx!.strokeRect(lx, ly, 14, lh);
+      ctx!.fillStyle = ui.sub; ctx!.font = '10px sans-serif';
       ctx!.fillText('1.0', lx + 18, ly + 8); ctx!.fillText('0.3', lx + 18, ly + lh);
       st.MGEO = { ox, oy, cell, K };
     }
 
     function draw() {
       const [W, H] = getWH();
+      const { ui, name: themeName } = st.theme;
       ctx!.setTransform(st.DPR, 0, 0, st.DPR, 0, 0); ctx!.clearRect(0, 0, W, H);
       if (st.VMODE === 'score') { drawScore(W, H); return; }
       if (st.VMODE === 'matrix') { drawMatrix(W, H); return; }
@@ -524,7 +517,7 @@ export default function Atlas() {
         const t = Math.max(0, Math.min(1, (zc - zNear) / zSpan));
         ctx!.globalAlpha = (searching && st.dimBg) ? 0.10 : (0.95 - 0.62 * t);
         const s = Math.max(0.9, st.psize * 1.9 / zc);
-        ctx!.fillStyle = pointColor(i);
+        ctx!.fillStyle = pointColor(st.META[i], st.colorBy)[themeName];
         ctx!.fillRect(px - s / 2, PBUF[i * 3 + 1] - s / 2, s, s);
       }
       ctx!.globalAlpha = 1;
@@ -539,18 +532,18 @@ export default function Atlas() {
           const px = PBUF[i * 3], py = PBUF[i * 3 + 1];
           const fp = projPt(XYZ[i * 3], -1, XYZ[i * 3 + 2], W, H);
           if (fp) {
-            ctx!.strokeStyle = 'rgba(217,48,37,.16)'; ctx!.lineWidth = 1;
+            ctx!.strokeStyle = withAlpha(ui.hl, .16); ctx!.lineWidth = 1;
             ctx!.beginPath(); ctx!.moveTo(px, py); ctx!.lineTo(fp[0], fp[1]); ctx!.stroke();
           }
           if (qp) {
-            ctx!.strokeStyle = 'rgba(217,48,37,.25)'; ctx!.lineWidth = 1;
+            ctx!.strokeStyle = withAlpha(ui.hl, .25); ctx!.lineWidth = 1;
             ctx!.beginPath(); ctx!.moveTo(qp[0], qp[1]); ctx!.lineTo(px, py); ctx!.stroke();
           }
         }
         if (qp && qxyz) {
           const fq = projPt(qxyz[0], -1, qxyz[2], W, H);
           if (fq) {
-            ctx!.strokeStyle = 'rgba(32,33,36,.3)'; ctx!.setLineDash([3, 3]); ctx!.lineWidth = 1;
+            ctx!.strokeStyle = withAlpha(ui.text, .3); ctx!.setLineDash([3, 3]); ctx!.lineWidth = 1;
             ctx!.beginPath(); ctx!.moveTo(qp[0], qp[1]); ctx!.lineTo(fq[0], fq[1]); ctx!.stroke(); ctx!.setLineDash([]);
           }
         }
@@ -565,30 +558,31 @@ export default function Atlas() {
           const top5 = h.rank <= 5;
           const s = top5 ? Math.max(9, 5 + h.score * 7) : 4 + h.score * 6;
           ctx!.beginPath(); ctx!.arc(p[0], p[1], s, 0, 7);
-          ctx!.fillStyle = (cid === st.selChunk) ? '#202124' : (top5 ? '#d93025' : '#f3a29b');
+          const color = hitColor(top5, cid === st.selChunk);
+          ctx!.fillStyle = color.fill;
           ctx!.fill();
-          ctx!.lineWidth = top5 ? 1.5 : 1; ctx!.strokeStyle = '#fff'; ctx!.stroke();
+          ctx!.lineWidth = top5 ? 1.5 : 1; ctx!.strokeStyle = color.edge; ctx!.stroke();
           ctx!.textAlign = 'center';
           if (top5) {
-            ctx!.fillStyle = '#fff'; ctx!.font = 'bold 11px sans-serif';
+            ctx!.fillStyle = color.text; ctx!.font = 'bold 11px sans-serif';
             ctx!.fillText(String(h.rank), p[0], p[1] + 4);
             if (st.labelMode !== 'none') {
-              ctx!.fillStyle = '#a50e0e'; ctx!.font = 'bold 12px sans-serif';
+              ctx!.fillStyle = ui.danger; ctx!.font = 'bold 12px sans-serif';
               ctx!.fillText(`${canvasLabel(st.META[i][1])} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 5);
             }
           } else {
-            ctx!.fillStyle = '#8c3b35'; ctx!.font = 'bold 9px sans-serif';
+            ctx!.fillStyle = color.text; ctx!.font = 'bold 9px sans-serif';
             ctx!.fillText(String(h.rank), p[0], p[1] + 3);
             if (st.labelMode === 'hits10' && h.rank <= 10) {
-              ctx!.fillStyle = '#b3564e'; ctx!.font = '11px sans-serif';
+              ctx!.fillStyle = ui.danger; ctx!.font = '11px sans-serif';
               ctx!.fillText(`${canvasLabel(st.META[i][1])} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 4);
             }
           }
         }
       }
-      // 질의 점 (◆ 검정 다이아 + 검색어 라벨 필)
+      // 질의 점 (◆ 다이아 + 검색어 라벨 필)
       if (qp) {
-        ctx!.fillStyle = '#202124'; ctx!.strokeStyle = '#fff'; ctx!.lineWidth = 1.5;
+        ctx!.fillStyle = ui.text; ctx!.strokeStyle = ui.bg; ctx!.lineWidth = 1.5;
         ctx!.beginPath();
         ctx!.moveTo(qp[0], qp[1] - 9); ctx!.lineTo(qp[0] + 9, qp[1]); ctx!.lineTo(qp[0], qp[1] + 9); ctx!.lineTo(qp[0] - 9, qp[1]);
         ctx!.closePath(); ctx!.fill(); ctx!.stroke();
@@ -596,17 +590,17 @@ export default function Atlas() {
         ctx!.font = 'bold 12px sans-serif';
         const tw = ctx!.measureText(txt).width;
         const bx = qp[0] - tw / 2 - 7, by = qp[1] - 32;
-        ctx!.fillStyle = 'rgba(255,255,255,.95)'; ctx!.strokeStyle = '#202124'; ctx!.lineWidth = 1;
+        ctx!.fillStyle = withAlpha(ui.panel, LABEL_ALPHA); ctx!.strokeStyle = ui.text; ctx!.lineWidth = 1;
         ctx!.beginPath();
         if (typeof ctx!.roundRect === 'function') ctx!.roundRect(bx, by, tw + 14, 19, 9);
         else ctx!.rect(bx, by, tw + 14, 19);
         ctx!.fill(); ctx!.stroke();
-        ctx!.fillStyle = '#202124'; ctx!.textAlign = 'center';
+        ctx!.fillStyle = ui.text; ctx!.textAlign = 'center';
         ctx!.fillText(txt, qp[0], by + 14);
         ctx!.beginPath(); ctx!.moveTo(qp[0], by + 19); ctx!.lineTo(qp[0], qp[1] - 9); ctx!.stroke();
       }
       // 선택/hover 링
-      for (const [idx, color] of [[st.selIdx, '#202124'], [st.hoverIdx, '#5f6368']] as [number, string][]) {
+      for (const [idx, color] of [[st.selIdx, ui.text], [st.hoverIdx, ui.sub]] as [number, string][]) {
         if (idx < 0) continue;
         const p = projPt(XYZ[idx * 3], XYZ[idx * 3 + 1], XYZ[idx * 3 + 2], W, H);
         if (p) { ctx!.strokeStyle = color; ctx!.lineWidth = 1.6; ctx!.beginPath(); ctx!.arc(p[0], p[1], 7, 0, 7); ctx!.stroke(); }
@@ -673,7 +667,7 @@ export default function Atlas() {
           tip.replaceChildren(
             createTipElement('b', `#${g.idx + 1} ${hitName(h)}`),
             document.createElement('br'),
-            createTipElement('span', `종합 점수 ${h.score.normalized.toFixed(3)}`, 'var(--hl)'),
+            createTipElement('span', `종합 점수 ${h.score.normalized.toFixed(3)}`, 'var(--danger)'),
             h.score.dense != null ? ` · 코사인 유사도 ${h.score.dense.toFixed(3)}` : '',
             document.createElement('br'),
             hitReference(h),
@@ -692,7 +686,7 @@ export default function Atlas() {
             tip.replaceChildren(
               createTipElement('b', `#${i + 1} × #${j + 1}`),
               ' = ',
-              createTipElement('b', v == null ? '-' : v.toFixed(3), 'var(--hl)'),
+              createTipElement('b', v == null ? '-' : v.toFixed(3), 'var(--danger)'),
               document.createElement('br'),
               `${hitName(a)} ↔ ${hitName(b)}`,
             );
@@ -719,7 +713,7 @@ export default function Atlas() {
         if (m[8] != null && m[8] >= 0) {
           const dot = document.createElement('span');
           dot.className = styles.dot;
-          dot.style.backgroundColor = safeCssColor(clusterColor(m[8]));
+          dot.style.backgroundColor = domColor(clusterColor(m[8]));
           nodes.push(
             document.createElement('br'),
             dot,
@@ -743,9 +737,9 @@ export default function Atlas() {
             <b>{m[1]}</b> <span style={{ color: 'var(--sub)' }}>{m[5]}</span><br />
             {fileReference(m[2], m[6])}<br />
             category: {m[3] || '-'} · lang: {m[4]}
-            {m[7] === 1 ? <> · <span style={{ color: 'var(--hl)' }}>test</span></> : null}<br />
+            {m[7] === 1 ? <> · <span style={{ color: 'var(--danger)' }}>test</span></> : null}<br />
             {(m[8] != null && m[8] >= 0)
-              ? <><span className={styles.dot} style={{ background: clusterColor(m[8]) }} />군집: {st.CLUSTER_LABELS[m[8]] || ('c' + m[8])}<br /></>
+              ? <><span className={styles.dot} style={{ background: domColor(clusterColor(m[8])) }} />군집: {st.CLUSTER_LABELS[m[8]] || ('c' + m[8])}<br /></>
               : null}
             <span style={{ color: 'var(--sub)', fontSize: '11px' }}>chunk {m[0].slice(0, 16)}…</span>
           </>,
@@ -843,22 +837,17 @@ export default function Atlas() {
       META.forEach((m) => { const c = m[8]; if (c != null && c >= 0) cnt[c] = (cnt[c] || 0) + 1; });
       return Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, 16).map(([id, n]) => (
         <div key={id}>
-          <span className={styles.dot} style={{ background: clusterColor(+id) }} />
+          <span className={styles.dot} style={{ background: domColor(clusterColor(+id)) }} />
           {stateRef.current.CLUSTER_LABELS[+id] || ('c' + id)} <span style={{ color: 'var(--sub)' }}>{n}</span>
         </div>
       ));
     }
     const cnt: Record<string, number> = {};
-    META.forEach((m) => {
-      const raw = m[colorBy];
-      const v = colorBy === 7 ? String(m[7]) : (raw ? String(raw) : '(없음)');
-      cnt[v] = (cnt[v] || 0) + 1;
-    });
-    const disp = (v: string) => (colorBy === 7 ? (v === '1' ? 'test' : 'production') : v);
+    META.forEach((m) => { const v = legendValue(m, colorBy); cnt[v] = (cnt[v] || 0) + 1; });
     return Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([v, n]) => (
       <div key={v}>
-        <span className={styles.dot} style={{ background: colorOf(v === '(없음)' ? '' : v) }} />
-        {disp(v)} <span style={{ color: 'var(--sub)' }}>{n}</span>
+        <span className={styles.dot} style={{ background: domColor(categoryColor(v)) }} />
+        {v || '(없음)'} <span style={{ color: 'var(--sub)' }}>{n}</span>
       </div>
     ));
   };
@@ -991,12 +980,12 @@ export default function Atlas() {
           <div className={styles.tip} ref={tipRef} />
           <div className={styles.cvLegend} style={{ display: cvLegendVisible ? 'block' : 'none' }}>
             <div>
-              <span style={{ display: 'inline-block', width: 10, height: 10, borderRadius: '50%', background: '#d93025', border: '1.5px solid #fff', boxShadow: '0 0 0 1px #d93025', marginRight: 6, verticalAlign: 'middle' }} />
-              <b>검색 히트</b> — 숫자 = 검색 순위 · <span style={{ color: '#d93025' }}><b>원(1~5)</b></span> = top-5, <span style={{ color: '#f3a29b' }}><b>원</b></span> = 6위 이하 (크기 = 종합 점수)
+              <span style={{ display: 'inline-block', width: 10, height: 10, borderRadius: '50%', background: 'var(--hl)', border: '1.5px solid var(--panel)', boxShadow: '0 0 0 1px var(--hl)', marginRight: 6, verticalAlign: 'middle' }} />
+              <b>검색 히트</b> — 숫자 = 검색 순위 · <b style={{ color: 'var(--on-accent)', background: 'var(--hl)' }}>원(1~5)</b> = top-5, <b style={{ color: 'var(--danger)', background: 'var(--danger-bg)' }}>원</b> = 6위 이하 (크기 = 종합 점수)
             </div>
             {panelData?.query_xyz ? (
               <div>
-                <span style={{ display: 'inline-block', width: 9, height: 9, background: '#202124', transform: 'rotate(45deg)', margin: '0 7px 0 1px', verticalAlign: 'middle' }} />
+                <span style={{ display: 'inline-block', width: 9, height: 9, background: 'var(--text)', transform: 'rotate(45deg)', margin: '0 7px 0 1px', verticalAlign: 'middle' }} />
                 <b>질의 임베딩 위치</b> — 검색어를 임베딩해 같은 공간에 투영{config?.model ? ` (${config.model})` : ''}
               </div>
             ) : null}

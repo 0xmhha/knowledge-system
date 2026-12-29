@@ -1,15 +1,14 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import { useStore } from '@/store/store';
-import {
-  ALPHA_BY_CONF, SEARCH_HIGHLIGHT_HEX,
-  nodeColorHex, nodeMaterial,
-} from '@/lib/encoding';
+import { paintMesh, paintedColor } from '@/lib/encoding';
+import type { CanvasTheme } from '@/lib/useTheme';
 import type { ColorMode, NodeId, ViewMode } from '@/types';
 
 interface UseGraphSimulationOptions {
   fgRef: MutableRefObject<unknown>;
   viewMode: ViewMode;
   colorMode: ColorMode;
+  theme: CanvasTheme;
   layoutMode: 'force' | 'dag';
   nodeCount: number;
   searchHighlightIds: Set<NodeId>;
@@ -20,6 +19,7 @@ export function useGraphSimulation({
   fgRef,
   viewMode,
   colorMode,
+  theme,
   layoutMode,
   nodeCount,
   searchHighlightIds,
@@ -89,19 +89,15 @@ export function useGraphSimulation({
     return () => clearInterval(timer);
   }, [layoutMode, viewMode, fgRef]);
 
-  // Swap shared 3D materials when the search highlight changes.
+  // Swap shared 3D materials when the search highlight or the theme changes.
   useEffect(() => {
     if (viewMode !== '3d') return;
     const nodes = useStore.getState().nodes;
     for (const [id, mesh] of meshIndex) {
       const n = nodes.get(id);
-      if (!n) continue;
-      const hex = searchHighlightIds.has(id)
-        ? SEARCH_HIGHLIGHT_HEX
-        : nodeColorHex(n, colorMode);
-      mesh.material = nodeMaterial(hex, ALPHA_BY_CONF[n.confidence ?? ''] ?? 1);
+      if (n) paintMesh(mesh, n, paintedColor(n, colorMode, searchHighlightIds.has(id), theme));
     }
-  }, [searchHighlightIds, viewMode, meshIndex, colorMode]);
+  }, [searchHighlightIds, viewMode, meshIndex, colorMode, theme]);
 
   // 2D repaint on highlight change (ForceGraph-2D idles after cooldown).
   useEffect(() => {

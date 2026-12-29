@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { GRAPH_GROUPS } from '@/lib/edges';
 import { FALLBACK_KIND, NODE_KINDS } from '@/lib/nodeKinds';
+import { domColor, GROUP_COLORS } from '@/lib/theme';
 import { usePersistedBool } from '@/lib/usePersistedState';
 import ShapeIcon from './ShapeIcon';
 
@@ -24,13 +25,11 @@ const EDGE_STYLES: ReadonlyArray<EdgeStyleEntry> = [
 
 function EdgeIcon({ entry }: { entry: EdgeStyleEntry }) {
   const group = GRAPH_GROUPS.find(g => g.id === entry.groupId);
-  const colorHex = group?.color ?? 0x888888;
-  const color = `#${colorHex.toString(16).padStart(6, '0')}`;
   return (
     <svg width={18} height={14}>
       <line
         x1={1} y1={7} x2={17} y2={7}
-        stroke={color}
+        stroke={domColor(group?.color ?? GROUP_COLORS.other)}
         strokeWidth={entry.width}
         strokeDasharray={entry.dash ? entry.dash.join(',') : undefined}
       />
@@ -166,7 +165,7 @@ export default function CanvasLegend({ inFocusView, onFocusWidth }: Props) {
       </div>
       <div className="canvas-legend-body">
         <h5>Node Shapes</h5>
-        <div style={{ color: '#7d8188', fontSize: 10, margin: '0 0 4px 2px' }}>
+        <div style={{ color: 'var(--sub)', fontSize: 10, margin: '0 0 4px 2px' }}>
           모양 = 2D 기준 (3D는 대응 입체) · 색 = TYPE 색 모드
         </div>
         {NODE_KINDS.map(k => (

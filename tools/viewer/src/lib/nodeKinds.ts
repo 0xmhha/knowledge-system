@@ -1,13 +1,12 @@
 import type { GraphNode } from '@/types';
+import { NODE_COLORS, UNKNOWN_COLOR, type ThemedColor } from './theme';
 
 // NODE_KINDS is the single table for everything the viewer decides by node
 // kind: colour, 2D shape, 3D primitive, filter group, and default visibility.
 // The ids are the `type` values of the graph API. `lang_kind` ("Go Function")
 // is display text and never drives a decision.
 //
-// Colours keep at least 3:1 contrast against the dark canvas (#15171c) and
-// stay apart for red-green colour-blind readers. Shape repeats the same
-// information, so colour is never the only cue.
+// Shape repeats the information of the colour, so colour is never the only cue.
 
 export type NodeShape =
   | 'circle' | 'square' | 'ring' | 'hexagon' | 'triangle'
@@ -22,7 +21,7 @@ export type NodeKindGroupID = 'declarations' | 'members' | 'modules' | 'other';
 export interface NodeKindSpec {
   id: string;
   label: string;
-  color: number;
+  color: ThemedColor;
   shape: NodeShape;
   primitive: NodePrimitive;
   group: NodeKindGroupID;
@@ -37,21 +36,21 @@ export const EXTERNAL_KIND = 'external';
 // Fields, constants, and variables start hidden: they are more than half of
 // the symbols of a typical repository and hide the structure of the rest.
 export const NODE_KINDS: ReadonlyArray<NodeKindSpec> = [
-  { id: 'callable',  label: 'Callable',  color: 0x197ef7, shape: 'circle',        primitive: 'sphere',      group: 'declarations', defaultVisible: true },
-  { id: 'type',      label: 'Type',      color: 0xfcae25, shape: 'square',        primitive: 'box',         group: 'declarations', defaultVisible: true },
-  { id: 'interface', label: 'Interface', color: 0x01b58e, shape: 'ring',          primitive: 'torus',       group: 'declarations', defaultVisible: true },
-  { id: 'field',     label: 'Field',     color: 0xec97fa, shape: 'bar',           primitive: 'slab',        group: 'members',      defaultVisible: false },
-  { id: 'constant',  label: 'Constant',  color: 0xc0fc57, shape: 'diamond',       primitive: 'octahedron',  group: 'members',      defaultVisible: false },
-  { id: 'variable',  label: 'Variable',  color: 0xa57906, shape: 'triangle-down', primitive: 'tetrahedron', group: 'members',      defaultVisible: false },
-  { id: MODULE_KIND, label: 'Module',    color: 0x99f7ff, shape: 'hexagon',       primitive: 'hex-prism',   group: 'modules',      defaultVisible: true },
-  { id: EXTERNAL_KIND, label: 'External',  color: 0xc245b2, shape: 'triangle',      primitive: 'cone',        group: 'modules',      defaultVisible: true },
+  { id: 'callable',  label: 'Callable',  color: NODE_COLORS.callable,  shape: 'circle',        primitive: 'sphere',      group: 'declarations', defaultVisible: true },
+  { id: 'type',      label: 'Type',      color: NODE_COLORS.type,      shape: 'square',        primitive: 'box',         group: 'declarations', defaultVisible: true },
+  { id: 'interface', label: 'Interface', color: NODE_COLORS.interface, shape: 'ring',          primitive: 'torus',       group: 'declarations', defaultVisible: true },
+  { id: 'field',     label: 'Field',     color: NODE_COLORS.field,     shape: 'bar',           primitive: 'slab',        group: 'members',      defaultVisible: false },
+  { id: 'constant',  label: 'Constant',  color: NODE_COLORS.constant,  shape: 'diamond',       primitive: 'octahedron',  group: 'members',      defaultVisible: false },
+  { id: 'variable',  label: 'Variable',  color: NODE_COLORS.variable,  shape: 'triangle-down', primitive: 'tetrahedron', group: 'members',      defaultVisible: false },
+  { id: MODULE_KIND, label: 'Module',    color: NODE_COLORS.module,    shape: 'hexagon',       primitive: 'hex-prism',   group: 'modules',      defaultVisible: true },
+  { id: EXTERNAL_KIND, label: 'External', color: NODE_COLORS.external,  shape: 'triangle',      primitive: 'cone',        group: 'modules',      defaultVisible: true },
 ];
 
 // FALLBACK_KIND draws every kind the table does not know. Such nodes are
 // visible by default and listed under "Other" in the filter panel, so a kind
 // added to the index shows up here before it gets its own row above.
 export const FALLBACK_KIND: Readonly<Omit<NodeKindSpec, 'id'>> = {
-  label: 'Other kinds', color: 0xb0b3c6, shape: 'plus', primitive: 'icosahedron',
+  label: 'Other kinds', color: UNKNOWN_COLOR, shape: 'plus', primitive: 'icosahedron',
   group: 'other', defaultVisible: true,
 };
 

@@ -6,6 +6,7 @@ import {
   graphGroupsFor, groupHasAllEdges, groupHasAnyEdge, groupTotals, OTHER_EDGE,
   type GraphGroupSpec, type GraphID,
 } from '@/lib/edges';
+import { domColor } from '@/lib/theme';
 
 // All six groups default-collapsed. Earlier we kept G3..G6 expanded so the
 // individual edge-type checkboxes were visible, but within the panel's
@@ -64,14 +65,10 @@ function saveCollapsed(s: Set<GraphID>): void {
   } catch { /* localStorage may be blocked */ }
 }
 
-function hex(n: number): string {
-  return '#' + n.toString(16).padStart(6, '0');
-}
-
 // GraphPillStrip is a compact, always-visible row of six group toggles
 // pinned to the top of the panel. Each pill toggles its entire group
 // (delegating to setEdgeTypeWhitelistBulk). Visual state encodes
-// "all on" (full opacity) / "some on" (mid) / "all off" (dim) so the
+// "all on" (raised) / "some on" (flat) / "all off" (outline) so the
 // user can read the current 6-graph state at a glance without
 // expanding any sublist.
 //
@@ -130,11 +127,11 @@ function GraphPillStrip() {
             key={g.id}
             type="button"
             className={`graph-pill ${cls}${total === 0 ? ' g-empty' : ''}`}
-            style={{ borderColor: hex(g.color) }}
+            style={anyOn ? { borderColor: domColor(g.color) } : undefined}
             onClick={onClick}
             title={title}
           >
-            <span className="graph-pill-dot" style={{ background: hex(g.color) }} />
+            <span className="graph-pill-dot" style={{ background: domColor(g.color) }} />
             <span className="graph-pill-id">{g.id}</span>
             <span className="graph-pill-label">{g.label}</span>
             <span className="graph-pill-count">
@@ -206,7 +203,7 @@ function GroupSection({ group, collapsed, onToggleCollapse }: GroupSectionProps)
     <div className="graph-group">
       <div className="graph-group-header" onClick={onToggleCollapse} title={group.description}>
         <span className="graph-group-arrow">{collapsed ? '▶' : '▼'}</span>
-        <span className="graph-group-dot" style={{ background: hex(group.color) }} />
+        <span className="graph-group-dot" style={{ background: domColor(group.color) }} />
         <span className="graph-group-label">{group.id} {group.label}</span>
         <span className="graph-group-count">{enabledCount}/{group.edges.length}</span>
         <button
