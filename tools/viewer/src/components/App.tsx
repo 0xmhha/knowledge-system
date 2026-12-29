@@ -111,9 +111,8 @@ export default function App() {
   // reads as a janky zoom-out the moment they load the page. Hidden
   // canvas + opacity fade in gives a clean "graph just appeared".
   const [viewerReady, setViewerReady] = useState(false);
-  // rendered: how many nodes and edges pass the filters and are drawn. The
-  // bottom bar counts what is loaded; tests compare the two through the
-  // data-rendered-* attributes below.
+  // rendered: how many nodes and edges pass the filters and are drawn, as the
+  // canvas reports it.
   const [rendered, setRendered] = useState<RenderedCounts>({ nodes: 0, edges: 0 });
   // mounted: false during SSR / first render. We hold off the inline
   // grid-template-columns until after mount so the SSR HTML defers to
@@ -602,7 +601,7 @@ export default function App() {
         <TicketIndex api={apiBox} />
         <RecoveryPanel api={apiBox} />
       </div>
-      <BottomBar onHome={onHome} />
+      <BottomBar drawn={rendered} onHome={onHome} />
     </div>
   );
 }
