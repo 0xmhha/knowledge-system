@@ -2,16 +2,15 @@
 
 import { memo, useEffect, useMemo, useState } from 'react';
 import { useStore } from '@/store/store';
-import { detectMode, API, StaticAPI } from '@/lib/api';
+import { connectBackend } from '@/lib/api';
 import { usePersistedBool } from '@/lib/usePersistedState';
 import { MODULE_KIND, nodeKindLabel } from '@/lib/nodeKinds';
-import type { IAPI } from '@/lib/api';
 import type { GraphNode, NodeId } from '@/types';
 
 interface Props {
   onPick: (id: NodeId) => void;
   // apiReady is false during the brief window between mount and the
-  // detectMode() / first commit completing. Without it the empty
+  // connectBackend() / first commit completing. Without it the empty
   // state read "No visible nodes — bootstrap may still be running."
   // for both the loading case AND the legitimately-empty case, which
   // confused users on small graphs.
@@ -61,11 +60,10 @@ function NodeListImpl({ onPick, apiReady }: Props) {
     let cancelled = false;
     (async () => {
       try {
-        const mode = await detectMode();
-        const a: IAPI = mode === 'static' ? new StaticAPI() : new API('');
+        const { api } = await connectBackend();
         // Sort alphabetically by qualified name so the order does not depend
         // on the backend.
-        const pkgs = await a.nodesOfKind(MODULE_KIND, PKG_FETCH_LIMIT);
+        const pkgs = await api.nodesOfKind(MODULE_KIND, PKG_FETCH_LIMIT);
         if (cancelled) return;
         const sorted = [...pkgs].sort((x, y) => {
           const ax = x.qualified_name ?? x.name ?? x.id;

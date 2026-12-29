@@ -118,7 +118,6 @@ export interface ImpactResult {
 }
 
 export interface IAPI {
-  manifest(): Promise<Manifest>;
   hierarchy(kind?: string): Promise<HierarchyRow[]>;
   // nodesOfKind returns up to limit nodes of one kind (an id from
   // lib/nodeKinds.ts).
@@ -359,10 +358,6 @@ export interface VectorSearchResultDTO {
 export class API implements IAPI {
   constructor(private base: string = '') {}
 
-  async manifest(): Promise<Manifest> {
-    return fetch(`${this.base}/api/v2/manifest`).then(r => r.json());
-  }
-
   async hierarchy(kind: string = 'pkg'): Promise<HierarchyRow[]> {
     return fetch(`${this.base}/api/hierarchy?kind=${encodeURIComponent(kind)}`).then(r => r.json()).then(asArray<HierarchyRow>);
   }
@@ -530,10 +525,6 @@ export class StaticAPI implements IAPI {
   private nodesCache: GraphNode[] | null = null;
   private edgesCache: GraphEdge[] | null = null;
 
-  async manifest(): Promise<Manifest> {
-    return fetch('./manifest.json', { cache: 'no-store' }).then(r => r.json());
-  }
-
   async hierarchy(kind: string = 'pkg'): Promise<HierarchyRow[]> {
     const file = kind === 'topic' ? 'topic_tree.json' : 'pkg_tree.json';
     return fetch(`./hierarchy/${file}`).then(r => r.json()).then(v => (v as HierarchyRow[]) || []);
@@ -653,21 +644,36 @@ async function concatChunks<T>(prefix: string): Promise<T[]> {
   return out;
 }
 
-let detectedModePromise: Promise<'static' | 'serve'> | null = null;
+// Backend is where this page gets its data: the server, or the files of a
+// static export. manifest is null when neither has one.
+export interface Backend {
+  api: IAPI;
+  manifest: Manifest | null;
+}
 
-export async function detectMode(): Promise<'static' | 'serve'> {
-  if (!detectedModePromise) {
-    detectedModePromise = (async () => {
-      try {
-        const apiResp = await fetch('/api/v2/manifest', { cache: 'no-store' });
-        if (apiResp.ok) return 'serve';
-      } catch { /* fall through */ }
-      try {
-        const staticResp = await fetch('./manifest.json', { cache: 'no-store' });
-        if (staticResp.ok) return 'static';
-      } catch { /* fall through */ }
-      return 'serve';
-    })();
+async function fetchManifest(url: string): Promise<Manifest | null> {
+  try {
+    const r = await fetch(url, { cache: 'no-store' });
+    return r.ok ? await r.json() as Manifest : null;
+  } catch {
+    return null;
   }
-  return detectedModePromise;
+}
+
+// The manifest is also the probe that tells the two backends apart, so finding
+// the backend already yields it.
+async function findBackend(): Promise<Backend> {
+  const served = await fetchManifest('/api/v2/manifest');
+  if (served) return { api: new API(), manifest: served };
+  const exported = await fetchManifest('./manifest.json');
+  if (exported) return { api: new StaticAPI(), manifest: exported };
+  return { api: new API(), manifest: null };
+}
+
+let backend: Promise<Backend> | null = null;
+
+// connectBackend finds the backend once per page load and shares the result.
+export function connectBackend(): Promise<Backend> {
+  backend ??= findBackend();
+  return backend;
 }

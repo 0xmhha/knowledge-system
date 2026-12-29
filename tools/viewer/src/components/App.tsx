@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { API, StaticAPI, detectMode } from '@/lib/api';
+import { connectBackend } from '@/lib/api';
 import type { IAPI } from '@/lib/api';
 import { useStore } from '@/store/store';
 import { recomputeVisible } from '@/lib/depth';
@@ -179,12 +179,11 @@ export default function App() {
   const onBack = useStore(s => s.goBack);
   const historyDepth = useStore(s => s.historyStack.length);
 
-  // Boot: detect mode, restore prefs, fetch manifest, push initial commit.
+  // Boot: find the backend, restore prefs, push initial commit.
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const mode = await detectMode();
-      const a: IAPI = mode === 'static' ? new StaticAPI() : new API('');
+      const { api: a, manifest } = await connectBackend();
       if (cancelled) return;
       setApi(a);
 
@@ -199,14 +198,10 @@ export default function App() {
         if (fs && FONT_SIZES[fs]) setFontSize(FONT_SIZES[fs]);
       } catch { /* localStorage may be blocked */ }
 
-      try {
-        const m = await a.manifest();
-        if (cancelled) return;
-        setSrcInfo(m.src_root ?? '');
-        if (m.graph_stale && m.src_commit && m.current_commit) {
-          setStale({ src: m.src_commit, cur: m.current_commit });
-        }
-      } catch (e) { console.warn('manifest fetch failed', e); }
+      setSrcInfo(manifest?.src_root ?? '');
+      if (manifest?.graph_stale && manifest.src_commit && manifest.current_commit) {
+        setStale({ src: manifest.src_commit, cur: manifest.current_commit });
+      }
 
       // Boot-time edge count fetch — total count per edge type across the
       // whole graph (NOT visibleIds-restricted). Powers EdgeFilters axis-

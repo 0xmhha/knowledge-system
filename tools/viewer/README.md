@@ -98,15 +98,15 @@ cd tools/viewer && npm run dev   # :3001
 
 ## 4. 데이터 모드 자동 감지
 
-`src/lib/api.ts`의 `detectMode()`가 `./manifest.json` fetch로 판별:
+`src/lib/api.ts`의 `connectBackend()`가 manifest를 아래 순서로 요청해 판별한다. 처음 성공한 응답이 그대로 화면에 쓰인다.
 
-| `./manifest.json` 응답 | 모드 | 구현 |
+| 순서 | 요청 | 성공하면 |
 |---|---|---|
-| 200 OK | `static` | `StaticAPI` — `chunks/*.json`을 fetch |
-| 그 외 | `serve` | `API` — `/api/*` REST 호출 |
+| 1 | `/api/v2/manifest` | `API` — `/api/*` REST 호출 |
+| 2 | `./manifest.json` | `StaticAPI` — 정적 JSON 파일(`nodes/`, `edges/` 등)을 fetch |
 
-- **`cks viewer`** → manifest는 `/api/manifest`로만 제공 → `./manifest.json` 404 → **serve mode**
-- **static hosting** → 정적 dir 루트에 `manifest.json` 둠 → **static mode**
+- **`cks viewer`** → 1번이 성공한다.
+- **static hosting** → 1번이 404이고, 정적 dir 루트에 둔 `manifest.json`이 응답한다.
 
 즉 viewer 코드는 두 모드를 모두 지원하지만, 각 모드는 데이터를 다르게 fetch한다.
 
@@ -122,7 +122,7 @@ cd tools/viewer && npm run dev   # :3001
 | `src/components/focus/` | 선택한 노드와 이웃을 보여 주는 화면. 지도를 덮고, 방향키로 이웃 노드로 이동한다 |
 | `src/components/{NodeDetail,NodeList,TopBar,…}.tsx` | UI 패널들 |
 | `src/store/store.ts` | zustand 전역 상태 (visibleIds, walk, anchorId, history…) |
-| `src/lib/api.ts` | `IAPI`, `API`, `StaticAPI`, `detectMode` |
+| `src/lib/api.ts` | `IAPI`, `API`, `StaticAPI`, `connectBackend` |
 | `src/lib/{edges,encoding,depth}.ts` | 색·엣지 그룹·초기 로딩 |
 | `src/lib/{focusGraph,focusLabels,focusLayout,walk}.ts` | 선택 화면의 이웃·이름·배치·이동 규칙 (순수 함수, `tests/focus-layout.spec.js`) |
 | `out/` (`.gitignore`) | `npm run build` 결과. 정적 자산을 `pkg/viewerapi/web_assets`로 복사해 embed |
