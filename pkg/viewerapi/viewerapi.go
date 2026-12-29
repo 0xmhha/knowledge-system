@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,7 +43,7 @@ type Config struct {
 	StaticDir     string            // optional: serve static assets safely via os.OpenRoot
 	AssetsFS      fs.FS             // optional: override embedded assets when StaticDir is empty
 	DBLabel       string            // optional: sanitized display label (never raw host path)
-	AuthToken     string            // optional: bearer token required when non-empty
+	AuthToken     string            // optional: bearer token or browser login password required when non-empty
 }
 
 // Options aliases Config for callers preferring Options naming.
@@ -73,7 +74,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.csp = computeStaticCSP(assetFS)
 	s.registerRoutes()
-	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, httpguard.BearerTokenAuth(cfg.AuthToken)(pathTraversalGuard(s.mux)))
+	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, protectWithToken(cfg.AuthToken, pathTraversalGuard(s.mux)))
 	return s, nil
 }
 
@@ -89,8 +90,10 @@ func NewProxyHandler(apiBase *url.URL, staticDir string) (http.Handler, error) {
 	return NewProxyHandlerWithAuth(apiBase, staticDir, "")
 }
 
-// NewProxyHandlerWithAuth constructs a hardened static-asset proxy handler with
-// optional bearer-token authentication when authToken is non-empty.
+// NewProxyHandlerWithAuth constructs a hardened static-asset proxy handler that
+// requires authToken when it is non-empty. The token protects this server only:
+// it is never forwarded, and a backend that asks for its own credentials is
+// reported as 502 Bad Gateway.
 func NewProxyHandlerWithAuth(apiBase *url.URL, staticDir, authToken string) (http.Handler, error) {
 	return newProxyHandlerWithTransportAndAuth(apiBase, staticDir, authToken, newProxyTransport(defaultProxyRespHeaderTimeout))
 }
@@ -134,17 +137,33 @@ func newProxyHandlerWithTransportAndAuth(apiBase *url.URL, staticDir, authToken 
 		proxy.Transport = transport
 	}
 	proxy.ModifyResponse = func(resp *http.Response) error {
+		if authToken != "" {
+			if resp.StatusCode == http.StatusUnauthorized {
+				return errBackendAuth
+			}
+			resp.Header.Set("Cache-Control", noStore)
+		}
 		httpguard.ApplySecurityHeadersWithCSP(resp.Header, s.csp)
 		return nil
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-		writeError(w, http.StatusBadGateway, "proxy_upstream", err)
+		op := "proxy_upstream"
+		if errors.Is(err, errBackendAuth) {
+			op = "proxy_upstream_auth"
+		}
+		if authToken != "" {
+			w.Header().Set("Cache-Control", noStore)
+		}
+		writeError(w, http.StatusBadGateway, op, err)
 	}
-	s.mux.Handle("/api/", proxy)
-	s.mux.Handle("/data/", proxy)
-	s.mux.Handle("/config", proxy)
-	s.mux.Handle("/query", proxy)
-	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, httpguard.BearerTokenAuth(authToken)(pathTraversalGuard(s.mux)))
+	var backend http.Handler = proxy
+	if authToken != "" {
+		backend = isolateBackend(proxy)
+	}
+	for _, pattern := range dataPatterns {
+		s.mux.Handle(pattern, backend)
+	}
+	s.handler = httpguard.WrapLocalServerWithCSP(s.csp, protectWithToken(authToken, pathTraversalGuard(s.mux)))
 	return s, nil
 }
 
@@ -236,6 +255,64 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /data/points.json", s.handleLegacyPointsJSON)
 	s.mux.HandleFunc("GET /config", s.handleLegacyConfig)
 	s.mux.HandleFunc("GET /query", s.handleVectorSearch)
+}
+
+// noStore is the Cache-Control value of every token-protected response.
+const noStore = "no-store"
+
+// errBackendAuth reports that the proxied backend wants credentials of its own.
+var errBackendAuth = errors.New("viewerapi: backend requires its own credentials")
+
+// dataPatterns are the routes that return indexed content rather than assets.
+// A trailing slash matches the whole subtree, as in http.ServeMux.
+var dataPatterns = []string{"/api/", "/data/", "/config", "/query"}
+
+func isDataPath(path string) bool {
+	return slices.ContainsFunc(dataPatterns, func(pattern string) bool {
+		if strings.HasSuffix(pattern, "/") {
+			return strings.HasPrefix(path, pattern)
+		}
+		return path == pattern
+	})
+}
+
+// protectWithToken requires token on every route and keeps responses, which can
+// contain source code, out of the browser cache. A browser that has logged in
+// sends its credentials with requests from any page, so data routes also reject
+// requests started by other origins. An empty token returns next unchanged.
+func protectWithToken(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	authenticated := httpguard.BrowserTokenAuth(token)(next)
+	sameOrigin := httpguard.SameOriginFetchOnly(authenticated)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", noStore)
+		if isDataPath(r.URL.Path) {
+			sameOrigin.ServeHTTP(w, r)
+			return
+		}
+		authenticated.ServeHTTP(w, r)
+	})
+}
+
+// isolateBackend keeps this server's credential from reaching the reverse proxy
+// next. It also leaves Cache-Control to next, which has to set it on the final
+// response: httputil.ReverseProxy drops headers set earlier when the backend
+// sends an informational response, and otherwise adds its own next to them.
+func isolateBackend(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Del("Cache-Control")
+		out := r.Clone(r.Context())
+		out.Header.Del("Authorization")
+		next.ServeHTTP(w, out)
+	})
+}
+
+// LoginNotice tells the operator how to log in to a token-protected dashboard.
+// It names the token file and never contains the token.
+func LoginNotice(tokenFile string) string {
+	return "login required: any user name, password is the content of " + tokenFile
 }
 
 func pathTraversalGuard(next http.Handler) http.Handler {

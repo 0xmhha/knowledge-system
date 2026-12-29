@@ -61,7 +61,7 @@ func NewCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&open, "open", false, "open browser on start")
 	cmd.Flags().StringVar(&staticDir, "static-dir", os.Getenv("CKS_DEV_VIEWER_DIR"), "override embedded static assets directory")
 	cmd.Flags().BoolVar(&allowRemoteAPI, "allow-remote-api", false, "allow --api-url to target non-loopback hosts (unsafe on untrusted networks)")
-	cmd.Flags().StringVar(&authTokenFile, "auth-token-file", "", "optional path to 0600 bearer-token file protecting HTTP endpoints")
+	cmd.Flags().StringVar(&authTokenFile, "auth-token-file", "", "optional path to a 0600 token file (created if missing) protecting HTTP endpoints: browser login password or bearer token")
 	cmd.AddCommand(newExportCmd())
 	return cmd
 }
@@ -102,6 +102,9 @@ func runViewerWithConfig(ctx context.Context, cfg viewerConfig, stderr io.Writer
 	}
 	actualAddr := ln.Addr().String()
 	_, _ = fmt.Fprintf(stderr, "cks viewer: dashboard on http://%s (%s)\n", actualAddr, desc)
+	if tokenFile := strings.TrimSpace(cfg.authTokenFile); tokenFile != "" {
+		_, _ = fmt.Fprintf(stderr, "cks viewer: %s\n", viewerapi.LoginNotice(tokenFile))
+	}
 	if cfg.open {
 		go openBrowser("http://" + actualAddr)
 	}

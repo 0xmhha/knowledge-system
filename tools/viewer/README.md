@@ -27,12 +27,27 @@ make build-bins
 
 # 2. 대시보드 열기 (in-process ReadOnly SQLite viewer API 포함)
 ./bin/cks viewer --db=/path/to/graph_v2.db --open
-# → http://localhost:8080 자동 오픈 (또는 ./bin/cks-viewer --db=/path/to/graph_v2.db --open)
+# → http://127.0.0.1:8080 자동 오픈 (또는 ./bin/cks-viewer --db=/path/to/graph_v2.db --open)
 ```
 
 > **viewer를 수정했다면 `npm run build` 결과를 `pkg/viewerapi/web_assets`에 반영한 뒤 `make build-bins` 다시 실행.**
 > embed된 대시보드는 컴파일 시점에 고정된다. 개발 루프에서는
 > `CKS_DEV_VIEWER_DIR` (또는 `--static-dir`)로 디스크 오버레이를 쓰면 재빌드 없이 리로드된다.
+
+### 토큰으로 보호하기 (선택)
+
+같은 컴퓨터를 다른 사용자와 함께 쓴다면 토큰 파일을 지정한다. 파일이 없으면 권한 `0600`으로 새로 만든다.
+
+```bash
+./bin/cks viewer --db=/path/to/graph_v2.db --auth-token-file=/path/to/viewer.token --open
+```
+
+- **브라우저**: 로그인 창에서 사용자 이름은 아무 값이나 넣고, 비밀번호에 토큰 파일의 내용을 붙여 넣는다. 브라우저가 로그인 정보를 기억하며, 뷰어에는 로그아웃 기능이 없다.
+- **다 쓴 뒤**: 브라우저를 완전히 종료하고 토큰 파일을 지운다. 다음에 실행하면 새 토큰이 만들어진다. 뷰어를 끈 뒤 다른 사용자가 같은 포트를 차지하면, 브라우저가 기억한 토큰을 그쪽으로 보낼 수 있기 때문이다. 같은 이유로 주소는 `localhost`가 아니라 `127.0.0.1`로 연다.
+- **명령줄 클라이언트**: `Authorization: Bearer <토큰>` 헤더를 보낸다.
+- **주소에 토큰을 넣지 않는다.** `http://user:token@host` 형식으로 열면 브라우저가 데이터 요청을 거부해 빈 화면이 나오고, 토큰이 방문 기록에 남을 수 있다.
+- **`--api-url`과 함께 쓸 때**: 토큰은 이 뷰어만 보호하고 뒤쪽 서버로 전달되지 않는다. 뒤쪽 서버도 인증을 요구하면 데이터 요청이 `502`(`proxy_upstream_auth`)로 실패한다. 이때는 앞쪽 뷰어의 토큰을 끄고 뒤쪽 서버의 토큰으로 로그인한다.
+- **개발할 때**: 브라우저는 로그인 정보를 다른 페이지가 보낸 요청에도 자동으로 붙인다. 지금 뷰어 API는 모두 조회용이다. 상태를 바꾸는 API를 추가하려면 이 로그인 방식을 먼저 다시 검토한다.
 
 ---
 

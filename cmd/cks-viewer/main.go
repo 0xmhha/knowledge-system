@@ -60,7 +60,7 @@ func parseFlags(args []string, stderr io.Writer) viewerOptions {
 	fs.BoolVar(&opts.open, "open", false, "open browser on start")
 	fs.StringVar(&opts.staticDir, "static-dir", os.Getenv("CKS_DEV_VIEWER_DIR"), "override embedded static assets directory")
 	fs.BoolVar(&opts.allowRemoteAPI, "allow-remote-api", false, "allow --api-url to target non-loopback hosts (unsafe on untrusted networks)")
-	fs.StringVar(&opts.authTokenFile, "auth-token-file", "", "optional path to 0600 bearer-token file protecting HTTP endpoints")
+	fs.StringVar(&opts.authTokenFile, "auth-token-file", "", "optional path to a 0600 token file (created if missing) protecting HTTP endpoints: browser login password or bearer token")
 	_ = fs.Parse(args)
 	return opts
 }
@@ -79,6 +79,9 @@ func run(ctx context.Context, opts viewerOptions, stderr io.Writer) error {
 	}
 	actualAddr := ln.Addr().String()
 	_, _ = fmt.Fprintf(stderr, "cks-viewer: dashboard on http://%s (%s)\n", actualAddr, modeDesc)
+	if tokenFile := strings.TrimSpace(opts.authTokenFile); tokenFile != "" {
+		_, _ = fmt.Fprintf(stderr, "cks-viewer: %s\n", viewerapi.LoginNotice(tokenFile))
+	}
 
 	if opts.open {
 		go openBrowser("http://" + actualAddr)

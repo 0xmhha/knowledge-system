@@ -169,6 +169,26 @@ jobs:
           run_e2e "./bin/cks viewer" 18787
           run_e2e "./bin/cks-viewer" 18788
 
+          run_auth_e2e() {
+            local bin_cmd="$1"
+            local port="$2"
+            local token_file="${{ runner.temp }}/viewer-${port}.token"
+            $bin_cmd --db "$TMP_DB" --port "$port" --auth-token-file "$token_file" >"${{ runner.temp }}/viewer-${port}.log" 2>&1 &
+            local pid=$!
+            trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" RETURN
+            for _ in $(seq 1 40); do
+              # Any HTTP answer means the server is up; without credentials it is 401.
+              if curl -s -o /dev/null "http://127.0.0.1:${port}/"; then
+                break
+              fi
+              sleep 0.25
+            done
+            (cd tools/viewer && VIEWER_BASE_URL="http://127.0.0.1:${port}" VIEWER_AUTH_TOKEN_FILE="$token_file" npx playwright test auth.spec.js --reporter=list)
+          }
+
+          run_auth_e2e "./bin/cks viewer" 18789
+          run_auth_e2e "./bin/cks-viewer" 18790
+
   # Pure-Go v2 50-case 4-arm multi-language linker golden evaluation gate.
   eval-gate-graph:
     runs-on: ubuntu-latest
