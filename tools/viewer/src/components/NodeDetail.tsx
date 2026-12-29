@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useStore, computeFocusDistance } from '@/store/store';
 import type { IAPI, ImpactResult, ImpactNode, ImpactBuckets } from '@/lib/api';
+import { nodeKindLabel, nodeKindText } from '@/lib/nodeKinds';
 import type { NodeId } from '@/types';
 
 interface Props { api: IAPI; }
@@ -208,7 +209,7 @@ export default function NodeDetail({ api }: Props) {
   return (
     <div className="node-detail">
       <h3>{node.name}</h3>
-      <div><strong>Type:</strong> {node.type}</div>
+      <div><strong>Type:</strong> {nodeKindText(node)}</div>
       <div>
         <strong>Qualified:</strong>{' '}
         <span style={{ fontFamily: 'ui-monospace,monospace', fontSize: 11, wordBreak: 'break-all' }}>
@@ -232,10 +233,10 @@ export default function NodeDetail({ api }: Props) {
           {node.signature}
         </div>
       )}
-      {/* H4 (§10.4): Hunk doc_comment encodes "issues:GH-123;ABC-456".
+      {/* A doc_comment can encode issue ids as "issues:<id>;<id>".
           Render each ID as an amber pill so the operator can see at a
-          glance which tickets a hunk relates to. Skips silently for
-          plain-text doc_comment on non-Hunk nodes. */}
+          glance which tickets a node relates to. Skips silently for a
+          plain-text doc_comment. */}
       {(() => {
         const ids = parseIssueIDs(node.doc_comment);
         if (ids.length === 0) return null;
@@ -368,7 +369,7 @@ function ImpactItem({ node, onClick }: ImpactItemProps) {
     <li className="impact-item" onClick={onClick} title={node.qname ?? ''}>
       <div className="impact-item-head">
         <span className="impact-item-name">{node.name ?? node.id}</span>
-        {node.type && <span className="impact-item-type"> · {node.type}</span>}
+        {node.type && <span className="impact-item-type"> · {nodeKindLabel(node.type)}</span>}
       </div>
       {node.citation && (
         <div className="impact-item-cite">{node.citation}</div>

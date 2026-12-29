@@ -4,7 +4,11 @@ export type Confidence = 'EXTRACTED' | 'INFERRED' | 'AMBIGUOUS';
 
 export interface GraphNode {
   id: NodeId;
+  // type is one of the index's node kinds; lib/nodeKinds.ts describes them.
   type?: string;
+  // lang_kind is the language's own word for the kind ("Go Function").
+  // Display text only.
+  lang_kind?: string;
   name?: string;
   qualified_name?: string;
   file_path?: string;
@@ -13,8 +17,8 @@ export interface GraphNode {
   confidence?: Confidence;
   signature?: string;
   // doc_comment carries free-text annotations for code symbols
-  // (function docstrings, etc) AND, for Hunk nodes per design §10.4,
-  // the H4 issue-id encoding `issues:GH-123;ABC-456`.
+  // (function docstrings, etc) and may carry an issue-id encoding
+  // `issues:<id>;<id>`.
   doc_comment?: string;
   in_degree?: number;
   out_degree?: number;
@@ -61,8 +65,7 @@ export interface CommitGraph {
 }
 
 export type ViewMode = '2d' | '3d';
-// 'type' colours nodes by their node type (Function/Struct/Mutex/…) —
-// added because real graphs are often single-language (198/200 Go on the
-// target repo), which made 'lang' mode render every node identically.
+// 'type' colours nodes by their kind — added because real graphs are often
+// single-language, which made 'lang' mode render every node identically.
 export type ColorMode = 'lang' | 'community' | 'type';
 export type TraceDirection = 'callers' | 'callees' | 'both';

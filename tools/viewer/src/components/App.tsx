@@ -5,8 +5,9 @@ import { API, StaticAPI, detectMode } from '@/lib/api';
 import type { IAPI } from '@/lib/api';
 import { useStore, computeFocusDistance } from '@/store/store';
 import { recomputeVisible } from '@/lib/depth';
+import { describeError, loadEdges } from '@/lib/loadEdges';
 import GraphCanvas from './GraphCanvas';
-import type { GraphCanvasHandle } from './GraphCanvas';
+import type { GraphCanvasHandle, RenderedCounts } from './GraphCanvas';
 import SideNav from './SideNav';
 import HelpOverlay from './HelpOverlay';
 import FirstTimeOverlay from './FirstTimeOverlay';
@@ -22,13 +23,17 @@ import CanvasLegend from './CanvasLegend';
 import CallFlow from './CallFlow';
 import RecoveryPanel from './RecoveryPanel';
 import TicketIndex from './TicketIndex';
-import { DEFAULT_EDGE_TYPES, GRAPH_GROUPS, edgeToGroup } from '@/lib/edges';
+import { DEFAULT_EDGE_TYPES, edgeGroup, resolveEdgeType } from '@/lib/edges';
 import type { NodeId, ViewMode, ColorMode, TraceDirection } from '@/types';
 import type { HistorySnapshot } from '@/store/store';
 
 const DEPTH_MAX = 6;
 const FONT_SIZES: Record<string, number> = { S: 0.85, M: 1.0, L: 1.2 };
 const TRACE_DIR_CYCLE: TraceDirection[] = ['callers', 'both', 'callees'];
+
+const reportGraphLoadError = (e: unknown): void => {
+  useStore.getState().setLoadError(`Could not load the graph (${describeError(e)}).`);
+};
 
 export default function App() {
   const [api, setApi] = useState<IAPI | null>(null);
@@ -75,6 +80,10 @@ export default function App() {
   // reads as a janky zoom-out the moment they load the page. Hidden
   // canvas + opacity fade in gives a clean "graph just appeared".
   const [viewerReady, setViewerReady] = useState(false);
+  // rendered: how many nodes and edges pass the filters and are drawn. The
+  // bottom bar counts what is loaded; tests compare the two through the
+  // data-rendered-* attributes below.
+  const [rendered, setRendered] = useState<RenderedCounts>({ nodes: 0, edges: 0 });
   // mounted: false during SSR / first render. We hold off the inline
   // grid-template-columns until after mount so the SSR HTML defers to
   // the CSS fallback (which is vw / clamp-based and adapts to the
@@ -140,7 +149,7 @@ export default function App() {
   const hydrateFromStorage = useStore(s => s.hydrateFromStorage);
 
   // Apply persisted preferences (graphModeIsolation, firstTimeSeen,
-  // nodeTypeWhitelist) AFTER React hydration commits the static
+  // hiddenNodeKinds) AFTER React hydration commits the static
   // markup. The store's initial values are SSR-safe defaults, so the
   // build-time HTML matches the first client render — only the second
   // render flips these to the user's stored values, eliminating
@@ -148,6 +157,8 @@ export default function App() {
   useEffect(() => {
     hydrateFromStorage();
   }, [hydrateFromStorage]);
+  const loadError = useStore(s => s.loadError);
+  const setLoadError = useStore(s => s.setLoadError);
   const setFontSize = useStore(s => s.setFontSize);
   const setTraceDirection = useStore(s => s.setTraceDirection);
   const setTraceDepth = useStore(s => s.setTraceDepth);
@@ -211,10 +222,18 @@ export default function App() {
       }).catch((e) => console.warn('edgeCounts fetch failed', e));
 
       const t0 = performance.now();
-      const g = await recomputeVisible(a);
-      if (cancelled) return;
-      commit(g);
-      requestAnimationFrame(() => setLastRenderMs(performance.now() - t0));
+      try {
+        const g = await recomputeVisible(a);
+        if (cancelled) return;
+        commit(g);
+        // No layout will settle for an empty graph, so show the canvas now.
+        if (g.visibleIds.size === 0) setViewerReady(true);
+        requestAnimationFrame(() => setLastRenderMs(performance.now() - t0));
+      } catch (e) {
+        if (cancelled) return;
+        setViewerReady(true);
+        reportGraphLoadError(e);
+      }
     })();
     return () => { cancelled = true; };
   }, [commit, setColorMode, setFontSize, setLastRenderMs, setViewMode, setLayoutMode]);
@@ -222,7 +241,11 @@ export default function App() {
   const navigate = useCallback(async (mutator: () => Promise<void>) => {
     if (!api) return;
     const t0 = performance.now();
-    await mutator();
+    try {
+      await mutator();
+    } catch (e) {
+      reportGraphLoadError(e);
+    }
     requestAnimationFrame(() => setLastRenderMs(performance.now() - t0));
   }, [api, setLastRenderMs]);
 
@@ -244,20 +267,31 @@ export default function App() {
     let currentRequestId = 0;
     const refetch = async () => {
       const reqId = ++currentRequestId;
-      const g = await recomputeVisible(api);
-      if (reqId !== currentRequestId) return;  // superseded
-      commit(g);
+      try {
+        const g = await recomputeVisible(api);
+        if (reqId !== currentRequestId) return;  // superseded
+        commit(g);
+      } catch (e) {
+        if (reqId === currentRequestId) reportGraphLoadError(e);
+      }
     };
-    // Two store subscriptions share the same requestId guard so a
+    // The store subscriptions share the same requestId guard so a
     // user who flips excludeTests AND nodeLimit in rapid succession
     // ends up with exactly the LATEST fetch committed. Older fetches
     // resolve quietly without overwriting the user's intent.
     const unsubA = useStore.subscribe((s) => s.excludeTests, refetch);
     const unsubB = useStore.subscribe((s) => s.nodeLimit, refetch);
+    // Hiding a kind only changes what is drawn. Showing one needs a fetch
+    // when the current seed was loaded without it.
+    const unsubC = useStore.subscribe((s) => s.hiddenNodeKinds, (hidden) => {
+      const seeded = useStore.getState().seedHiddenKinds;
+      if ([...seeded].some(k => !hidden.has(k))) refetch();
+    });
     return () => {
       currentRequestId = Number.POSITIVE_INFINITY;  // invalidate any in-flight
       unsubA();
       unsubB();
+      unsubC();
     };
   }, [api, commit]);
 
@@ -288,8 +322,7 @@ export default function App() {
         (cached.edgesBySrc.get(id)?.length ?? 0) > 0 ||
         (cached.edgesByDst.get(id)?.length ?? 0) > 0;
       if (!hasEdges) {
-        const fresh = await api.edges([id]);
-        if (fresh.length) useStore.getState().addEdges(fresh);
+        await loadEdges(api, [id]);
       }
       setAnchor(id, s.traceDepth);
       // Recompute focusDistance from the current edge cache. depth=2
@@ -319,29 +352,27 @@ export default function App() {
         for (const e of outs) {
           if (!after.visibleIds.has(e.dst)) continue;
           if (!focus.has(e.dst)) continue;
-          if (after.edgeTypeWhitelist.has(e.type)) visibleAllowedEdges++;
-          typeFreq.set(e.type, (typeFreq.get(e.type) ?? 0) + 1);
+          const type = resolveEdgeType(e.type);
+          if (after.edgeTypeWhitelist.has(type)) visibleAllowedEdges++;
+          typeFreq.set(type, (typeFreq.get(type) ?? 0) + 1);
         }
       }
       if (visibleAllowedEdges === 0 && typeFreq.size > 0) {
         let dominant: string | null = null;
         let dominantCount = 0;
         for (const [t, c] of typeFreq) {
-          if (c > dominantCount && edgeToGroup(t) !== null) {
+          if (c > dominantCount) {
             dominant = t;
             dominantCount = c;
           }
         }
         if (dominant) {
-          const groupId = edgeToGroup(dominant);
-          const group = GRAPH_GROUPS.find(g => g.id === groupId);
-          if (group) {
-            useStore.getState().setEdgeTypeWhitelistBulk(group.edges, true);
-            console.info(
-              `[ckg] auto-enabled ${group.id} ${group.label} ` +
-              `(${dominantCount} edges) — trace had hidden edges only.`,
-            );
-          }
+          const group = edgeGroup(dominant);
+          useStore.getState().setEdgeTypeWhitelistBulk(group.edges, true);
+          console.info(
+            `[ckg] auto-enabled ${group.id} ${group.label} ` +
+            `(${dominantCount} edges) — trace had hidden edges only.`,
+          );
         }
       }
     });
@@ -461,8 +492,7 @@ export default function App() {
     if (!api) return;
     const s = useStore.getState();
     if (!s.edgesBySrc.has(id) && !s.edgesByDst.has(id)) {
-      const fresh = await api.edges([id]);
-      if (fresh.length) s.addEdges(fresh);
+      await loadEdges(api, [id]);
     }
     const after = useStore.getState();
     const focus = computeFocusDistance(id, after.edgesBySrc, after.edgesByDst, 2);
@@ -706,9 +736,19 @@ export default function App() {
           Mount only after api is ready so the overlay doesn't appear
           briefly on top of an empty canvas during boot. */}
       {apiBox && <FirstTimeOverlay />}
-      {stale && (
-        <div className="stale-banner">
-          ⚠️ Graph built from {stale.src} but src is now at {stale.cur}. Run `ckg build` to refresh.
+      {(stale || loadError) && (
+        <div className="banners">
+          {stale && (
+            <div className="stale-banner">
+              ⚠️ Graph built from {stale.src} but src is now at {stale.cur}. Run `ckg build` to refresh.
+            </div>
+          )}
+          {loadError && (
+            <div className="load-error-banner" role="alert">
+              <span>⚠️ {loadError} Press Home to load the graph again.</span>
+              <button type="button" onClick={() => setLoadError(null)} aria-label="Dismiss error">✕</button>
+            </div>
+          )}
         </div>
       )}
       {apiBox && (
@@ -733,7 +773,12 @@ export default function App() {
       )}
       <SideNav />
       {hasCallflow && <CallFlow onPick={onListPick} />}
-      <div className={`canvas-host${viewerReady ? ' viewer-ready' : ''}`} ref={canvasHostRef}>
+      <div
+        className={`canvas-host${viewerReady ? ' viewer-ready' : ''}`}
+        ref={canvasHostRef}
+        data-rendered-nodes={rendered.nodes}
+        data-rendered-edges={rendered.edges}
+      >
         {apiBox && (
           <GraphCanvas
             ref={forceGraphRef}
@@ -748,6 +793,7 @@ export default function App() {
             width={canvasSize.w}
             height={canvasSize.h}
             onNodeClick={traceAndCommit}
+            onRendered={setRendered}
             onEngineStop={() => {
               // Idempotent: only the first stop transitions the canvas
               // from invisible → fading-in. Subsequent simulation stops

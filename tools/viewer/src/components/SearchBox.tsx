@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useStore } from '@/store/store';
 import type { IAPI } from '@/lib/api';
+import { loadEdges } from '@/lib/loadEdges';
 import type { NodeId } from '@/types';
 
 interface Props { api: IAPI; }
@@ -13,7 +14,6 @@ export default function SearchBox({ api }: Props) {
   const setSearchQuery = useStore(s => s.setSearchQuery);
   const setSearchHighlightIds = useStore(s => s.setSearchHighlightIds);
   const loadNodes = useStore(s => s.loadNodes);
-  const addEdges = useStore(s => s.addEdges);
   const commit = useStore(s => s.commit);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -140,8 +140,7 @@ export default function SearchBox({ api }: Props) {
         // previous query's contribution while preserving the user's
         // boot/trace context.
         const ids = results.map(n => n.id);
-        const fresh = await api.edges(ids);
-        if (fresh.length) addEdges(fresh);
+        await loadEdges(api, ids);
 
         const cur = useStore.getState();
         const next = new Set<NodeId>(cur.visibleRootIds);
@@ -157,7 +156,7 @@ export default function SearchBox({ api }: Props) {
       }
     }, 200);
     return () => clearTimeout(t);
-  }, [q, api, setSearchResults, setSearchHighlightIds, loadNodes, addEdges, commit]);
+  }, [q, api, setSearchResults, setSearchHighlightIds, loadNodes, commit]);
 
   return (
     <span className="search-wrap">

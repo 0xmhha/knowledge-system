@@ -1,9 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useStore } from '@/store/store';
 import {
-  GRAPH_GROUPS, groupHasAllEdges, groupHasAnyEdge,
+  graphGroupsFor, groupHasAllEdges, groupHasAnyEdge, groupTotals, OTHER_EDGE,
   type GraphGroupSpec, type GraphID,
 } from '@/lib/edges';
 
@@ -14,7 +14,7 @@ import {
 // made users think the visible-nodes list was empty. The pill strip alone
 // is enough for the common toggle case; opening a section is a deliberate
 // action when fine-grained per-edge-type control is needed.
-const DEFAULT_COLLAPSED: ReadonlyArray<GraphID> = ['G1', 'G2', 'G3', 'G4', 'G5', 'G6'];
+const DEFAULT_COLLAPSED: ReadonlyArray<GraphID> = ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'GX'];
 const STORAGE_KEY = 'ckg.edgeFiltersCollapsed';
 const GRAPH_MODE_KEY = 'ckg.graphMode';
 
@@ -49,7 +49,7 @@ function loadCollapsed(): Set<GraphID> {
       if (raw) {
         const arr = JSON.parse(raw);
         if (Array.isArray(arr)) return new Set(arr.filter((x): x is GraphID =>
-          typeof x === 'string' && /^G[1-6]$/.test(x)));
+          typeof x === 'string' && /^G[1-6X]$/.test(x)));
       }
     }
   } catch { /* localStorage may be blocked */ }
@@ -86,15 +86,10 @@ function GraphPillStrip() {
   const isolation = useStore(s => s.graphModeIsolation);
   const edgeCounts = useStore(s => s.edgeCountsByType);
 
-  // groupTotal: sum of edge counts across all edge types in the group.
-  // Renders as the badge next to each pill so the user can read axis
-  // weight at a glance — Track D goal. 0-count groups get a 'g-empty'
-  // marker class so styling can warn (italic / dim / ⚠).
-  const groupTotal = (g: GraphGroupSpec): number => {
-    let n = 0;
-    for (const t of g.edges) n += edgeCounts[t] ?? 0;
-    return n;
-  };
+  // totals: edges of the whole index per group. Renders as the badge next to
+  // each pill so the user can read axis weight at a glance. 0-count groups get
+  // a 'g-empty' marker class so styling can warn (italic / dim / ⚠).
+  const totals = useMemo(() => groupTotals(edgeCounts), [edgeCounts]);
   // Format big numbers compactly: 13426 → "13.4k", 758 → "758".
   const fmt = (n: number): string =>
     n >= 10000 ? `${(n / 1000).toFixed(1)}k`
@@ -103,10 +98,10 @@ function GraphPillStrip() {
 
   return (
     <div className="graph-pills" role="group" aria-label="6-graph axis toggles">
-      {GRAPH_GROUPS.map(g => {
+      {graphGroupsFor(edgeCounts).map(g => {
         const allOn = groupHasAllEdges(g, whitelist);
         const anyOn = groupHasAnyEdge(g, whitelist);
-        const total = groupTotal(g);
+        const total = totals.get(g.id) ?? 0;
         // In isolation mode "active" means this group's edges are the
         // ENTIRE whitelist — i.e. allOn AND no other group contributes.
         // We approximate "no other group" by checking whitelist size
@@ -232,7 +227,7 @@ function GroupSection({ group, collapsed, onToggleCollapse }: GroupSectionProps)
           {group.edges.map(t => (
             <label key={t}>
               <input type="checkbox" checked={whitelist.has(t)} onChange={() => toggle(t)} />
-              {t}
+              {t === OTHER_EDGE ? 'other kinds' : t}
             </label>
           ))}
         </div>
@@ -242,6 +237,7 @@ function GroupSection({ group, collapsed, onToggleCollapse }: GroupSectionProps)
 }
 
 export default function EdgeTypeFilters() {
+  const edgeCounts = useStore(s => s.edgeCountsByType);
   // SSR-safe initial set: all six axes collapsed (matches the v2
   // default). A useEffect on mount pulls the user's saved choices
   // from localStorage, so the static export HTML and the hydrated
@@ -279,7 +275,7 @@ export default function EdgeTypeFilters() {
         <GraphModeToggle />
       </div>
       <GraphPillStrip />
-      {GRAPH_GROUPS.map(g => (
+      {graphGroupsFor(edgeCounts).map(g => (
         <GroupSection
           key={g.id}
           group={g}

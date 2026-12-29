@@ -1,3 +1,4 @@
+import { nodeKindText } from '@/lib/nodeKinds';
 import type { GraphNode, NodeId } from '@/types';
 
 function escapeHtml(s: string): string {
@@ -6,7 +7,7 @@ function escapeHtml(s: string): string {
 }
 
 export function buildTooltip(node: GraphNode, focusDistance: Map<NodeId, number>, fs: number): string {
-  const t = node.type ?? '?';
+  const t = nodeKindText(node);
   const q = node.qualified_name ?? node.name ?? node.id;
   const f = node.file_path ? `${node.file_path}:${node.start_line ?? 0}` : '—';
   const lang = node.language ?? '';

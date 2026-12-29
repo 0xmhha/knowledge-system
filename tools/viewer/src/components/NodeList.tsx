@@ -4,6 +4,7 @@ import { memo, useEffect, useMemo, useState } from 'react';
 import { useStore } from '@/store/store';
 import { detectMode, API, StaticAPI } from '@/lib/api';
 import { usePersistedBool } from '@/lib/usePersistedState';
+import { MODULE_KIND, nodeKindLabel } from '@/lib/nodeKinds';
 import type { IAPI } from '@/lib/api';
 import type { GraphNode, NodeId } from '@/types';
 
@@ -38,11 +39,10 @@ function NodeListImpl({ onPick, apiReady }: Props) {
   const anchorId = useStore(s => s.anchorId);
   const depth = useStore(s => s.depth);
 
-  // Packages list — fetched once on mount via /api/nodes (parent="").
-  // The boot path's topNodes('pagerank', 200, ['Commit']) ranks Package
-  // nodes outside the seed on most graphs, so they exist in the data
-  // store but are invisible in NodeList. Explicit fetch sidesteps that
-  // and gives users a stable package picker independent of pagerank.
+  // Packages list — the module nodes, fetched once on mount. Few modules rank
+  // high enough for the boot seed or the 200 rows below, so the explicit fetch
+  // gives users a stable package picker. The section is hidden when the index
+  // has no modules.
   const [packages, setPackages] = useState<GraphNode[]>([]);
   const [pkgExpanded, setPkgExpanded] = useState(false);
   // Section-open toggles for the two NodeList sections (Packages and
@@ -64,12 +64,9 @@ function NodeListImpl({ onPick, apiReady }: Props) {
       try {
         const mode = await detectMode();
         const a: IAPI = mode === 'static' ? new StaticAPI() : new API('');
-        // parent="" returns Package nodes (top of pkg_tree). Backend
-        // QueryNodes('', N) is the documented contract; static mode
-        // mirrors it client-side. Sort alphabetically by qualified
-        // name so the user sees a stable ordering regardless of
-        // backend ORDER BY.
-        const pkgs = await a.nodes('', PKG_FETCH_LIMIT);
+        // Sort alphabetically by qualified name so the order does not depend
+        // on the backend.
+        const pkgs = await a.nodesOfKind(MODULE_KIND, PKG_FETCH_LIMIT);
         if (cancelled) return;
         const sorted = [...pkgs].sort((x, y) => {
           const ax = x.qualified_name ?? x.name ?? x.id;
@@ -219,7 +216,7 @@ function NodeListImpl({ onPick, apiReady }: Props) {
             title={n.qualified_name ?? ''}
             onClick={() => onPick(n.id)}
           >
-            <div className="head"><span className="type">[{n.type}]</span> {n.name ?? n.id}</div>
+            <div className="head"><span className="type">[{nodeKindLabel(n.type)}]</span> {n.name ?? n.id}</div>
             <div className="qname">{n.qualified_name ?? ''}</div>
             {n.file_path && <div className="file">{n.file_path}:{n.start_line ?? 0}</div>}
           </div>

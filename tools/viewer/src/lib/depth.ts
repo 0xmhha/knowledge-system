@@ -1,5 +1,6 @@
-import type { CommitGraph, GraphEdge, NodeId } from '@/types';
+import type { CommitGraph, NodeId } from '@/types';
 import type { IAPI } from '@/lib/api';
+import { loadEdges } from '@/lib/loadEdges';
 import { useStore, computeFocusDistance } from '@/store/store';
 import { isTestPath } from '@/lib/testFilter';
 
@@ -16,20 +17,6 @@ const MAX_VISIBLE = 800;
 // available GPU/CPU — every interaction stalled. The default is 5K
 // (notebook-friendly) but the user can dial up or down freely.
 
-// Statement-level + identifier-level node types pulled out of the boot
-// seed. Statements (CallSite/IfStmt/...) are noisy micro-shapes that
-// dominate count without adding architectural insight; Field/Variable/
-// Constant balloon the node count by ~18K on the target repo (mostly
-// implementation detail). Hunk/Commit/Import are infrastructural
-// G6 Temporal nodes the boot view doesn't need either. Users opt
-// any of these in through the NodeTypeFilters panel once they want
-// finer detail — the data stays cached client-side after first fetch.
-const BOOT_EXCLUDED_TYPES: ReadonlyArray<string> = [
-  'CallSite', 'IfStmt', 'ReturnStmt', 'LoopStmt', 'SwitchStmt',
-  'Hunk', 'Commit', 'Import',
-  'Field', 'Variable', 'Constant',
-];
-
 // recomputeVisible builds the next CommitGraph and returns it. It does NOT
 // commit — callers run store.commit() so the renderer sees one push.
 //
@@ -39,19 +26,14 @@ const BOOT_EXCLUDED_TYPES: ReadonlyArray<string> = [
 export async function recomputeVisible(api: IAPI): Promise<CommitGraph> {
   const s = useStore.getState();
   const { anchorId, depth } = s;
+  s.setLoadError(null);
 
   if (!anchorId) {
-    // Boot seed = ALL production non-statement nodes (filtered by
-    // excludeTests). topNodes('pagerank', big-limit, BOOT_EXCLUDED_TYPES)
-    // returns every node of the kept types ranked by PageRank — when the
-    // limit exceeds the row count, we get the whole population.
-    //
-    // Fallback to api.nodes('') is preserved for older backends that
-    // don't expose /api/nodes/top, but with a much smaller default since
-    // those backends don't support the excludeTypes filter and the
-    // payload would otherwise include 100K+ statement nodes.
-    let top = await api.topNodes('pagerank', s.nodeLimit, [...BOOT_EXCLUDED_TYPES]);
-    if (top.length === 0) top = await api.nodes('', 5000);
+    // Boot seed = the top nodeLimit nodes by PageRank, without the kinds the
+    // user has hidden. Hidden kinds would otherwise fill the limit with nodes
+    // nobody sees; showing one of them again refetches the seed (App.tsx).
+    const hidden = s.hiddenNodeKinds;
+    let top = await api.topNodes('pagerank', s.nodeLimit, [...hidden]);
 
     // Apply test-code filter client-side. Keeping the filter on the
     // client means the toggle in TopBar reapplies without re-fetching;
@@ -61,31 +43,14 @@ export async function recomputeVisible(api: IAPI): Promise<CommitGraph> {
       top = top.filter(n => !isTestPath(n.file_path));
     }
 
-    s.loadNodes(top);
-
-    // Fetch edges for the boot set. With 30K+ nodes we batch the IDs
-    // to keep the POST body under a sane size — Go backend handles
-    // ~5K IDs per request comfortably.
-    //
-    // P5: accumulate every batch and commit through addEdges ONCE. The
-    // previous per-batch addEdges fired a store notification each time,
-    // which (a) re-copied the edge indexes per batch and (b) — with the
-    // P2 fullData derivation in GraphCanvas — would re-ingest the graph
-    // and restart the simulation once per batch during boot. One call =
-    // one index rebuild = one ingest. addEdges still dedupes internally.
+    // Nodes enter the graph after their edges and all edges arrive in one
+    // store update: each change re-ingests the graph and restarts the layout.
+    // If the edges fail to load, loadEdges reports it and the nodes are shown
+    // without them.
     const ids = top.map(n => n.id);
-    const BATCH = 5000;
-    const collected: GraphEdge[] = [];
-    for (let i = 0; i < ids.length; i += BATCH) {
-      const slice = ids.slice(i, i + BATCH);
-      const fresh = await api.edges(slice);
-      // NOT push(...fresh): spread passes every element as a call
-      // argument, and a 5K-id batch can return 100K+ edges — enough to
-      // blow the call stack (RangeError: Maximum call stack size
-      // exceeded). A plain loop appends without stack growth.
-      for (const e of fresh) collected.push(e);
-    }
-    if (collected.length) s.addEdges(collected);
+    await loadEdges(api, ids);
+    s.loadNodes(top);
+    s.setSeedHiddenKinds(hidden);
 
     return {
       visibleIds: new Set(ids),
@@ -106,8 +71,7 @@ export async function recomputeVisible(api: IAPI): Promise<CommitGraph> {
     if (needFetch.size) {
       const ids = [...needFetch];
       needFetch.clear();
-      const fresh = await api.edges(ids);
-      if (fresh.length) s.addEdges(fresh);
+      await loadEdges(api, ids);
     }
 
     const cur = useStore.getState();

@@ -4,42 +4,11 @@ import type {
   CommitGraph, GraphEdge, GraphNode, NodeId, ColorMode, ViewMode, TraceDirection,
 } from '@/types';
 import { DEFAULT_EDGE_TYPES, type GraphGroupSpec } from '@/lib/edges';
-
-// Default node-type whitelist for the boot canvas. Two tiers stay OFF:
-//   - Statement-level kinds (IfStmt / LoopStmt / ReturnStmt / SwitchStmt /
-//     CallSite) — verbose control-flow detail; turn on for "show me the
-//     control structure" views.
-//   - Fine-grained-detail kinds (Parameter / LocalVariable / Import /
-//     Export / Decorator / Modifier / Constructor) — usually only useful
-//     when drilling into a single function.
-//
-// Everything else is ON by default. The 2026-05-09 graphify-comparison
-// audit showed users were reading "data is missing" when the boot canvas
-// hid Field / Variable / Constant / Goroutine / Channel / Mutex even
-// though the graph had thousands of each. Default-on follows the
-// principle: surface every node the parsers extract for the major
-// languages so the data the user paid build-time for is visible without
-// rummaging through filter UI. Turn off in NodeTypeFilters if a specific
-// graph has too many of one kind to render.
-const DEFAULT_NODE_TYPES_ON: ReadonlyArray<string> = [
-  // Symbols: top-level declarations
-  'Function', 'Method', 'Type', 'Struct', 'Interface', 'TypeAlias',
-  'Class', 'Enum', 'Contract',
-  // Members: Field/Variable/Constant intentionally excluded from the
-  // default whitelist. They balloon node count ~18K on the target
-  // repo without contributing to the architectural picture the boot
-  // view tries to convey. Users opt them in via NodeTypeFilters;
-  // backend boot seed (BOOT_EXCLUDED_TYPES in lib/depth.ts) keeps
-  // them out of the initial fetch too so opt-in needs a re-load.
-  // Containers: scopes and route entrypoints
-  'Package', 'File', 'Endpoint', 'MessageType',
-  // Concurrency primitives (Go) / VCS meta nodes
-  'Goroutine', 'Channel', 'Mutex', 'Commit',
-];
+import { DEFAULT_HIDDEN_KINDS } from '@/lib/nodeKinds';
 
 // HistorySnapshot captures everything a "go back" navigation needs to
 // restore visually identical state. Keep this minimal — anything not
-// captured here (edgeTypeWhitelist, nodeTypeWhitelist, traceDirection,
+// captured here (edgeTypeWhitelist, hiddenNodeKinds, traceDirection,
 // dimmedCommunities, view/color mode) is treated as a *preference* that
 // survives navigation rather than as part of the location stack. This
 // matches browser back-button semantics: scroll position and selection
@@ -99,12 +68,17 @@ interface State {
   colorMode: ColorMode;
   fontSize: number;
   edgeTypeWhitelist: Set<string>;
-  // Node-type whitelist mirrors edgeTypeWhitelist for parity with the
-  // edge filter UX. Persisted via NodeTypeFilters under
-  // `ckg.nodeTypeWhitelist`. GraphCanvas.nodeVisibility consults this
-  // set so toggling 'Function' off hides every Function node without a
-  // re-fetch (the node data stays cached, only render gates flip).
-  nodeTypeWhitelist: Set<string>;
+  // hiddenNodeKinds: node kinds the user does not want to see, persisted by
+  // the setters below. It stores the hidden kinds, not the shown ones, so a
+  // kind the viewer has never heard of is visible.
+  hiddenNodeKinds: ReadonlySet<string>;
+  // seedHiddenKinds: the hidden kinds the last boot seed was fetched without.
+  // Showing one of them again needs a new seed; any other toggle is a pure
+  // render filter.
+  seedHiddenKinds: ReadonlySet<string>;
+  // loadError: message of the last failed graph request, shown as a banner
+  // until the next reload of the view or until the user dismisses it.
+  loadError: string | null;
   // graphModeIsolation: when true, GraphPillStrip pill clicks REPLACE the
   // whitelist with just that group's edges (single-graph view) instead of
   // bulk-toggling the group on/off. Used to study one CKS axis (e.g. G4
@@ -205,11 +179,10 @@ interface State {
   setEdgeCountsByType: (m: Record<string, number>) => void;
   toggleDimCommunity: (c: number) => void;
   setIsolatedCommunity: (c: number | null) => void;
-  // Node-type whitelist setters. toggleNodeType flips one type;
-  // setNodeTypeWhitelistBulk turns N types on/off in a single commit
-  // (used by group "all on / all off" controls).
-  toggleNodeType: (t: string) => void;
-  setNodeTypeWhitelistBulk: (nodeTypes: ReadonlyArray<string>, on: boolean) => void;
+  // setNodeKindsHidden hides or shows node kinds in a single update.
+  setNodeKindsHidden: (kinds: ReadonlyArray<string>, hidden: boolean) => void;
+  setSeedHiddenKinds: (kinds: ReadonlySet<string>) => void;
+  setLoadError: (message: string | null) => void;
   // Dim-set actions. setDimmedNodes replaces the entire set in one
   // commit (callers compute the dim set themselves). clearDimmedNodes
   // is a convenience for the home / canvas-click reset paths.
@@ -228,7 +201,7 @@ interface State {
   setLastRenderMs: (n: number) => void;
   setSelectedIssueID: (id: string | null) => void;
   // hydrateFromStorage applies persisted preferences (graphModeIsolation,
-  // firstTimeSeen, nodeTypeWhitelist) onto the store. Called by App on
+  // firstTimeSeen, hiddenNodeKinds) onto the store. Called by App on
   // mount; the store's create() initialiser uses SSR-safe defaults so
   // build-time render and the client's first render agree on shape,
   // and only the post-hydrate values diverge — by then React has
@@ -239,7 +212,7 @@ interface State {
 let pending: CommitGraph | null = null;
 let raf: number | null = null;
 
-// readGraphMode / readFirstTimeSeen / readNodeTypeWhitelist read the
+// readGraphMode / readFirstTimeSeen / readHiddenNodeKinds read the
 // stored preference from localStorage. Used by hydrateFromStorage()
 // AFTER the React tree commits — calling them inside the zustand
 // create() initialiser would diverge the SSR snapshot from the
@@ -253,7 +226,7 @@ let raf: number | null = null;
 //     hydrateFromStorage's `=== '1'` check leaves it TRUE, then the
 //     boot-time check in App.tsx flips it to FALSE if it was never set.
 //     (See App's first-time gate for the full handshake.)
-//   - nodeTypeWhitelist defaults to DEFAULT_NODE_TYPES_ON.
+//   - hiddenNodeKinds defaults to DEFAULT_HIDDEN_KINDS.
 const readGraphMode = (): boolean => {
   if (typeof localStorage === 'undefined') return false;
   try { return localStorage.getItem('ckg.graphMode') === '1'; }
@@ -267,10 +240,15 @@ const readFirstTimeSeen = (): boolean | null => {
     return raw === '1';
   } catch { return null; }
 };
-const readNodeTypeWhitelist = (): Set<string> | null => {
+
+// HIDDEN_KINDS_KEY is versioned: the former 'ckg.nodeTypeWhitelist' listed the
+// shown types under names the API no longer sends, and honouring it would hide
+// every node.
+const HIDDEN_KINDS_KEY = 'ckg.hiddenNodeKinds.v1';
+const readHiddenNodeKinds = (): Set<string> | null => {
   if (typeof localStorage === 'undefined') return null;
   try {
-    const raw = localStorage.getItem('ckg.nodeTypeWhitelist');
+    const raw = localStorage.getItem(HIDDEN_KINDS_KEY);
     if (raw) {
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) {
@@ -281,12 +259,12 @@ const readNodeTypeWhitelist = (): Set<string> | null => {
   return null;
 };
 
-// Persist node-type whitelist on every change so the next session boots
-// with the user's choices applied. Failures are silent — localStorage
-// being blocked is a degraded but non-fatal mode.
-const persistNodeTypeWhitelist = (s: Set<string>): void => {
+// Persist on every change so the next session boots with the user's choices
+// applied. Failures are silent — localStorage being blocked is a degraded but
+// non-fatal mode.
+const persistHiddenNodeKinds = (s: ReadonlySet<string>): void => {
   if (typeof localStorage === 'undefined') return;
-  try { localStorage.setItem('ckg.nodeTypeWhitelist', JSON.stringify([...s])); }
+  try { localStorage.setItem(HIDDEN_KINDS_KEY, JSON.stringify([...s])); }
   catch { /* ignore */ }
 };
 
@@ -318,7 +296,7 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   // markup. Initialising them from localStorage at create()-time would
   // diverge build-time HTML from the client's first render and trigger
   // React #418 (text/attribute hydration mismatch).
-  nodeTypeWhitelist: new Set(DEFAULT_NODE_TYPES_ON),
+  hiddenNodeKinds: new Set(DEFAULT_HIDDEN_KINDS),
   graphModeIsolation: false,
   firstTimeSeen: true,
   dimmedCommunities: new Set(),
@@ -340,11 +318,21 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   lastRenderMs: 0,
   edgeCountsByType: {},
   selectedIssueID: null,
+  seedHiddenKinds: new Set(),
+  loadError: null,
 
   loadNodes: (arr) => {
     if (!Array.isArray(arr) || arr.length === 0) return;
     const next = new Map(get().nodes);
-    for (const n of arr) if (n && n.id) next.set(n.id, n);
+    for (const n of arr) {
+      if (!n || !n.id) continue;
+      // A known node keeps its object: the canvas stores the position on it,
+      // and loaded edges point at it. A new object would make the node jump
+      // and leave its edges behind.
+      const known = next.get(n.id);
+      if (known) Object.assign(known, n);
+      else next.set(n.id, n);
+    }
     set({ nodes: next });
   },
 
@@ -452,19 +440,15 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
     set({ dimmedCommunities: next });
   },
   setIsolatedCommunity: (c) => set({ isolatedCommunity: c }),
-  toggleNodeType: (t) => {
-    const next = new Set(get().nodeTypeWhitelist);
-    if (next.has(t)) next.delete(t); else next.add(t);
-    persistNodeTypeWhitelist(next);
-    set({ nodeTypeWhitelist: next });
+  setNodeKindsHidden: (kinds, hidden) => {
+    const next = new Set(get().hiddenNodeKinds);
+    if (hidden) for (const k of kinds) next.add(k);
+    else        for (const k of kinds) next.delete(k);
+    persistHiddenNodeKinds(next);
+    set({ hiddenNodeKinds: next });
   },
-  setNodeTypeWhitelistBulk: (nodeTypes, on) => {
-    const next = new Set(get().nodeTypeWhitelist);
-    if (on) for (const t of nodeTypes) next.add(t);
-    else    for (const t of nodeTypes) next.delete(t);
-    persistNodeTypeWhitelist(next);
-    set({ nodeTypeWhitelist: next });
-  },
+  setSeedHiddenKinds: (kinds) => set({ seedHiddenKinds: kinds }),
+  setLoadError: (message) => set({ loadError: message }),
   setDimmedNodes: (s) => set({ dimmedNodes: s }),
   clearDimmedNodes: () => {
     // Only allocate a fresh empty Set when the current value is non-empty.
@@ -525,8 +509,8 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
       // flag so FirstTimeOverlay renders one frame after hydration.
       patch.firstTimeSeen = false;
     }
-    const wl = readNodeTypeWhitelist();
-    if (wl !== null) patch.nodeTypeWhitelist = wl;
+    const hidden = readHiddenNodeKinds();
+    if (hidden !== null) patch.hiddenNodeKinds = hidden;
     if (typeof localStorage !== 'undefined') {
       try {
         const raw = localStorage.getItem('ckg.excludeTests');

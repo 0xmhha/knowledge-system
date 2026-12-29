@@ -18,8 +18,8 @@ html, body {
 
 #app {
   display: grid;
-  /* Row 1 (auto) is reserved for the optional stale-banner. When the banner
-     is absent the row collapses to 0px (no children). Without this row the
+  /* Row 1 (auto) is reserved for the optional banners. When there are
+     none the row collapses to 0px (no children). Without this row the
      banner shoves TopBar into the 1fr canvas row, breaking the layout. */
   /* minmax(0, 1fr) is critical: the default `1fr` resolves to
      `minmax(auto, 1fr)`, where the auto floor takes the implicit
@@ -760,9 +760,8 @@ html, body {
 .edge-filters .graph-group-edges { padding-left: 14px; padding-top: 2px; }
 
 /* ── NodeTypeFilters (#6) ──────────────────────────────────────────────
-   Mirrors .edge-filters look-and-feel. Five collapsible groups (Symbols,
-   Members, Containers, Statements, Concurrency / VCS) each contain the
-   per-type checkbox list. UPPERCASE heading "NODE TYPES" matches the
+   Mirrors .edge-filters look-and-feel. One collapsible group per entry of
+   NODE_KIND_GROUPS, each with the per-kind checkbox list. UPPERCASE heading "NODE TYPES" matches the
    "EDGE TYPES" parity called out in the user request. */
 .node-type-filters {
   padding: 6px 8px;
@@ -1002,20 +1001,36 @@ html, body {
   gap: 12px;
   align-items: center;
 }
-/* Stale-banner sits in grid row 1 (auto). When the graph isn't stale
-   the banner doesn't render and row 1 collapses to 0 — but the other
-   grid items must still know their explicit row, otherwise auto-
+/* The banners sit in grid row 1 (auto). When there are none, row 1
+   collapses to 0 — but the other grid items must still know their
+   explicit row, otherwise auto-
    placement pulls topbar into row 1 and shifts every subsequent item
    one row up, leaving canvas+panel in the 32px topbar slot and
    bottombar in the 1fr canvas slot. Hence the explicit grid-row on
    .topbar/.canvas-host/.panel/.bottombar above. */
+.banners { grid-column: 1 / -1; grid-row: 1; }
 .stale-banner {
-  grid-column: 1 / -1;
-  grid-row: 1;
   background: #5a4a00;
   color: #fff;
   padding: 4px 8px;
   font-size: 11px;
+}
+.load-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #6b1f1f;
+  color: #fff;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+.load-error-banner button {
+  background: transparent;
+  border: none;
+  color: #fff;
+  cursor: pointer;
+  padding: 0 4px;
 }
 
 /* ── HelpOverlay ─────────────────────────────────────────────────────────── */

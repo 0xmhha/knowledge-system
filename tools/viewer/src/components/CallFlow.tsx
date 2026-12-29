@@ -1,6 +1,7 @@
 'use client';
 
 import { memo, useMemo } from 'react';
+import { nodeKindLabel } from '@/lib/nodeKinds';
 import { useStore } from '@/store/store';
 import type { GraphNode, NodeId } from '@/types';
 
@@ -134,7 +135,7 @@ function CallFlowImpl({ onPick }: Props) {
               )}
               <div className="cf-content">
                 <div className="cf-name">
-                  <span className="cf-type">[{n?.type ?? '?'}]</span> {name}
+                  <span className="cf-type">[{nodeKindLabel(n?.type)}]</span> {name}
                 </div>
                 {sig && <div className="cf-sig">{sig}</div>}
                 {file && <div className="cf-file">{file}</div>}

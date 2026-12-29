@@ -58,7 +58,7 @@ zustand store의 module-level state는 `useState` 와 같은 함정. SSR-safe de
 const useStore = create<State>((set) => ({
   graphModeIsolation: false,    // SSR-safe default
   firstTimeSeen: true,          // SSR-safe default
-  nodeTypeWhitelist: new Set(DEFAULT_NODE_TYPES_ON),  // SSR-safe default
+  hiddenNodeKinds: new Set(DEFAULT_HIDDEN_KINDS),  // SSR-safe default
   hydrateFromStorage: () => {
     const patch: Partial<State> = {};
     patch.graphModeIsolation = readGraphMode();       // localStorage read
@@ -112,7 +112,7 @@ flash 가 시각적으로 거슬리는 surface (예: 전체 화면 modal) 는 �
 - `App.tsx` — manual hydrate (panelHidden / panelWidth)
 - `NodeTypeFilters.tsx` — Set<string> + mounted gate
 - `EdgeTypeFilters.tsx` — Set<GraphID> + mounted gate
-- `store.ts` — `hydrateFromStorage()` action (graphModeIsolation / firstTimeSeen / nodeTypeWhitelist)
+- `store.ts` — `hydrateFromStorage()` action (graphModeIsolation / firstTimeSeen / hiddenNodeKinds)
 
 새 컴포넌트는 이 중 가장 가까운 사례를 참고.
 

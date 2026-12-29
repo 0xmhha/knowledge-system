@@ -1,6 +1,6 @@
 import { useMemo, useRef, type MutableRefObject } from 'react';
 import { useStore } from '@/store/store';
-import { EDGE_STYLE } from '@/lib/edges';
+import { resolveEdgeType } from '@/lib/edges';
 import type { GraphEdge, GraphNode, NodeId } from '@/types';
 
 export interface GraphDataset {
@@ -72,8 +72,7 @@ export function useGraphData(): UseGraphDataResult {
       if (!outs) continue;
       for (const e of outs) {
         if (!visibleIds.has(e.dst)) continue;
-        if (EDGE_STYLE[e.type]?.hidden) continue;
-        if (!edgeTypeWhitelistForDag.has(e.type)) continue;
+        if (!edgeTypeWhitelistForDag.has(resolveEdgeType(e.type))) continue;
         links.push(e);
       }
     }
