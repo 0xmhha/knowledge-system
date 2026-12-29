@@ -4,14 +4,13 @@
 import { test, expect } from '@playwright/test';
 import { seedFirstTimeSeen } from './_lib.js';
 import {
-  boot, candidateId, center, centerId, EDGES_URL, expectCenter, expectReadable, loneliestNode, mapState,
-  readPicture, rowIds, rows, search, settledMap, sideTotal,
+  boot, candidateId, center, centerId, EDGES_URL, expectCenter, expectReadable, hasRing, loneliestNode,
+  mapState, readPicture, rowIds, rows, search, settledMap, sideTotal,
 } from './_focus.js';
 
 const PACKAGE = 'example.com/many';
 const CALLERS_OF_SHARED = 300;
 const PAGE_SIZE = 8;
-const RING_RGB = [0x00, 0xdd, 0xff];
 
 const id = (name) => `go:${PACKAGE}:${name}`;
 const open = async (page, name) => {
@@ -466,30 +465,3 @@ test.describe('Map', () => {
     await expect(page.locator('.panel')).not.toContainText('No node selected');
   });
 });
-
-// hasRing looks for the ring that marks the last selected node on the map.
-function hasRing(page, nodeId) {
-  return page.evaluate(([wanted, [r, g, b]]) => {
-    const canvas = document.querySelector('.map-layer canvas');
-    const context = canvas.getContext('2d');
-    if (context) {
-      const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
-      for (let i = 0; i < data.length; i += 4) {
-        if (data[i] === r && data[i + 1] === g && data[i + 2] === b) return true;
-      }
-      return false;
-    }
-    const host = document.querySelector('.canvas-host');
-    const fibers = [host[Object.keys(host).find((k) => k.startsWith('__reactFiber'))]];
-    while (fibers.length > 0) {
-      const fiber = fibers.pop();
-      for (let hook = fiber.memoizedState; hook && 'next' in Object(hook); hook = hook.next) {
-        const node = hook.memoizedState?.current?.nodes?.find?.((n) => n.id === wanted);
-        if (node) return node.__threeObj.children.some((c) => c.isSprite && c.visible);
-      }
-      if (fiber.sibling) fibers.push(fiber.sibling);
-      if (fiber.child) fibers.push(fiber.child);
-    }
-    return false;
-  }, [nodeId, RING_RGB]);
-}

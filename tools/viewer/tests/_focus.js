@@ -147,3 +147,32 @@ export async function loneliestNode(page) {
   const space = (n) => Math.min(...all.filter((o) => o.id !== n.id).map((o) => Math.hypot(o.x - n.x, o.y - n.y)));
   return free.map((n) => ({ ...n, space: space(n) })).sort((a, b) => b.space - a.space)[0];
 }
+
+const RING_RGB = [0x00, 0xdd, 0xff];
+
+// hasRing looks for the ring that marks the last selected node on the map.
+export function hasRing(page, nodeId) {
+  return page.evaluate(([wanted, [r, g, b]]) => {
+    const canvas = document.querySelector('.map-layer canvas');
+    const context = canvas.getContext('2d');
+    if (context) {
+      const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] === r && data[i + 1] === g && data[i + 2] === b) return true;
+      }
+      return false;
+    }
+    const host = document.querySelector('.canvas-host');
+    const fibers = [host[Object.keys(host).find((k) => k.startsWith('__reactFiber'))]];
+    while (fibers.length > 0) {
+      const fiber = fibers.pop();
+      for (let hook = fiber.memoizedState; hook && 'next' in Object(hook); hook = hook.next) {
+        const node = hook.memoizedState?.current?.nodes?.find?.((n) => n.id === wanted);
+        if (node) return node.__threeObj.children.some((c) => c.isSprite && c.visible);
+      }
+      if (fiber.sibling) fibers.push(fiber.sibling);
+      if (fiber.child) fibers.push(fiber.child);
+    }
+    return false;
+  }, [nodeId, RING_RGB]);
+}
