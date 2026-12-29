@@ -23,6 +23,23 @@ const COLOR = String.raw`/#[0-9a-f]{3,8}\b|\b(rgb|hsl)a?\(/i`;
 const COLOR_MESSAGE =
   'Use a variable of app/globals.css, or a color of src/lib/theme.ts for data and canvases.';
 
+// A font or size that a component names itself ignores what the user chose.
+const FONT_MESSAGE =
+  'Use --fs-* and --font-* of app/globals.css, or useCanvasText() for canvases.';
+const FONT_PROPERTY = 'Property[key.name=/^font(Size|Family)?$/]';
+const FONT_VARIABLE = String.raw`/^(inherit|var\(--f(s|ont)-[a-z]+\))$/`;
+const FONT_TEXT = String.raw`/font-size:\s*[\d.]|sans-serif|monospace/`;
+const CANVAS_FONT = "AssignmentExpression[left.property.name='font']";
+const LENGTH = String.raw`/\d(px|pt|em|rem)/`;
+const FONT_RULES = [
+  `${FONT_PROPERTY} > Literal[value!=${FONT_VARIABLE}]`,
+  "JSXAttribute[name.name='fontSize'] Literal",
+  `Literal[value=${FONT_TEXT}]`,
+  `TemplateElement[value.raw=${FONT_TEXT}]`,
+  `${CANVAS_FONT} Literal[value=${LENGTH}]`,
+  `${CANVAS_FONT} TemplateElement[value.raw=${LENGTH}]`,
+].map(selector => ({ selector, message: FONT_MESSAGE }));
+
 export default [
   // Ignore patterns must come first in flat config — placing them
   // anywhere else makes ESLint scan the artefacts before throwing.
@@ -67,6 +84,7 @@ export default [
         { selector: `Literal[value=${COLOR}]`, message: COLOR_MESSAGE },
         { selector: `TemplateElement[value.raw=${COLOR}]`, message: COLOR_MESSAGE },
         { selector: 'Literal[raw=/^0x[0-9a-f]{6}$/i]', message: COLOR_MESSAGE },
+        ...FONT_RULES,
       ],
     },
   },

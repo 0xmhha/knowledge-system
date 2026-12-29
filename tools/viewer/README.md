@@ -135,7 +135,7 @@ cd tools/viewer && npm run dev   # :3001
 ```bash
 cd tools/viewer
 npm run typecheck     # tsc --noEmit
-npm run lint          # eslint + CSS 색 검사 (scripts/check-css-colors.mjs)
+npm run lint          # eslint + CSS 의 색·글자 검사 (scripts/check-css.mjs)
 npm run build         # 정적 export → out/
 npm run test:smoke    # Playwright 스모크
 ```
