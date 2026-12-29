@@ -55,9 +55,9 @@ test.describe('Track A: 7 viewer complaints', () => {
     await page.locator('.topbar button', { hasText: /^(2D|3D)$/ }).first().click();
     await page.waitForFunction((prev) => localStorage.getItem('ckg.viewMode') !== prev, initialMode);
 
-    // Click color-mode toggle and verify state change. The button is a
-    // three-way cycle (TYPE → LANG → COMMUNITY) whose boot label is TYPE,
-    // so match any of the three labels — not just LANG/COMMUNITY.
+    // Click color-mode toggle and verify state change. The button cycles
+    // TYPE → LANG, and → COMMUNITY when the nodes have communities, so
+    // match any of the three labels.
     const initialColor = await page.evaluate(() => localStorage.getItem('ckg.colorMode'));
     await page.locator('.topbar button', { hasText: /^(TYPE|LANG|COMMUNITY)$/ }).first().click();
     await page.waitForFunction((prev) => localStorage.getItem('ckg.colorMode') !== prev, initialColor);
@@ -109,11 +109,11 @@ test.describe('Track A: 7 viewer complaints', () => {
     const titleText = await page.locator('.node-list .title').textContent();
     expect(titleText, 'list title flips to "Search Results"').toMatch(/Search Results/);
     const after = await page.locator('.node-list .item').count();
-    // Either we got hits, OR an explicit "No matches" empty state — either
+    // Either we got hits, OR an explicit "No results" empty state — either
     // way the search executed end-to-end.
     const emptyMsg = await page.locator('.node-list').textContent();
     if (after === 0) {
-      expect(emptyMsg).toMatch(/No matches/);
+      expect(emptyMsg).toMatch(/No results/);
     } else {
       expect(after, 'search returned ≥1 hit').toBeGreaterThan(0);
     }
