@@ -4,8 +4,8 @@
 import { test, expect } from '@playwright/test';
 import { seedFirstTimeSeen } from './_lib.js';
 import {
-  boot, candidateId, center, centerId, EDGES_URL, expectCenter, expectReadable, mapState, readPicture,
-  rowIds, rows, search, settledMap, sideTotal,
+  boot, candidateId, center, centerId, EDGES_URL, expectCenter, expectReadable, loneliestNode, mapState,
+  readPicture, rowIds, rows, search, settledMap, sideTotal,
 } from './_focus.js';
 
 const PACKAGE = 'example.com/many';
@@ -194,6 +194,19 @@ test.describe('Walk', () => {
     await expectCenter(page, id('F5'));
   });
 
+  test('right, left, down, right looks at one neighbor after the other', async ({ page }) => {
+    await boot(page);
+    await open(page, 'F5');
+    const [first, second] = await rowIds(page, 'out');
+    await press(page, 'ArrowRight');
+    await expectCenter(page, first);
+    await press(page, 'ArrowLeft');
+    await expectCenter(page, id('F5'));
+    await press(page, 'ArrowDown');
+    await press(page, 'ArrowRight');
+    await expectCenter(page, second);
+  });
+
   test('returns to a caller far down a long list', async ({ page }) => {
     await boot(page);
     await open(page, 'F200');
@@ -314,6 +327,18 @@ test.describe('Keys', () => {
 
 test.describe('Map', () => {
   for (const view of ['2d', '3d']) {
+    test(`a click on a node opens it in ${view}`, async ({ page }) => {
+      await boot(page, { view });
+      const node = await loneliestNode(page);
+      // The canvas finds the node under the pointer in its next frames.
+      await page.mouse.move(node.x - 2, node.y);
+      await page.mouse.move(node.x, node.y, { steps: 3 });
+      await expect(page.locator('.graph-tooltip, .float-tooltip-kap').first()).toBeVisible();
+      await page.mouse.click(node.x, node.y);
+      await expectCenter(page, node.id);
+      await expectReadable(page);
+    });
+
     test(`is unchanged after the user comes back in ${view}`, async ({ page }) => {
       await boot(page, { view });
       const before = await settledMap(page);

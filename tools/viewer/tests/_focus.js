@@ -111,6 +111,11 @@ export function mapState(page) {
         ? [...point(graph.centerAt()), round(graph.zoom())]
         : [...point(graph.cameraPosition()), ...point(graph.cameraPosition().lookAt ?? {})],
       nodes: Object.fromEntries(nodes.map((n) => [n.id, point(n)])),
+      // screen holds the points of the canvas at which the nodes are drawn.
+      screen: Object.fromEntries(nodes.map((n) => {
+        const at = graph.graph2ScreenCoords(n.x, n.y, n.z);
+        return [n.id, [at.x, at.y]];
+      })),
     };
   });
 }
@@ -125,4 +130,20 @@ export async function settledMap(page) {
     return isStill;
   }, { timeout: 45000, intervals: [700] }).toBe(true);
   return mapState(page);
+}
+
+// loneliestNode finds the node on the canvas with the most free space around
+// it, so that a click there cannot mean another node, and where to click.
+export async function loneliestNode(page) {
+  const { screen } = await settledMap(page);
+  const host = await page.locator('.canvas-host').boundingBox();
+  const legend = await page.locator('.canvas-legend, .canvas-legend-trigger').boundingBox();
+  const margin = 40;
+  const all = Object.entries(screen).map(([id, [x, y]]) => ({ id, x: host.x + x, y: host.y + y }));
+  const free = all.filter(({ x, y }) =>
+    x > host.x + margin && y > host.y + margin &&
+    x < host.x + host.width - margin && y < host.y + host.height - margin &&
+    !(x > legend.x - margin && y > legend.y - margin));
+  const space = (n) => Math.min(...all.filter((o) => o.id !== n.id).map((o) => Math.hypot(o.x - n.x, o.y - n.y)));
+  return free.map((n) => ({ ...n, space: space(n) })).sort((a, b) => b.space - a.space)[0];
 }

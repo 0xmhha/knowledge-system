@@ -29,15 +29,17 @@ export const centerOf = (walk: Walk): NodeId => walk.trail[walk.at];
 const walkedNeighbors = ({ trail, at }: Walk): Partial<BySide<NodeId>> =>
   ({ in: trail[at - 1], out: trail[at + 1] });
 
-// stepTo makes a neighbor the current node. A step along the trail keeps it; a
-// step elsewhere replaces the part of the trail on that side.
+// stepTo makes a neighbor the current node. A step along the trail keeps the
+// trail and the heading, so that a user who looks at one neighbor and returns
+// goes on to the next one with the down key. A step elsewhere replaces the part
+// of the trail on that side.
 export function stepTo(walk: Walk, side: Side, id: NodeId): Walk {
   const { trail, at } = walk;
   const isBack = walkedNeighbors(walk)[side] === id;
   const next = side === 'out'
     ? { trail: isBack ? trail : [...trail.slice(0, at + 1), id], at: at + 1 }
     : { trail: isBack ? trail : [id, ...trail.slice(at)], at: isBack ? at - 1 : 0 };
-  return { ...next, side, picked: {}, arrived: side };
+  return { ...next, side: isBack ? walk.side : side, picked: {}, arrived: side };
 }
 
 export const pick = (walk: Walk, side: Side, id: NodeId): Walk =>

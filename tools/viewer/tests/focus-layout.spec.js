@@ -112,6 +112,20 @@ test('a walk goes back the way it came, also from far down a list', () => {
   expect(picked.candidates.in).toBe(2);
 });
 
+test('walking back keeps the heading, a step to a new node sets it', () => {
+  const g = graph(
+    ['top', 'a', 'b', 'c'].map(callable), [['top', 'a'], ['a', 'b'], ['a', 'c']]);
+  const sideOf = (walk) => focusStateOf({ ...g, walk }).side;
+  const returned = stepTo(stepTo(startWalk('a'), 'out', 'b'), 'in', 'a');
+  // Down now leads from b to c, not into the callers of a.
+  expect(sideOf(returned)).toBe('out');
+  expect(focusStateOf({ ...g, walk: returned }).candidates.out).toBe(0);
+  expect(sideOf(stepTo(returned, 'in', 'top'))).toBe('out');
+  const climbed = stepTo(startWalk('b'), 'in', 'a');
+  expect(sideOf(climbed)).toBe('in');
+  expect(sideOf(stepTo(climbed, 'out', 'c'))).toBe('in');
+});
+
 function pictureOf(state, g, { area = AREA, fontScale = 1 } = {}) {
   return layoutFocus({
     center: g.nodes.get(state.centerId), sides: state.neighborhood.sides, self: state.neighborhood.self,
