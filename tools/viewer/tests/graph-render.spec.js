@@ -6,6 +6,7 @@
 // cover several request batches cannot silently shrink to one.
 import process from 'node:process';
 import { test, expect } from '@playwright/test';
+import { settledMap } from './_focus.js';
 import { seedFirstTimeSeen } from './_lib.js';
 
 const MIN_NODES = Number(process.env.VIEWER_MIN_NODES || 1);
@@ -222,6 +223,31 @@ test('the canvas stays hidden until there is a graph to show', async ({ page }) 
   await page.goto('/');
   await expect(page.locator('.canvas-host')).toHaveClass(/viewer-ready/, { timeout: 45000 });
   expect((await rendered(page)).nodes).toBeGreaterThan(0);
+});
+
+test('framing the map before its nodes have a position does not lose it', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('ckg.viewMode', '2d');
+    // The canvas gives new nodes a position after a timer of 1 ms. Making it
+    // longer leaves time to frame the map before that.
+    const { setTimeout } = window;
+    window.setTimeout = (run, ms, ...args) => setTimeout(run, ms === 1 ? 1000 : ms, ...args);
+  });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await page.route(NODES_URL, async (route) => { await held; await route.continue(); });
+  await page.goto('/');
+  await expect(page.locator('.canvas-host canvas').first()).toBeVisible({ timeout: 30000 });
+  release();
+  await expect.poll(renderedNodes(page), { timeout: 30000 }).toBeGreaterThan(0);
+  await page.keyboard.press('0');
+  await expect(page.locator('.canvas-host')).toHaveClass(/viewer-ready/, { timeout: 45000 });
+
+  const { screen } = await settledMap(page);
+  const { width, height } = await page.locator('.canvas-host').boundingBox();
+  const points = Object.values(screen);
+  const inView = points.filter(([x, y]) => x >= 0 && x <= width && y >= 0 && y <= height);
+  expect(inView.length / points.length).toBeGreaterThan(0.9);
 });
 
 test('edge group badges add up to the edge count of the index', async ({ page, request }) => {
