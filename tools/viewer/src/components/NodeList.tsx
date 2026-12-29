@@ -201,7 +201,7 @@ function NodeListImpl({ onPick, apiReady }: Props) {
       </div>
       {nodesSectionOpen && (
         items.length === 0 ? (
-          <div style={{ padding: 12, color: '#666', fontSize: 11 }}>
+          <div style={{ padding: 12, color: 'var(--sub)', fontSize: 11 }}>
             {emptyMessage}
           </div>
         ) : items.map(n => (

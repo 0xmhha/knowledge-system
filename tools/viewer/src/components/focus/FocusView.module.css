@@ -3,7 +3,7 @@
   position: absolute;
   inset: 0 auto 0 0;
   overflow: hidden;
-  color: #e6e7e9;
+  color: var(--text);
 }
 
 .canvas {
@@ -27,31 +27,34 @@
 .center { outline: none; }
 
 .row { fill: transparent; stroke: transparent; }
-.node:hover .row { fill: rgba(230, 231, 233, 0.07); }
-.row.idleCandidate { stroke: #5b6472; stroke-dasharray: 4 3; }
-.row.candidate { fill: rgba(122, 184, 255, 0.2); stroke: #7ab8ff; stroke-width: 1.5; }
-.node:focus-visible .row { stroke: #ffffff; stroke-width: 2; stroke-dasharray: none; }
+.node:hover .row { fill: var(--raised); }
+.row.idleCandidate { stroke: var(--control); stroke-dasharray: 4 3; }
+.row.candidate { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.5; }
+.node:focus-visible .row { stroke: var(--text); stroke-width: 2; stroke-dasharray: none; }
 
-.name { fill: #e6e7e9; }
-.detail { fill: #a6adb8; }
+.name { fill: var(--text); }
+.detail { fill: var(--sub); }
 
-.mark { fill: #ffcc66; }
+.mark { fill: var(--warn); }
 
 .side { fill: none; }
-.activeSide { fill: rgba(122, 184, 255, 0.06); stroke: rgba(122, 184, 255, 0.35); }
-.title { fill: #cfd0d3; font-weight: 600; }
-.activeTitle { fill: #7ab8ff; font-weight: 600; }
+.activeSide {
+  fill: color-mix(in srgb, var(--accent) 6%, transparent);
+  stroke: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.title { fill: var(--text); font-weight: 600; }
+.activeTitle { fill: var(--accent); font-weight: 600; }
 
-.pageButton rect { fill: #232529; stroke: #44aaff; }
-.pageButton text { fill: #7ab8ff; }
-.pageButton:hover rect { fill: #1d2a3a; }
-.pageButton:focus-visible rect { stroke: #ffffff; stroke-width: 2; }
+.pageButton rect { fill: var(--raised); stroke: var(--accent); }
+.pageButton text { fill: var(--accent); }
+.pageButton:hover rect { fill: var(--accent-bg); }
+.pageButton:focus-visible rect { stroke: var(--text); stroke-width: 2; }
 .pageButton[aria-disabled='true'] { cursor: default; opacity: 0.35; }
 
-.card { fill: #1f2329; stroke: #3a3f48; }
-.center:focus-visible .card { stroke: #7ab8ff; stroke-width: 2; }
-.ring { fill: none; stroke: #00ddff; stroke-width: 3; }
-.centerName { fill: #ffffff; font-weight: 600; }
+.card { fill: var(--panel); stroke: var(--border); }
+.center:focus-visible .card { stroke: var(--accent); stroke-width: 2; }
+.ring { fill: none; stroke: var(--ring); stroke-width: 3; }
+.centerName { fill: var(--text); font-weight: 600; }
 
 .topStrip {
   position: absolute;
@@ -64,14 +67,14 @@
 }
 .topStrip button {
   pointer-events: auto;
-  background: rgba(31, 35, 41, 0.96);
-  color: #cfd0d3;
-  border: 1px solid #3a3c40;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
   border-radius: 6px;
   cursor: pointer;
 }
-.topStrip button:hover { background: #1d2a3a; }
-.topStrip button:focus-visible { outline: 2px solid #ffffff; outline-offset: 1px; }
+.topStrip button:hover { background: var(--accent-bg); }
+.topStrip button:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
 
 .walk {
   display: flex;
@@ -84,10 +87,10 @@
   font-size: 13px;
 }
 .walkOut { flex-direction: row-reverse; }
-.topStrip .walkActive { border-color: #7ab8ff; color: #ffffff; }
-.topStrip .walk[aria-disabled='true'] { color: #8a8d93; cursor: default; background: rgba(31, 35, 41, 0.6); }
-.walkArrow { font-size: 20px; color: #7ab8ff; }
-.walk[aria-disabled='true'] .walkArrow { color: #5b6472; }
+.topStrip .walkActive { border-color: var(--accent); }
+.topStrip .walk[aria-disabled='true'] { color: var(--sub); cursor: default; background: var(--bg); }
+.walkArrow { font-size: 20px; color: var(--accent); }
+.walk[aria-disabled='true'] .walkArrow { color: var(--sub); }
 .walkName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .mapButton { flex: none; height: 30px; padding: 0 14px; font-size: 12px; }
@@ -101,19 +104,19 @@
   max-width: 80%;
   text-align: center;
   font-size: 13px;
-  color: #cfd0d3;
+  color: var(--text);
 }
 .message button, .hiddenNote button {
   margin-left: 8px;
-  background: #232529;
-  color: #7ab8ff;
-  border: 1px solid #44aaff;
+  background: var(--raised);
+  color: var(--accent);
+  border: 1px solid var(--accent);
   border-radius: 4px;
   padding: 3px 10px;
   cursor: pointer;
 }
-.message button:hover, .hiddenNote button:hover { background: #1d2a3a; }
-.message button:focus-visible, .hiddenNote button:focus-visible { outline: 2px solid #ffffff; outline-offset: 1px; }
+.message button:hover, .hiddenNote button:hover { background: var(--accent-bg); }
+.message button:focus-visible, .hiddenNote button:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
 
 /* The legend button is in the corner on the right. */
 .bottomStrip {
@@ -121,7 +124,7 @@
   inset: auto 100px 8px 14px;
   font-size: 12px;
   line-height: 18px;
-  color: #a6adb8;
+  color: var(--sub);
   pointer-events: none;
 }
 .bottomStrip > div, .hiddenNote > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -134,13 +137,13 @@
   z-index: 11;
   box-sizing: border-box;
   padding: 7px 10px;
-  background: rgba(15, 17, 20, 0.97);
-  border: 1px solid #3a3f48;
+  background: var(--panel);
+  border: 1px solid var(--border);
   border-radius: 5px;
   font-size: 12px;
   line-height: 1.45;
-  color: #cfd0d3;
+  color: var(--text);
   overflow-wrap: anywhere;
   pointer-events: none;
 }
-.tooltip strong { color: #ffffff; font-weight: 600; }
+.tooltip strong { font-weight: 600; }

@@ -43,9 +43,9 @@ export default function CopyButton({ value, name }: { value: string; name: strin
         marginLeft: 8,
         padding: '1px 6px',
         borderRadius: 4,
-        border: '1px solid #2a2c30',
-        background: '#232529',
-        color: '#e6e7e9',
+        border: '1px solid var(--border)',
+        background: 'var(--raised)',
+        color: 'var(--text)',
         cursor: 'pointer',
         font: '11px system-ui, sans-serif',
       }}
