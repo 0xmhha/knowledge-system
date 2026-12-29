@@ -1,9 +1,22 @@
-// EmptyRow says that a table has no data, so an empty table does not look like
-// one that failed to load.
-export default function EmptyRow({ colSpan, text }: { colSpan: number; text: string }) {
+import type { FoundRows } from '@/lib/recordSearch';
+
+interface Props {
+  colSpan: number;
+  found: FoundRows<unknown>;
+  query: string;
+  // noData is the text for a table that has no rows at all.
+  noData: string;
+}
+
+// EmptyRow says why a table shows no rows: it has none, or none match the
+// search. Without it, both look like a table that failed to load.
+export default function EmptyRow({ colSpan, found, query, noData }: Props) {
+  if (found.shown.length > 0) return null;
   return (
     <tr>
-      <td colSpan={colSpan} style={{ padding: 8, color: '#9aa0a8' }}>{text}</td>
+      <td colSpan={colSpan} style={{ padding: 8, color: '#9aa0a8' }}>
+        {found.loaded === 0 ? noData : `No row matches "${query.trim()}".`}
+      </td>
     </tr>
   );
 }
