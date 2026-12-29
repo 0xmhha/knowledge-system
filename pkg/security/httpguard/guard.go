@@ -362,6 +362,60 @@ func hasValidBearerToken(h http.Header, expected []byte) bool {
 	return subtle.ConstantTimeCompare([]byte(provided), expected) == 1
 }
 
+// browserAuthChallenge makes a browser show its login prompt.
+const browserAuthChallenge = `Basic realm="cks viewer", charset="UTF-8"`
+
+// BrowserTokenAuth returns HTTP middleware that accepts the token either as
+// "Authorization: Bearer <token>" or as the password of HTTP Basic credentials,
+// so that a browser can log in through its own prompt. The user name is
+// ignored. When token is empty it returns a pass-through middleware.
+//
+// Use it only for read-only browser UIs: browsers attach Basic credentials to
+// later requests on their own, including requests started by other pages. MCP
+// and other machine APIs must use BearerTokenAuth.
+func BrowserTokenAuth(token string) func(http.Handler) http.Handler {
+	if token == "" {
+		return func(next http.Handler) http.Handler {
+			return next
+		}
+	}
+	expected := []byte(token)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !hasValidBearerToken(r.Header, expected) && !hasValidBasicPassword(r, expected) {
+				w.Header().Add("WWW-Authenticate", "Bearer")
+				w.Header().Add("WWW-Authenticate", browserAuthChallenge)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func hasValidBasicPassword(r *http.Request, expected []byte) bool {
+	if len(r.Header.Values("Authorization")) != 1 {
+		return false
+	}
+	_, password, ok := r.BasicAuth()
+	return ok && subtle.ConstantTimeCompare([]byte(password), expected) == 1
+}
+
+// SameOriginFetchOnly rejects requests that a browser marks as started by
+// another origin, including another port of the same host. Requests without a
+// Sec-Fetch-Site header, such as those of command-line clients, are permitted.
+func SameOriginFetchOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, site := range r.Header.Values("Sec-Fetch-Site") {
+			if site != "same-origin" && site != "none" {
+				http.Error(w, "forbidden: request from another origin", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // LoadOrCreateTokenFile reads a bearer token from path or creates it with 32
 // random bytes (hex-encoded) and strict 0600 permissions if absent. Existing
 // files must be regular files (non-symlinks) with strict 0600 permissions.

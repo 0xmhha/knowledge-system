@@ -42,7 +42,7 @@ The toolchain probes that run on every build, with or without `--lsp` (`go`, `ca
 ## Public surfaces
 
 - `ckg build`: build or update a deterministic Graph-DB (`cks build --mode=ckg`).
-- `cks viewer` / `cks-viewer`: serve the unified Pure-Go dashboard (`pkg/viewerapi`).
+- `cks viewer` / `cks-viewer`: serve the unified Pure-Go dashboard (`pkg/viewerapi`). With `--auth-token-file`, a browser logs in with the token as the password and other clients send it as a bearer token; the token is not forwarded to an `--api-url` backend. Browsers attach this login to requests on their own, so review it before adding a viewer API that changes state.
 - `ckg mcp`: stdio graph tools, registered in [internal/mcp/facade](../../internal/mcp/facade).
 - `cks doctor`: project/dataset parity and health inspection.
 - `go test ./eval/golden` and `go test ./internal/core/verify/...`: compiler ground-truth verification and 8-language linker-level golden gates; [evaluation](./EVAL.md) records their limits.

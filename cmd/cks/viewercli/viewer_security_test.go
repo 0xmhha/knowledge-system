@@ -1,6 +1,7 @@
 package viewercli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -223,5 +224,42 @@ func TestViewerCLI_HTTPTimeoutsAndAuthTokenFile(t *testing.T) {
 	_ = respOK.Body.Close()
 	if respOK.StatusCode != http.StatusOK {
 		t.Fatalf("valid auth status = %d, want 200", respOK.StatusCode)
+	}
+}
+
+func TestViewerCLI_LoginNotice(t *testing.T) {
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "viewer.token")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // print the startup lines, then shut down at once
+
+	for _, tc := range []struct {
+		name, tokenFile string
+		wantNotice      bool
+	}{{"token on", tokFile, true}, {"token off", "", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			err := runViewerWithConfig(ctx, viewerConfig{apiURL: "http://127.0.0.1:9", authTokenFile: tc.tokenFile}, &stderr)
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			out := stderr.String()
+			if got := strings.Contains(out, "password"); got != tc.wantNotice {
+				t.Fatalf("login notice present = %t, want %t: %s", got, tc.wantNotice, strings.ReplaceAll(out, dir, "<dir>"))
+			}
+			if !tc.wantNotice {
+				return
+			}
+			raw, err := os.ReadFile(tokFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out, strings.TrimSpace(string(raw))) {
+				t.Fatal("startup output contains the token")
+			}
+			if !strings.Contains(out, tokFile) {
+				t.Fatal("startup output does not name the token file")
+			}
+		})
 	}
 }
