@@ -5,6 +5,7 @@ import { flushSync } from 'react-dom';
 import { connectBackend } from '@/lib/api';
 import type { IAPI } from '@/lib/api';
 import { useStore } from '@/store/store';
+import { cycleColorMode, leaveEmptyCommunityMode } from '@/lib/colorMode';
 import { recomputeVisible } from '@/lib/depth';
 import { describeError } from '@/lib/loadEdges';
 import GraphCanvas from './GraphCanvas';
@@ -229,6 +230,7 @@ export default function App() {
       try {
         const g = await recomputeVisible(a);
         if (cancelled) return;
+        leaveEmptyCommunityMode();
         commit(g);
         // No layout will settle for an empty graph, so show the canvas now.
         if (g.visibleIds.size === 0) setViewerReady(true);
@@ -375,15 +377,7 @@ export default function App() {
         return;
       }
 
-      // Cycle colour mode: type → lang → community → type.
-      if (ev.key === 'm') {
-        const cur = useStore.getState().colorMode;
-        const next: ColorMode =
-          cur === 'type' ? 'lang' : cur === 'lang' ? 'community' : 'type';
-        setColorMode(next);
-        try { localStorage.setItem('ckg.colorMode', next); } catch { /* ignore */ }
-        return;
-      }
+      if (ev.key === 'm') { cycleColorMode(); return; }
 
       // Cycle view mode.
       if (ev.key === 'v') {
@@ -423,7 +417,7 @@ export default function App() {
   }, [
     helpOpen,
     onHome, onBack, onShowMap,
-    setColorMode, setViewMode, setTraceDirection,
+    setViewMode, setTraceDirection,
   ]);
 
   const apiBox = useMemo(() => api, [api]);

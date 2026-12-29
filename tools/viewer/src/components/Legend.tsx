@@ -4,8 +4,8 @@ import { useMemo } from 'react';
 import { useStore } from '@/store/store';
 import { communityColorCss } from '@/lib/encoding';
 
-// M2 will populate this from /api/nodes responses with community_id.
-// Until then we derive what we can from currently-loaded nodes.
+// Legend lists the communities of the loaded nodes. Not every backend sends
+// communities; without them there is nothing to list.
 export default function Legend() {
   const nodes = useStore(s => s.nodes);
   const dimmed = useStore(s => s.dimmedCommunities);
@@ -26,16 +26,7 @@ export default function Legend() {
       .slice(0, 60);
   }, [nodes]);
 
-  if (groups.length === 0) {
-    return (
-      <div className="legend">
-        <h4>Communities</h4>
-        <div style={{ color: '#666', fontSize: 10 }}>
-          No community data yet — backend wiring lands in M2.
-        </div>
-      </div>
-    );
-  }
+  if (groups.length === 0) return null;
 
   return (
     <div className="legend">
