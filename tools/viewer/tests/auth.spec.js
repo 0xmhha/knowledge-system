@@ -61,6 +61,18 @@ test.describe('Viewer login with --auth-token-file', () => {
     await context.close();
   });
 
+  test('the saved theme is there before any code of the page runs', async ({ browser, baseURL }) => {
+    const { context, page } = await openLoggedIn(browser, baseURL, token);
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.addInitScript(() => localStorage.setItem('ckg.theme', 'light'));
+    await page.route('**/_next/**/*.js', () => {});
+    for (const path of pages) {
+      await page.goto(path, { waitUntil: 'commit' });
+      await expect(page.locator('html'), path).toHaveAttribute('data-theme', 'light');
+    }
+    await context.close();
+  });
+
   test('a symbol link works after the login, clicked or typed', async ({ browser, baseURL }) => {
     const { context, page } = await openLoggedIn(browser, baseURL, token);
     const failures = [];
