@@ -26,9 +26,10 @@ import TraceControls from './TraceControls';
 import CanvasLegend from './CanvasLegend';
 import CallFlow from './CallFlow';
 import RecoveryPanel from './RecoveryPanel';
+import SymbolDeepLink from './SymbolDeepLink';
 import TicketIndex from './TicketIndex';
 import { DEFAULT_EDGE_TYPES } from '@/lib/edges';
-import type { ViewMode, ColorMode, TraceDirection } from '@/types';
+import type { NodeId, ViewMode, ColorMode, TraceDirection } from '@/types';
 
 const FONT_SIZES: Record<string, number> = { S: 0.85, M: 1.0, L: 1.2 };
 const TRACE_DIR_CYCLE: TraceDirection[] = ['callers', 'both', 'callees'];
@@ -194,6 +195,12 @@ export default function App() {
   const onShowMap = useStore(s => s.showMap);
   const onBack = useStore(s => s.goBack);
   const historyDepth = useStore(s => s.historyStack.length);
+  // A link to a symbol promises its details, so it also opens the panel. The
+  // stored preference stays as it is.
+  const onSymbolLink = useCallback((id: NodeId) => {
+    setPanelHidden(false);
+    onListPick(id);
+  }, [onListPick]);
 
   // Boot: find the backend, restore prefs, push initial commit.
   useEffect(() => {
@@ -502,21 +509,20 @@ export default function App() {
           Mount only after api is ready so the overlay doesn't appear
           briefly on top of an empty canvas during boot. */}
       {apiBox && <FirstTimeOverlay />}
-      {(stale || loadError) && (
-        <div className="banners">
-          {stale && (
-            <div className="stale-banner">
-              ⚠️ Graph built from {stale.src} but src is now at {stale.cur}. Run `ckg build` to refresh.
-            </div>
-          )}
-          {loadError && (
-            <div className="load-error-banner" role="alert">
-              <span>⚠️ {loadError} Press Home to load the graph again.</span>
-              <button type="button" onClick={() => setLoadError(null)} aria-label="Dismiss error">✕</button>
-            </div>
-          )}
-        </div>
-      )}
+      <div className="banners">
+        {stale && (
+          <div className="stale-banner">
+            ⚠️ Graph built from {stale.src} but src is now at {stale.cur}. Run `ckg build` to refresh.
+          </div>
+        )}
+        {loadError && (
+          <div className="load-error-banner" role="alert">
+            <span>⚠️ {loadError} Press Home to load the graph again.</span>
+            <button type="button" onClick={() => setLoadError(null)} aria-label="Dismiss error">✕</button>
+          </div>
+        )}
+        {apiBox && <SymbolDeepLink api={apiBox} onPick={onSymbolLink} />}
+      </div>
       {apiBox && (
         <TopBar
           api={apiBox}

@@ -170,6 +170,9 @@ interface State {
   highlightNeighbor: (side: Side, id: NodeId) => void;
   // showMap leaves the focus view and keeps the node selected.
   showMap: () => void;
+  // clearSelection leaves the focus view with no node selected and no ring on
+  // the map. Back returns to the view it left, as after showMap.
+  clearSelection: () => void;
   setViewMode: (m: ViewMode) => void;
   setColorMode: (m: ColorMode) => void;
   setFontSize: (n: number) => void;
@@ -431,6 +434,10 @@ export const useStore = create<State>()(subscribeWithSelector((set, get) => ({
   showMap: () => {
     const s = get();
     if (s.walk) set({ historyStack: withHistory(s), walk: null, anchorId: null });
+  },
+  clearSelection: () => {
+    get().showMap();
+    set({ selectedId: null, markedId: null });
   },
   setViewMode: (m) => set({ viewMode: m }),
   setColorMode: (m) => set({ colorMode: m }),
