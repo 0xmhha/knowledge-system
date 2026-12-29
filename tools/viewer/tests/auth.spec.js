@@ -93,6 +93,15 @@ test.describe('Viewer login with --auth-token-file', () => {
     await api.dispose();
   });
 
+  test('the token file content works as the password as is', async ({ playwright, baseURL }) => {
+    const api = await playwright.request.newContext({
+      baseURL,
+      extraHTTPHeaders: { Authorization: basic('cks', fs.readFileSync(tokenFile, 'utf8')) },
+    });
+    expect((await api.get('/')).status()).toBe(200);
+    await api.dispose();
+  });
+
   test('pages on another site or port cannot use the stored login', async ({ browser, baseURL }) => {
     const target = new URL('/api/v2/manifest', baseURL).href;
     const other = http.createServer((_req, res) => {

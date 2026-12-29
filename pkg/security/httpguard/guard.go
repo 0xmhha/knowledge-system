@@ -367,8 +367,9 @@ const browserAuthChallenge = `Basic realm="cks viewer", charset="UTF-8"`
 
 // BrowserTokenAuth returns HTTP middleware that accepts the token either as
 // "Authorization: Bearer <token>" or as the password of HTTP Basic credentials,
-// so that a browser can log in through its own prompt. The user name is
-// ignored. When token is empty it returns a pass-through middleware.
+// so that a browser can log in through its own prompt. The user name and
+// whitespace around the password are ignored. When token is empty it returns a
+// pass-through middleware.
 //
 // Use it only for read-only browser UIs: browsers attach Basic credentials to
 // later requests on their own, including requests started by other pages. MCP
@@ -398,6 +399,9 @@ func hasValidBasicPassword(r *http.Request, expected []byte) bool {
 		return false
 	}
 	_, password, ok := r.BasicAuth()
+	// Token files end with a newline and password fields keep it when the
+	// content is pasted, so trim as LoadOrCreateTokenFile does.
+	password = strings.TrimSpace(password)
 	return ok && subtle.ConstantTimeCompare([]byte(password), expected) == 1
 }
 
