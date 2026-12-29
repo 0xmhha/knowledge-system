@@ -105,6 +105,17 @@ class WorkerTests(unittest.TestCase):
         while self.w.journal.state['pending']:
             self.assertLess(time.monotonic(),end);time.sleep(.02);self.w.tick('manual',11)
 
+    def test_killed_bridge_leaves_no_job_running_forever(self):
+        self.w.tick('manual',10);row=copy.deepcopy(self.w.journal.row());self.assertFalse(row['job']['terminal'])
+        child=self.w.native.child;child.kill();child.wait(timeout=10)
+        with self.assertRaisesRegex(manager.Failure,'native_shutdown_failed'):self.close()
+        self.reopen();end=time.monotonic()+30
+        while self.w.journal.state['pending']:
+            self.assertLess(time.monotonic(),end);time.sleep(.02);self.w.tick('manual',11)
+        failed=self.w.journal.row(row['id']);self.assertEqual(failed['job']['job_id'],row['job']['job_id'])
+        self.assertEqual((failed['outcome'],failed['job']['error']['code']),('failed','build_interrupted'))
+        self.assertEqual(self.settled('manual',13)['phase'],'held')
+
     def test_known_pending_job_is_checked_before_changed_live_source(self):
         self.w.tick('manual',10);row=copy.deepcopy(self.w.journal.row());self.assertIsNotNone(row['job'])
         self.reopen();self.f.code.write_text('package fixture\nfunc Value()int{return 12}\n')
