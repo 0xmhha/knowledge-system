@@ -2,13 +2,15 @@
 
 import {
   forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties,
 } from 'react';
 import type { IAPI } from '@/lib/api';
-import { edgeLabel, resolveEdgeType } from '@/lib/edges';
+import { edgeLabel, edgeToGroup, resolveEdgeType } from '@/lib/edges';
 import { SIDE_OFF, SIDE_TITLES, focusName, type Neighborhood, type Side } from '@/lib/focusGraph';
 import { relationText } from '@/lib/focusLabels';
 import { layoutFocus, type Area, type Picture, type Transform } from '@/lib/focusLayout';
 import { nodeKindText } from '@/lib/nodeKinds';
+import type { ShownKinds } from '@/lib/shownKinds';
 import { fileReference } from '@/lib/symbolLabel';
 import { usePersistedBool } from '@/lib/usePersistedState';
 import { useCanvasText } from '@/lib/useTextSize';
@@ -44,8 +46,21 @@ interface Props {
   api: IAPI;
   width: number;
   height: number;
+  // coveredWidth is the width at the right end that an open legend covers.
+  coveredWidth: number;
+  // onKinds reports what the picture shows.
+  onKinds: (kinds: ShownKinds) => void;
   onShowMap: () => void;
 }
+
+// The button of the closed legend stands in the corner.
+const LEGEND_BUTTON_WIDTH = 110;
+
+// The color and the dashes of a line come from its first edge type.
+const kindsIn = (picture: Picture): ShownKinds => ({
+  nodes: new Set([picture.center.node, ...picture.nodes.map(n => n.node)].map(n => n.type ?? '')),
+  edges: new Set(picture.edges.map(e => edgeToGroup(e.types[0]))),
+});
 
 const sum = (n: Neighborhood['hidden']): number => n.in + n.out;
 
@@ -195,7 +210,7 @@ function useCenterFocus(centerId: NodeId | null) {
 // FocusView shows the selected node with one page of its neighbors, and lets
 // the user walk from node to node. It covers the map.
 export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
-  { api, width, height, onShowMap }, ref,
+  { api, width, height, coveredWidth, onKinds, onShowMap }, ref,
 ) {
   const { focus, error, retry } = useFocusState(api);
   useWalkKeys(focus, error !== null);
@@ -221,6 +236,8 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
     textSizes: { name: text.name, detail: text.small, title: text.title },
     measures: measuresIn(text.ui),
   }), [focus, centerNode, direction, area, text]);
+
+  useEffect(() => { if (picture) onKinds(kindsIn(picture)); }, [picture, onKinds]);
 
   const svgRef = useRef<SVGSVGElement>(null);
   const fit = picture?.fit ?? { x: 0, y: 0, k: 1 };
@@ -257,6 +274,9 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
   const slide = walk.arrived === null ? '' : walk.arrived === 'out' ? styles.fromRight : styles.fromLeft;
   const tooltip = tooltipFor(hover, picture);
   const { center } = picture;
+  const viewStyle = {
+    width, '--legend-width': `${Math.max(coveredWidth, LEGEND_BUTTON_WIDTH)}px`,
+  } as CSSProperties;
   const hiddenCount = neighborhood ? sum(neighborhood.hidden) : 0;
   const isEmpty = neighborhood?.sides.in.length === 0 && neighborhood.sides.out.length === 0;
   const hiddenNote = neighborhood && hiddenCount > 0 && (
@@ -265,7 +285,7 @@ export default forwardRef<GraphCanvasHandle, Props>(function FocusView(
 
   return (
     <section
-      ref={viewRef} className={styles.view} style={{ width }} aria-label="Selected node and its neighbors"
+      ref={viewRef} className={styles.view} style={viewStyle} aria-label="Selected node and its neighbors"
       data-focus-view={neighborhood ? 'ready' : 'loading'}
     >
       <svg ref={svgRef} className={styles.canvas} width={width} height={height} {...handlers}>

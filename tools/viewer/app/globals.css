@@ -1208,17 +1208,6 @@ html, body {
   font-style: italic;
 }
 
-/* ── CanvasLegend (#3c) ─────────────────────────────────────────────────
-   Floating legend overlay rendered as position:absolute INSIDE
-   .canvas-host so it follows canvas resizes without participating in
-   the grid. Top-right corner — the bottom-right is taken by force-
-   graph's hidden tooltip area; top-left covers nodes near the anchor
-   when an exploration is active.
-
-   Two collapsible sections (Node Shapes, Edge Styles). Toggle persists
-   via localStorage (ckg.canvasLegend.open). Section-level open state is
-   not persisted — opening the legend always shows both sections so
-   users see all the symbols at a glance. */
 /* 계층(흐름) 레이아웃 축 라벨 — canvas-host 하단 중앙 오버레이.
    "이 뷰는 무슨 질문에 답하는가"(호출 방향)를 화면에 명시한다. */
 .canvas-host > .dag-axis-hint {
@@ -1239,12 +1228,9 @@ html, body {
 }
 .dag-axis-hint .dag-axis-sub { color: var(--sub); font-size: var(--fs-small); }
 
-/* Bottom-right tip box. width/height come from inline style (state) so
-   the user-driven resize wins over the rule. The corner resizer is at
-   the top-left because the box anchors at the bottom-right — dragging
-   the grip toward the canvas centre is the natural growth direction.
-   pointer-events:auto needed because the wrapper canvas-host has none
-   of its children-related defaults that would block clicks. */
+/* CanvasLegend: a box over the canvas, in its bottom-right corner. The width and
+   the greatest height come from an inline style, because the user can drag them.
+   The grip for that is at the top left, where the box can grow. */
 .canvas-legend {
   position: absolute;
   bottom: 12px;

@@ -1,11 +1,13 @@
 import { useCallback, useMemo } from 'react';
-import { resolveEdgeType } from '@/lib/edges';
+import { edgeToGroup, resolveEdgeType, type GraphID } from '@/lib/edges';
+import type { ShownKinds } from '@/lib/shownKinds';
 import type { GraphEdge, GraphNode, NodeId } from '@/types';
 import type { GraphDataset } from './useGraphData';
 
-export interface RenderedCounts {
+export interface Rendered {
   nodes: number;
   edges: number;
+  kinds: ShownKinds;
 }
 
 interface UseRenderedGraphOptions {
@@ -18,7 +20,7 @@ interface UseRenderedGraphOptions {
 }
 
 // useRenderedGraph decides which nodes and edges of the dataset are drawn.
-// The counts and the visibility callbacks share one node set, so the numbers
+// What it reports and the visibility callbacks share one node set, so the numbers
 // cannot differ from the canvas, and an edge never ends at a hidden node.
 export function useRenderedGraph({
   graphData,
@@ -49,13 +51,18 @@ export function useRenderedGraph({
       renderedNodeIds.has(link.src) && renderedNodeIds.has(link.dst),
     [edgeTypeWhitelist, renderedNodeIds]);
 
-  const edgeCount = useMemo(
-    () => graphData.links.reduce((n, l) => n + (linkVisibility(l) ? 1 : 0), 0),
-    [graphData, linkVisibility]);
+  const rendered = useMemo<Rendered>(() => {
+    const nodeKinds = new Set<string>();
+    for (const n of graphData.nodes) if (renderedNodeIds.has(n.id)) nodeKinds.add(n.type ?? '');
+    const edgeKinds = new Set<GraphID>();
+    let edges = 0;
+    for (const link of graphData.links) {
+      if (!linkVisibility(link)) continue;
+      edges++;
+      edgeKinds.add(edgeToGroup(link.type));
+    }
+    return { nodes: renderedNodeIds.size, edges, kinds: { nodes: nodeKinds, edges: edgeKinds } };
+  }, [graphData, renderedNodeIds, linkVisibility]);
 
-  const counts = useMemo<RenderedCounts>(
-    () => ({ nodes: renderedNodeIds.size, edges: edgeCount }),
-    [renderedNodeIds, edgeCount]);
-
-  return { renderedNodeIds, nodeVisibility, linkVisibility, counts };
+  return { renderedNodeIds, nodeVisibility, linkVisibility, rendered };
 }

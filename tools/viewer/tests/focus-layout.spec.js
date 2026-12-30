@@ -200,6 +200,19 @@ for (const total of [9, 166, 1234]) {
   });
 }
 
+test('keeps every text at its full size down to 540 px', () => {
+  const callers = Array.from({ length: 1234 }, (_, i) => callable(`caller${i}`));
+  const g = graph(
+    [callable('aHubWithAVeryLongName'), ...callers],
+    callers.map((c, i) => (i % 2 ? [c.id, 'aHubWithAVeryLongName'] : ['aHubWithAVeryLongName', c.id])));
+  const state = focusStateOf({ ...g, walk: startWalk('aHubWithAVeryLongName') });
+  for (const textSizes of [MEDIUM, LARGE]) {
+    for (let width = 540; width <= 730; width += 30) {
+      expect(pictureOf(state, g, { area: { ...AREA, width }, textSizes }).fit.k, `at ${width} px`).toBe(1);
+    }
+  }
+});
+
 test('the selected node says what it is and where it lives', () => {
   const g = graph([callable('main', { qualified_name: 'example.com/cmd/cks:main' })], []);
   const { place } = pictureOf(focusStateOf({ ...g, walk: startWalk('main') }), g).center;

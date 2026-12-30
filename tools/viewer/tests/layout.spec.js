@@ -2,10 +2,12 @@
 // clicked, and nothing covers or cuts anything else. Runs against the database
 // that CI builds from testdata/wbs-smoke; data that it does not have is mocked.
 import { test, expect } from '@playwright/test';
-import { boot, expectCenter } from './_focus.js';
+import { boot, center, expectCenter, readPicture } from './_focus.js';
 import { seedFirstTimeSeen } from './_lib.js';
 
 const PACKAGE = 'example.test/ksfixture';
+// --fs-name in app/globals.css.
+const NAME_SIZES = { S: 13, M: 14, L: 16 };
 const SOURCE_LINES = 40;
 
 let errors;
@@ -24,18 +26,19 @@ test.afterEach(() => {
   expect(errors).toEqual([]);
 });
 
+const list = (page) => page.locator('.node-list');
+
+async function select(page, name) {
+  await page.locator('input.search').fill(name);
+  await expect(list(page)).toContainText('Search Results');
+  await list(page).locator(`.item[title="${PACKAGE}:${name}"]`).click();
+  await expectCenter(page, `go:${PACKAGE}:${name}`);
+}
+
 test.describe('The right panel', () => {
-  const list = (page) => page.locator('.node-list');
   const body = (page) => page.locator('.panel-body');
   const scrollTop = (page) => body(page).evaluate((el) => el.scrollTop);
   const height = async (locator) => (await locator.boundingBox()).height;
-
-  async function select(page, name) {
-    await page.locator('input.search').fill(name);
-    await expect(list(page)).toContainText('Search Results');
-    await list(page).locator(`.item[title="${PACKAGE}:${name}"]`).click();
-    await expectCenter(page, `go:${PACKAGE}:${name}`);
-  }
 
   test.beforeEach(async ({ page }) => {
     await page.setViewportSize({ width: 1024, height: 768 });
@@ -116,4 +119,57 @@ test.describe('The right panel', () => {
     await page.keyboard.press('Shift+Tab');
     expect(await page.evaluate(() => Boolean(document.activeElement.closest('.panel')))).toBe(false);
   });
+});
+
+test.describe('The legend', () => {
+  const legend = (page) => page.locator('.canvas-legend');
+  const open = (page) => page.getByRole('button', { name: 'Show legend' }).click();
+  const entries = (page) => legend(page).locator('.legend-label').allTextContents();
+
+  test('starts closed and stays the way the user left it', async ({ page }) => {
+    await boot(page);
+    await expect(legend(page)).toHaveCount(0);
+    await select(page, 'Alpha');
+    await expect(legend(page)).toHaveCount(0);
+
+    await open(page);
+    await page.keyboard.press('Escape');
+    await expect(center(page)).toHaveCount(0);
+    await expect(legend(page)).toBeVisible();
+    await page.reload();
+    await expect(legend(page)).toBeVisible();
+  });
+
+  test('explains what is on the screen and nothing else', async ({ page }) => {
+    await boot(page);
+    await open(page);
+    // The database has functions and symbols of other projects, linked by calls.
+    expect(await entries(page)).toEqual(['Callable', 'External', 'Execution']);
+    await page.locator('.node-type-group', { hasText: 'Modules' }).getByRole('button').click();
+    await expect.poll(() => entries(page)).not.toContain('External');
+
+    await select(page, 'TestAlpha');
+    const drawn = await page.locator('[data-focus-node]').evaluateAll((els) => els.map((el) => el.ariaLabel));
+    expect(drawn.every((name) => name.includes('Callable'))).toBe(true);
+    await expect.poll(() => entries(page)).toEqual(['Callable', 'Execution']);
+  });
+
+  for (const [size, pixels] of Object.entries(NAME_SIZES)) {
+    for (const [width, isBeside] of [[1440, true], [1024, false]]) {
+      test(`leaves the names at their full size at ${width} px in size ${size}`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 768 });
+        await boot(page, { storage: { 'ckg.fontSize': size } });
+        await select(page, 'Alpha');
+        for (const step of ['closed', 'open']) {
+          if (step === 'open') await open(page);
+          const { names, area } = await readPicture(page);
+          const smallest = Math.min(...names.filter((n) => n.isName).map((n) => n.size));
+          expect(smallest, step).toBeCloseTo(pixels, 1);
+          // Without room beside the picture an open legend lies over it.
+          const box = await page.locator('.canvas-legend, .canvas-legend-trigger').boundingBox();
+          expect(area.right < box.x + 1, step).toBe(step === 'open' && isBeside);
+        }
+      });
+    }
+  }
 });

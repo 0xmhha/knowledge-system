@@ -49,7 +49,7 @@ export function readPicture(page) {
     return {
       names: all('[data-focus-name], [data-focus-heading], [data-focus-place]').map((el) => ({
         text: el.lastChild.textContent, size: Number(getComputedStyle(el).fontSize.replace('px', '')) *
-          el.getScreenCTM().a, ...box(el),
+          el.getScreenCTM().a, isName: 'focusName' in el.dataset, ...box(el),
       })),
       // One box per line of text.
       notes: all('[data-focus-note]').flatMap((el) => [...el.getClientRects()].map(edges)),

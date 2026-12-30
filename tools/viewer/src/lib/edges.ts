@@ -145,8 +145,10 @@ const DASH_BY_GROUP: Partial<Record<GraphID, ReadonlyArray<number>>> = {
   G2: [6, 3], G4: [2, 2], G5: [6, 2, 2, 2],
 };
 
+export const groupDash = (id: GraphID): ReadonlyArray<number> | null => DASH_BY_GROUP[id] ?? null;
+
 export function edgeDash(type: string): ReadonlyArray<number> | null {
-  return DASH_BY_GROUP[edgeToGroup(type)] ?? null;
+  return groupDash(edgeToGroup(type));
 }
 
 export const DEFAULT_EDGE_TYPES: ReadonlyArray<string> =
@@ -182,7 +184,7 @@ export const GRAPH_GROUPS: ReadonlyArray<GraphGroupSpec> = [
     'Git history: commits, blame, and changed regions'),
 ];
 
-const OTHER_GROUP: GraphGroupSpec = group('GX', 'Other', GROUP_COLORS.other,
+export const OTHER_GROUP: GraphGroupSpec = group('GX', 'Other', GROUP_COLORS.other,
   'Edge kinds this viewer has no style for');
 
 // graphGroupsFor adds the "Other" group when the index has kinds the table

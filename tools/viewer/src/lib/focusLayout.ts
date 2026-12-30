@@ -20,10 +20,13 @@ const PAGE_BUTTON_SIZE = 24;
 const PAGE_BUTTON_GAP = 6;
 const PAGED_HEADER_SPACE = 2 * PAGE_BUTTON_GAP + PAGE_BUTTON_SIZE;
 
-const MARGIN = 14;
-const MIN_LINE_WIDTH = 44;
+const MARGIN = 8;
+// In a narrow area the lines get short first, and then the names.
+const MIN_LINE_WIDTH = 24;
+const LINE_WIDTH = 50;
 const MAX_LINE_WIDTH = 150;
-const MIN_LABEL_WIDTH = 100;
+const MIN_LABEL_WIDTH = 70;
+const LABEL_WIDTH = 100;
 const MAX_LABEL_WIDTH = 280;
 const GLYPH_RADIUS = 7;
 const LABEL_GAP = 9;
@@ -138,15 +141,20 @@ export function layoutFocus(input: FocusInput): Picture {
   const center = placeCard(input);
   const inset = 2 * (GLYPH_RADIUS + ROW_PADDING) + LABEL_GAP;
   const room = (area.width - center.width) / 2 - MARGIN;
-  const headerWidth = Math.max(...SIDES.map(side => headerRoom(input, side)));
+  const headerWidth = (hasTotal: boolean) =>
+    Math.max(...SIDES.map(side => headerRoom(input, side, hasTotal)));
+  // A narrow area leaves the total to the heading.
+  const hasTotal = headerWidth(true) <= room - MIN_LINE_WIDTH;
   const labelWidth = Math.max(
-    headerWidth - inset, clamp(MIN_LABEL_WIDTH, room - MIN_LINE_WIDTH - inset, MAX_LABEL_WIDTH));
+    headerWidth(hasTotal) - inset,
+    clamp(MIN_LABEL_WIDTH, room - MIN_LINE_WIDTH - inset, LABEL_WIDTH),
+    Math.min(room - LINE_WIDTH - inset, MAX_LABEL_WIDTH));
   const lineWidth = clamp(MIN_LINE_WIDTH, room - labelWidth - inset, MAX_LINE_WIDTH);
 
   const rowHeight = textSizes.name + textSizes.detail + ROW_SPACE;
   const pageSize = clamp(1, Math.floor((area.height - headerHeight(input, true)) / rowHeight), MAX_ROWS);
   const columns = SIDES.map(side => placeColumn(input, side, {
-    distance: center.width / 2 + lineWidth, width: labelWidth + inset, rowHeight, pageSize,
+    distance: center.width / 2 + lineWidth, width: labelWidth + inset, rowHeight, pageSize, hasTotal,
   }));
   const rows = columns.flatMap(c => c.rows);
   const labels = neighborLabels(
@@ -219,28 +227,29 @@ const headerHeight = ({ textSizes }: FocusInput, hasPages: boolean): number =>
   textSizes.title * LINE_HEIGHT + (hasPages ? PAGED_HEADER_SPACE : HEADER_SPACE);
 
 // headerRoom is the width a heading and the page buttons need.
-function headerRoom(input: FocusInput, side: Side): number {
+function headerRoom(input: FocusInput, side: Side, hasTotal: boolean): number {
   const { sides, measures, textSizes: sizes } = input;
   const total = sides[side].length;
   const title = measures.bold(sizes.title)(titleOf(input, side) + ACTIVE_SIGN);
-  const range = measures.regular(sizes.detail)(rangeText(total, total, total));
+  const range = measures.regular(sizes.detail)(rangeText(total, total, hasTotal ? total : null));
   const buttons = 2 * PAGE_BUTTON_SIZE + 2 * PAGE_BUTTON_GAP;
   return 2 * ROW_PADDING + Math.max(title, total > 1 ? range + buttons : 0);
 }
 
-const rangeText = (first: number, last: number, total: number): string =>
-  `${first}–${last} of ${total}`;
+const rangeText = (first: number, last: number, total: number | null): string =>
+  `${first}–${last}${total === null ? '' : ` of ${total}`}`;
 
 interface ColumnSize {
   distance: number;
   width: number;
   rowHeight: number;
   pageSize: number;
+  hasTotal: boolean;
 }
 
 function placeColumn(input: FocusInput, side: Side, size: ColumnSize) {
   const { area } = input;
-  const { distance, width, rowHeight, pageSize } = size;
+  const { distance, width, rowHeight, pageSize, hasTotal } = size;
   const all = input.sides[side];
   const candidate = input.candidates[side];
   const first = Math.floor(Math.max(0, candidate) / pageSize) * pageSize;
@@ -260,13 +269,14 @@ function placeColumn(input: FocusInput, side: Side, size: ColumnSize) {
     isCameFrom: neighbor.node.id === input.cameFrom,
     box: { x, y: y + header + i * rowHeight, width, height: rowHeight },
   }));
-  return { view: placeHeader(input, side, box, first, pageSize), rows };
+  return { view: placeHeader(input, side, box, { first, pageSize, hasTotal }), rows };
 }
 
 // placeHeader puts the heading next to the card, and below it the page in view
 // with the buttons at the other end of the line.
 function placeHeader(
-  input: FocusInput, side: Side, box: Area, first: number, pageSize: number,
+  input: FocusInput, side: Side, box: Area,
+  { first, pageSize, hasTotal }: { first: number; pageSize: number; hasTotal: boolean },
 ): SideView {
   const { textSizes } = input;
   const total = input.sides[side].length;
@@ -286,7 +296,7 @@ function placeHeader(
     ...heading,
     pages: {
       range: {
-        text: rangeText(first + 1, last, total), x,
+        text: rangeText(first + 1, last, hasTotal ? total : null), x,
         y: top + PAGE_BUTTON_SIZE / 2 + textSizes.detail / 3,
       },
       previous: button(0, first > 0 ? first - pageSize : null),

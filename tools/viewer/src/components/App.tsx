@@ -9,8 +9,9 @@ import { cycleColorMode, leaveEmptyCommunityMode } from '@/lib/colorMode';
 import { recomputeVisible } from '@/lib/depth';
 import { describeError } from '@/lib/loadEdges';
 import { isKeyTaken } from '@/lib/ownKeys';
+import { NO_KINDS, sameItems, sameShownKinds, type ShownKinds } from '@/lib/shownKinds';
 import GraphCanvas from './GraphCanvas';
-import type { GraphCanvasHandle, RenderedCounts } from './GraphCanvas';
+import type { GraphCanvasHandle, Rendered } from './GraphCanvas';
 import FocusView from './focus/FocusView';
 import SideNav from './SideNav';
 import HelpOverlay from './HelpOverlay';
@@ -38,12 +39,10 @@ const SIDENAV_WIDTH = 52;
 const CALLFLOW_MIN = 220;
 const CALLFLOW_MAX = 300;
 const CALLFLOW_SHARE = 0.22;
-// The focus view needs this width for readable names on both sides. In a
-// narrower window it takes the place of the call flow column.
+// The focus view needs this width for readable names on both sides. Without it
+// the view takes the place of the call flow column, and an open legend lies over
+// the picture instead of next to it.
 const MIN_FOCUS_WIDTH = 520;
-
-const sameKinds = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
-  a.size === b.size && [...a].every(k => b.has(k));
 
 const reportGraphLoadError = (e: unknown): void => {
   useStore.getState().setLoadError(`Could not load the graph (${describeError(e)}).`);
@@ -114,16 +113,22 @@ export default function App() {
   // mapSize follows canvasSize only while the map is shown. A covered map keeps
   // its size, and with it the camera the user comes back to.
   const [mapSize, setMapSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  // legendWidth is 0 while the legend is closed.
   const [legendWidth, setLegendWidth] = useState(0);
+  const isLegendBeside = canvasSize.w - legendWidth >= MIN_FOCUS_WIDTH;
+  const [focusKinds, setFocusKinds] = useState<ShownKinds>(NO_KINDS);
+  const onFocusKinds = useCallback((next: ShownKinds) => {
+    setFocusKinds(prev => (sameShownKinds(prev, next) ? prev : next));
+  }, []);
   // H: viewerReady — hide the canvas until ForceGraph's simulation has
   // settled (onEngineStop). Without this the user sees the camera
   // animate from its default frustum to the zoom-to-fit framing, which
   // reads as a janky zoom-out the moment they load the page. Hidden
   // canvas + opacity fade in gives a clean "graph just appeared".
   const [viewerReady, setViewerReady] = useState(false);
-  // rendered: how many nodes and edges pass the filters and are drawn, as the
-  // canvas reports it.
-  const [rendered, setRendered] = useState<RenderedCounts>({ nodes: 0, edges: 0 });
+  // rendered: how many nodes and edges pass the filters and are drawn, and of
+  // which kinds, as the canvas reports it.
+  const [rendered, setRendered] = useState<Rendered>({ nodes: 0, edges: 0, kinds: NO_KINDS });
   // mounted: false during SSR / first render. We hold off the inline
   // grid-template-columns until after mount so the SSR HTML defers to
   // the CSS fallback (which is vw / clamp-based and adapts to the
@@ -341,7 +346,7 @@ export default function App() {
     // it failed. Showing it again keeps the layout.
     const s = useStore.getState();
     if (s.visibleRootIds.size > 0 && !s.loadError &&
-        sameKinds(s.hiddenNodeKinds, s.seedHiddenKinds)) {
+        sameItems(s.hiddenNodeKinds, s.seedHiddenKinds)) {
       commit({ visibleIds: s.visibleRootIds, reason: 'boot' });
       return;
     }
@@ -571,8 +576,10 @@ export default function App() {
           <FocusView
             ref={focusViewRef}
             api={apiBox}
-            width={Math.max(0, canvasSize.w - legendWidth)}
+            width={canvasSize.w - (isLegendBeside ? legendWidth : 0)}
             height={canvasSize.h}
+            coveredWidth={isLegendBeside ? 0 : legendWidth}
+            onKinds={onFocusKinds}
             onShowMap={onShowMap}
           />
         )}
@@ -580,7 +587,7 @@ export default function App() {
             in the natural DOM order. Self-gates open/closed via
             localStorage; renders nothing structural when api is still
             booting (cheap to mount unconditionally). */}
-        <CanvasLegend inFocusView={isMapCovered} onFocusWidth={setLegendWidth} />
+        <CanvasLegend kinds={isMapCovered ? focusKinds : rendered.kinds} onWidth={setLegendWidth} />
         {/* 계층(흐름) 레이아웃 축 라벨 — "레이아웃 = 던지는 질문"을 화면에
             명시한다. 지도가 보이는 흐름 모드에서만 표시. */}
         {layoutMode === 'dag' && !isMapCovered && (

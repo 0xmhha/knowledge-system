@@ -1,10 +1,10 @@
 'use client';
 
 import { useStore } from '@/store/store';
-import type { RenderedCounts } from './GraphCanvas';
+import type { Rendered } from './GraphCanvas';
 
 interface Props {
-  drawn: RenderedCounts;
+  drawn: Rendered;
   onHome: () => void;
 }
 

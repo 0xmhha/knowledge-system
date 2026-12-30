@@ -1,81 +1,54 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { GRAPH_GROUPS } from '@/lib/edges';
+import { GRAPH_GROUPS, groupDash, OTHER_GROUP, type GraphGroupSpec } from '@/lib/edges';
 import { FALLBACK_KIND, NODE_KINDS } from '@/lib/nodeKinds';
-import { domColor, GROUP_COLORS } from '@/lib/theme';
+import type { ShownKinds } from '@/lib/shownKinds';
+import { domColor } from '@/lib/theme';
 import { usePersistedBool } from '@/lib/usePersistedState';
 import ShapeIcon from './ShapeIcon';
 
-interface EdgeStyleEntry {
-  groupId: 'G1' | 'G2' | 'G3' | 'G4' | 'G5' | 'G6';
-  label: string;
-  dash: number[] | null;
-  width: number;
-}
+const EDGE_GROUPS: ReadonlyArray<GraphGroupSpec> = [...GRAPH_GROUPS, OTHER_GROUP];
+const KNOWN_KINDS: ReadonlySet<string> = new Set(NODE_KINDS.map(k => k.id));
 
-const EDGE_STYLES: ReadonlyArray<EdgeStyleEntry> = [
-  { groupId: 'G1', label: 'Structural',  dash: null,            width: 1.5 },
-  { groupId: 'G2', label: 'Semantic',    dash: [6, 3],          width: 1.5 },
-  { groupId: 'G3', label: 'Execution',   dash: null,            width: 1.5 },
-  { groupId: 'G4', label: 'Concurrency', dash: [2, 2],          width: 1.5 },
-  { groupId: 'G5', label: 'Distributed', dash: [6, 2, 2, 2],    width: 1.5 },
-  { groupId: 'G6', label: 'Temporal',    dash: null,            width: 0.6 },
-];
-
-function EdgeIcon({ entry }: { entry: EdgeStyleEntry }) {
-  const group = GRAPH_GROUPS.find(g => g.id === entry.groupId);
+function EdgeIcon({ group }: { group: GraphGroupSpec }) {
   return (
     <svg width={18} height={14}>
       <line
-        x1={1} y1={7} x2={17} y2={7}
-        stroke={domColor(group?.color ?? GROUP_COLORS.other)}
-        strokeWidth={entry.width}
-        strokeDasharray={entry.dash ? entry.dash.join(',') : undefined}
+        x1={1} y1={7} x2={17} y2={7} stroke={domColor(group.color)} strokeWidth={1.5}
+        strokeDasharray={groupDash(group.id)?.join(',')}
       />
     </svg>
   );
 }
 
-// Persistence keys for legend state. Three pieces survive reloads: open
-// flag, panel width, panel height. The default size fits every row without
-// scrolling and stays clear of a graph framed in the middle of the canvas.
+// Persistence keys for legend state. Three pieces survive reloads: open flag,
+// panel width, panel height. The height is a maximum: a short legend stays short.
 const LS_OPEN = 'ckg.canvasLegend.open';
 const LS_W = 'ckg.canvasLegend.w';
 const LS_H = 'ckg.canvasLegend.h2';
-const DEFAULT_W = 180, DEFAULT_H = 350;
+const DEFAULT_W = 180, DEFAULT_H = 480;
 const MIN_W = 160, MAX_W = 480;
 const MIN_H = 120, MAX_H = 680;
 // Distance to the edges of the canvas, as in globals.css.
 const MARGIN = 12;
 
-// CanvasLegend renders in the bottom-right corner of the canvas-host as
-// a tip overlay — small enough to leave the graph visible, draggable
-// from its top-left corner to expand. Closed state collapses to a tiny
-// "ℹ Legend" affordance pinned in the same corner.
-//
-// Bottom-right placement is intentional: top-right would compete with
-// the (now-removed) ControlLayer slot some users still expect; bottom-
-// right is empty real estate on most graph canvases. The top-left
-// corner of the box hosts the resize grip — diagonally opposite the
-// box's anchor (bottom-right) so dragging it grows toward the canvas
-// centre, the natural expansion direction.
 interface Props {
-  // inFocusView is true while the focus view covers the map. The legend then
-  // starts closed: open, it would take the room of the names on the right.
-  inFocusView: boolean;
-  // onFocusWidth reports the width an open legend takes from the focus view.
-  onFocusWidth: (width: number) => void;
+  // kinds are those on the screen. The legend explains no others.
+  kinds: ShownKinds;
+  // onWidth reports the width that an open legend takes, 0 when it is closed.
+  onWidth: (width: number) => void;
 }
 
-export default function CanvasLegend({ inFocusView, onFocusWidth }: Props) {
+// CanvasLegend stands in the bottom-right corner of the canvas. It starts as a
+// small button, because it covers nodes or takes room from their names. The grip
+// to resize it is at the opposite corner, where it can grow.
+export default function CanvasLegend({ kinds, onWidth }: Props) {
   // SSR-safe defaults so the build-time HTML matches the client's
   // first render. The hooks / effects below pull saved values after
   // mount so a returning user gets the previously-resized box on
   // their second render — one frame after the default size.
-  const [openOnMap, setOpenOnMap] = usePersistedBool(LS_OPEN, true);
-  const [openInFocus, setOpenInFocus] = useState(false);
-  const open = inFocusView ? openInFocus : openOnMap;
+  const [open, setOpen] = usePersistedBool(LS_OPEN, false);
   const [width, setWidth] = useState<number>(DEFAULT_W);
   const [height, setHeight] = useState<number>(DEFAULT_H);
   useEffect(() => {
@@ -89,12 +62,11 @@ export default function CanvasLegend({ inFocusView, onFocusWidth }: Props) {
   }, []);
   const wRef = useRef(width); wRef.current = width;
   const hRef = useRef(height); hRef.current = height;
+  const boxRef = useRef<HTMLDivElement>(null);
 
-  const toggle = () => (inFocusView ? setOpenInFocus(!open) : setOpenOnMap(!open));
-  // Before the next paint, so the legend never shows over the names.
-  useLayoutEffect(() => {
-    onFocusWidth(open && inFocusView ? width + 2 * MARGIN : 0);
-  }, [open, inFocusView, width, onFocusWidth]);
+  const toggle = () => setOpen(!open);
+  // Before the next paint, so the picture never shows in the wrong place.
+  useLayoutEffect(() => onWidth(open ? width + 2 * MARGIN : 0), [open, width, onWidth]);
 
   // Resize handle drag — anchored at the bottom-right, the grip is at
   // the top-left of the box. Dragging the grip up/left grows the box
@@ -103,7 +75,7 @@ export default function CanvasLegend({ inFocusView, onFocusWidth }: Props) {
   const onResizeStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX, startY = e.clientY;
-    const startW = wRef.current, startH = hRef.current;
+    const startW = wRef.current, startH = boxRef.current?.offsetHeight ?? hRef.current;
     const onMove = (ev: MouseEvent) => {
       const dx = startX - ev.clientX;
       const dy = startY - ev.clientY;
@@ -140,8 +112,9 @@ export default function CanvasLegend({ inFocusView, onFocusWidth }: Props) {
 
   return (
     <div
+      ref={boxRef}
       className="canvas-legend"
-      style={{ width: `${width}px`, height: `${height}px` }}
+      style={{ width, maxHeight: `min(${height}px, 100% - ${2 * MARGIN}px)` }}
     >
       <div
         className="canvas-legend-resizer"
@@ -168,22 +141,24 @@ export default function CanvasLegend({ inFocusView, onFocusWidth }: Props) {
         <div style={{ color: 'var(--sub)', margin: '0 0 4px 2px' }}>
           모양 = 2D 기준 (3D는 대응 입체) · 색 = TYPE 색 모드
         </div>
-        {NODE_KINDS.map(k => (
+        {NODE_KINDS.filter(k => kinds.nodes.has(k.id)).map(k => (
           <div key={k.id} className="legend-row" data-node-kind={k.id}>
             <span className="legend-icon"><ShapeIcon kind={k.id} /></span>
             <span className="legend-label">{k.label}</span>
           </div>
         ))}
-        <div className="legend-row" data-node-kind="other">
-          <span className="legend-icon"><ShapeIcon kind={undefined} /></span>
-          <span className="legend-label">{FALLBACK_KIND.label}</span>
-        </div>
-        <h5>Edge Styles</h5>
-        {EDGE_STYLES.map(e => (
-          <div key={e.groupId} className="legend-row">
-            <span className="legend-icon"><EdgeIcon entry={e} /></span>
-            <span className="legend-label">{e.label}</span>
-            <span className="legend-tag">{e.groupId}</span>
+        {[...kinds.nodes].some(kind => !KNOWN_KINDS.has(kind)) && (
+          <div className="legend-row" data-node-kind="other">
+            <span className="legend-icon"><ShapeIcon kind={undefined} /></span>
+            <span className="legend-label">{FALLBACK_KIND.label}</span>
+          </div>
+        )}
+        {kinds.edges.size > 0 && <h5>Edge Styles</h5>}
+        {EDGE_GROUPS.filter(g => kinds.edges.has(g.id)).map(g => (
+          <div key={g.id} className="legend-row" data-edge-group={g.id}>
+            <span className="legend-icon"><EdgeIcon group={g} /></span>
+            <span className="legend-label">{g.label}</span>
+            <span className="legend-tag">{g.id}</span>
           </div>
         ))}
       </div>
