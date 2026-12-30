@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useStore } from '@/store/store';
 import type { IAPI, ImpactResult, ImpactNode, ImpactBuckets } from '@/lib/api';
 import { nodeKindLabel, nodeKindText } from '@/lib/nodeKinds';
+import SourceText from './SourceText';
 import type { NodeId } from '@/types';
 
 interface Props { api: IAPI; }
@@ -211,10 +212,7 @@ export default function NodeDetail({ api }: Props) {
       {impact && <ImpactPanel result={impact} onItemClick={selectNode} />}
 
       <h4>Source</h4>
-      <pre style={{
-        whiteSpace: 'pre-wrap', maxHeight: 200, overflow: 'auto',
-        background: 'var(--code-bg)', padding: 6, border: '1px solid var(--border)',
-      }}>{blob || 'loading…'}</pre>
+      <SourceText key={node.id} text={blob || 'loading…'} />
     </div>
   );
 }

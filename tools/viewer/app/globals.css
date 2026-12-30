@@ -89,9 +89,14 @@ html[data-text-size='L'] {
   --fs-min: 13px;
 }
 
+/* A width or height of 100% includes the padding and the border. */
+*, *::before, *::after { box-sizing: border-box; }
+
 /* Browsers give controls and code a font and size of their own. */
 button, input, select, textarea { font: inherit; }
 code, pre { font-family: var(--font-code); font-size: var(--fs-small); }
+/* A tab is eight characters wide otherwise, too much for a narrow panel. */
+pre { tab-size: 2; }
 
 /* Browsers draw it too faint on a dark field. */
 ::placeholder { color: var(--sub); opacity: 1; }
@@ -409,53 +414,31 @@ html, body {
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  /* R1.5-b + J: always show a scrollbar (overflow-y: scroll, not auto)
-     so the affordance is permanent regardless of content height —
-     users were missing the auto-hiding bar and reading "no scroll" as
-     "panel cut off". scrollbar-width: thin is the Firefox-side
-     equivalent of the ::-webkit-scrollbar rules below. */
-  overflow-y: scroll;
-  overflow-x: hidden;
-  scrollbar-width: thin;
-  scrollbar-color: var(--accent) var(--bg);
 }
-/* F (visible scroll): users were missing the panel's overflow because
-   the default WebKit scrollbar (3-5px, dark grey on dark background)
-   blended into the panel. Widen and tint the thumb so "there is more
-   below" reads as an affordance, not a quirk. */
-/* -webkit-appearance: none is the critical bit on macOS: without it
-   Safari/Chrome use the native auto-hiding overlay scrollbar (visible
-   only while scrolling) regardless of how we style ::-webkit-scrollbar.
-   Setting appearance: none switches the browser to the classic
-   permanently-visible scrollbar slot, which our styles then customise. */
-.panel::-webkit-scrollbar {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 12px;
-}
-.panel::-webkit-scrollbar-track { background: var(--bg); }
-.panel::-webkit-scrollbar-thumb {
-  background: var(--accent);
-  border-radius: 6px;
-  border: 2px solid var(--panel);
+/* A closed panel keeps its state but takes no room and no keyboard focus. */
+.panel.is-closed { border-left: none; visibility: hidden; overflow: hidden; }
+
+/* The panel scrolls in two places: the list, and everything about the selected
+   node and the filters below it. A short list leaves its room to the second.
+   The scrollbars are always visible, because a panel without one reads as cut
+   off. In Chrome and Safari on macOS only a scrollbar with a style of its own
+   stays, and the standard properties would switch that style off. */
+.node-list, .panel-body { min-height: 0; overflow-x: hidden; overflow-y: scroll; }
+.node-list { flex: 0 0 auto; max-height: 40%; padding: 4px; border-bottom: 1px solid var(--control); }
+.panel-body { flex: 1 1 0; }
+.node-list::-webkit-scrollbar, .panel-body::-webkit-scrollbar { width: 12px; }
+.node-list::-webkit-scrollbar-track, .panel-body::-webkit-scrollbar-track { background: var(--bg); }
+.node-list::-webkit-scrollbar-thumb, .panel-body::-webkit-scrollbar-thumb {
   min-height: 40px;
+  border: 2px solid var(--bg);
+  border-radius: 6px;
+  background: var(--control);
+}
+.node-list::-webkit-scrollbar-thumb:hover, .panel-body::-webkit-scrollbar-thumb:hover { background: var(--accent); }
+@supports not selector(::-webkit-scrollbar) {
+  .node-list, .panel-body { scrollbar-width: thin; scrollbar-color: var(--control) var(--bg); }
 }
 
-.node-list {
-  /* M: vh-relative cap so the eight panel children sum to ≤ panel column
-     height regardless of viewport. Targets: list 18vh + detail 20vh +
-     legend 10vh + trace 6vh + node-types 10vh + edge-filters 12vh +
-     tickets 8vh + recovery 8vh = 92vh, leaving room for the column's
-     32px topbar / 28px bottombar offset. Each child gets its own
-     overflow-y so its own content scrolls inside instead of pushing
-     siblings out of the viewport. */
-  flex: 0 0 auto;
-  max-height: 18vh;
-  overflow-y: auto;
-  border-bottom: 1px solid var(--border);
-  padding: 4px;
-  min-height: 0;
-}
 .node-list .item {
   padding: 4px 5px;
   border-bottom: 1px solid var(--border);
@@ -493,17 +476,18 @@ html, body {
   word-break: break-all;
 }
 
-.node-detail {
-  flex: 0 0 auto;
-  max-height: 20vh;
-  overflow-y: auto;
-  padding: 8px 10px;
-  min-height: 0;
-}
+.node-detail { padding: 8px 10px; }
 .node-detail h3 { font-size: var(--fs-title); margin: 0 0 6px 0; }
 .node-detail h4 { font-size: var(--fs-small); margin: 8px 0 3px 0; }
-.node-detail pre { max-height: 200px; }
 .node-detail code { overflow-wrap: anywhere; }
+.node-detail .source-text {
+  margin: 0;
+  padding: 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* Empty state — shown when no node is selected. Centered flex column with
    a large glyph so the panel never reads as blank on first paint. The
@@ -515,12 +499,9 @@ html, body {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 32px 16px;
+  padding: 16px;
   text-align: center;
   color: var(--text);
-  /* Take the full vertical slice of the .node-detail flex item so the
-     empty state visually fills the section instead of hugging the top. */
-  min-height: 180px;
 }
 .node-detail-empty-glyph {
   font-size: calc(2 * var(--fs-title));
@@ -543,7 +524,8 @@ html, body {
 /* Impact panel — surfaces /api/impact result inline so users don't need
    to leave the canvas to see who depends on the selected node. */
 .node-detail .impact-actions { margin-top: 8px; }
-.node-detail .impact-btn {
+.node-detail .source-toggle { margin-top: 6px; }
+.node-detail .impact-btn, .node-detail .source-toggle {
   background: var(--raised);
   color: var(--text);
   border: 1px solid var(--border);
@@ -551,7 +533,7 @@ html, body {
   cursor: pointer;
   border-radius: 3px;
 }
-.node-detail .impact-btn:hover:not(:disabled) {
+.node-detail .impact-btn:hover:not(:disabled), .node-detail .source-toggle:hover {
   background: var(--accent-bg);
   border-color: var(--accent);
   color: var(--accent);
@@ -651,12 +633,8 @@ html, body {
 }
 
 .legend {
-  flex: 0 0 auto;
-  max-height: 10vh;
-  overflow-y: auto;
   border-top: 1px solid var(--border);
   padding: 6px 8px;
-  min-height: 0;
 }
 .legend h4 { font-size: var(--fs-small); margin: 0 0 4px 0; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; }
 .legend .legend-item {
@@ -687,9 +665,6 @@ html, body {
 .edge-filters {
   padding: 6px 8px;
   border-top: 1px solid var(--border);
-  max-height: 12vh;
-  overflow-y: auto;
-  flex: 0 0 auto;
 }
 .edge-filters h4 { font-size: var(--fs-small); margin: 0 0 4px 0; color: var(--sub); text-transform: uppercase; letter-spacing: 0.05em; }
 
@@ -827,9 +802,6 @@ html, body {
 .node-type-filters {
   padding: 6px 8px;
   border-top: 1px solid var(--border);
-  max-height: 10vh;
-  overflow-y: auto;
-  flex: 0 0 auto;
 }
 .node-type-filters:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
 .node-type-filters h4 {
@@ -940,10 +912,10 @@ html, body {
   color: var(--text);
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
 }
 .node-list .pkg-section-header .pkg-section-count {
+  margin-left: auto;
   color: var(--accent);
   font-size: var(--fs-min);
 }
@@ -998,9 +970,6 @@ html, body {
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
-  max-height: 8vh;
-  overflow-y: auto;
-  flex: 0 0 auto;
 }
 .trace-controls h4 {
   font-size: var(--fs-small);
@@ -1497,9 +1466,6 @@ html, body {
   border: 1px solid var(--warn);
   background: var(--warn-bg);
   border-radius: 6px;
-  max-height: 8vh;
-  overflow-y: auto;
-  flex: 0 0 auto;
 }
 .recovery-header {
   width: 100%;
@@ -1531,8 +1497,6 @@ html, body {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 320px;
-  overflow-y: auto;
 }
 .recovery-commit { border-top: 1px solid var(--border); }
 .recovery-commit:first-child { border-top: none; }
@@ -1601,8 +1565,7 @@ html, body {
   background: var(--code-bg);
   color: var(--text);
   border-radius: 3px;
-  max-height: 200px;
-  overflow: auto;
+  overflow-x: auto;
   font-family: var(--font-code);
   font-size: var(--fs-small);
   white-space: pre;
@@ -1618,9 +1581,6 @@ html, body {
   border: 1px solid var(--accent);
   background: var(--accent-bg);
   border-radius: 6px;
-  max-height: 8vh;
-  overflow-y: auto;
-  flex: 0 0 auto;
 }
 .ticket-header {
   width: 100%;
@@ -1643,8 +1603,6 @@ html, body {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 320px;
-  overflow-y: auto;
 }
 .ticket-row { border-top: 1px solid var(--border); }
 .ticket-row:first-child { border-top: none; }
@@ -1799,8 +1757,6 @@ html, body {
   border-radius: 2px;
   white-space: pre;
   overflow-x: auto;
-  max-height: 320px;
-  overflow-y: auto;
 }
 /* Unified-diff line colouring rendered by EvidenceView. The classes
    wrap inline <span>s inside <pre> so the file's monospaced layout +

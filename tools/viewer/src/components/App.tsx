@@ -94,6 +94,14 @@ export default function App() {
     nodeTypesRef.current?.focus();
   }, [setPanelOpen]);
 
+  // The details of a newly selected node start at its name. Nothing else moves
+  // what the user scrolled to.
+  const panelBodyRef = useRef<HTMLDivElement>(null);
+  const selectedId = useStore(s => s.selectedId);
+  useLayoutEffect(() => {
+    if (selectedId && panelBodyRef.current) panelBodyRef.current.scrollTop = 0;
+  }, [selectedId]);
+
   const forceGraphRef = useRef<GraphCanvasHandle>(null);
   const focusViewRef = useRef<GraphCanvasHandle>(null);
   // canvasHostRef + canvasSize: ResizeObserver on .canvas-host feeds
@@ -582,10 +590,9 @@ export default function App() {
           </div>
         )}
       </div>
-      <div className="panel">
+      <div className={`panel${panelHidden ? ' is-closed' : ''}`}>
         {/* Resize handle on the panel's left edge. Hover paints a
-            cyan strip; drag adjusts the column width. Hidden when the
-            panel itself is hidden (parent display:none cascades). */}
+            strip; drag adjusts the column width. */}
         <div
           className="panel-resizer"
           role="separator"
@@ -595,13 +602,16 @@ export default function App() {
           title="Drag to resize panel"
         />
         <NodeList onPick={onListPick} apiReady={apiBox !== null} />
-        {apiBox && <NodeDetail api={apiBox} />}
-        <TraceControls />
-        <NodeTypeFilters rootRef={nodeTypesRef} />
-        <EdgeTypeFilters />
-        <Legend />
-        <TicketIndex api={apiBox} />
-        <RecoveryPanel api={apiBox} />
+        <div className="panel-body" ref={panelBodyRef}>
+          {apiBox && <NodeDetail api={apiBox} />}
+          <TraceControls />
+          <NodeTypeFilters rootRef={nodeTypesRef} />
+          <EdgeTypeFilters />
+          <TicketIndex api={apiBox} />
+          <RecoveryPanel api={apiBox} />
+          {/* The longest section goes last, so it does not bury another one. */}
+          <Legend />
+        </div>
       </div>
       <BottomBar drawn={rendered} onHome={onHome} />
     </div>

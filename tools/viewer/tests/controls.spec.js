@@ -159,7 +159,7 @@ test.describe('Navigation strip', () => {
     await expect(section).toBeInViewport({ ratio: 0.9 });
 
     // With the panel open but scrolled away, the section comes back into view.
-    await page.locator('.panel').evaluate((el) => { el.scrollTop = 0; });
+    await page.locator('.panel-body').evaluate((el) => { el.scrollTop = 0; });
     await page.locator('.side-nav-btn[aria-label="Search"]').click();
     await page.locator('.side-nav-btn[aria-label="Filters"]').click();
     await expect(section).toBeFocused();
