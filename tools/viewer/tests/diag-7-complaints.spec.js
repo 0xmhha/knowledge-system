@@ -83,14 +83,13 @@ test.describe('Track A: 7 viewer complaints', () => {
     for (const button of await buttons.all()) await expect(button).toBeEnabled();
   });
 
-  test('complaint 2c: bottombar buttons (Home/font) work', async ({ page }) => {
+  test('complaint 2c: Home and the text size work', async ({ page }) => {
     await waitForBoot(page);
     const bb = page.locator('.bottombar');
     await expect(bb).toBeVisible();
     expect(await bb.locator('button[title="Home"]').count()).toBe(1);
-    expect(await bb.locator('button', { hasText: /^[SML]$/ }).count()).toBe(3);
 
-    await bb.locator('button', { hasText: 'L' }).click();
+    await page.getByRole('radiogroup', { name: 'Text size' }).getByRole('radio', { name: 'L' }).click();
     await page.waitForFunction(() => localStorage.getItem('ckg.fontSize') === 'L');
   });
 

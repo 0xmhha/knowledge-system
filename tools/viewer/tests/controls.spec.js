@@ -159,7 +159,7 @@ test.describe('Navigation strip', () => {
     await expect(section).toBeInViewport({ ratio: 0.9 });
 
     // With the panel open but scrolled away, the section comes back into view.
-    await page.locator('.panel').evaluate((el) => { el.scrollTop = 0; });
+    await page.locator('.panel-body').evaluate((el) => { el.scrollTop = 0; });
     await page.locator('.side-nav-btn[aria-label="Search"]').click();
     await page.locator('.side-nav-btn[aria-label="Filters"]').click();
     await expect(section).toBeFocused();
@@ -487,6 +487,22 @@ test.describe('Shortcuts', () => {
     await expectCenter(page, 'service');
     await page.keyboard.press('Escape');
     await expect(view(page)).toHaveCount(0);
+    expectNoErrors();
+  });
+
+  test('do nothing while the user writes in an editable text', async ({ page }) => {
+    await page.evaluate(() => {
+      const note = document.body.appendChild(document.createElement('div'));
+      // Not the value "true": an empty one and "plaintext-only" do the same.
+      note.contentEditable = 'plaintext-only';
+      note.id = 'note';
+      note.focus();
+    });
+    await page.keyboard.type('tmv');
+    await expect(page.locator('#note')).toHaveText('tmv');
+    await expect(traceButton(page, 'Both')).toHaveClass('active');
+    await expect(colorButton(page)).toHaveText('TYPE');
+    await expect(viewButton(page)).toHaveText('2D');
     expectNoErrors();
   });
 

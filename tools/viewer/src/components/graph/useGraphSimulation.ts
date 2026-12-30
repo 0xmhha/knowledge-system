@@ -1,6 +1,7 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import { useStore } from '@/store/store';
 import { paintMesh, paintedColor } from '@/lib/encoding';
+import type { CanvasText } from '@/lib/useTextSize';
 import type { CanvasTheme } from '@/lib/useTheme';
 import type { ColorMode, NodeId, ViewMode } from '@/types';
 
@@ -9,6 +10,7 @@ interface UseGraphSimulationOptions {
   viewMode: ViewMode;
   colorMode: ColorMode;
   theme: CanvasTheme;
+  text: CanvasText;
   layoutMode: 'force' | 'dag';
   nodeCount: number;
   searchHighlightIds: Set<NodeId>;
@@ -20,6 +22,7 @@ export function useGraphSimulation({
   viewMode,
   colorMode,
   theme,
+  text,
   layoutMode,
   nodeCount,
   searchHighlightIds,
@@ -99,9 +102,12 @@ export function useGraphSimulation({
     }
   }, [searchHighlightIds, viewMode, meshIndex, colorMode, theme]);
 
-  // 2D repaint on highlight change (ForceGraph-2D idles after cooldown).
+  // The 2D map stops drawing when it is at rest. It has no method to repaint,
+  // but it does so when the zoom is set, also to the value that it has.
   useEffect(() => {
     if (viewMode !== '2d') return;
-    (fgRef.current as { refresh?: () => void } | null)?.refresh?.();
-  }, [searchHighlightIds, viewMode, fgRef]);
+    const fg = fgRef.current as { zoom?: (k?: number) => unknown } | null;
+    const zoom = fg?.zoom?.();
+    if (typeof zoom === 'number') fg?.zoom?.(zoom);
+  }, [searchHighlightIds, theme, text, viewMode, fgRef]);
 }

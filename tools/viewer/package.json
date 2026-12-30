@@ -6,7 +6,7 @@
     "dev": "next dev -H 127.0.0.1 -p 3001",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint . && node scripts/check-css-colors.mjs",
+    "lint": "eslint . && node scripts/check-css.mjs",
     "typecheck": "tsc --noEmit",
     "test:smoke": "playwright test",
     "postinstall": "node -e \"require('node:fs').rmSync('node_modules/flatted/golang', {recursive: true, force: true})\""

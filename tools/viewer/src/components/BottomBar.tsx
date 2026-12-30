@@ -1,19 +1,16 @@
 'use client';
 
 import { useStore } from '@/store/store';
-import type { RenderedCounts } from './GraphCanvas';
+import type { Rendered } from './GraphCanvas';
 
 interface Props {
-  drawn: RenderedCounts;
+  drawn: Rendered;
   onHome: () => void;
 }
-
-const FONT_SIZES: Record<string, number> = { S: 0.85, M: 1.0, L: 1.2 };
 
 export default function BottomBar({ drawn, onHome }: Props) {
   const loadedNodes = useStore(s => s.visibleIds.size);
   const lastRenderMs = useStore(s => s.lastRenderMs);
-  const setFontSize = useStore(s => s.setFontSize);
 
   const loadedEdges = useStore(s => {
     let n = 0;
@@ -38,20 +35,6 @@ export default function BottomBar({ drawn, onHome }: Props) {
       >
         {lastRenderMs.toFixed(0)} ms · map: {drawn.nodes} nodes / {drawn.edges} edges
         {!allDrawn && ` (${loadedNodes} / ${loadedEdges} loaded)`}
-      </span>
-      <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
-        <span style={{ color: 'var(--sub)', marginRight: 4 }}>font</span>
-        {(['S', 'M', 'L'] as const).map(label => (
-          <button
-            key={label}
-            onClick={() => {
-              setFontSize(FONT_SIZES[label]);
-              try { localStorage.setItem('ckg.fontSize', label); } catch { /* ignore */ }
-            }}
-          >
-            {label}
-          </button>
-        ))}
       </span>
     </div>
   );

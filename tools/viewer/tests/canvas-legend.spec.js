@@ -25,8 +25,10 @@ async function waitForBoot(page) {
 test.describe('Feature #3 — CanvasLegend overlay', () => {
   test('legend overlay renders and toggle persists', async ({ page }) => {
     await waitForBoot(page);
-    // Default open: both Node Shapes + Edge Styles sections render.
+    // It starts as a button. Open, it has the Node Shapes and Edge Styles sections.
     const legend = page.locator('.canvas-legend');
+    await expect(legend).toHaveCount(0);
+    await page.locator('.canvas-legend-trigger').click();
     await expect(legend).toBeVisible();
     await expect(legend.locator('h5')).toHaveCount(2);
     // Close via the X button. Closing unmounts the panel (CanvasLegend

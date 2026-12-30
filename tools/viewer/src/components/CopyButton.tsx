@@ -47,7 +47,7 @@ export default function CopyButton({ value, name }: { value: string; name: strin
         background: 'var(--raised)',
         color: 'var(--text)',
         cursor: 'pointer',
-        font: '11px system-ui, sans-serif',
+        fontSize: 'var(--fs-small)',
       }}
     >
       {BUTTON_TEXT[state]}

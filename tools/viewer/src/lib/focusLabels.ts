@@ -27,7 +27,7 @@ export interface Labelled {
   isCameFrom: boolean;
 }
 
-const CAME_FROM_MARK = `↩ came from${SEPARATOR}`;
+const CAME_FROM = '↩ came from';
 
 // clipMiddle keeps both ends of a name: long names of related symbols often
 // differ only at the end.
@@ -57,13 +57,25 @@ export function relationText(neighbor: Neighbor, side: Side): string {
   return `${away} ${kinds(neighbor.out)} ${back} ${kinds(neighbor.in)}`;
 }
 
-// fitRelation shortens the list of edge kinds to the first one and a count.
+// shortRelation is the first edge kind and the number of the others.
+function shortRelation(neighbor: Neighbor): string {
+  const kinds = [...new Set([...neighbor.out, ...neighbor.in])].sort(compareEdgeTypes);
+  return edgeLabel(kinds[0]) + (kinds.length > 1 ? ` +${kinds.length - 1}` : '');
+}
+
 function fitRelation(neighbor: Neighbor, side: Side, width: number, measure: Measure): string {
   const text = relationText(neighbor, side);
-  if (measure(text) <= width) return text;
-  const kinds = [...new Set([...neighbor.out, ...neighbor.in])].sort(compareEdgeTypes);
-  const short = edgeLabel(kinds[0]) + (kinds.length > 1 ? ` +${kinds.length - 1}` : '');
-  return clipMiddle(short, width, measure);
+  return measure(text) <= width ? text : clipMiddle(shortRelation(neighbor), width, measure);
+}
+
+// afterMark returns the most that fits behind the mark in whole words. The mark
+// leaves so little room that a shortened text would be a letter or two.
+function afterMark(neighbor: Neighbor, side: Side, place: string, room: number, measure: Measure): string {
+  const relations = [relationText(neighbor, side), shortRelation(neighbor)];
+  const tail = place && SEPARATOR + place;
+  return [...relations.map(r => r + tail), ...relations]
+    .map(text => SEPARATOR + text)
+    .find(text => measure(text) <= room) ?? '';
 }
 
 // A relative import such as "./style.css" has "." as its folder, which says
@@ -92,16 +104,19 @@ export function neighborLabels(
 ): NodeLabel[] {
   const steps = neighbors.map(() => 0);
   const labelAt = ({ neighbor: n, side, isCameFrom }: Labelled, step: number): NodeLabel => {
-    const mark = isCameFrom ? CAME_FROM_MARK : '';
-    const room = width - measureDetail(mark);
+    const name = clipMiddle(focusName(n.node), width, measureName);
     const place = PLACES[step](n.node);
-    const tail = place && SEPARATOR + clipMiddle(place, room / 2, measureDetail);
-    const relation = fitRelation(n, side, room - measureDetail(tail), measureDetail);
-    return { name: clipMiddle(focusName(n.node), width, measureName), mark, detail: relation + tail };
+    if (isCameFrom) {
+      const room = width - measureDetail(CAME_FROM);
+      return { name, mark: CAME_FROM, detail: afterMark(n, side, place, room, measureDetail) };
+    }
+    const tail = place && SEPARATOR + clipMiddle(place, width / 2, measureDetail);
+    const relation = fitRelation(n, side, width - measureDetail(tail), measureDetail);
+    return { name, mark: '', detail: relation + tail };
   };
   for (;;) {
     const labels = neighbors.map((n, i) => labelAt(n, steps[i]));
-    const texts = labels.map(l => l.name + SEPARATOR + l.detail);
+    const texts = labels.map(l => l.name + SEPARATOR + l.mark + l.detail);
     const longer = texts.flatMap((t, i) =>
       (texts.indexOf(t) !== texts.lastIndexOf(t) && steps[i] < PLACES.length - 1 ? [i] : []));
     if (longer.length === 0) return labels;

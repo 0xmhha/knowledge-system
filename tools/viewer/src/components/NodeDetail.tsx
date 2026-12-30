@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useStore } from '@/store/store';
 import type { IAPI, ImpactResult, ImpactNode, ImpactBuckets } from '@/lib/api';
 import { nodeKindLabel, nodeKindText } from '@/lib/nodeKinds';
+import SourceText from './SourceText';
 import type { NodeId } from '@/types';
 
 interface Props { api: IAPI; }
@@ -137,11 +138,9 @@ export default function NodeDetail({ api }: Props) {
       <div><strong>Type:</strong> {nodeKindText(node)}</div>
       <div>
         <strong>Qualified:</strong>{' '}
-        <span style={{ fontFamily: 'ui-monospace,monospace', fontSize: 11, wordBreak: 'break-all' }}>
-          {node.qualified_name}
-        </span>
+        <code>{node.qualified_name}</code>
       </div>
-      <div><strong>File:</strong> {node.file_path}:{node.start_line}</div>
+      <div><strong>File:</strong> <code>{node.file_path}:{node.start_line}</code></div>
       <div><strong>Lang:</strong> {node.language ?? ''} · <strong>Conf:</strong> {node.confidence ?? ''}</div>
       <div>
         <strong>Usage:</strong> {(node.usage_score ?? 0).toFixed(2)}
@@ -153,9 +152,8 @@ export default function NodeDetail({ api }: Props) {
         <div><strong>Community:</strong> {node.community_id}{node.topic_label ? ` · ${node.topic_label}` : ''}</div>
       )}
       {node.signature && (
-        <div style={{ marginTop: 6, color: 'var(--accent)', fontStyle: 'italic',
-                      fontFamily: 'ui-monospace,monospace', fontSize: 11 }}>
-          {node.signature}
+        <div style={{ marginTop: 6, color: 'var(--accent)', fontStyle: 'italic' }}>
+          <code>{node.signature}</code>
         </div>
       )}
       {/* A doc_comment can encode issue ids as "issues:<id>;<id>".
@@ -172,7 +170,7 @@ export default function NodeDetail({ api }: Props) {
         // readers also reach this jump path.
         return (
           <div style={{ marginTop: 6, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-            <strong style={{ color: 'var(--text)', fontSize: 11 }}>Issues:</strong>
+            <strong style={{ color: 'var(--text)' }}>Issues:</strong>
             {ids.map(id => (
               <button
                 key={id}
@@ -184,8 +182,8 @@ export default function NodeDetail({ api }: Props) {
                   color: 'var(--warn)',
                   padding: '1px 6px',
                   borderRadius: 3,
-                  fontSize: 10,
-                  fontFamily: 'ui-monospace,monospace',
+                  fontSize: 'var(--fs-min)',
+                  fontFamily: 'var(--font-code)',
                   border: '1px solid var(--warn)',
                   cursor: 'pointer',
                 }}
@@ -214,10 +212,7 @@ export default function NodeDetail({ api }: Props) {
       {impact && <ImpactPanel result={impact} onItemClick={selectNode} />}
 
       <h4>Source</h4>
-      <pre style={{
-        whiteSpace: 'pre-wrap', maxHeight: 200, overflow: 'auto',
-        background: 'var(--code-bg)', padding: 6, border: '1px solid var(--border)',
-      }}>{blob || 'loading…'}</pre>
+      <SourceText key={node.id} text={blob || 'loading…'} />
     </div>
   );
 }

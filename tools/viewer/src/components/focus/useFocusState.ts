@@ -60,6 +60,7 @@ export function useFocusState(api: IAPI): LoadedFocus {
     focus,
     // Another request may have loaded the node since its own one failed.
     error: !isLoaded && failure && failure.id === centerId ? failure.message : null,
-    retry: () => setAttempt(n => n + 1),
+    // Without the first call the old error shows until the effect runs.
+    retry: () => { setFailure(null); setAttempt(n => n + 1); },
   };
 }

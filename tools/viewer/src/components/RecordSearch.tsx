@@ -16,17 +16,8 @@ export default function RecordSearch({ query, onQuery }: RecordSearchProps) {
       placeholder="Search rows by any column or full ID"
       value={query}
       onChange={(e) => onQuery(e.target.value)}
-      style={{
-        width: '100%',
-        maxWidth: 420,
-        boxSizing: 'border-box',
-        padding: '6px 10px',
-        borderRadius: 6,
-        border: '1px solid var(--control)',
-        background: 'var(--panel)',
-        color: 'var(--text)',
-        fontSize: 13,
-      }}
+      className="record-control"
+      style={{ width: '100%', maxWidth: 420 }}
     />
   );
 }
@@ -36,7 +27,7 @@ export default function RecordSearch({ query, onQuery }: RecordSearchProps) {
 export function RowCount({ found }: { found: FoundRows<unknown> }) {
   const { shown, loaded, matching } = found;
   return (
-    <p aria-live="polite" style={{ margin: '8px 0', fontSize: 12, color: 'var(--sub)' }}>
+    <p aria-live="polite" style={{ margin: '8px 0', fontSize: 'var(--fs-small)', color: 'var(--sub)' }}>
       {count(shown.length)} of {count(loaded)} rows
       {matching > loaded
         ? `. Only the first ${count(loaded)} of ${count(matching)} are loaded, newest first. Search covers the loaded rows.`

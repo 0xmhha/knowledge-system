@@ -21,6 +21,7 @@ import {
 } from '@/lib/api';
 import { clipLabel, fileReference, shortSymbolName } from '@/lib/symbolLabel';
 import { categoryColor, clusterColor, domColor, mix, withAlpha, type ThemedColor } from '@/lib/theme';
+import { useCanvasText, type CanvasText } from '@/lib/useTextSize';
 import { useTheme, type CanvasTheme } from '@/lib/useTheme';
 import styles from './Atlas.module.css';
 
@@ -53,11 +54,14 @@ interface SGeo { x: number; y: number; r: number; idx: number; cid: string; }
 interface MGeo { ox: number; oy: number; cell: number; K: number; }
 // 캔버스에서 라벨이나 원이 차지하는 영역 (겹침 판정용)
 interface Box { left: number; right: number; top: number; bottom: number; }
+// 이름을 붙일 히트의 원.
+interface HitMark { x: number; y: number; r: number; rank: number; name: string; score: string; }
 
 // 렌더 루프가 읽는 전체 가변 상태 — 명령형 클로저가 항상 최신 값을 보도록
 // 단일 ref 에 모은다.
 interface RenderState {
   theme: CanvasTheme;
+  text: CanvasText;
   N: number;
   XYZ: Float32Array | null;
   META: Meta[];
@@ -104,9 +108,19 @@ const SCORE_NOTES: Record<string, string> = {
 };
 
 const CANVAS_LABEL_MAX = 24;
+// 채운 원과 이름으로 강조하는 상위 히트의 수.
+const TOP_HITS = 5;
+const QUERY_SIZE = 9;
+// 라벨 설정마다 이름을 붙이는 히트의 수.
+const NAMED_HITS: Record<string, number> = { none: 0, hits: TOP_HITS, hits10: 10 };
 // 라벨 바탕의 불투명도. 뒤의 점이 비쳐 보여도 글자는 읽힌다.
 const LABEL_ALPHA = .94;
-const LABEL_ROW = 16;
+const LABEL_PADDING = 6;
+// 캔버스 가장자리와 라벨 사이의 간격.
+const LABEL_MARGIN = 6;
+// 글자 크기에 대한 비율: 라벨의 높이, 그리고 원의 중심에서 숫자의 밑줄까지.
+const LABEL_LINE = 4 / 3;
+const DIGIT_DROP = .35;
 
 function createTipElement<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -145,17 +159,27 @@ function hitReference(h: Hit): string {
   return fileReference(h.citation.file, h.citation.start_line, h.citation.end_line);
 }
 
-// 라벨을 box 위치에서 시작해 이미 놓인 영역과 겹치지 않을 때까지 한 줄씩 올린다.
-function placeLabel(box: Box, taken: Box[]): Box {
-  const overlaps = (b: Box) => taken.some(
-    (o) => b.left < o.right && b.right > o.left && b.top < o.bottom && b.bottom > o.top,
-  );
-  let placed = box;
-  while (placed.top > LABEL_ROW && overlaps(placed)) {
-    placed = { ...placed, top: placed.top - LABEL_ROW, bottom: placed.bottom - LABEL_ROW };
-  }
-  return placed;
+// 라벨을 box 의 위아래에서 가장 가까운 빈 자리에 놓는다. 거리가 같으면 위에 놓는다.
+// 빈 자리가 없으면 null 이다. 겹쳐 그리면 둘 다 읽을 수 없다.
+function placeLabel(box: Box, taken: Box[], canvasHeight: number): Box | null {
+  const height = box.bottom - box.top;
+  const blockers = taken.filter((o) => box.left < o.right && box.right > o.left);
+  const isFree = ({ top, bottom }: Box) => top >= 0 && bottom <= canvasHeight
+    && !blockers.some((o) => top < o.bottom && bottom > o.top);
+  const below = (top: number): Box => ({ ...box, top, bottom: top + height });
+  const above = (bottom: number): Box => ({ ...box, top: bottom - height, bottom });
+  const distance = (b: Box) => Math.abs(b.top - box.top);
+  // 가장 가까운 빈 자리는 제자리이거나, 가로막는 것 또는 캔버스 가장자리에 맞닿은 자리다.
+  const places = [
+    box, above(canvasHeight), below(0),
+    ...blockers.map((o) => above(o.top)), ...blockers.map((o) => below(o.bottom)),
+  ];
+  return places
+    .filter((b) => isFree(b) && distance(b) < canvasHeight)
+    .sort((a, b) => distance(a) - distance(b) || a.top - b.top)[0] ?? null;
 }
+
+const around = (x: number, y: number, r: number): Box => ({ left: x - r, right: x + r, top: y - r, bottom: y + r });
 
 const LEGEND_NAMES: Record<number, string> = { 3: 'category', 4: 'language', 5: 'kind', 7: 'test', 8: 'cluster' };
 
@@ -167,8 +191,9 @@ export default function Atlas() {
   const timerRef = useRef<number | null>(null);
 
   const theme = useTheme();
+  const text = useCanvasText();
   const stateRef = useRef<RenderState>({
-    theme,
+    theme, text,
     N: 0, XYZ: null, META: [], byChunk: new Map(), CLUSTER_LABELS: [], AXES: null,
     PBUF: null, ORD: null, VMODE: 'space', QRES: null, SGEO: [], MGEO: null,
     yaw: CAM0.yaw, pitch: CAM0.pitch, dist: CAM0.dist,
@@ -178,9 +203,9 @@ export default function Atlas() {
     rotTimer: null, seq: 0, DPR: 1, k: '20', lang: '',
   });
   useEffect(() => {
-    stateRef.current.theme = theme;
+    Object.assign(stateRef.current, { theme, text });
     drawRef.current?.();
-  }, [theme]);
+  }, [theme, text]);
 
   // ---- 컨트롤 위젯 state (JSX 재렌더용; draw 는 stateRef 를 읽는다) ----
   const [vmode, setVmode] = useState<ViewMode>('space');
@@ -202,6 +227,8 @@ export default function Atlas() {
   const [panelData, setPanelData] = useState<QueryResult | null | undefined>(undefined);
   const [hoverHit, setHoverHit] = useState<string | null>(null);
   const [cvLegendVisible, setCvLegendVisible] = useState(false);
+  // 설명 상자가 나타나거나 내용이 바뀌면 그 상자를 피해 라벨을 다시 놓는다.
+  useEffect(() => { drawRef.current?.(); }, [cvLegendVisible, panelData, vmode]);
 
   // ---- 검색: 타이핑 → 디바운스 → /api/v2/vector/search ----
   const runSearch = useCallback(async (q: string) => {
@@ -281,6 +308,10 @@ export default function Atlas() {
       return [r.width, r.height];
     };
 
+    function setFont(size: 'body' | 'small' | 'min', weight: 'normal' | 'bold' = 'normal') {
+      ctx!.font = `${weight} ${st.text[size]}px ${st.text.ui}`;
+    }
+
     // ---- 3D → 2D ----
     function rot(x: number, y: number, z: number): [number, number, number] {
       const { yaw, pitch } = st;
@@ -317,26 +348,74 @@ export default function Atlas() {
       for (const e of E) line3(e[0], e[1], e[2], e[3], e[4], e[5], W, H, ui.border, 1);
     }
 
-    function pill(x: number, y: number, txt: string, color: string) {
-      const { ui } = st.theme;
-      ctx!.font = 'bold 10.5px sans-serif';
-      const w = ctx!.measureText(txt).width;
-      ctx!.fillStyle = withAlpha(ui.panel, LABEL_ALPHA); ctx!.strokeStyle = ui.border; ctx!.lineWidth = 1;
+    // 캔버스 위에 놓인 설명 상자들. 그 아래의 라벨은 보이지 않는다.
+    function overlayBoxes(): Box[] {
+      const base = center!.getBoundingClientRect();
+      return [...center!.querySelectorAll('[data-overlay]')].map((el) => {
+        const { left, right, top, bottom } = el.getBoundingClientRect();
+        return { left: left - base.left, right: right - base.left, top: top - base.top, bottom: bottom - base.top };
+      });
+    }
+
+    // 지금 글꼴로 쓴 글자를 담는 상자. x 는 가운데, bottom 은 아래쪽이다.
+    function labelBox(text: string, x: number, bottom: number, size: 'small' | 'min', W: number): Box {
+      const width = ctx!.measureText(text).width + 2 * LABEL_PADDING;
+      const left = Math.max(LABEL_MARGIN, Math.min(W - width - LABEL_MARGIN, x - width / 2));
+      return { left, right: left + width, top: bottom - Math.round(st.text[size] * LABEL_LINE), bottom };
+    }
+
+    function drawLabel(text: string, box: Box, color: string, border: string) {
+      const height = box.bottom - box.top;
+      ctx!.fillStyle = withAlpha(st.theme.ui.panel, LABEL_ALPHA); ctx!.strokeStyle = border; ctx!.lineWidth = 1;
       ctx!.beginPath();
-      if (typeof ctx!.roundRect === 'function') ctx!.roundRect(x - w / 2 - 6, y - 9, w + 12, 15, 7);
-      else ctx!.rect(x - w / 2 - 6, y - 9, w + 12, 15);
+      ctx!.roundRect(box.left, box.top, box.right - box.left, height, height / 2);
       ctx!.fill(); ctx!.stroke();
       ctx!.fillStyle = color; ctx!.textAlign = 'center';
-      ctx!.fillText(txt, x, y + 2.5);
+      ctx!.fillText(text, (box.left + box.right) / 2, box.bottom - height / 4);
+    }
+
+    // (x, y) 에 있는 반지름 r 의 표시를 그 위나 아래에 놓인 라벨과 잇는다.
+    function drawLeader(x: number, y: number, r: number, box: Box, color: string) {
+      const isBelow = box.top > y;
+      ctx!.strokeStyle = withAlpha(color, .45); ctx!.lineWidth = 1;
+      ctx!.beginPath();
+      ctx!.moveTo(x, isBelow ? y + r : y - r); ctx!.lineTo(x, isBelow ? box.top : box.bottom);
+      ctx!.stroke();
+    }
+
+    // 히트 이름은 모든 원의 자리를 정한 뒤에 놓는다. 다른 것과 겹치면 옮기고 선으로 잇는다.
+    // 순위가 높은 이름부터 놓으므로, 자리가 모자라면 낮은 순위의 이름이 빠진다.
+    function drawHitLabels(marks: HitMark[], taken: Box[], W: number, H: number) {
+      const { ui } = st.theme;
+      setFont('small', 'bold');
+      const labels = marks.flatMap(({ x, y, r, rank, name, score }) => {
+        const text = `#${rank} ${canvasLabel(name)} · ${score}`;
+        const box = placeLabel(labelBox(text, x, y - r - 2, 'small', W), taken, H);
+        if (!box) return [];
+        taken.push(box);
+        drawLeader(x, y, r, box, ui.danger);
+        return [{ text, box }];
+      });
+      for (const { text, box } of labels) drawLabel(text, box, ui.danger, ui.border);
+    }
+
+    function drawHit(x: number, y: number, r: number, rank: number, color: ReturnType<typeof hitColor>) {
+      ctx!.beginPath(); ctx!.arc(x, y, r, 0, 7);
+      ctx!.fillStyle = color.fill; ctx!.fill();
+      ctx!.strokeStyle = color.edge; ctx!.lineWidth = 1.5; ctx!.stroke();
+      setFont('min', 'bold');
+      ctx!.fillStyle = color.text; ctx!.textAlign = 'center';
+      ctx!.fillText(String(rank), x, y + st.text.min * DIGIT_DROP);
+    }
+
+    // 축의 방향, 이름, 색.
+    function axesOf(ui: CanvasTheme['ui']): [[number, number, number], string, string][] {
+      return [[[1, 0, 0], 'PC1', ui.danger], [[0, 1, 0], 'PC2', ui.ok], [[0, 0, 1], 'PC3', ui.accent]];
     }
 
     function drawAxes(W: number, H: number) {
       const { ui } = st.theme;
-      const AX: [[number, number, number], string, string][] = [
-        [[1, 0, 0], 'PC1', ui.danger], [[0, 1, 0], 'PC2', ui.ok], [[0, 0, 1], 'PC3', ui.accent],
-      ];
-      for (let a = 0; a < 3; a++) {
-        const [d, name, c] = AX[a];
+      for (const [d, , c] of axesOf(ui)) {
         const p0 = projPt(-d[0], -d[1], -d[2], W, H), p1 = projPt(d[0], d[1], d[2], W, H);
         const pm = projPt(0, 0, 0, W, H);
         if (!p0 || !p1 || !pm) continue;
@@ -352,11 +431,25 @@ export default function Atlas() {
         ctx!.lineTo(p1[0] - ux * 9 + uy * 4, p1[1] - uy * 9 - ux * 4);
         ctx!.closePath(); ctx!.fillStyle = c; ctx!.fill();
         ctx!.globalAlpha = 1;
-        const pos = st.AXES ? poleLabel(st.AXES[a].pos) : '';
-        const neg = st.AXES ? poleLabel(st.AXES[a].neg) : '';
-        pill(p1[0], p1[1] - 14, pos ? `${name}+ · ${pos}` : `${name}+`, c);
-        pill(p0[0], p0[1] + 16, neg ? `${name}− · ${neg}` : `${name}−`, ui.sub);
       }
+    }
+
+    // 축 이름은 점 위에 그린다. 점이 가리면 읽을 수 없다.
+    function drawAxisNames(taken: Box[], W: number, H: number) {
+      const { ui } = st.theme;
+      setFont('min', 'bold');
+      axesOf(ui).forEach(([d, name, c], a) => {
+        const ends: [string, string, number, string][] = [['+', st.AXES?.[a].pos ?? '', 1, c], ['−', st.AXES?.[a].neg ?? '', -1, ui.sub]];
+        for (const [sign, pole, side, color] of ends) {
+          const p = projPt(side * d[0], side * d[1], side * d[2], W, H);
+          if (!p) continue;
+          const text = [`${name}${sign}`, poleLabel(pole)].filter(Boolean).join(' · ');
+          const box = placeLabel(labelBox(text, p[0], p[1] + (side > 0 ? -8 : 22), 'min', W), taken, H);
+          if (!box) continue;
+          taken.push(box);
+          drawLabel(text, box, color, ui.border);
+        }
+      });
     }
 
     // 히트 원의 색: 상위 5 는 채운 원, 나머지는 테두리 원, 선택한 히트는 글자색 원.
@@ -378,16 +471,16 @@ export default function Atlas() {
       const X = (s: number) => x0 + (Math.max(smin, Math.min(smax, s)) - smin) / (smax - smin) * (x1 - x0);
       ctx!.strokeStyle = ui.border; ctx!.lineWidth = 1.5;
       ctx!.beginPath(); ctx!.moveTo(x0, yAxis); ctx!.lineTo(x1, yAxis); ctx!.stroke();
-      ctx!.font = '11px sans-serif'; ctx!.textAlign = 'center';
+      setFont('min'); ctx!.textAlign = 'center';
       for (let s = smin; s <= smax + 1e-9; s += 0.1) {
         const x = X(s);
         ctx!.strokeStyle = ui.border; ctx!.beginPath(); ctx!.moveTo(x, yAxis); ctx!.lineTo(x, yAxis + 6); ctx!.stroke();
         ctx!.fillStyle = ui.sub; ctx!.fillText(s.toFixed(1), x, yAxis + 20);
       }
-      ctx!.fillStyle = ui.text; ctx!.font = 'bold 12px sans-serif';
+      ctx!.fillStyle = ui.text; setFont('small', 'bold');
       ctx!.fillText('종합 점수 →', (x0 + x1) / 2, yAxis + 42);
       if (!arr.length) {
-        ctx!.fillStyle = ui.sub; ctx!.font = '13px sans-serif'; ctx!.textAlign = 'center';
+        ctx!.fillStyle = ui.sub; setFont('body'); ctx!.textAlign = 'center';
         ctx!.fillText('검색하면 히트가 이 축 위에 배치됩니다', W / 2, H / 2);
         return;
       }
@@ -397,38 +490,16 @@ export default function Atlas() {
         let lane = 0;
         while (placed.some((p) => p.lane === lane && Math.abs(p.x - x) < 18)) lane++;
         placed.push({ x, lane });
-        st.SGEO.push({ x, y: yAxis - 34 - lane * 36, r: idx < 5 ? 11 : 8, idx, cid: h.chunk_id });
+        st.SGEO.push({ x, y: yAxis - 34 - lane * 36, r: idx < TOP_HITS ? 11 : 8, idx, cid: h.chunk_id });
       });
-      // 라벨은 모든 원의 자리를 정한 뒤에 놓는다. 원이나 다른 라벨과 겹치면 위로 올리고 선으로 잇는다.
-      ctx!.font = 'bold 11px sans-serif'; ctx!.textAlign = 'left';
-      const taken: Box[] = st.SGEO.map(({ x, y, r }) => ({ left: x - r, right: x + r, top: y - r, bottom: y + r }));
-      const labels = st.SGEO.slice(0, 5).map(({ x, y, r, idx }) => {
-        const text = `#${idx + 1} ${canvasLabel(hitName(arr[idx]))} · ${arr[idx].score.normalized.toFixed(3)}`;
-        const width = ctx!.measureText(text).width;
-        const left = Math.max(6, Math.min(W - width - 6, x - width / 2));
-        const box = placeLabel({ left, right: left + width, top: y - r - LABEL_ROW - 1, bottom: y - r - 1 }, taken);
-        taken.push(box);
-        ctx!.strokeStyle = withAlpha(ui.danger, .45); ctx!.lineWidth = 1;
-        ctx!.beginPath(); ctx!.moveTo(x, y - r); ctx!.lineTo(x, box.bottom); ctx!.stroke();
-        return { text, box };
-      });
-      for (const { text, box } of labels) {
-        ctx!.fillStyle = withAlpha(ui.panel, LABEL_ALPHA);
-        ctx!.fillRect(box.left - 2, box.top, box.right - box.left + 4, box.bottom - box.top);
-        ctx!.fillStyle = ui.danger;
-        ctx!.fillText(text, box.left, box.bottom - 4);
-      }
+      const marks = st.SGEO.slice(0, TOP_HITS).map(({ x, y, r, idx }) => (
+        { x, y, r, rank: idx + 1, name: hitName(arr[idx]), score: arr[idx].score.normalized.toFixed(3) }));
+      const axis = { left: 0, right: W, top: yAxis, bottom: H };
+      drawHitLabels(marks, [axis, ...overlayBoxes(), ...st.SGEO.map(({ x, y, r }) => around(x, y, r))], W, H);
       for (const { x, y, r: rr, idx } of st.SGEO) {
-        const h = arr[idx];
-        const top5 = idx < 5;
         ctx!.strokeStyle = withAlpha(ui.hl, .18); ctx!.lineWidth = 1;
         ctx!.beginPath(); ctx!.moveTo(x, y + rr); ctx!.lineTo(x, yAxis); ctx!.stroke();
-        const color = hitColor(top5, h.chunk_id === st.selChunk);
-        ctx!.beginPath(); ctx!.arc(x, y, rr, 0, 7);
-        ctx!.fillStyle = color.fill;
-        ctx!.fill(); ctx!.strokeStyle = color.edge; ctx!.lineWidth = 1.5; ctx!.stroke();
-        ctx!.fillStyle = color.text; ctx!.font = `bold ${top5 ? 11 : 9}px sans-serif`; ctx!.textAlign = 'center';
-        ctx!.fillText(String(idx + 1), x, y + (top5 ? 4 : 3));
+        drawHit(x, y, rr, idx + 1, hitColor(idx < TOP_HITS, arr[idx].chunk_id === st.selChunk));
       }
     }
 
@@ -439,14 +510,14 @@ export default function Atlas() {
       const arr = st.QRES && st.QRES.hits ? st.QRES.hits : [];
       const S = st.QRES ? st.QRES.sim : null;
       if (!arr.length || !S) {
-        ctx!.fillStyle = ui.sub; ctx!.font = '13px sans-serif'; ctx!.textAlign = 'center';
+        ctx!.fillStyle = ui.sub; setFont('body'); ctx!.textAlign = 'center';
         ctx!.fillText('검색하면 히트 간 유사도 행렬이 표시됩니다', W / 2, H / 2);
         return;
       }
       const K = arr.length;
       const cell = Math.max(10, Math.min(32, Math.floor(Math.min(W - 200, H - 160) / K)));
       const ox = 120, oy = 70;
-      ctx!.font = '10px sans-serif';
+      setFont('min');
       for (let i = 0; i < K; i++) {
         if (cell >= 13 || i % 5 === 0) {
           ctx!.fillStyle = i < 5 ? ui.danger : ui.sub; ctx!.textAlign = 'center';
@@ -460,7 +531,7 @@ export default function Atlas() {
           ctx!.fillRect(ox + j * cell, oy + i * cell, cell - 1, cell - 1);
         }
       }
-      ctx!.fillStyle = ui.text; ctx!.font = 'bold 12px sans-serif'; ctx!.textAlign = 'left';
+      ctx!.fillStyle = ui.text; setFont('small', 'bold'); ctx!.textAlign = 'left';
       const title = '히트 간 코사인 유사도 — 붉을수록 서로 비슷(중복), 덜 붉을수록 다양';
       // 좁은 화면에서는 끝이 잘리지 않게 왼쪽으로 당긴다.
       ctx!.fillText(title, Math.max(6, Math.min(ox, W - ctx!.measureText(title).width - 6)), oy - 28);
@@ -470,12 +541,36 @@ export default function Atlas() {
         ctx!.fillRect(lx, ly + lh * (1 - t), 14, lh * 0.021 + 1);
       }
       ctx!.strokeStyle = ui.border; ctx!.strokeRect(lx, ly, 14, lh);
-      ctx!.fillStyle = ui.sub; ctx!.font = '10px sans-serif';
+      ctx!.fillStyle = ui.sub; setFont('min');
       ctx!.fillText('1.0', lx + 18, ly + 8); ctx!.fillText('0.3', lx + 18, ly + lh);
       st.MGEO = { ox, oy, cell, K };
     }
 
+    // 질의 점(◆)과 그 위의 검색어. 검색어도 설명 상자와 원을 피한다.
+    function queryLabel([x, y]: [number, number, number], taken: Box[], W: number, H: number) {
+      const text = `질의 “${st.curQuery.slice(0, 18)}${st.curQuery.length > 18 ? '…' : ''}”`;
+      setFont('small', 'bold');
+      const box = labelBox(text, x, y - QUERY_SIZE - 4, 'small', W);
+      return { text, box: placeLabel(box, taken, H) };
+    }
+
+    function drawQuery([x, y]: [number, number, number], { text, box }: { text: string; box: Box | null }) {
+      const { ui } = st.theme;
+      ctx!.fillStyle = ui.text; ctx!.strokeStyle = ui.bg; ctx!.lineWidth = 1.5;
+      ctx!.beginPath();
+      ctx!.moveTo(x, y - QUERY_SIZE); ctx!.lineTo(x + QUERY_SIZE, y);
+      ctx!.lineTo(x, y + QUERY_SIZE); ctx!.lineTo(x - QUERY_SIZE, y);
+      ctx!.closePath(); ctx!.fill(); ctx!.stroke();
+      if (!box) return;
+      drawLeader(x, y, QUERY_SIZE, box, ui.text);
+      setFont('small', 'bold');
+      drawLabel(text, box, ui.text, ui.text);
+    }
+
     function draw() {
+      // This effect runs before the menu has read the theme and the text size.
+      // Their arrival draws again.
+      if (!st.theme.ui.bg || !st.text.min) return;
       const [W, H] = getWH();
       const { ui, name: themeName } = st.theme;
       ctx!.setTransform(st.DPR, 0, 0, st.DPR, 0, 0); ctx!.clearRect(0, 0, W, H);
@@ -548,57 +643,26 @@ export default function Atlas() {
           }
         }
       }
-      // 2패스: 검색 히트 — top-5 강조
-      if (searching) {
-        for (const [cid, h] of st.hits) {
-          const i = st.byChunk.get(cid);
-          if (i === undefined) continue;
-          const p = projPt(XYZ[i * 3], XYZ[i * 3 + 1], XYZ[i * 3 + 2], W, H);
-          if (!p) continue;
-          const top5 = h.rank <= 5;
-          const s = top5 ? Math.max(9, 5 + h.score * 7) : 4 + h.score * 6;
-          ctx!.beginPath(); ctx!.arc(p[0], p[1], s, 0, 7);
-          const color = hitColor(top5, cid === st.selChunk);
-          ctx!.fillStyle = color.fill;
-          ctx!.fill();
-          ctx!.lineWidth = top5 ? 1.5 : 1; ctx!.strokeStyle = color.edge; ctx!.stroke();
-          ctx!.textAlign = 'center';
-          if (top5) {
-            ctx!.fillStyle = color.text; ctx!.font = 'bold 11px sans-serif';
-            ctx!.fillText(String(h.rank), p[0], p[1] + 4);
-            if (st.labelMode !== 'none') {
-              ctx!.fillStyle = ui.danger; ctx!.font = 'bold 12px sans-serif';
-              ctx!.fillText(`${canvasLabel(st.META[i][1])} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 5);
-            }
-          } else {
-            ctx!.fillStyle = color.text; ctx!.font = 'bold 9px sans-serif';
-            ctx!.fillText(String(h.rank), p[0], p[1] + 3);
-            if (st.labelMode === 'hits10' && h.rank <= 10) {
-              ctx!.fillStyle = ui.danger; ctx!.font = '11px sans-serif';
-              ctx!.fillText(`${canvasLabel(st.META[i][1])} · ${h.score.toFixed(2)}`, p[0], p[1] - s - 4);
-            }
-          }
-        }
+      // 2패스: 검색 히트 — 상위 히트 강조. 이름은 모든 원, 질의, 축 이름을 피해 놓는다.
+      const marks: (HitMark & { cid: string })[] = [];
+      for (const [cid, h] of st.hits) {
+        const i = st.byChunk.get(cid);
+        const p = i === undefined ? null : projPt(XYZ[i * 3], XYZ[i * 3 + 1], XYZ[i * 3 + 2], W, H);
+        if (i === undefined || !p) continue;
+        const r = h.rank <= TOP_HITS ? Math.max(9, 5 + h.score * 7) : 4 + h.score * 6;
+        marks.push({ cid, x: p[0], y: p[1], r, rank: h.rank, name: st.META[i][1], score: h.score.toFixed(2) });
       }
-      // 질의 점 (◆ 다이아 + 검색어 라벨 필)
-      if (qp) {
-        ctx!.fillStyle = ui.text; ctx!.strokeStyle = ui.bg; ctx!.lineWidth = 1.5;
-        ctx!.beginPath();
-        ctx!.moveTo(qp[0], qp[1] - 9); ctx!.lineTo(qp[0] + 9, qp[1]); ctx!.lineTo(qp[0], qp[1] + 9); ctx!.lineTo(qp[0] - 9, qp[1]);
-        ctx!.closePath(); ctx!.fill(); ctx!.stroke();
-        const txt = `질의 “${st.curQuery.slice(0, 18)}${st.curQuery.length > 18 ? '…' : ''}”`;
-        ctx!.font = 'bold 12px sans-serif';
-        const tw = ctx!.measureText(txt).width;
-        const bx = qp[0] - tw / 2 - 7, by = qp[1] - 32;
-        ctx!.fillStyle = withAlpha(ui.panel, LABEL_ALPHA); ctx!.strokeStyle = ui.text; ctx!.lineWidth = 1;
-        ctx!.beginPath();
-        if (typeof ctx!.roundRect === 'function') ctx!.roundRect(bx, by, tw + 14, 19, 9);
-        else ctx!.rect(bx, by, tw + 14, 19);
-        ctx!.fill(); ctx!.stroke();
-        ctx!.fillStyle = ui.text; ctx!.textAlign = 'center';
-        ctx!.fillText(txt, qp[0], by + 14);
-        ctx!.beginPath(); ctx!.moveTo(qp[0], by + 19); ctx!.lineTo(qp[0], qp[1] - 9); ctx!.stroke();
+      const taken = [...overlayBoxes(), ...marks.map(({ x, y, r }) => around(x, y, r))];
+      if (qp) taken.push(around(qp[0], qp[1], QUERY_SIZE));
+      const query = qp && queryLabel(qp, taken, W, H);
+      if (query?.box) taken.push(query.box);
+      drawAxisNames(taken, W, H);
+      drawHitLabels(marks.filter((m) => m.rank <= NAMED_HITS[st.labelMode]), taken, W, H);
+      // 가까이 모인 원은 순위가 높을수록 위에 온다.
+      for (const { cid, x, y, r, rank } of marks.reverse()) {
+        drawHit(x, y, r, rank, hitColor(rank <= TOP_HITS, cid === st.selChunk));
       }
+      if (query) drawQuery(qp, query);
       // 선택/hover 링
       for (const [idx, color] of [[st.selIdx, ui.text], [st.hoverIdx, ui.sub]] as [number, string][]) {
         if (idx < 0) continue;
@@ -741,7 +805,7 @@ export default function Atlas() {
             {(m[8] != null && m[8] >= 0)
               ? <><span className={styles.dot} style={{ background: domColor(clusterColor(m[8])) }} />군집: {st.CLUSTER_LABELS[m[8]] || ('c' + m[8])}<br /></>
               : null}
-            <span style={{ color: 'var(--sub)', fontSize: '11px' }}>chunk {m[0].slice(0, 16)}…</span>
+            <span style={{ color: 'var(--sub)' }}>chunk {m[0].slice(0, 16)}…</span>
           </>,
         );
       } else {
@@ -921,10 +985,10 @@ export default function Atlas() {
           </div>
 
           <h3>좌표축 (PC1 · PC2 · PC3)</h3>
-          <div className={styles.kv} style={{ fontSize: '11.5px' }}>
+          <div className={styles.kv}>
             PCA <b>주성분</b> 축 — {dimText}임베딩을 분산이 가장 큰 세 방향으로 투영.
           </div>
-          <div className={styles.kv} style={{ fontSize: '11px', color: 'var(--sub)', marginTop: 4 }}>
+          <div className={styles.kv} style={{ marginTop: 4 }}>
             축에 고정된 의미는 없으며 축 끝의 이름은 <b>그쪽 끝에 있는 청크의 이름</b>.
             검색 순위는 화면 거리가 아니라 오른쪽 목록이 기준.
           </div>
@@ -978,7 +1042,7 @@ export default function Atlas() {
         <div className={styles.center} ref={centerRef}>
           <canvas className={styles.cv} ref={canvasRef} />
           <div className={styles.tip} ref={tipRef} />
-          <div className={styles.cvLegend} style={{ display: cvLegendVisible ? 'block' : 'none' }}>
+          <div className={styles.cvLegend} data-overlay="" style={{ display: cvLegendVisible ? 'block' : 'none' }}>
             <div>
               <span style={{ display: 'inline-block', width: 10, height: 10, borderRadius: '50%', background: 'var(--hl)', border: '1.5px solid var(--panel)', boxShadow: '0 0 0 1px var(--hl)', marginRight: 6, verticalAlign: 'middle' }} />
               <b>검색 히트</b> — 숫자 = 검색 순위 · <b style={{ color: 'var(--on-accent)', background: 'var(--hl)' }}>원(1~5)</b> = top-5, <b style={{ color: 'var(--danger)', background: 'var(--danger-bg)' }}>원</b> = 6위 이하 (크기 = 종합 점수)
@@ -989,12 +1053,12 @@ export default function Atlas() {
                 <b>질의 임베딩 위치</b> — 검색어를 임베딩해 같은 공간에 투영{config?.model ? ` (${config.model})` : ''}
               </div>
             ) : null}
-            <div style={{ color: 'var(--sub)', fontSize: 11, marginTop: 2 }}>
+            <div style={{ color: 'var(--sub)', marginTop: 2 }}>
               화면 거리 = PCA 3D <b>근사</b>{evrText ? `(${evrText})` : ''} — 검색 순위(오른쪽 목록)와 다를 수 있음.
               연결선은 질의→히트 관계 표시.
             </div>
           </div>
-          <div className={styles.hint}>{HINTS[vmode]}</div>
+          <div className={styles.hint} data-overlay="">{HINTS[vmode]}</div>
         </div>
 
         <div className={styles.right}>

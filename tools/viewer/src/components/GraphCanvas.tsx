@@ -4,20 +4,22 @@ import { forwardRef, useCallback, useEffect, useMemo, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import { useStore } from '@/store/store';
 import { TRANSPARENT } from '@/lib/theme';
+import { useCanvasText } from '@/lib/useTextSize';
 import { useTheme } from '@/lib/useTheme';
 import { useShallow } from 'zustand/react/shallow';
 import type { GraphNode, NodeId } from '@/types';
+import { buildTooltip } from './graph/graphTooltip';
 import { useGraphData } from './graph/useGraphData';
 import { useGraphCamera, type GraphCanvasHandle } from './graph/useGraphCamera';
 import { useGraphSimulation } from './graph/useGraphSimulation';
 import { useGraphRenderers } from './graph/useGraphRenderers';
 import { useIdleWhenCovered } from './graph/useIdleWhenCovered';
-import { useRenderedGraph, type RenderedCounts } from './graph/useRenderedGraph';
+import { useRenderedGraph, type Rendered } from './graph/useRenderedGraph';
 
 const ForceGraph2D = dynamic(() => import('react-force-graph-2d'), { ssr: false });
 const ForceGraph3D = dynamic(() => import('react-force-graph-3d'), { ssr: false });
 
-export type { GraphCanvasHandle, RenderedCounts };
+export type { GraphCanvasHandle, Rendered };
 
 // MAX_ZOOM_2D stops zoom-to-fit from blowing up a graph of a few nodes.
 const MAX_ZOOM_2D = 12;
@@ -30,9 +32,9 @@ interface Props {
   covered: boolean;
   // onEngineStop fires when a layout has settled, never for an empty graph.
   onEngineStop?: () => void;
-  // onRendered reports how many nodes and edges pass every filter, each time
-  // one of the two numbers changes.
-  onRendered?: (counts: RenderedCounts) => void;
+  // onRendered reports how many nodes and edges pass every filter, and of which
+  // kinds they are.
+  onRendered?: (rendered: Rendered) => void;
 }
 
 const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
@@ -42,13 +44,12 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
   const fgRef = useRef<unknown>(null);
 
   const {
-    viewMode, colorMode, fontSize,
+    viewMode, colorMode,
     edgeTypeWhitelist, hiddenNodeKinds,
     dimmedCommunities, isolatedCommunity,
   } = useStore(useShallow(s => ({
     viewMode: s.viewMode,
     colorMode: s.colorMode,
-    fontSize: s.fontSize,
     edgeTypeWhitelist: s.edgeTypeWhitelist,
     hiddenNodeKinds: s.hiddenNodeKinds,
     dimmedCommunities: s.dimmedCommunities,
@@ -57,10 +58,11 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
 
   const searchHighlightIds = useStore(s => s.searchHighlightIds);
   const theme = useTheme();
+  const text = useCanvasText();
 
   const { graphData, graphDataRef, visibleIds, layoutMode } = useGraphData();
 
-  const { renderedNodeIds, nodeVisibility, linkVisibility, counts } = useRenderedGraph({
+  const { renderedNodeIds, nodeVisibility, linkVisibility, rendered } = useRenderedGraph({
     graphData,
     edgeTypeWhitelist,
     hiddenNodeKinds,
@@ -69,7 +71,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     visibleIds,
   });
 
-  useEffect(() => { onRendered?.(counts); }, [onRendered, counts]);
+  useEffect(() => { onRendered?.(rendered); }, [onRendered, rendered]);
 
   // Reset 3D mesh references on 3D↔2D mode toggle so disposed meshes are dropped.
   // eslint-disable-next-line react-hooks/exhaustive-deps -- viewMode is the reset trigger
@@ -91,6 +93,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     viewMode,
     colorMode,
     theme,
+    text,
     layoutMode,
     nodeCount: graphData.nodes.length,
     searchHighlightIds,
@@ -109,17 +112,16 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     drawNode2D,
     drawMark2D,
     pointerArea2D,
-    tooltip,
     nodeThreeObject,
   } = useGraphRenderers({
     theme,
     colorMode,
-    fontSize,
+    text,
     dimmedCommunities,
     searchHighlightIds,
     markedNode,
     nodeCount: graphData.nodes.length,
-    edgeCount: counts.edges,
+    edgeCount: rendered.edges,
     meshIndex,
   });
 
@@ -158,7 +160,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
         dagMode={dagMode as never}
         dagLevelDistance={120}
         onDagError={(() => 'remove') as never}
-        nodeLabel={tooltip as never}
+        nodeLabel={buildTooltip as never}
         nodeVisibility={nodeVisibility as never}
         linkVisibility={linkVisibility as never}
         linkColor={linkColor as never}
@@ -194,7 +196,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
       dagMode={dagMode as never}
       dagLevelDistance={120}
       onDagError={(() => 'remove') as never}
-      nodeLabel={tooltip as never}
+      nodeLabel={buildTooltip as never}
       nodeVisibility={nodeVisibility as never}
       linkVisibility={linkVisibility as never}
       linkColor={linkColor as never}

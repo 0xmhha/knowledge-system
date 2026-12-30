@@ -217,6 +217,22 @@ test.describe('The theme', () => {
     });
   }
 
+  test('the Atlas draws nothing before it knows the colors', async ({ page }) => {
+    await seedTheme(page, 'light');
+    await page.addInitScript(() => {
+      window.lineColors = [];
+      const stroke = CanvasRenderingContext2D.prototype.stroke;
+      CanvasRenderingContext2D.prototype.stroke = function record(...args) {
+        window.lineColors.push(this.strokeStyle);
+        return stroke.apply(this, args);
+      };
+    });
+    await page.goto('/atlas/');
+    await expect.poll(() => page.evaluate(() => window.lineColors.length)).toBeGreaterThan(0);
+    // A canvas keeps black, its default, when it is given an empty color.
+    expect(await page.evaluate(() => window.lineColors)).not.toContain('#000000');
+  });
+
   test('follows the operating system until the user chooses one', async ({ page }) => {
     await page.emulateMedia({ colorScheme: 'light' });
     await page.goto('/ontology/');
