@@ -234,6 +234,18 @@ test('names that look the same get a longer place', () => {
   expect(details).toEqual(['calls · a/store', 'calls · x.go:7', 'calls · y.go:7']);
 });
 
+test('the line of the neighbor the user came from fits its row in whole words', () => {
+  const neighbor = { node: callable('Close', { qualified_name: 'example.com/viewerapi:Close' }), in: ['calls'], out: [] };
+  const detail = measureAt(LARGE.detail);
+  const lineAt = (width) => {
+    const [label] = neighborLabels([{ neighbor, side: 'in', isCameFrom: true }], width, measureAt(LARGE.name), detail);
+    return label.mark + label.detail;
+  };
+  for (let width = 100; width <= 280; width += 10) expect(detail(lineAt(width)), `at ${width} px`).toBeLessThanOrEqual(width);
+  expect([100, 180, 280].map(lineAt))
+    .toEqual(['↩ came from', '↩ came from · calls', '↩ came from · calls · viewerapi']);
+});
+
 test('shortens names in the middle and wraps them at words', () => {
   const length = (text) => text.length;
   expect(clipMiddle('short', 10, length)).toBe('short');
