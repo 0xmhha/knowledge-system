@@ -11,7 +11,7 @@ const OWN_KEYS: ReadonlyArray<[selector: string, needs: (key: string) => boolean
   // Characters jump to the option that starts with them.
   ['input[type="radio"], select, [role="listbox"]',
     key => isArrow(key) || isCharacter(key) || key === 'Home'],
-  ['input, textarea, [contenteditable="true"]', () => true],
+  ['input, textarea', () => true],
   // Lists scroll with the arrow keys.
   ['.node-list, .call-flow', isArrow],
 ];
@@ -25,6 +25,7 @@ export function isKeyTaken(ev: KeyboardEvent): boolean {
   const { target, key } = ev;
   if (ev.altKey || ev.ctrlKey || ev.metaKey) return true;
   if (!(target instanceof Element)) return false;
+  if (target instanceof HTMLElement && target.isContentEditable) return true;
   const owner = OWN_KEYS.find(([selector]) => target.closest(selector));
   return owner?.[1](key) ?? false;
 }

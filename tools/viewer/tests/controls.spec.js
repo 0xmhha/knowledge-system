@@ -490,6 +490,22 @@ test.describe('Shortcuts', () => {
     expectNoErrors();
   });
 
+  test('do nothing while the user writes in an editable text', async ({ page }) => {
+    await page.evaluate(() => {
+      const note = document.body.appendChild(document.createElement('div'));
+      // Not the value "true": an empty one and "plaintext-only" do the same.
+      note.contentEditable = 'plaintext-only';
+      note.id = 'note';
+      note.focus();
+    });
+    await page.keyboard.type('tmv');
+    await expect(page.locator('#note')).toHaveText('tmv');
+    await expect(traceButton(page, 'Both')).toHaveClass('active');
+    await expect(colorButton(page)).toHaveText('TYPE');
+    await expect(viewButton(page)).toHaveText('2D');
+    expectNoErrors();
+  });
+
   test('leave key combinations to the browser', async ({ page }) => {
     for (const key of ['Meta+ArrowRight', 'Alt+ArrowLeft', 'Shift+ArrowRight', 'Control+Backspace', 'Alt+Escape']) {
       await page.keyboard.press(key);
