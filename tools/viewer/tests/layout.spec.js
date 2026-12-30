@@ -279,6 +279,21 @@ for (const [view, open] of Object.entries(VIEWS)) {
   });
 }
 
+test('the mouse help of the 3D map is readable and clear of the legend button', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await boot(page, { view: '3d' });
+  const help = page.getByText('Left-click: rotate');
+  for (const size of Object.keys(NAME_SIZES)) {
+    await sizeOption(page, size).click();
+    await expect(page.locator('html')).toHaveAttribute('data-text-size', size);
+    await expect(help).toBeVisible();
+    expect(await faultsOf(page), size).toEqual([]);
+    const [text, button] = await Promise.all(
+      [help, page.locator('.canvas-legend-trigger')].map((box) => box.boundingBox()));
+    expect(text.x + text.width, size).toBeLessThanOrEqual(button.x);
+  }
+});
+
 test.describe('The labels of the Atlas', () => {
   // Ten hits next to the query and on one end of an axis: the worst case.
   const HITS = Array.from({ length: 10 }, (_, i) => ({
