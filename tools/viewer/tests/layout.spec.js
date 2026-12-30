@@ -340,9 +340,10 @@ test.describe('The labels of the Atlas', () => {
     });
   });
 
-  for (const size of Object.keys(NAME_SIZES)) {
-    test(`stay apart in size ${size}`, async ({ page }) => {
-      await page.setViewportSize({ width: 1024, height: 768 });
+  // The low window has no room for every name.
+  for (const [size, height] of Object.keys(NAME_SIZES).flatMap((s) => [[s, 768], [s, 600]])) {
+    test(`stay apart in size ${size} in a window ${height} px high`, async ({ page }) => {
+      await page.setViewportSize({ width: 1024, height });
       await page.addInitScript(recordTextBoxes);
       await page.addInitScript((s) => localStorage.setItem('ckg.fontSize', s), size);
       await page.route('**/api/v2/vector/atlas-projection*', (route) => route.fulfill({ json: PROJECTION }));
@@ -352,20 +353,24 @@ test.describe('The labels of the Atlas', () => {
       await page.goto('/atlas/');
       await expect(page.getByText(/chunks loaded/)).toBeVisible();
       await page.getByRole('textbox').fill('symbol');
-      const names = async () => (await canvasTexts(page)).filter(({ text }) => /Symbol\d/.test(text));
-      await expect.poll(async () => (await names()).length).toBe(5);
+      const ranks = async () => (await canvasTexts(page))
+        .flatMap(({ text }) => text.match(/^#(\d+) Symbol/)?.[1] ?? []).map(Number);
+      await expect.poll(ranks).toContain(1);
+      const topRanks = await ranks();
+      if (height === 768) expect(topRanks).toEqual([1, 2, 3, 4, 5]);
 
-      for (const count of [5, 10]) {
-        await page.getByLabel('라벨').selectOption(count === 5 ? 'hits' : 'hits10');
-        expect(await names()).toHaveLength(count);
+      for (const labels of ['hits', 'hits10']) {
+        await page.getByLabel('라벨').selectOption(labels);
+        // More names never push out those of a higher rank.
+        expect((await ranks()).slice(0, topRanks.length)).toEqual(topRanks);
         const texts = await canvasTexts(page);
         // The numbers in the circles may meet, as the hits do.
-        const labels = texts.filter(({ text }) => !/^\d+$/.test(text));
-        expect(labels.map((l) => l.text).join()).toContain('PC1+ · FirstEnd');
-        expect(overlapsIn(labels)).toEqual([]);
-        const others = [...texts.filter((t) => !labels.includes(t)), ...await boxesOverCanvas(page)];
-        for (const label of labels) {
-          for (const other of others) expect(overlapsIn([label, other])).toEqual([]);
+        const names = texts.filter(({ text }) => !/^\d+$/.test(text));
+        expect(names.map((l) => l.text).join()).toContain('PC1+ · FirstEnd');
+        expect(overlapsIn(names)).toEqual([]);
+        const others = [...texts.filter((t) => !names.includes(t)), ...await boxesOverCanvas(page)];
+        for (const name of names) {
+          for (const other of others) expect(overlapsIn([name, other])).toEqual([]);
         }
         expect(Math.min(...texts.map((t) => t.size))).toBeGreaterThanOrEqual(MIN_TEXT);
       }

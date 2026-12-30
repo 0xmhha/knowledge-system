@@ -159,19 +159,24 @@ function hitReference(h: Hit): string {
   return fileReference(h.citation.file, h.citation.start_line, h.citation.end_line);
 }
 
-// 라벨을 box 에서 가장 가까운 빈 줄에 놓는다. 위아래가 같으면 위에 놓는다.
-function placeLabel(box: Box, taken: Box[], canvasHeight: number): Box {
-  const row = box.bottom - box.top;
-  const isFree = (b: Box) => b.top >= 0 && b.bottom <= canvasHeight && !taken.some(
-    (o) => b.left < o.right && b.right > o.left && b.top < o.bottom && b.bottom > o.top,
-  );
-  for (let shift = 0; shift < canvasHeight; shift += row) {
-    for (const by of [-shift, shift]) {
-      const moved = { ...box, top: box.top + by, bottom: box.bottom + by };
-      if (isFree(moved)) return moved;
-    }
-  }
-  return box;
+// 라벨을 box 의 위아래에서 가장 가까운 빈 자리에 놓는다. 거리가 같으면 위에 놓는다.
+// 빈 자리가 없으면 null 이다. 겹쳐 그리면 둘 다 읽을 수 없다.
+function placeLabel(box: Box, taken: Box[], canvasHeight: number): Box | null {
+  const height = box.bottom - box.top;
+  const blockers = taken.filter((o) => box.left < o.right && box.right > o.left);
+  const isFree = ({ top, bottom }: Box) => top >= 0 && bottom <= canvasHeight
+    && !blockers.some((o) => top < o.bottom && bottom > o.top);
+  const below = (top: number): Box => ({ ...box, top, bottom: top + height });
+  const above = (bottom: number): Box => ({ ...box, top: bottom - height, bottom });
+  const distance = (b: Box) => Math.abs(b.top - box.top);
+  // 가장 가까운 빈 자리는 제자리이거나, 가로막는 것 또는 캔버스 가장자리에 맞닿은 자리다.
+  const places = [
+    box, above(canvasHeight), below(0),
+    ...blockers.map((o) => above(o.top)), ...blockers.map((o) => below(o.bottom)),
+  ];
+  return places
+    .filter((b) => isFree(b) && distance(b) < canvasHeight)
+    .sort((a, b) => distance(a) - distance(b) || a.top - b.top)[0] ?? null;
 }
 
 const around = (x: number, y: number, r: number): Box => ({ left: x - r, right: x + r, top: y - r, bottom: y + r });
@@ -369,20 +374,27 @@ export default function Atlas() {
       ctx!.fillText(text, (box.left + box.right) / 2, box.bottom - height / 4);
     }
 
+    // (x, y) 에 있는 반지름 r 의 표시를 그 위나 아래에 놓인 라벨과 잇는다.
+    function drawLeader(x: number, y: number, r: number, box: Box, color: string) {
+      const isBelow = box.top > y;
+      ctx!.strokeStyle = withAlpha(color, .45); ctx!.lineWidth = 1;
+      ctx!.beginPath();
+      ctx!.moveTo(x, isBelow ? y + r : y - r); ctx!.lineTo(x, isBelow ? box.top : box.bottom);
+      ctx!.stroke();
+    }
+
     // 히트 이름은 모든 원의 자리를 정한 뒤에 놓는다. 다른 것과 겹치면 옮기고 선으로 잇는다.
+    // 순위가 높은 이름부터 놓으므로, 자리가 모자라면 낮은 순위의 이름이 빠진다.
     function drawHitLabels(marks: HitMark[], taken: Box[], W: number, H: number) {
       const { ui } = st.theme;
       setFont('small', 'bold');
-      const labels = marks.map(({ x, y, r, rank, name, score }) => {
+      const labels = marks.flatMap(({ x, y, r, rank, name, score }) => {
         const text = `#${rank} ${canvasLabel(name)} · ${score}`;
         const box = placeLabel(labelBox(text, x, y - r - 2, 'small', W), taken, H);
+        if (!box) return [];
         taken.push(box);
-        const isBelow = box.top > y;
-        ctx!.strokeStyle = withAlpha(ui.danger, .45); ctx!.lineWidth = 1;
-        ctx!.beginPath();
-        ctx!.moveTo(x, isBelow ? y + r : y - r); ctx!.lineTo(x, isBelow ? box.top : box.bottom);
-        ctx!.stroke();
-        return { text, box };
+        drawLeader(x, y, r, box, ui.danger);
+        return [{ text, box }];
       });
       for (const { text, box } of labels) drawLabel(text, box, ui.danger, ui.border);
     }
@@ -433,6 +445,7 @@ export default function Atlas() {
           if (!p) continue;
           const text = [`${name}${sign}`, poleLabel(pole)].filter(Boolean).join(' · ');
           const box = placeLabel(labelBox(text, p[0], p[1] + (side > 0 ? -8 : 22), 'min', W), taken, H);
+          if (!box) continue;
           taken.push(box);
           drawLabel(text, box, color, ui.border);
         }
@@ -533,20 +546,23 @@ export default function Atlas() {
       st.MGEO = { ox, oy, cell, K };
     }
 
-    // 질의 점(◆)과 그 위의 검색어.
-    function queryLabel([x, y]: [number, number, number], W: number) {
+    // 질의 점(◆)과 그 위의 검색어. 검색어도 설명 상자와 원을 피한다.
+    function queryLabel([x, y]: [number, number, number], taken: Box[], W: number, H: number) {
       const text = `질의 “${st.curQuery.slice(0, 18)}${st.curQuery.length > 18 ? '…' : ''}”`;
       setFont('small', 'bold');
-      return { text, box: labelBox(text, x, y - QUERY_SIZE - 4, 'small', W) };
+      const box = labelBox(text, x, y - QUERY_SIZE - 4, 'small', W);
+      return { text, box: placeLabel(box, taken, H) };
     }
 
-    function drawQuery([x, y]: [number, number, number], { text, box }: { text: string; box: Box }) {
+    function drawQuery([x, y]: [number, number, number], { text, box }: { text: string; box: Box | null }) {
       const { ui } = st.theme;
       ctx!.fillStyle = ui.text; ctx!.strokeStyle = ui.bg; ctx!.lineWidth = 1.5;
       ctx!.beginPath();
       ctx!.moveTo(x, y - QUERY_SIZE); ctx!.lineTo(x + QUERY_SIZE, y);
       ctx!.lineTo(x, y + QUERY_SIZE); ctx!.lineTo(x - QUERY_SIZE, y);
       ctx!.closePath(); ctx!.fill(); ctx!.stroke();
+      if (!box) return;
+      drawLeader(x, y, QUERY_SIZE, box, ui.text);
       setFont('small', 'bold');
       drawLabel(text, box, ui.text, ui.text);
     }
@@ -637,8 +653,9 @@ export default function Atlas() {
         marks.push({ cid, x: p[0], y: p[1], r, rank: h.rank, name: st.META[i][1], score: h.score.toFixed(2) });
       }
       const taken = [...overlayBoxes(), ...marks.map(({ x, y, r }) => around(x, y, r))];
-      const query = qp && queryLabel(qp, W);
-      if (query) taken.push(around(qp[0], qp[1], QUERY_SIZE), query.box);
+      if (qp) taken.push(around(qp[0], qp[1], QUERY_SIZE));
+      const query = qp && queryLabel(qp, taken, W, H);
+      if (query?.box) taken.push(query.box);
       drawAxisNames(taken, W, H);
       drawHitLabels(marks.filter((m) => m.rank <= NAMED_HITS[st.labelMode]), taken, W, H);
       // 가까이 모인 원은 순위가 높을수록 위에 온다.
