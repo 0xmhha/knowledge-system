@@ -3,6 +3,7 @@
 // that CI builds from testdata/wbs-smoke; data that it does not have is mocked.
 import { test, expect } from '@playwright/test';
 import { boot, center, centerId, expectCenter, readPicture, settledMap } from './_focus.js';
+import { canvasTexts, overlapsIn, recordTextBoxes } from './_canvas.js';
 import { seedFirstTimeSeen } from './_lib.js';
 
 const PACKAGE = 'example.test/ksfixture';
@@ -277,6 +278,70 @@ for (const [view, open] of Object.entries(VIEWS)) {
     }
   });
 }
+
+test.describe('The labels of the Atlas', () => {
+  // Ten hits next to the query and on one end of an axis: the worst case.
+  const HITS = Array.from({ length: 10 }, (_, i) => ({
+    chunk_id: `code:go:${PACKAGE}:Symbol${i}`,
+    symbol: `${PACKAGE}:Symbol${i}`,
+    score: { normalized: 0.78 - i * 0.01, dense: 0.56 },
+    citation: { file: 'main.go', start_line: 1 + i, end_line: 2 + i },
+    snippet: 'func example()',
+    category: 'summary',
+  }));
+  const PROJECTION = {
+    n: HITS.length, xyz: HITS.flatMap((_, i) => [0.95 + i * 0.01, 0.04 * (i % 3), 0]),
+    evr: [0.2, 0.1, 0.05], dim: 384, model: 'example', db: 'mock.db', projection: true,
+    meta: HITS.map((h, i) => [h.chunk_id, h.symbol, 'main.go', 'summary', 'go', 'code', 1 + i, 0, 0]),
+    cluster_labels: ['c0:example'],
+    axes: [0, 1, 2].map(() => ({ pos: `${PACKAGE}:FirstEnd`, neg: `${PACKAGE}:SecondEnd` })),
+  };
+
+  // boxesOverCanvas returns the boxes with explanations that cover the canvas.
+  const boxesOverCanvas = (page) => page.evaluate(() => {
+    const canvas = document.querySelector('canvas');
+    const base = canvas.getBoundingClientRect();
+    return [...canvas.parentElement.children].filter((el) => el !== canvas && el.offsetWidth > 0).map((el) => {
+      const { left, right, top, bottom } = el.getBoundingClientRect();
+      return {
+        text: el.textContent.slice(0, 20),
+        left: left - base.left, right: right - base.left, top: top - base.top, bottom: bottom - base.top,
+      };
+    });
+  });
+
+  for (const size of Object.keys(NAME_SIZES)) {
+    test(`stay apart in size ${size}`, async ({ page }) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await page.addInitScript(recordTextBoxes);
+      await page.addInitScript((s) => localStorage.setItem('ckg.fontSize', s), size);
+      await page.route('**/api/v2/vector/atlas-projection*', (route) => route.fulfill({ json: PROJECTION }));
+      await page.route('**/api/v2/vector/search*', (route) => route.fulfill({
+        json: { hits: HITS, query_xyz: [0.97, 0.1, 0], sim: null, metadata: { mode: 'hybrid' } },
+      }));
+      await page.goto('/atlas/');
+      await expect(page.getByText(/chunks loaded/)).toBeVisible();
+      await page.getByRole('textbox').fill('symbol');
+      const names = async () => (await canvasTexts(page)).filter(({ text }) => /Symbol\d/.test(text));
+      await expect.poll(async () => (await names()).length).toBe(5);
+
+      for (const count of [5, 10]) {
+        await page.getByLabel('라벨').selectOption(count === 5 ? 'hits' : 'hits10');
+        expect(await names()).toHaveLength(count);
+        const texts = await canvasTexts(page);
+        expect(Math.min(...texts.map((t) => t.size))).toBeGreaterThanOrEqual(MIN_TEXT);
+        // The numbers in the circles may meet, as the hits do.
+        const labels = texts.filter(({ text }) => !/^\d+$/.test(text));
+        expect(labels.map((l) => l.text).join()).toContain('PC1+ · FirstEnd');
+        expect(overlapsIn(labels)).toEqual([]);
+        const others = [...texts.filter((t) => !labels.includes(t)), ...await boxesOverCanvas(page)];
+        for (const label of labels) {
+          for (const other of others) expect(overlapsIn([label, other])).toEqual([]);
+        }
+      }
+    });
+  }
+});
 
 test('the menu stays in a window too low for the graph page', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 360 });

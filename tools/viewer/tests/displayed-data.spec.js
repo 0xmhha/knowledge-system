@@ -2,6 +2,7 @@
 // not know. Runs against the database that CI builds from testdata/wbs-smoke;
 // states that this database does not have are served by mocked responses.
 import { test, expect } from '@playwright/test';
+import { canvasTexts, overlapsIn, recordTextBoxes } from './_canvas.js';
 import { seedFirstTimeSeen } from './_lib.js';
 
 const AUDIT_LOG = '**/api/v2/governance/audit-log*';
@@ -32,22 +33,7 @@ test.beforeEach(async ({ page }) => {
     if (res.status() >= 400) errors.push(`HTTP ${res.status()} ${new URL(res.url()).pathname}`);
   });
   await seedFirstTimeSeen(page);
-  // Canvas text is not in the DOM, so record where each frame draws it.
-  await page.addInitScript(() => {
-    window.canvasTexts = [];
-    const proto = CanvasRenderingContext2D.prototype;
-    const { clearRect, fillText } = proto;
-    proto.clearRect = function (...args) {
-      window.canvasTexts = [];
-      return clearRect.apply(this, args);
-    };
-    proto.fillText = function (text, x, y, ...rest) {
-      const width = this.measureText(text).width;
-      const left = { center: x - width / 2, right: x - width }[this.textAlign] ?? x;
-      window.canvasTexts.push({ text, left, right: left + width, y });
-      return fillText.call(this, text, x, y, ...rest);
-    };
-  });
+  await page.addInitScript(recordTextBoxes);
 });
 
 test.afterEach(() => {
@@ -81,8 +67,6 @@ async function search(page, query) {
   await expect(page.locator('[class*="status"]')).toContainText(`"${query}" →`);
   return result;
 }
-
-const canvasTexts = (page) => page.evaluate(() => window.canvasTexts);
 
 // contrastOf returns the WCAG contrast ratio between the text and the background
 // that is painted behind it.
@@ -262,15 +246,12 @@ test.describe('Atlas', () => {
       labels.forEach((a, i) => {
         expect(a.text).toContain(`Symbol${i} `);
         expect(a.left).toBeGreaterThanOrEqual(0);
-        for (const b of labels.slice(i + 1)) {
-          const apart = a.right <= b.left || b.right <= a.left || Math.abs(a.y - b.y) >= 11;
-          expect(apart, `"${a.text}" overlaps "${b.text}"`).toBe(true);
-        }
       });
+      expect(overlapsIn(labels)).toEqual([]);
     });
   }
 
-  test('labels in the 3D view start with the symbol name', async ({ page }) => {
+  test('labels in the 3D view name the symbol without its path', async ({ page }) => {
     await mock(page, PROJECTION, {
       n: 1, xyz: [0, 0, 0], evr: [0.2, 0.1, 0.05], dim: 384, model: 'example-embedder', db: 'mock.db', projection: false,
       meta: [[HITS[0].chunk_id, `${HITS[0].symbol}@internal/retrieval/composer/composer.go:100`, HITS[0].citation.file, 'summary', 'go', 'code', 100, 0, 0]],
@@ -282,7 +263,7 @@ test.describe('Atlas', () => {
     await expect(page.locator('body')).toContainText('384차원 임베딩');
     await search(page, 'symbol');
     const texts = (await canvasTexts(page)).map((t) => t.text);
-    expect(texts).toEqual(expect.arrayContaining(['Symbol0 · 0.78', 'PC1+ · Left', 'PC1− · Right']));
+    expect(texts).toEqual(expect.arrayContaining(['#1 Symbol0 · 0.78', 'PC1+ · Left', 'PC1− · Right']));
     await expect(page.locator('body')).toContainText('설명분산 35.0%');
   });
 
