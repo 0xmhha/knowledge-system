@@ -202,6 +202,21 @@ const WINDOWS = [[1440, 900], [1280, 720], [1024, 768]];
 const MIN_TEXT = 11;
 const MIN_CONTROL = 24;
 
+test('the call flow list shows long paths without scrolling to the side', async ({ page }) => {
+  const path = 'internal/retrieval/pipeline/candidate_generation_and_ranking.go';
+  await page.route('**/api/v2/graph/nodes*', async (route) => {
+    const response = await route.fetch();
+    const body = await response.text();
+    await route.fulfill({ response, body: body.replaceAll('"main.go"', `"${path}"`) });
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await boot(page, { storage: { 'ckg.fontSize': 'L' } });
+  await select(page, 'Alpha');
+  const flow = page.locator('.call-flow .cf-list');
+  await expect(flow).toContainText(path);
+  expect(await flow.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+});
+
 const sizeOption = (page, name) => page.getByRole('radiogroup', { name: 'Text size' }).getByRole('radio', { name });
 
 // faultsOf lists the texts and controls on the page that are too small, in a

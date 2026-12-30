@@ -1443,6 +1443,7 @@ html, body {
 .call-flow .cf-content {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 .call-flow .cf-name { color: var(--text); }
 .call-flow .cf-name .cf-type { color: var(--accent); }
