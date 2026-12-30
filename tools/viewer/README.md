@@ -116,14 +116,15 @@ cd tools/viewer && npm run dev   # :3001
 
 | 경로 | 역할 |
 |---|---|
-| `app/{page,layout}.tsx`, `app/globals.css` | Next App Router 엔트리, 전역 CSS |
+| `app/{page,layout}.tsx`, `app/globals.css` | Next App Router 엔트리, 전역 CSS. 화면 색은 `globals.css` 맨 위의 변수에만 있다 |
 | `src/components/App.tsx` | 부팅·네비게이션·키보드 단축키·패널 레이아웃 |
 | `src/components/GraphCanvas.tsx` | 2D/3D 그래프 본체. react-force-graph 래핑 |
 | `src/components/focus/` | 선택한 노드와 이웃을 보여 주는 화면. 지도를 덮고, 방향키로 이웃 노드로 이동한다 |
 | `src/components/{NodeDetail,NodeList,TopBar,…}.tsx` | UI 패널들 |
 | `src/store/store.ts` | zustand 전역 상태 (visibleIds, walk, anchorId, history…) |
 | `src/lib/api.ts` | `IAPI`, `API`, `StaticAPI`, `connectBackend` |
-| `src/lib/{edges,encoding,depth}.ts` | 색·엣지 그룹·초기 로딩 |
+| `src/lib/{theme,useTheme}.ts` | 데이터 색(노드·엣지·언어·클러스터)과 테마 선택 |
+| `src/lib/{edges,encoding,depth}.ts` | 엣지 그룹·노드 표현·초기 로딩 |
 | `src/lib/{focusGraph,focusLabels,focusLayout,walk}.ts` | 선택 화면의 이웃·이름·배치·이동 규칙 (순수 함수, `tests/focus-layout.spec.js`) |
 | `out/` (`.gitignore`) | `npm run build` 결과. 정적 자산을 `pkg/viewerapi/web_assets`로 복사해 embed |
 
@@ -134,7 +135,7 @@ cd tools/viewer && npm run dev   # :3001
 ```bash
 cd tools/viewer
 npm run typecheck     # tsc --noEmit
-npm run lint          # eslint .
+npm run lint          # eslint + CSS 색 검사 (scripts/check-css-colors.mjs)
 npm run build         # 정적 export → out/
 npm run test:smoke    # Playwright 스모크
 ```
@@ -167,10 +168,22 @@ make build-bins
 
 | 효과 | 위치 | 키 변수 |
 |---|---|---|
-| 배경 보라/네이비 radial gradient | `app/globals.css .canvas-host` | `radial-gradient(...)` + `backgroundColor="rgba(0,0,0,0)"` |
-| 마지막 선택 노드의 링 | `src/components/graph/selectionMark.ts` | `drawMark` (2D), `createMark` (3D) |
+| 다크 테마의 보라/네이비 배경 | `app/globals.css` | `--map-glow` |
+| 마지막 선택 노드의 링 | `src/components/graph/selectionMark.ts` | `drawMark` (2D), `createMark`와 `paintMark` (3D), 색은 `--ring` |
 | 선택 화면 이동 슬라이드 (220ms) | `src/components/focus/FocusView.module.css` | `from-right`, `from-left` |
 | Edge gradient (src 불투명 → dst 투명) | `GraphCanvas.tsx linkCanvasObject` 2D | `linkCanvasObjectMode='after'`, alpha 0.85→0 |
+
+### 테마
+
+메뉴 오른쪽 끝에서 System, Light, Dark를 고른다. 선택은 `localStorage`의 `ckg.theme`에 남고, `<html data-theme>`이 결과를 담는다.
+`src/lib/theme.ts`의 `THEME_SCRIPT`가 첫 화면을 그리기 전에 이 값을 정한다. 서버는 이 스크립트의 해시를 CSP에 넣는다.
+
+- 컴포넌트와 CSS 모듈에는 색을 직접 쓰지 않는다. `npm run lint`가 막는다.
+- 버튼, 글자, 배경의 색은 `app/globals.css` 맨 위에 두 테마로 정의한 변수를 쓴다.
+- 데이터 색은 `src/lib/theme.ts`에 두 테마 값으로 둔다. HTML과 SVG는 `domColor`를 쓰고, 캔버스는 `useTheme`의 값을 쓴다.
+- 캔버스는 테마가 바뀌어도 다시 만들지 않는다. 배치, 카메라, 선택한 노드가 그대로 남아야 한다.
+- 데이터 색은 CSS `light-dark()`를 쓴다. Chrome 123, Firefox 120, Safari 17.5부터 지원한다.
+- `tests/theme.spec.js`가 두 테마에서 모든 글자의 대비가 4.5:1 이상인지 확인한다.
 
 BFS-ripple은 기존 문서의 선택적 UI 제안이며 필수 잔여로 승인된 기능이 아니다. 채택 시 cooldown 후 redraw와 성능·접근성 기준을 정해 [별도 후속 범위](../../docs/REMAINING-WORK.md)로 진행한다.
 

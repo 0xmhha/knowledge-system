@@ -163,10 +163,10 @@ export async function loneliestNode(page) {
   return free.map((n) => ({ ...n, space: space(n) })).sort((a, b) => b.space - a.space)[0];
 }
 
-const RING_RGB = [0x00, 0xdd, 0xff];
+const DARK_RING = [0x00, 0xdd, 0xff];
 
 // hasRing looks for the ring that marks the last selected node on the map.
-export function hasRing(page, nodeId) {
+export function hasRing(page, nodeId, color = DARK_RING) {
   return page.evaluate(([wanted, [r, g, b]]) => {
     const canvas = document.querySelector('.map-layer canvas');
     const context = canvas.getContext('2d');
@@ -189,5 +189,5 @@ export function hasRing(page, nodeId) {
       if (fiber.child) fibers.push(fiber.child);
     }
     return false;
-  }, [nodeId, RING_RGB]);
+  }, [nodeId, color]);
 }

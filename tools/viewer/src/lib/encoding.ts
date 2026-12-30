@@ -1,61 +1,25 @@
 import * as THREE from 'three';
 import type { GraphNode, ColorMode } from '@/types';
-import { FALLBACK_KIND, nodeKindSpec, type NodePrimitive } from '@/lib/nodeKinds';
-
-// Language palette. Brightened for the dark canvas — the previous
-// values were brand colours picked for light backgrounds: Solidity's
-// 0x3c3c3d (near-black) was invisible and the 0x888888 fallback read
-// as "disabled". Hues kept recognisable (Go cyan, TS blue, Sol amber).
-const LANG_COLOR_HEX: Record<string, number> = { go: 0x29c7e8, ts: 0x5c9eff, sol: 0xffc46b };
-const FALLBACK_HEX = FALLBACK_KIND.color;
-
-// As-you-type search highlight (projector-style): matched nodes tint
-// warm red while the query is non-empty, restoring their palette colour
-// the moment the query clears. Deliberately outside every palette above
-// so a highlighted node is unambiguous in any color mode.
-export const SEARCH_HIGHLIGHT_HEX = 0xff5a4f;
-export const SEARCH_HIGHLIGHT_CSS = '#ff5a4f';
-
-// hexCss: single source of truth between the 3D (hex number) and 2D
-// (CSS string) colour paths — the old duplicated tables drifted.
-export function hexCss(hex: number): string {
-  return `#${hex.toString(16).padStart(6, '0')}`;
-}
+import { nodeKindSpec, type NodePrimitive } from '@/lib/nodeKinds';
+import { clusterColor, languageColor, type ThemedColor } from '@/lib/theme';
+import type { CanvasTheme } from '@/lib/useTheme';
 
 export const ALPHA_BY_CONF: Record<string, number> = {
   EXTRACTED: 1.0, INFERRED: 0.7, AMBIGUOUS: 0.4,
 };
 
-// Decision #1 (recommended): hash-based deterministic HSL.
-// - Same community always yields the same hue across sessions.
-// - Hue spread uses the 137.5° golden angle so adjacent IDs land on
-//   visually distinct hues (the same trick used by D3's interpolateRainbow
-//   variants).
-// - S/L: 55%/55% 는 2D 캔버스에선 읽혔지만 3D 에서 어두웠다 — Lambert
-//   재질은 조명 각도에 따라 원색보다 어둡게 렌더되므로, 다크 배경에서
-//   커뮤니티 색이 배경에 묻혔다(user feedback). 72%/66% 로 상향해 조명
-//   감쇠 후에도 밝은 색으로 남게 한다. null 폴백도 0x888888 → 밝은 회색.
-export function communityColorHex(communityId: number | undefined | null): number {
-  if (communityId == null) return 0xb0b3c6;
-  const hue = (communityId * 137.508) % 360;
-  return hslToRgbHex(hue / 360, 0.72, 0.66);
-}
-
-export function communityColorCss(communityId: number | undefined | null): string {
-  if (communityId == null) return '#b0b3c6';
-  const hue = ((communityId * 137.508) % 360 + 360) % 360;
-  return `hsl(${hue.toFixed(0)} 72% 66%)`;
-}
-
-export function nodeColorHex(node: GraphNode, mode: ColorMode): number {
-  if (mode === 'community' && node.community_id != null) return communityColorHex(node.community_id);
+function nodeColor(node: GraphNode, mode: ColorMode): ThemedColor {
+  if (mode === 'community' && node.community_id != null) return clusterColor(node.community_id);
   if (mode === 'type') return nodeKindSpec(node.type).color;
-  return LANG_COLOR_HEX[node.language ?? ''] ?? FALLBACK_HEX;
+  return languageColor(node.language);
 }
 
-export function nodeColorCss(node: GraphNode, mode: ColorMode): string {
-  if (mode === 'community' && node.community_id != null) return communityColorCss(node.community_id);
-  return hexCss(nodeColorHex(node, mode));
+// paintedColor is the color a node has on the map. A node that the search box
+// finds takes the highlight color, which no color mode uses.
+export function paintedColor(
+  node: GraphNode, mode: ColorMode, isFound: boolean, theme: CanvasTheme,
+): string {
+  return isFound ? theme.ui.hl : nodeColor(node, mode)[theme.name];
 }
 
 // nodeSizeScore: the value that drives node prominence (3D mesh scale,
@@ -102,16 +66,16 @@ function geometry(primitive: NodePrimitive): THREE.BufferGeometry {
 // IMPORTANT: because materials are shared, callers must never mutate a
 // mesh's material in place (opacity/color). To change appearance, swap
 // the mesh's material reference for another cache entry via
-// nodeMaterial(colorHex, opacity) — see GraphCanvas's focus-halo effect.
+// nodeMaterial(color, opacity).
 const MAT = new Map<string, THREE.MeshLambertMaterial>();
-export function nodeMaterial(colorHex: number, opacity: number): THREE.MeshLambertMaterial {
+function nodeMaterial(color: string, opacity: number): THREE.MeshLambertMaterial {
   // Quantise to 2 decimals so float jitter can't grow the cache.
   const op = Math.round(opacity * 100) / 100;
-  const key = `${colorHex}|${op}`;
+  const key = `${color}|${op}`;
   let m = MAT.get(key);
   if (!m) {
     m = new THREE.MeshLambertMaterial({
-      color: colorHex,
+      color,
       transparent: op < 1,
       opacity: op,
     });
@@ -129,21 +93,14 @@ export function crowdScale(nodeCount: number): number {
   return Math.max(1, Math.round(Math.cbrt(nodeCount / CROWD_BASE_NODES) * 2) / 2);
 }
 
-export function nodeMesh(n: GraphNode, mode: ColorMode, crowd: number): THREE.Mesh {
-  const g = geometry(nodeKindSpec(n.type).primitive);
-  const mat = nodeMaterial(nodeColorHex(n, mode), ALPHA_BY_CONF[n.confidence ?? ''] ?? 1.0);
-  const mesh = new THREE.Mesh(g, mat);
+export function paintMesh(mesh: THREE.Mesh, node: GraphNode, color: string): void {
+  mesh.material = nodeMaterial(color, ALPHA_BY_CONF[node.confidence ?? ''] ?? 1);
+}
+
+export function nodeMesh(n: GraphNode, color: string, crowd: number): THREE.Mesh {
+  const mesh = new THREE.Mesh(geometry(nodeKindSpec(n.type).primitive));
+  paintMesh(mesh, n, color);
   const scale = 1 + Math.log10(nodeSizeScore(n) + 1) * 0.8;
   mesh.scale.setScalar(Math.min(4, scale) * crowd);
   return mesh;
-}
-
-function hslToRgbHex(h: number, s: number, l: number): number {
-  const f = (n: number) => {
-    const k = (n + h * 12) % 12;
-    const a = s * Math.min(l, 1 - l);
-    const c = l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
-    return Math.round(c * 255);
-  };
-  return (f(0) << 16) | (f(8) << 8) | f(4);
 }

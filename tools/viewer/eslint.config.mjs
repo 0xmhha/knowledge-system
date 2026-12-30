@@ -18,6 +18,11 @@ import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 import reactHooks from 'eslint-plugin-react-hooks';
 
+// A color that a component names itself fits only one of the two themes.
+const COLOR = String.raw`/#[0-9a-f]{3,8}\b|\b(rgb|hsl)a?\(/i`;
+const COLOR_MESSAGE =
+  'Use a variable of app/globals.css, or a color of src/lib/theme.ts for data and canvases.';
+
 export default [
   // Ignore patterns must come first in flat config — placing them
   // anywhere else makes ESLint scan the artefacts before throwing.
@@ -52,6 +57,17 @@ export default [
       '@typescript-eslint/no-explicit-any': 'off',
       '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_' }],
       'no-empty': ['warn', { allowEmptyCatch: true }],
+    },
+  },
+  {
+    files: ['app/**/*.{ts,tsx}', 'src/**/*.{ts,tsx}'],
+    ignores: ['src/lib/theme.ts'],
+    rules: {
+      'no-restricted-syntax': ['error',
+        { selector: `Literal[value=${COLOR}]`, message: COLOR_MESSAGE },
+        { selector: `TemplateElement[value.raw=${COLOR}]`, message: COLOR_MESSAGE },
+        { selector: 'Literal[raw=/^0x[0-9a-f]{6}$/i]', message: COLOR_MESSAGE },
+      ],
     },
   },
 ];

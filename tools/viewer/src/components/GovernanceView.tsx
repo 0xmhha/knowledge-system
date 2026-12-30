@@ -30,19 +30,19 @@ function chainBanner(audit: GovernanceAuditLogDTO | null): ChainBanner {
     case 'verified':
       return {
         text: `VALID (SHA-256 hash chain verified, ${entries} ${entries === 1 ? 'entry' : 'entries'})`,
-        color: '#8ce99a',
-        background: '#132a1c',
+        color: 'var(--ok)',
+        background: 'var(--ok-bg)',
       };
     case 'empty':
       return {
         text: 'NOTHING TO VERIFY (the audit log has no hash-chained entries)',
-        color: '#d7dae0',
-        background: '#2a2d33',
+        color: 'var(--text)',
+        background: 'var(--raised)',
       };
     case 'unavailable':
-      return { text: 'NOTHING TO VERIFY (this server has no audit log)', color: '#d7dae0', background: '#2a2d33' };
+      return { text: 'NOTHING TO VERIFY (this server has no audit log)', color: 'var(--text)', background: 'var(--raised)' };
     default:
-      return { text: `INVALID (${audit?.chain_error || 'tamper detected'})`, color: '#ffb4ab', background: '#3a1a1a' };
+      return { text: `INVALID (${audit?.chain_error || 'tamper detected'})`, color: 'var(--danger)', background: 'var(--danger-bg)' };
   }
 }
 
@@ -68,7 +68,7 @@ export default function GovernanceView() {
     <div style={{ padding: '20px 24px', height: '100%', overflow: 'auto', fontFamily: 'system-ui, sans-serif' }}>
       <h1 style={{ margin: '0 0 12px 0', fontSize: 18 }}>Governance &amp; Audit Log (Read-Only)</h1>
       {!audit && !error ? <p>Loading audit log...</p> : null}
-      {error ? <p style={{ color: '#d93025' }}>Error: {error}</p> : null}
+      {error ? <p style={{ color: 'var(--danger)' }}>Error: {error}</p> : null}
       {audit ? <ChainStatus audit={audit} /> : null}
       <RecordSearch query={query} onQuery={setQuery} />
       <DecisionProposals query={query} />
@@ -128,7 +128,7 @@ function DecisionProposals({ query }: { query: string }) {
         </label>
       </div>
       {!loaded && !error ? <p>Loading decisions...</p> : null}
-      {error ? <p style={{ color: '#d93025' }}>Error: {error}</p> : null}
+      {error ? <p style={{ color: 'var(--danger)' }}>Error: {error}</p> : null}
       {loaded && !error ? <DecisionTable loaded={loaded} query={query} /> : null}
     </section>
   );
@@ -145,7 +145,7 @@ function DecisionTable({ loaded: { status, page }, query }: { loaded: LoadedDeci
       <RowCount found={found} />
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
         <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '2px solid #e0e0e0' }}>
+          <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Decision ID</th>
             <th style={{ padding: 8 }}>Title</th>
             <th style={{ padding: 8 }}>Status</th>
@@ -158,7 +158,7 @@ function DecisionTable({ loaded: { status, page }, query }: { loaded: LoadedDeci
         <tbody>
           <EmptyRow colSpan={7} found={found} query={query} noData={noData} />
           {found.shown.map((d) => (
-            <tr key={d.decision_id} style={{ borderBottom: '1px solid #eee' }}>
+            <tr key={d.decision_id} style={{ borderBottom: '1px solid var(--border)' }}>
               <td style={{ padding: 8, fontWeight: 600 }}>{d.decision_id}</td>
               <td style={{ padding: 8 }}>{d.title}</td>
               <td style={{ padding: 8 }}>{d.status}</td>
@@ -185,7 +185,7 @@ function AuditLog({ audit, query }: { audit: GovernanceAuditLogDTO; query: strin
       <RowCount found={found} />
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
         <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '2px solid #e0e0e0' }}>
+          <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Audit ID</th>
             <th style={{ padding: 8 }}>Decision</th>
             <th style={{ padding: 8 }}>Action</th>
@@ -198,7 +198,7 @@ function AuditLog({ audit, query }: { audit: GovernanceAuditLogDTO; query: strin
         <tbody>
           <EmptyRow colSpan={7} found={found} query={query} noData="No audit entries." />
           {found.shown.map((e) => (
-            <tr key={e.audit_id} style={{ borderBottom: '1px solid #eee' }}>
+            <tr key={e.audit_id} style={{ borderBottom: '1px solid var(--border)' }}>
               <td style={{ padding: 8 }}>{e.audit_id}</td>
               <td style={{ padding: 8, fontWeight: 600 }}>{e.decision_id}</td>
               <td style={{ padding: 8 }}>{e.action}</td>

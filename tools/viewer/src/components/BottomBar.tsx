@@ -33,14 +33,14 @@ export default function BottomBar({ drawn, onHome }: Props) {
         <button title="Home" onClick={onHome}>🏠</button>
       </span>
       <span
-        style={{ color: '#7ab8ff' }}
+        style={{ color: 'var(--accent)' }}
         title="Nodes and edges drawn on the map. Filters can hide loaded ones."
       >
         {lastRenderMs.toFixed(0)} ms · map: {drawn.nodes} nodes / {drawn.edges} edges
         {!allDrawn && ` (${loadedNodes} / ${loadedEdges} loaded)`}
       </span>
       <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
-        <span style={{ color: '#888', marginRight: 4 }}>font</span>
+        <span style={{ color: 'var(--sub)', marginRight: 4 }}>font</span>
         {(['S', 'M', 'L'] as const).map(label => (
           <button
             key={label}

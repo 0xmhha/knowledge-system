@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { ColorMode, GraphEdge, GraphNode, NodeId } from '@/types';
 import {
-  ALPHA_BY_CONF, SEARCH_HIGHLIGHT_CSS, SEARCH_HIGHLIGHT_HEX, crowdScale,
-  nodeColorCss, nodeColorHex, nodeMaterial, nodeMesh, nodeSizeScore,
+  ALPHA_BY_CONF, crowdScale, nodeMesh, nodeSizeScore, paintedColor,
 } from '@/lib/encoding';
 import { edgeColor, edgeDash, edgeWidth } from '@/lib/edges';
-import { drawShape, hexWithAlpha } from './graphShapes';
-import { createMark, drawMark } from './selectionMark';
+import { withAlpha } from '@/lib/theme';
+import type { CanvasTheme } from '@/lib/useTheme';
+import { drawShape } from './graphShapes';
+import { createMark, drawMark, paintMark } from './selectionMark';
 import { buildTooltip } from './graphTooltip';
 
 // Edges fade as their number grows. At full strength thousands of them merge
@@ -26,6 +27,7 @@ function radius2D(node: GraphNode, globalScale: number): number {
 }
 
 interface UseGraphRenderersOptions {
+  theme: CanvasTheme;
   colorMode: ColorMode;
   fontSize: number;
   dimmedCommunities: Set<number>;
@@ -38,6 +40,7 @@ interface UseGraphRenderersOptions {
 }
 
 export function useGraphRenderers({
+  theme,
   colorMode,
   fontSize,
   dimmedCommunities,
@@ -47,16 +50,19 @@ export function useGraphRenderers({
   edgeCount,
   meshIndex,
 }: UseGraphRenderersOptions) {
-  // Refs keep nodeThreeObject identity stable across search and mark changes.
+  // Refs keep nodeThreeObject identity stable across search, mark, and theme
+  // changes. A new one would build every 3D object anew.
   const searchHighlightRef = useRef(searchHighlightIds);
   searchHighlightRef.current = searchHighlightIds;
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
 
   const edgeAlpha = Math.max(MIN_EDGE_ALPHA,
     Math.min(MAX_EDGE_ALPHA, EDGE_ALPHA_SCALE / Math.sqrt(Math.max(1, edgeCount))));
 
   const linkColor = useCallback(
-    (e: GraphEdge): string => hexWithAlpha(edgeColor(e.type), edgeAlpha),
-    [edgeAlpha]);
+    (e: GraphEdge): string => withAlpha(edgeColor(e.type)[theme.name], edgeAlpha),
+    [edgeAlpha, theme]);
 
   const linkWidth = useCallback((e: GraphEdge) => edgeWidth(e.type), []);
 
@@ -72,13 +78,13 @@ export function useGraphRenderers({
   ) => {
     const a = link.source, b = link.target;
     if (!a || !b || a.x == null || b.x == null || a.y == null || b.y == null) return;
-    const baseHex = edgeColor(link.type);
-    const key = `${a.x | 0},${a.y | 0},${b.x | 0},${b.y | 0},${baseHex},${edgeAlpha.toFixed(2)}`;
+    const color = edgeColor(link.type)[theme.name];
+    const key = `${a.x | 0},${a.y | 0},${b.x | 0},${b.y | 0},${color},${edgeAlpha.toFixed(2)}`;
     let grad = link.__grad;
     if (!grad || link.__gradKey !== key) {
       grad = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
-      grad.addColorStop(0, hexWithAlpha(baseHex, edgeAlpha));
-      grad.addColorStop(1, hexWithAlpha(baseHex, 0));
+      grad.addColorStop(0, withAlpha(color, edgeAlpha));
+      grad.addColorStop(1, withAlpha(color, 0));
       link.__gradKey = key;
       link.__grad = grad;
     }
@@ -91,15 +97,13 @@ export function useGraphRenderers({
     ctx.lineTo(b.x, b.y);
     ctx.stroke();
     ctx.restore();
-  }) as never, [edgeAlpha]);
+  }) as never, [edgeAlpha, theme]);
 
   const drawNode2D = useCallback((node: GraphNode, ctx: CanvasRenderingContext2D, globalScale: number) => {
     const r = radius2D(node, globalScale);
     const dimmedByCommunity = node.community_id != null && dimmedCommunities.has(node.community_id);
     ctx.globalAlpha = dimmedByCommunity ? 0.18 : ALPHA_BY_CONF[node.confidence ?? ''] ?? 1;
-    ctx.fillStyle = searchHighlightIds.has(node.id)
-      ? SEARCH_HIGHLIGHT_CSS
-      : nodeColorCss(node, colorMode);
+    ctx.fillStyle = paintedColor(node, colorMode, searchHighlightIds.has(node.id), theme);
     const cx = node.x ?? 0;
     const cy = node.y ?? 0;
     drawShape(ctx, node.type, cx, cy, r);
@@ -109,15 +113,15 @@ export function useGraphRenderers({
     if (isMarked || (globalScale > 1.5 && deg > 5)) {
       const fontPx = Math.max(8, (10 * fontSize) / globalScale);
       ctx.font = `${fontPx}px ui-monospace, monospace`;
-      ctx.fillStyle = isMarked ? '#e6e7e9' : '#9aa';
+      ctx.fillStyle = isMarked ? theme.ui.text : theme.ui.sub;
       ctx.textAlign = 'center';
       ctx.fillText(node.name ?? '', node.x ?? 0, (node.y ?? 0) - r - 2);
     }
-  }, [colorMode, fontSize, dimmedCommunities, markedNode, searchHighlightIds]);
+  }, [colorMode, fontSize, dimmedCommunities, markedNode, searchHighlightIds, theme]);
 
   const drawMark2D = useCallback((ctx: CanvasRenderingContext2D, globalScale: number) => {
-    if (markedNode) drawMark(ctx, markedNode, radius2D(markedNode, globalScale), globalScale);
-  }, [markedNode]);
+    if (markedNode) drawMark(ctx, markedNode, radius2D(markedNode, globalScale), globalScale, theme);
+  }, [markedNode, theme]);
 
   const pointerArea2D = useCallback((
     node: GraphNode, color: string, ctx: CanvasRenderingContext2D, globalScale: number,
@@ -135,6 +139,7 @@ export function useGraphRenderers({
   );
 
   const mark = useMemo(() => createMark(), []);
+  useEffect(() => paintMark(mark, theme), [mark, theme]);
   const markedIdRef = useRef<NodeId | null>(null);
   markedIdRef.current = markedNode?.id ?? null;
   useEffect(() => {
@@ -144,13 +149,10 @@ export function useGraphRenderers({
 
   const crowd = crowdScale(nodeCount);
   const nodeThreeObject = useCallback((node: GraphNode) => {
-    const m = nodeMesh(node, colorMode, crowd);
+    const isFound = searchHighlightRef.current.has(node.id);
+    const m = nodeMesh(node, paintedColor(node, colorMode, isFound, themeRef.current), crowd);
     meshIndex.set(node.id, m);
     if (node.id === markedIdRef.current) m.add(mark);
-    const hex = searchHighlightRef.current.has(node.id)
-      ? SEARCH_HIGHLIGHT_HEX
-      : nodeColorHex(node, colorMode);
-    m.material = nodeMaterial(hex, ALPHA_BY_CONF[node.confidence ?? ''] ?? 1);
     return m;
   }, [colorMode, crowd, mark, meshIndex]);
 

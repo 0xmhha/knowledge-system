@@ -2,7 +2,7 @@
 
 import { useMemo } from 'react';
 import { useStore } from '@/store/store';
-import { communityColorCss } from '@/lib/encoding';
+import { clusterColor, domColor } from '@/lib/theme';
 
 // Legend lists the communities of the loaded nodes. Not every backend sends
 // communities; without them there is nothing to list.
@@ -48,7 +48,7 @@ export default function Legend() {
             }}
             title="click: dim · shift-click: isolate"
           >
-            <span className="dot" style={{ background: communityColorCss(id) }} />
+            <span className="dot" style={{ background: domColor(clusterColor(id)) }} />
             <span className="label">{info.label || `c${id}`}</span>
             <span className="count">{info.count}</span>
           </div>

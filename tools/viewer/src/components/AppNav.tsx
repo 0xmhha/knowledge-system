@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import ThemeSwitch from './ThemeSwitch';
 import styles from './AppNav.module.css';
 
 // AppNav is the shared top menu that switches between the two viewers that
@@ -32,6 +33,7 @@ export default function AppNav() {
           {t.label}
         </Link>
       ))}
+      <ThemeSwitch />
     </nav>
   );
 }

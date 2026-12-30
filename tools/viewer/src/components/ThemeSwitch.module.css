@@ -1,0 +1,33 @@
+.group {
+  display: flex;
+  margin-left: auto;
+  padding: 2px;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.option { position: relative; }
+
+/* The native control covers its label, invisible, and keeps the keyboard and
+   the screen reader working. */
+.option input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.option span {
+  display: block;
+  padding: 5px 9px;
+  border-radius: 4px;
+  color: var(--sub);
+}
+.option input:hover + span { background: var(--raised); color: var(--text); }
+.option input:checked + span { background: var(--accent); color: var(--on-accent); }
+.option input:focus-visible + span { outline: 2px solid var(--text); outline-offset: 1px; }

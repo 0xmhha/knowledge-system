@@ -22,9 +22,9 @@ export default function RecordSearch({ query, onQuery }: RecordSearchProps) {
         boxSizing: 'border-box',
         padding: '6px 10px',
         borderRadius: 6,
-        border: '1px solid #2a2c30',
-        background: '#0d0e10',
-        color: '#e6e7e9',
+        border: '1px solid var(--control)',
+        background: 'var(--panel)',
+        color: 'var(--text)',
         fontSize: 13,
       }}
     />
@@ -36,7 +36,7 @@ export default function RecordSearch({ query, onQuery }: RecordSearchProps) {
 export function RowCount({ found }: { found: FoundRows<unknown> }) {
   const { shown, loaded, matching } = found;
   return (
-    <p aria-live="polite" style={{ margin: '8px 0', fontSize: 12, color: '#9aa0a8' }}>
+    <p aria-live="polite" style={{ margin: '8px 0', fontSize: 12, color: 'var(--sub)' }}>
       {count(shown.length)} of {count(loaded)} rows
       {matching > loaded
         ? `. Only the first ${count(loaded)} of ${count(matching)} are loaded, newest first. Search covers the loaded rows.`

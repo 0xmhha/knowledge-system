@@ -17,19 +17,19 @@ export function buildTooltip(node: GraphNode, fs: number): string {
   const usage = (node.usage_score ?? 0).toFixed(2);
   const pr = (node.pagerank ?? 0).toExponential(2);
   const sig = node.signature
-    ? `<div style="color:#9ad;margin-top:4px;font-style:italic;max-width:380px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(node.signature)}</div>` : '';
+    ? `<div style="color:var(--accent);margin-top:4px;font-style:italic;max-width:380px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(node.signature)}</div>` : '';
   const community = node.community_id != null
-    ? `<div style="color:#888;">community: <span style="color:#aaa">${node.community_id}${node.topic_label ? ` · ${escapeHtml(node.topic_label)}` : ''}</span></div>` : '';
+    ? `<div style="color:var(--sub);">community: <span style="color:var(--text)">${node.community_id}${node.topic_label ? ` · ${escapeHtml(node.topic_label)}` : ''}</span></div>` : '';
   const f1 = (11 * fs).toFixed(1);
   const f2 = (12 * fs).toFixed(1);
   const f3 = (10 * fs).toFixed(1);
-  return `<div style="pointer-events:none;font-family:ui-monospace,monospace;font-size:${f1}px;line-height:1.4;background:rgba(15,17,20,.96);color:#e6e7e9;padding:8px 10px;border:1px solid #2a2c30;border-radius:4px;max-width:${420 * fs}px;">
-<div style="font-size:${f2}px;margin-bottom:4px;"><strong style="color:#7ab8ff;">${escapeHtml(t)}</strong> <span style="color:#cfd0d3;">${escapeHtml(q)}</span></div>
-<div style="color:#bbb;">📄 ${escapeHtml(f)}</div>${sig}
-<div style="color:#888;margin-top:5px;">lang: <span style="color:#aaa">${escapeHtml(lang)}</span> · conf: <span style="color:#aaa">${escapeHtml(conf)}</span></div>
-<div style="color:#888;">in-edges: <span style="color:#aaa">${inDeg}</span> · out-edges: <span style="color:#aaa">${outDeg}</span></div>
-<div style="color:#888;">usage: <span style="color:#aaa">${usage}</span> · pagerank: <span style="color:#aaa">${pr}</span></div>
+  return `<div style="pointer-events:none;font-family:ui-monospace,monospace;font-size:${f1}px;line-height:1.4;background:var(--panel);color:var(--text);padding:8px 10px;border:1px solid var(--border);border-radius:4px;max-width:${420 * fs}px;">
+<div style="font-size:${f2}px;margin-bottom:4px;"><strong style="color:var(--accent);">${escapeHtml(t)}</strong> <span style="color:var(--text);">${escapeHtml(q)}</span></div>
+<div style="color:var(--sub);">📄 ${escapeHtml(f)}</div>${sig}
+<div style="color:var(--sub);margin-top:5px;">lang: <span style="color:var(--text)">${escapeHtml(lang)}</span> · conf: <span style="color:var(--text)">${escapeHtml(conf)}</span></div>
+<div style="color:var(--sub);">in-edges: <span style="color:var(--text)">${inDeg}</span> · out-edges: <span style="color:var(--text)">${outDeg}</span></div>
+<div style="color:var(--sub);">usage: <span style="color:var(--text)">${usage}</span> · pagerank: <span style="color:var(--text)">${pr}</span></div>
 ${community}
-<div style="color:#666;margin-top:6px;font-size:${f3}px;">click to see its connections</div>
+<div style="color:var(--sub);margin-top:6px;font-size:${f3}px;">click to see its connections</div>
 </div>`;
 }

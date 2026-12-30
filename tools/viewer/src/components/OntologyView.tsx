@@ -62,9 +62,9 @@ export default function OntologyView() {
             style={{
               padding: '6px 12px',
               borderRadius: 6,
-              border: '1px solid #d0d7de',
-              background: tab === t ? '#1a73e8' : '#fff',
-              color: tab === t ? '#fff' : '#202124',
+              border: '1px solid var(--control)',
+              background: tab === t ? 'var(--accent)' : 'var(--panel)',
+              color: tab === t ? 'var(--on-accent)' : 'var(--text)',
               cursor: 'pointer',
               fontSize: 13,
             }}
@@ -75,7 +75,7 @@ export default function OntologyView() {
       </div>
 
       {!data && !error ? <p>Loading ontology data...</p> : null}
-      {error ? <p style={{ color: '#d93025' }}>Error: {error}</p> : null}
+      {error ? <p style={{ color: 'var(--danger)' }}>Error: {error}</p> : null}
 
       {data ? (
         <>
@@ -101,7 +101,7 @@ function ConceptTable({ page, query }: { page: RecordPage<OntologyConceptDTO>; q
       <RowCount found={found} />
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
         <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '2px solid #e0e0e0' }}>
+          <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Concept ID</th>
             <th style={{ padding: 8 }}>Kind</th>
             <th style={{ padding: 8 }}>Pack</th>
@@ -114,7 +114,7 @@ function ConceptTable({ page, query }: { page: RecordPage<OntologyConceptDTO>; q
         <tbody>
           <EmptyRow colSpan={7} found={found} query={query} noData="No concepts in this database." />
           {found.shown.map((c) => (
-            <tr key={c.concept_id} style={{ borderBottom: '1px solid #eee' }}>
+            <tr key={c.concept_id} style={{ borderBottom: '1px solid var(--border)' }}>
               <td style={{ padding: 8, fontWeight: 600 }}>{c.concept_id}</td>
               <td style={{ padding: 8 }}>{c.kind}</td>
               <td style={{ padding: 8 }}>{c.pack_id || '-'}</td>
@@ -139,7 +139,7 @@ function RequirementTable({ page, query }: { page: RecordPage<OntologyRequiremen
       <RowCount found={found} />
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
         <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '2px solid #e0e0e0' }}>
+          <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Requirement ID</th>
             <th style={{ padding: 8 }}>Title</th>
             <th style={{ padding: 8 }}>Status</th>
@@ -150,7 +150,7 @@ function RequirementTable({ page, query }: { page: RecordPage<OntologyRequiremen
         <tbody>
           <EmptyRow colSpan={5} found={found} query={query} noData="No requirements in this database." />
           {found.shown.map((r) => (
-            <tr key={r.requirement_id} style={{ borderBottom: '1px solid #eee' }}>
+            <tr key={r.requirement_id} style={{ borderBottom: '1px solid var(--border)' }}>
               <td style={{ padding: 8, fontWeight: 600 }}>{r.requirement_id}</td>
               <td style={{ padding: 8 }}>{r.title}</td>
               <td style={{ padding: 8 }}>{r.status}</td>
@@ -174,7 +174,7 @@ function AssertionTable({ page, query }: { page: RecordPage<OntologyAssertionDTO
       <RowCount found={found} />
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
         <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '2px solid #e0e0e0' }}>
+          <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Assertion</th>
             <th style={{ padding: 8 }}>Concept</th>
             <th style={{ padding: 8 }}>Predicate</th>
@@ -187,7 +187,7 @@ function AssertionTable({ page, query }: { page: RecordPage<OntologyAssertionDTO
         <tbody>
           <EmptyRow colSpan={7} found={found} query={query} noData="No assertions in this database." />
           {found.shown.map((a) => (
-            <tr key={a.assertion_id} style={{ borderBottom: '1px solid #eee' }}>
+            <tr key={a.assertion_id} style={{ borderBottom: '1px solid var(--border)' }}>
               <td style={{ padding: 8, fontWeight: 600 }}>{a.assertion_id}</td>
               <td style={{ padding: 8 }}>{a.concept_id}</td>
               <td style={{ padding: 8 }}>{a.predicate}</td>
@@ -211,7 +211,7 @@ function DriftTable({ drift, query }: { drift: OntologyDriftDTO; query: string }
   ]);
   return (
     <div>
-      <p style={{ fontSize: 13, color: '#5f6368' }}>
+      <p style={{ fontSize: 13, color: 'var(--sub)' }}>
         Drifted assertions: <b>{rows.length}</b> · Drifted vector chunks:{' '}
         <b>{drift.drifted_chunks.length}</b> · Pending governance decisions:{' '}
         <b>{drift.pending_decisions}</b>
@@ -219,7 +219,7 @@ function DriftTable({ drift, query }: { drift: OntologyDriftDTO; query: string }
       <RowCount found={found} />
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
         <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '2px solid #e0e0e0' }}>
+          <tr style={{ textAlign: 'left', borderBottom: '2px solid var(--border)' }}>
             <th style={{ padding: 8 }}>Assertion ID</th>
             <th style={{ padding: 8 }}>Concept</th>
             <th style={{ padding: 8 }}>Symbol</th>
@@ -230,11 +230,11 @@ function DriftTable({ drift, query }: { drift: OntologyDriftDTO; query: string }
         <tbody>
           <EmptyRow colSpan={5} found={found} query={query} noData="No drifted assertions." />
           {found.shown.map((a) => (
-            <tr key={a.assertion_id} style={{ borderBottom: '1px solid #eee' }}>
+            <tr key={a.assertion_id} style={{ borderBottom: '1px solid var(--border)' }}>
               <td style={{ padding: 8, fontWeight: 600 }}>{a.assertion_id}</td>
               <td style={{ padding: 8 }}>{a.concept_id}</td>
               <td style={{ padding: 8 }}>{a.symbol_id ? <SymbolLink id={a.symbol_id} /> : '-'}</td>
-              <td style={{ padding: 8, color: '#d93025' }}>{a.drift_status}</td>
+              <td style={{ padding: 8, color: 'var(--danger)' }}>{a.drift_status}</td>
               <td style={{ padding: 8 }}><RecordTime at={a.created_at} /></td>
             </tr>
           ))}

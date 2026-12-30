@@ -1,6 +1,7 @@
 import './globals.css';
 import type { Metadata } from 'next';
 import AppNav from '@/components/AppNav';
+import { THEME_SCRIPT } from '@/lib/theme';
 
 export const metadata: Metadata = {
   title: 'Knowledge System Dashboard',
@@ -9,7 +10,11 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
+    // The script changes <html> before React compares it with its own output.
+    <html lang="en" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+      </head>
       {/* Flex column: the shared nav takes a fixed strip and the routed viewer
           fills the rest. The viewers size against this height:100% content
           area (not the raw viewport), so adding the nav does not overflow

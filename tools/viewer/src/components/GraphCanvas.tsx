@@ -3,6 +3,8 @@
 import { forwardRef, useCallback, useEffect, useMemo, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import { useStore } from '@/store/store';
+import { TRANSPARENT } from '@/lib/theme';
+import { useTheme } from '@/lib/useTheme';
 import { useShallow } from 'zustand/react/shallow';
 import type { GraphNode, NodeId } from '@/types';
 import { useGraphData } from './graph/useGraphData';
@@ -54,6 +56,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
   })));
 
   const searchHighlightIds = useStore(s => s.searchHighlightIds);
+  const theme = useTheme();
 
   const { graphData, graphDataRef, visibleIds, layoutMode } = useGraphData();
 
@@ -87,6 +90,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     fgRef,
     viewMode,
     colorMode,
+    theme,
     layoutMode,
     nodeCount: graphData.nodes.length,
     searchHighlightIds,
@@ -108,6 +112,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
     tooltip,
     nodeThreeObject,
   } = useGraphRenderers({
+    theme,
     colorMode,
     fontSize,
     dimmedCommunities,
@@ -166,7 +171,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
         nodeCanvasObject={drawNode2D as never}
         nodePointerAreaPaint={pointerArea2D as never}
         onRenderFramePost={drawMark2D}
-        backgroundColor="rgba(0,0,0,0)"
+        backgroundColor={TRANSPARENT}
         maxZoom={MAX_ZOOM_2D}
         cooldownTicks={cooldownTicks}
         cooldownTime={cooldownTime}
@@ -195,7 +200,7 @@ const GraphCanvas = forwardRef<GraphCanvasHandle, Props>(function GraphCanvas(
       linkColor={linkColor as never}
       linkWidth={0}
       linkOpacity={1}
-      backgroundColor="rgba(0,0,0,0)"
+      backgroundColor={TRANSPARENT}
       onEngineStop={handleEngineStop as never}
       cooldownTicks={cooldownTicks}
       cooldownTime={cooldownTime}

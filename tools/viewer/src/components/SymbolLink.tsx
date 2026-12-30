@@ -13,7 +13,7 @@ export default function SymbolLink({ id }: { id: string }) {
       <a
         href={symbolHref(id)}
         title="Show on the Graph page"
-        style={{ color: '#7ab8ff', overflowWrap: 'anywhere' }}
+        style={{ color: 'var(--accent)', overflowWrap: 'anywhere' }}
       >
         {id}
       </a>

@@ -14,7 +14,7 @@ export default function EmptyRow({ colSpan, found, query, noData }: Props) {
   if (found.shown.length > 0) return null;
   return (
     <tr>
-      <td colSpan={colSpan} style={{ padding: 8, color: '#9aa0a8' }}>
+      <td colSpan={colSpan} style={{ padding: 8, color: 'var(--sub)' }}>
         {found.loaded === 0 ? noData : `No row matches "${query.trim()}".`}
       </td>
     </tr>

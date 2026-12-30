@@ -1,12 +1,12 @@
 import { memo, type FocusEvent, type KeyboardEvent, type RefObject } from 'react';
 import { edgeColor, edgeDash, edgeWidth } from '@/lib/edges';
-import { hexCss } from '@/lib/encoding';
 import { ORDER_RULES, SIDES, SIDE_OFF, SIDE_TITLES, type Side } from '@/lib/focusGraph';
 import {
   ACTIVE_SIGN, type CenterCard, type PageButton as PlacedButton, type Picture, type PlacedEdge,
   type PlacedNode, type SideView, type TextSizes,
 } from '@/lib/focusLayout';
 import { nodeKindSpec, nodeKindText, SHAPE_PATHS } from '@/lib/nodeKinds';
+import { domColor } from '@/lib/theme';
 import type { GraphNode, NodeId } from '@/types';
 import styles from './FocusView.module.css';
 
@@ -49,7 +49,7 @@ function Glyph({ node, x, y, r }: { node: GraphNode; x: number; y: number; r: nu
   const { shape, color } = nodeKindSpec(node.type);
   return (
     <path
-      d={SHAPE_PATHS[shape]} fill={hexCss(color)} fillRule="evenodd"
+      d={SHAPE_PATHS[shape]} fill={domColor(color)} fillRule="evenodd"
       transform={`translate(${x} ${y}) scale(${r})`}
     />
   );
@@ -58,7 +58,7 @@ function Glyph({ node, x, y, r }: { node: GraphNode; x: number; y: number; r: nu
 function Edge({ edge, isStrong, onHover }: {
   edge: PlacedEdge; isStrong: boolean; onHover: Props['onHover'];
 }) {
-  const color = hexCss(edgeColor(edge.types[0]));
+  const color = domColor(edgeColor(edge.types[0]));
   const width = edgeWidth(edge.types[0]) + (isStrong ? STRONG_EDGE_EXTRA_WIDTH : EDGE_EXTRA_WIDTH);
   return (
     <g data-focus-edge={edge.types.join(' ')}>
