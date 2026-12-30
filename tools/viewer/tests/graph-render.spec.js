@@ -6,7 +6,7 @@
 // cover several request batches cannot silently shrink to one.
 import process from 'node:process';
 import { test, expect } from '@playwright/test';
-import { settledMap } from './_focus.js';
+import { reactRoot, settledMap } from './_focus.js';
 import { seedFirstTimeSeen } from './_lib.js';
 
 const MIN_NODES = Number(process.env.VIEWER_MIN_NODES || 1);
@@ -80,9 +80,8 @@ const renderedNodes = (page) => async () => (await rendered(page)).nodes;
 // from the node. Nothing in the DOM shows this, so the data comes from the
 // component that owns the canvas.
 async function detachedEdges(page) {
-  return page.evaluate(() => {
-    const host = document.querySelector('.canvas-host');
-    const fibers = [host[Object.keys(host).find((k) => k.startsWith('__reactFiber'))]];
+  return page.evaluate((root) => {
+    const fibers = [root.current];
     while (fibers.length > 0) {
       const fiber = fibers.pop();
       for (let hook = fiber.memoizedState; hook && 'next' in Object(hook); hook = hook.next) {
@@ -95,7 +94,7 @@ async function detachedEdges(page) {
       if (fiber.child) fibers.push(fiber.child);
     }
     throw new Error('graph data not found');
-  });
+  }, await reactRoot(page));
 }
 
 async function openKindGroup(page, label) {

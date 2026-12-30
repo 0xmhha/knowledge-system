@@ -101,12 +101,20 @@ export async function expectReadable(page) {
   expect(share).toBeLessThan(0.65);
 }
 
+// reactRoot returns the root of the component tree. Its "current" is the tree on
+// the screen. React keeps a second, older one, and a DOM element may point to that.
+export const reactRoot = (page) => page.evaluateHandle(() => {
+  const host = document.querySelector('.canvas-host');
+  let fiber = host[Object.keys(host).find((k) => k.startsWith('__reactFiber'))];
+  while (fiber.return) fiber = fiber.return;
+  return fiber.stateNode;
+});
+
 // mapState reads the node positions and the camera from the component that owns
 // the canvas. Nothing in the DOM shows them.
-export function mapState(page) {
-  return page.evaluate(() => {
-    const host = document.querySelector('.canvas-host');
-    const fibers = [host[Object.keys(host).find((k) => k.startsWith('__reactFiber'))]];
+export async function mapState(page) {
+  return page.evaluate((root) => {
+    const fibers = [root.current];
     let nodes = null;
     let graph = null;
     while (fibers.length > 0 && !(nodes && graph)) {
@@ -132,7 +140,7 @@ export function mapState(page) {
         return [n.id, [at.x, at.y]];
       })),
     };
-  });
+  }, await reactRoot(page));
 }
 
 // settledMap waits until the layout of the map has come to rest.
@@ -166,8 +174,8 @@ export async function loneliestNode(page) {
 const DARK_RING = [0x00, 0xdd, 0xff];
 
 // hasRing looks for the ring that marks the last selected node on the map.
-export function hasRing(page, nodeId, color = DARK_RING) {
-  return page.evaluate(([wanted, [r, g, b]]) => {
+export async function hasRing(page, nodeId, color = DARK_RING) {
+  return page.evaluate(([root, wanted, [r, g, b]]) => {
     const canvas = document.querySelector('.map-layer canvas');
     const context = canvas.getContext('2d');
     if (context) {
@@ -177,8 +185,7 @@ export function hasRing(page, nodeId, color = DARK_RING) {
       }
       return false;
     }
-    const host = document.querySelector('.canvas-host');
-    const fibers = [host[Object.keys(host).find((k) => k.startsWith('__reactFiber'))]];
+    const fibers = [root.current];
     while (fibers.length > 0) {
       const fiber = fibers.pop();
       for (let hook = fiber.memoizedState; hook && 'next' in Object(hook); hook = hook.next) {
@@ -189,5 +196,5 @@ export function hasRing(page, nodeId, color = DARK_RING) {
       if (fiber.child) fibers.push(fiber.child);
     }
     return false;
-  }, [nodeId, color]);
+  }, [await reactRoot(page), nodeId, color]);
 }
