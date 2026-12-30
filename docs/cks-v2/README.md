@@ -10,6 +10,7 @@ This directory consolidates the core architecture, schema contracts, stage-by-st
 | [Evaluation & Verification Results](./EVALUATION-AND-VERIFICATION.md) | 50-case multilingual golden suite (`eval/golden`), 60-case unbiased vector+system suite (`eval/ckvgolden` with sealed holdout), 3-model Ollama comparison (`qwen3-embedding:0.6b`, `qwen3-embedding:4b` MRL 512d, `bge-m3`), lifecycle/anti-poisoning (S6), and 10K/50K INT8 slab Pareto benchmarks (S7) |
 | [Performance Benchmark: CKS v2 vs `grep`](./BENCHMARK-VS-GREP.md) | Real-repository head-to-head latency, token footprint (`CKX1` vs `JSON` vs `git grep` vs `grep -rnI`), cold build vs incremental `cks reindex --v2`, and identified optimization targets |
 | [Remaining P2 Decision Guide](./REMAINING-P2-DECISIONS.md) | Decision sheets, live `main@05715b58` metrics, option trade-offs, and acceptance criteria for the 8 remaining/deferred P2 items (`RR-C1`, `RR-C2`, `RR-C11`, `RR-C12`, `RR-D7`, `RR-E1`, `RR-E2`, `RR-E3`) |
+| [Open Decisions](./OPEN-DECISIONS.md) | Four undecided follow-ups with options and a recommendation: viewer name and language, call extraction errors in the non-Go parsers, an automatic check of the Tier 1 script rules, and the adoption of `ruff` |
 
 ## Quick Command Reference
 
