@@ -16,16 +16,8 @@ export default function RecordSearch({ query, onQuery }: RecordSearchProps) {
       placeholder="Search rows by any column or full ID"
       value={query}
       onChange={(e) => onQuery(e.target.value)}
-      style={{
-        width: '100%',
-        maxWidth: 420,
-        boxSizing: 'border-box',
-        padding: '6px 10px',
-        borderRadius: 6,
-        border: '1px solid var(--control)',
-        background: 'var(--panel)',
-        color: 'var(--text)',
-      }}
+      className="record-control"
+      style={{ width: '100%', maxWidth: 420 }}
     />
   );
 }

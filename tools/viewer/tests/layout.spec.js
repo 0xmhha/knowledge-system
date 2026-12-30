@@ -2,7 +2,7 @@
 // clicked, and nothing covers or cuts anything else. Runs against the database
 // that CI builds from testdata/wbs-smoke; data that it does not have is mocked.
 import { test, expect } from '@playwright/test';
-import { boot, center, expectCenter, readPicture } from './_focus.js';
+import { boot, center, centerId, expectCenter, readPicture, settledMap } from './_focus.js';
 import { seedFirstTimeSeen } from './_lib.js';
 
 const PACKAGE = 'example.test/ksfixture';
@@ -172,4 +172,210 @@ test.describe('The legend', () => {
       });
     }
   }
+});
+
+const VIEWS = {
+  Graph: async (page) => {
+    await boot(page, { storage: { 'ckg.canvasLegend.open': '1' } });
+    for (const group of await page.locator('.node-type-group-header, .graph-group-header').all()) await group.click();
+  },
+  Focus: async (page) => {
+    await boot(page);
+    await select(page, 'Alpha');
+  },
+  Atlas: async (page) => {
+    await page.goto('/atlas/');
+    await page.getByRole('textbox').fill('alpha');
+    await expect(page.getByText('hits')).toBeVisible();
+  },
+  Ontology: async (page) => {
+    await page.goto('/ontology/');
+    await expect(page.locator('tbody tr').first()).toBeVisible();
+  },
+  Governance: async (page) => {
+    await page.goto('/governance/');
+    await expect(page.getByText('Audit Chain Verification')).toBeVisible();
+  },
+};
+const WINDOWS = [[1440, 900], [1280, 720], [1024, 768]];
+const MIN_TEXT = 11;
+const MIN_CONTROL = 24;
+
+const sizeOption = (page, name) => page.getByRole('radiogroup', { name: 'Text size' }).getByRole('radio', { name });
+
+// faultsOf lists the texts and controls on the page that are too small, in a
+// font of their own, or cut by the bar they are in.
+const faultsOf = (page) => page.evaluate(([minText, minControl]) => {
+  const familyOf = (name) => {
+    const probe = document.body.appendChild(document.createElement('p'));
+    probe.style.fontFamily = `var(${name})`;
+    const { fontFamily } = getComputedStyle(probe);
+    probe.remove();
+    return fontFamily;
+  };
+  const families = [familyOf('--font-ui'), familyOf('--font-code')];
+  const shown = (selector) => [...document.querySelectorAll(selector)]
+    .filter((el) => el.checkVisibility({ visibilityProperty: true }) && el.getBoundingClientRect().width > 0);
+  const nameOf = (el) => `${el.tagName} ${el.getAttribute('class') ?? ''} "${(el.ariaLabel ?? el.textContent).trim().slice(0, 30)}"`;
+  const hasText = (el) => [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim());
+
+  const texts = shown('body *').filter(hasText).flatMap((el) => {
+    const { fontSize, fontFamily } = getComputedStyle(el);
+    const faults = [];
+    if (parseFloat(fontSize) < minText) faults.push(`${fontSize}: ${nameOf(el)}`);
+    if (!families.includes(fontFamily)) faults.push(`${fontFamily}: ${nameOf(el)}`);
+    return faults;
+  });
+  const controls = shown('button, select, input, textarea, summary, a[href], [role="button"]').flatMap((el) => {
+    // A checkbox or a radio button and its label are one target.
+    const label = ['checkbox', 'radio'].includes(el.type) ? el.labels[0] : null;
+    const boxes = [el, label].filter(Boolean).map((e) => e.getBoundingClientRect());
+    const width = Math.max(...boxes.map((b) => b.right)) - Math.min(...boxes.map((b) => b.left));
+    const height = Math.max(...boxes.map((b) => b.bottom)) - Math.min(...boxes.map((b) => b.top));
+    return Math.min(width, height) < minControl - 0.1 ? [`${width}x${height}: ${nameOf(el)}`] : [];
+  });
+  const cut = shown('nav *, .topbar *, .bottombar *')
+    .filter((el) => getComputedStyle(el).textOverflow !== 'ellipsis')
+    .filter((el) => {
+      const bar = el.closest('nav, .topbar, .bottombar').getBoundingClientRect();
+      const box = el.getBoundingClientRect();
+      return el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1 || box.top < bar.top - 0.5 ||
+        box.bottom > bar.bottom + 0.5 || box.right > innerWidth + 0.5;
+    })
+    .map((el) => `cut: ${nameOf(el)}`);
+  return [...texts, ...controls, ...cut];
+}, [MIN_TEXT, MIN_CONTROL]);
+
+const overflowOf = (page) => page.evaluate(() => [document.documentElement, document.body]
+  .flatMap((el) => [el.scrollWidth - el.clientWidth, el.scrollHeight - el.clientHeight]));
+
+// expectMenuStays scrolls the page as far as it goes, with the mouse over its
+// middle.
+async function expectMenuStays(page) {
+  const { width, height } = page.viewportSize();
+  await page.mouse.move(width / 2, height / 2);
+  await page.mouse.wheel(0, 5000);
+  await page.waitForTimeout(100);
+  const menu = page.getByRole('navigation').first();
+  expect((await menu.boundingBox()).y).toBe(0);
+}
+
+for (const [view, open] of Object.entries(VIEWS)) {
+  test.describe(`${view} in every text size`, () => {
+    for (const [width, height] of WINDOWS) {
+      test(`is readable, reachable and inside the window at ${width}x${height}`, async ({ page }) => {
+        await page.setViewportSize({ width, height });
+        await open(page);
+        for (const size of Object.keys(NAME_SIZES)) {
+          await sizeOption(page, size).click();
+          await expect(page.locator('html')).toHaveAttribute('data-text-size', size);
+          expect(await faultsOf(page), size).toEqual([]);
+          expect(await overflowOf(page), size).toEqual([0, 0, 0, 0]);
+        }
+        await expectMenuStays(page);
+      });
+    }
+  });
+}
+
+test('the menu stays in a window too low for the graph page', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 360 });
+  await boot(page);
+  await page.locator('.bottombar').scrollIntoViewIfNeeded();
+  await expect(page.locator('.bottombar')).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('navigation').first()).toBeInViewport({ ratio: 1 });
+});
+
+test.describe('The text size', () => {
+  const step = (page) => page.locator('html').getAttribute('data-text-size');
+
+  test('changes the letters and nothing else on the map', async ({ page }) => {
+    await boot(page);
+    const before = await settledMap(page);
+    // A search would load more nodes and lay out the map again.
+    await list(page).locator(`.item[title="${PACKAGE}/make-pack:main"]`).click();
+    await expectCenter(page, `go:${PACKAGE}/make-pack:main`);
+    for (const size of ['S', 'L']) await sizeOption(page, size).click();
+    await expectCenter(page, `go:${PACKAGE}/make-pack:main`);
+    await page.keyboard.press('Escape');
+    await expect(center(page)).toHaveCount(0);
+    for (const size of ['M', 'L', 'S']) await sizeOption(page, size).click();
+    const after = await settledMap(page);
+    expect(after.camera).toEqual(before.camera);
+    expect(after.nodes).toEqual(before.nodes);
+  });
+
+  test('leaves the arrow keys to the graph after a click', async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await boot(page);
+    await select(page, 'TestAlpha');
+    const start = await centerId(page);
+    await sizeOption(page, 'L').click();
+    await page.keyboard.press('ArrowRight');
+    await expect(center(page)).not.toHaveAttribute('data-focus-center', start);
+    expect(await step(page)).toBe('L');
+
+    // With the keyboard on the buttons the arrow keys choose between them.
+    const next = await centerId(page);
+    await sizeOption(page, 'L').focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.locator('html')).toHaveAttribute('data-text-size', 'M');
+    expect(await centerId(page)).toBe(next);
+  });
+
+  test('stays after a reload, on every page and in other tabs', async ({ page, context }) => {
+    await page.goto('/ontology/');
+    const other = await context.newPage();
+    await other.goto('/governance/');
+    await sizeOption(page, 'L').click();
+    await expect(other.locator('html')).toHaveAttribute('data-text-size', 'L');
+    await expect(sizeOption(other, 'L')).toBeChecked();
+    await page.reload();
+    await expect(sizeOption(page, 'L')).toBeChecked();
+    // The head sets it, before any code of the page runs.
+    await page.route('**/_next/**/*.js', (route) => route.abort());
+    await page.goto('/atlas/');
+    expect(await step(page)).toBe('L');
+    errors = errors.filter((e) => !e.includes('ERR_FAILED'));
+  });
+});
+
+test.describe('The map says that it is loading', () => {
+  const message = (page) => page.getByText('Loading map…');
+  const hold = async (page) => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route('**/api/v2/graph/nodes?top=*', async (route) => { await held; await route.continue(); });
+    return release;
+  };
+
+  test('until it is there', async ({ page }) => {
+    const release = await hold(page);
+    await page.goto('/');
+    await expect(message(page)).toBeVisible();
+    release();
+    await expect(page.locator('.canvas-host')).toHaveClass(/viewer-ready/, { timeout: 45000 });
+    await expect(message(page)).toHaveCount(0);
+  });
+
+  test('when the user goes to it from a linked symbol', async ({ page }) => {
+    const release = await hold(page);
+    await page.goto(`/?symbol=${encodeURIComponent(`go:${PACKAGE}:Alpha`)}`);
+    await expect(center(page)).toBeVisible();
+    await expect(message(page)).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(message(page)).toBeVisible();
+    release();
+    await expect(page.locator('.canvas-host')).toHaveClass(/viewer-ready/, { timeout: 45000 });
+    await expect(message(page)).toHaveCount(0);
+  });
+
+  test('but not after it failed', async ({ page }) => {
+    await page.route('**/api/v2/graph/nodes?top=*', (route) => route.fulfill({ status: 500, json: { error: 'internal' } }));
+    await page.goto('/');
+    const alert = page.locator('.load-error-banner');
+    await expect(alert).toContainText('Could not load the graph');
+    await expect(message(page)).toHaveCount(0);
+    errors = errors.filter((e) => !e.includes('500'));
+  });
 });

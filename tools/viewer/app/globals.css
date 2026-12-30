@@ -95,6 +95,13 @@ html[data-text-size='L'] {
 /* Browsers give controls and code a font and size of their own. */
 button, input, select, textarea { font: inherit; }
 code, pre { font-family: var(--font-code); font-size: var(--fs-small); }
+/* Large enough to hit. The label of a checkbox or a radio button counts as part
+   of it. */
+button, select, input, textarea, summary, [role='button'], label:has(> input) {
+  min-width: 24px;
+  min-height: 24px;
+}
+input[type='checkbox'], input[type='radio'] { min-width: 0; min-height: 0; }
 /* A tab is eight characters wide otherwise, too much for a narrow panel. */
 pre { tab-size: 2; }
 
@@ -106,13 +113,8 @@ html, body {
   padding: 0;
   height: 100%;
   width: 100%;
-  /* overflow: auto (was hidden): when the user's actual viewport is
-     smaller than what the 4-column grid can compress to, we want the
-     browser to show scrollbars rather than silently clip the right
-     edge / bottom bar off-screen. The grid still tries to fit by
-     clamping panel width down to its 240px floor and letting the 1fr
-     canvas shrink — body scroll only kicks in when even that minimum
-     exceeds the viewport. */
+  /* A window too narrow for the menu scrolls sideways. A page that needs more
+     room than the window has scrolls below the menu, in app/layout.tsx. */
   overflow: auto;
   font-family: var(--font-ui);
   font-size: var(--fs-body);
@@ -133,14 +135,14 @@ html, body {
      past viewport height and shoves the bottombar (row 4) off-screen.
      Floor at 0 so the row shrinks to fit; the canvas-host then needs
      its own overflow rule below to clip its larger child. */
-  grid-template-rows: auto 32px minmax(0, 1fr) 28px;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   height: 100%;
   width: 100%;
   /* min-width: the smallest the 4-column grid can compress to —
      nav(52 collapsed) + callflow(0 hidden) + canvas(0 via minmax) +
      panel(240 floor) = 292. Force at least that so the grid never
-     compresses below a usable layout; below this width, body's
-     overflow:auto kicks in and the browser scrolls horizontally.
+     compresses below a usable layout; below this width, the area
+     around it scrolls horizontally.
      min-height likewise covers the row-3 minmax(0,1fr) flooring at 0
      — without a vertical floor a really short viewport hides the
      canvas + panel altogether. */
@@ -185,7 +187,7 @@ html, body {
      because `1fr` resolves to `minmax(auto, 1fr)`, whose auto floor
      follows min-content of children. The canvas's intrinsic min-content
      on narrow viewports otherwise pushes the column past viewport width,
-     body overflow:auto kicks in, a horizontal scrollbar steals 15px from
+     the area around it scrolls, a horizontal scrollbar steals 15px from
      #app, and the panel column flickers as it loses width. Floor at 0
      so the canvas-host shrinks to whatever the grid hands it. */
   grid-template-columns: 52px 0 minmax(0, 1fr) 0;
@@ -206,9 +208,8 @@ html, body {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 3px;
-  padding: 4px 10px;
+  padding: 0 10px;
   cursor: pointer;
-  min-height: 24px;
 }
 .topbar-detail-toggle.is-open { border-color: var(--accent); color: var(--accent); }
 .topbar-detail-toggle:hover { background: var(--accent-bg); }
@@ -223,9 +224,8 @@ html, body {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 3px;
-  padding: 4px 10px;
+  padding: 0 10px;
   cursor: pointer;
-  min-height: 24px;
 }
 .topbar-test-toggle.is-on { border-color: var(--warn); color: var(--warn); }
 .topbar-test-toggle:hover { background: var(--accent-bg); }
@@ -242,8 +242,7 @@ html, body {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 3px;
-  padding: 2px 6px;
-  min-height: 24px;
+  padding: 0 6px;
   cursor: pointer;
 }
 .topbar-node-limit:hover { background: var(--accent-bg); }
@@ -265,7 +264,10 @@ html, body {
   grid-row: 2;
   position: relative;
   z-index: 20;
-  padding: 4px 8px;
+  /* The bars are high enough for the largest text size. The map between them
+     then keeps its size, and with it the camera, when the user picks another. */
+  min-height: 36px;
+  padding: 0 8px;
   background: var(--panel);
   display: flex;
   gap: 6px;
@@ -280,7 +282,7 @@ html, body {
 }
 .topbar input.search {
   flex: 1;
-  padding: 3px 22px 3px 6px;
+  padding: 0 24px 0 6px;
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--control);
@@ -296,16 +298,17 @@ html, body {
   color: var(--sub);
   cursor: pointer;
   padding: 4px 8px;
-  min-width: 24px;
-  min-height: 24px;
   line-height: 1;
 }
 .topbar .search-clear:hover { color: var(--text); background: transparent; }
+.topbar > button, .topbar .search, .topbar .topbar-node-limit { height: 28px; }
+.bottombar button { height: 26px; }
 .topbar button, .bottombar button {
   background: var(--raised);
   color: var(--text);
   border: 1px solid var(--border);
-  padding: 2px 8px;
+  padding: 0 8px;
+  white-space: nowrap;
   cursor: pointer;
 }
 .topbar button:hover, .bottombar button:hover { background: var(--accent-bg); }
@@ -313,9 +316,7 @@ html, body {
   border-color: var(--accent);
   color: var(--accent);
   font-weight: 600;
-  padding: 4px 12px;
-  min-height: 24px;
-  white-space: nowrap;
+  padding: 0 12px;
 }
 .topbar button.topbar-home:hover { background: var(--accent-bg); color: var(--accent); }
 .topbar .src-info {
@@ -357,14 +358,35 @@ html, body {
 /* The focus view covers the map. visibility keeps the map's size and WebGL
    context; display: none would drop them. */
 .canvas-host > .map-layer.is-covered { visibility: hidden; pointer-events: none; }
-/* Texts that the graph libraries put over the canvas in fixed colors. */
-.canvas-host .scene-nav-info { color: var(--sub); opacity: 1; }
+/* Texts that the graph libraries put over the canvas in fixed colors. The mouse
+   help of the 3D map stands where the focus view has its own help. */
+.canvas-host .scene-nav-info {
+  left: 12px;
+  bottom: 12px;
+  width: auto;
+  max-width: calc(100% - 140px);
+  padding: 4px 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--sub);
+  font-size: var(--fs-min);
+  opacity: 1;
+}
 .canvas-host .float-tooltip-kap { background: transparent; }
 /* H: hidden until ForceGraph's first onEngineStop fires; .viewer-ready
    gets added by App.tsx and triggers a 250ms opacity ramp so the
    initial zoom-to-fit and any settling motion happen off-screen. */
-.canvas-host { opacity: 0; transition: opacity 250ms ease-out; }
-.canvas-host.viewer-ready { opacity: 1; }
+.canvas-host > .map-layer { opacity: 0; }
+.canvas-host.viewer-ready > .map-layer { opacity: 1; transition: opacity 250ms ease-out; }
+.map-loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  color: var(--sub);
+}
 
 /* Panel — deliberately stronger visual treatment: next to a canvas of
    nearly the same colour, users read the panel as "absent" even when its
@@ -641,6 +663,7 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 24px;
   padding: 2px 0;
   cursor: pointer;
 }
@@ -883,9 +906,7 @@ html, body {
   border-color: var(--warn);
   color: var(--warn);
   font-weight: 600;
-  padding: 4px 12px;
-  min-height: 24px;
-  white-space: nowrap;
+  padding: 0 12px;
 }
 .topbar button.topbar-back:hover:not(:disabled) {
   background: var(--warn-bg);
@@ -1010,7 +1031,8 @@ html, body {
   position: relative;
   z-index: 20;
   background: var(--panel);
-  padding: 3px 8px;
+  min-height: 32px;
+  padding: 0 8px;
   font-size: var(--fs-small);
   display: flex;
   gap: 12px;
@@ -1020,8 +1042,8 @@ html, body {
    collapses to 0 — but the other grid items must still know their
    explicit row, otherwise auto-
    placement pulls topbar into row 1 and shifts every subsequent item
-   one row up, leaving canvas+panel in the 32px topbar slot and
-   bottombar in the 1fr canvas slot. Hence the explicit grid-row on
+   one row up, leaving the topbar's row to canvas+panel and the 1fr
+   canvas row to the bottombar. Hence the explicit grid-row on
    .topbar/.canvas-host/.panel/.bottombar above. */
 .banners { grid-column: 1 / -1; grid-row: 1; }
 .stale-banner {
@@ -1843,3 +1865,13 @@ html, body {
 }
 .side-nav-item:hover .side-nav-tooltip { opacity: 1; }
 
+/* The search box, the menu and the tabs of the record pages. */
+.record-control {
+  padding: 6px 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--control);
+  border-radius: 6px;
+}
+button.record-control { cursor: pointer; }
+button.record-control[aria-pressed='true'] { background: var(--accent); color: var(--on-accent); }

@@ -58,15 +58,9 @@ export default function OntologyView() {
           <button
             key={t}
             type="button"
+            className="record-control"
+            aria-pressed={tab === t}
             onClick={() => setTab(t)}
-            style={{
-              padding: '6px 12px',
-              borderRadius: 6,
-              border: '1px solid var(--control)',
-              background: tab === t ? 'var(--accent)' : 'var(--panel)',
-              color: tab === t ? 'var(--on-accent)' : 'var(--text)',
-              cursor: 'pointer',
-            }}
           >
             {t}
           </button>

@@ -122,7 +122,7 @@ function DecisionProposals({ query }: { query: string }) {
         <h2 style={{ fontSize: 'var(--fs-title)', margin: '16px 0 0' }}>Decision Proposals</h2>
         <label>
           Status{' '}
-          <select value={status} onChange={(e) => setStatus(e.target.value as DecisionStatusFilter)}>
+          <select className="record-control" value={status} onChange={(e) => setStatus(e.target.value as DecisionStatusFilter)}>
             {[ANY_DECISION_STATUS, ...DECISION_STATUSES].map((s) => <option key={s} value={s}>{s}</option>)}
           </select>
         </label>

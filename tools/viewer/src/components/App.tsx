@@ -583,6 +583,7 @@ export default function App() {
             onShowMap={onShowMap}
           />
         )}
+        {!viewerReady && !isMapCovered && !loadError && <p className="map-loading" role="status">Loading map…</p>}
         {/* CanvasLegend mounts after the canvas so it overlays correctly
             in the natural DOM order. Self-gates open/closed via
             localStorage; renders nothing structural when api is still
