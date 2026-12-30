@@ -329,7 +329,6 @@ test.describe('The labels of the Atlas', () => {
         await page.getByLabel('라벨').selectOption(count === 5 ? 'hits' : 'hits10');
         expect(await names()).toHaveLength(count);
         const texts = await canvasTexts(page);
-        expect(Math.min(...texts.map((t) => t.size))).toBeGreaterThanOrEqual(MIN_TEXT);
         // The numbers in the circles may meet, as the hits do.
         const labels = texts.filter(({ text }) => !/^\d+$/.test(text));
         expect(labels.map((l) => l.text).join()).toContain('PC1+ · FirstEnd');
@@ -338,6 +337,7 @@ test.describe('The labels of the Atlas', () => {
         for (const label of labels) {
           for (const other of others) expect(overlapsIn([label, other])).toEqual([]);
         }
+        expect(Math.min(...texts.map((t) => t.size))).toBeGreaterThanOrEqual(MIN_TEXT);
       }
     });
   }

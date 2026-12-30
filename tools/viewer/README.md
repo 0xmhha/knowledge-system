@@ -116,7 +116,7 @@ cd tools/viewer && npm run dev   # :3001
 
 | 경로 | 역할 |
 |---|---|
-| `app/{page,layout}.tsx`, `app/globals.css` | Next App Router 엔트리, 전역 CSS. 화면 색은 `globals.css` 맨 위의 변수에만 있다 |
+| `app/{page,layout}.tsx`, `app/globals.css` | Next App Router 엔트리, 전역 CSS. 화면 색과 글꼴, 글자 크기는 `globals.css` 맨 위의 변수에만 있다 |
 | `src/components/App.tsx` | 부팅·네비게이션·키보드 단축키·패널 레이아웃 |
 | `src/components/GraphCanvas.tsx` | 2D/3D 그래프 본체. react-force-graph 래핑 |
 | `src/components/focus/` | 선택한 노드와 이웃을 보여 주는 화면. 지도를 덮고, 방향키로 이웃 노드로 이동한다 |
@@ -124,6 +124,7 @@ cd tools/viewer && npm run dev   # :3001
 | `src/store/store.ts` | zustand 전역 상태 (visibleIds, walk, anchorId, history…) |
 | `src/lib/api.ts` | `IAPI`, `API`, `StaticAPI`, `connectBackend` |
 | `src/lib/{theme,useTheme}.ts` | 데이터 색(노드·엣지·언어·클러스터)과 테마 선택 |
+| `src/lib/{textSize,useTextSize}.ts` | 글자 크기 선택과, 캔버스가 쓰는 글꼴과 크기 |
 | `src/lib/{edges,encoding,depth}.ts` | 엣지 그룹·노드 표현·초기 로딩 |
 | `src/lib/{focusGraph,focusLabels,focusLayout,walk}.ts` | 선택 화면의 이웃·이름·배치·이동 규칙 (순수 함수, `tests/focus-layout.spec.js`) |
 | `out/` (`.gitignore`) | `npm run build` 결과. 정적 자산을 `pkg/viewerapi/web_assets`로 복사해 embed |
@@ -184,6 +185,19 @@ make build-bins
 - 캔버스는 테마가 바뀌어도 다시 만들지 않는다. 배치, 카메라, 선택한 노드가 그대로 남아야 한다.
 - 데이터 색은 CSS `light-dark()`를 쓴다. Chrome 123, Firefox 120, Safari 17.5부터 지원한다.
 - `tests/theme.spec.js`가 두 테마에서 모든 글자의 대비가 4.5:1 이상인지 확인한다.
+
+### 글자와 배치
+
+메뉴의 Text size에서 S, M, L을 고른다. 선택은 `localStorage`의 `ckg.fontSize`에 남고, 모든 페이지에 적용된다.
+`src/lib/textSize.ts`의 `TEXT_SIZE_SCRIPT`가 첫 화면을 그리기 전에 `<html data-text-size>`에 값을 넣는다.
+
+- 글꼴은 `--font-ui`와 `--font-code` 두 가지다. 뒤의 것은 코드, 경로, ID, 시그니처에만 쓴다.
+- 크기는 `--fs-title`, `--fs-name`, `--fs-body`, `--fs-small`, `--fs-min`만 쓴다. 11px보다 작은 글자는 없다. 직접 쓴 글꼴과 크기는 `npm run lint`가 막는다.
+- 캔버스와 SVG는 `useCanvasText`로 같은 값을 읽는다.
+- 누르는 것은 가로와 세로가 24px 이상이다. 체크박스는 라벨과 함께 센다.
+- 위아래 막대의 높이는 글자 크기와 상관없이 같다. 높이가 달라지면 지도 크기가 바뀌고 카메라가 움직인다.
+- 선택 화면에 이름을 놓을 폭이 모자라면 범례는 그림 옆이 아니라 그림 위에 놓인다. 이름은 줄이지 않는다.
+- `tests/layout.spec.js`가 다섯 화면을 세 가지 창 크기와 S, M, L에서 확인한다.
 
 BFS-ripple은 기존 문서의 선택적 UI 제안이며 필수 잔여로 승인된 기능이 아니다. 채택 시 cooldown 후 redraw와 성능·접근성 기준을 정해 [별도 후속 범위](../../docs/REMAINING-WORK.md)로 진행한다.
 
